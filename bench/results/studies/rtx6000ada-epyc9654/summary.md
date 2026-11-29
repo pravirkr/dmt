@@ -2,174 +2,174 @@
 
 ### cpu_fused
 
-`dmt_bench`, one measurement per point; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (4443cae36a8a).
+`dmt_bench`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/0/process_time` | 13.943 | 0 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/0/process_time` | 37.915 | 0 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/0/process_time` | 126.900 | 0 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/1/process_time` | 6.460 | 1 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/1/process_time` | 29.455 | 1 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/1/process_time` | 115.626 | 1 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/2/process_time` | 6.073 | 2 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/2/process_time` | 27.084 | 2 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/2/process_time` | 107.387 | 2 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/3/process_time` | 5.831 | 3 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/3/process_time` | 25.640 | 3 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/3/process_time` | 101.663 | 3 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/4/process_time` | 5.517 | 4 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/4/process_time` | 23.805 | 4 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/4/process_time` | 94.111 | 4 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/5/process_time` | 5.218 | 5 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/5/process_time` | 21.726 | 5 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/5/process_time` | 86.561 | 5 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/6/process_time` | 4.933 | 6 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/6/process_time` | 19.742 | 6 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/6/process_time` | 76.430 | 6 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/7/process_time` | 4.694 | 7 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/7/process_time` | 18.588 | 7 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/7/process_time` | 80.190 | 7 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/8/process_time` | 5.032 | 8 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/8/process_time` | 18.162 | 8 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/8/process_time` | 70.457 | 8 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/9/process_time` | 8.051 | 9 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/9/process_time` | 25.970 | 9 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/9/process_time` | 104.995 | 9 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/10/process_time` | 14.316 | 10 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/10/process_time` | 47.105 | 10 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/10/process_time` | 180.566 | 10 |
-| `FDMTCPUFixture/BM_fdmt_fused/4096/8/-1/process_time` | 7.133 | 8 |
-| `FDMTCPUFixture/BM_fdmt_fused/16384/8/-1/process_time` | 20.059 | 8 |
-| `FDMTCPUFixture/BM_fdmt_fused/65536/8/-1/process_time` | 71.242 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/0/process_time` | 11.078 | 0 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/0/process_time` | 36.339 | 0 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/0/process_time` | 120.739 | 0 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/1/process_time` | 6.473 | 1 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/1/process_time` | 28.955 | 1 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/1/process_time` | 114.943 | 1 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/2/process_time` | 6.026 | 2 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/2/process_time` | 26.526 | 2 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/2/process_time` | 105.902 | 2 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/3/process_time` | 5.798 | 3 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/3/process_time` | 25.652 | 3 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/3/process_time` | 103.224 | 3 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/4/process_time` | 5.371 | 4 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/4/process_time` | 23.253 | 4 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/4/process_time` | 91.126 | 4 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/5/process_time` | 5.181 | 5 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/5/process_time` | 20.872 | 5 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/5/process_time` | 86.133 | 5 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/6/process_time` | 4.816 | 6 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/6/process_time` | 19.373 | 6 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/6/process_time` | 76.458 | 6 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/7/process_time` | 4.676 | 7 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/7/process_time` | 18.557 | 7 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/7/process_time` | 71.518 | 7 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/8/process_time` | 5.101 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/8/process_time` | 18.870 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/8/process_time` | 71.817 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/9/process_time` | 5.651 | 9 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/9/process_time` | 22.701 | 9 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/9/process_time` | 87.194 | 9 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/10/process_time` | 11.716 | 10 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/10/process_time` | 40.583 | 10 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/10/process_time` | 156.518 | 10 |
+| `FDMTCPUFixture/BM_fdmt_fused/4096/8/-1/process_time` | 5.088 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/16384/8/-1/process_time` | 18.418 | 8 |
+| `FDMTCPUFixture/BM_fdmt_fused/65536/8/-1/process_time` | 71.063 | 8 |
 
 ### cpu_packed
 
-`dmt_bench`, one measurement per point; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (4443cae36a8a).
+`dmt_bench`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/32/0/0/process_time` | 36.589 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/32/0/-1/process_time` | 18.305 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/0/0/process_time` | 47.992 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/0/0/process_time` | 45.260 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/0/0/process_time` | 47.183 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/0/0/process_time` | 44.254 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/0/0/process_time` | 50.671 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/1/0/process_time` | 20.819 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/1/0/process_time` | 18.605 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/1/0/process_time` | 17.303 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/1/0/process_time` | 27.671 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/1/0/process_time` | 53.012 | 0 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/0/-1/process_time` | 16.918 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/0/-1/process_time` | 17.685 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/0/-1/process_time` | 18.252 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/0/-1/process_time` | 16.984 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/0/-1/process_time` | 18.644 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/1/-1/process_time` | 10.480 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/1/-1/process_time` | 11.022 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/1/-1/process_time` | 20.559 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/1/-1/process_time` | 14.825 | 8 |
-| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/1/-1/process_time` | 18.757 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/32/0/0/process_time` | 33.515 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/32/0/-1/process_time` | 18.721 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/0/0/process_time` | 47.134 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/0/0/process_time` | 47.734 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/0/0/process_time` | 44.260 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/0/0/process_time` | 43.267 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/0/0/process_time` | 50.303 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/1/0/process_time` | 14.625 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/1/0/process_time` | 15.560 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/1/0/process_time` | 17.464 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/1/0/process_time` | 25.021 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/1/0/process_time` | 53.004 | 0 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/0/-1/process_time` | 16.832 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/0/-1/process_time` | 17.659 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/0/-1/process_time` | 18.802 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/0/-1/process_time` | 17.017 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/0/-1/process_time` | 18.675 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/1/1/-1/process_time` | 10.521 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/2/1/-1/process_time` | 11.302 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/4/1/-1/process_time` | 13.473 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/8/1/-1/process_time` | 14.625 | 8 |
+| `FDMTCPUFixture/BM_fdmt_packed/16384/8/16/1/-1/process_time` | 18.815 | 8 |
 
 ### cpu_place_888
 
-`dmt_bench_suite`, one measurement per point; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (4443cae36a8a).
+`dmt_bench_suite`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `suite/ref/FDMT/cpu8/nsamps:32768/dmmax:2000/nbits:32` | 167.468 | — |
+| `suite/ref/FDMT/cpu8/nsamps:32768/dmmax:2000/nbits:32` | 167.293 | — |
 
 ### cpu_place_88
 
-`dmt_bench_suite`, one measurement per point; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8`, dmt 0.9.0 (4443cae36a8a).
+`dmt_bench_suite`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `suite/ref/FDMT/cpu8/nsamps:32768/dmmax:2000/nbits:32` | 420.386 | — |
+| `suite/ref/FDMT/cpu8/nsamps:32768/dmmax:2000/nbits:32` | 420.066 | — |
 
 ### gpu_packed
 
-`dmt_bench`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.0 (a8cd3b63bf4f).
+`dmt_bench`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/0` | 2.983 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/0` | 5.962 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/1` | 2.921 | 1 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/1` | 5.846 | 1 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/2` | 2.533 | 2 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/2` | 5.052 | 2 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/3` | 2.317 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/3` | 4.633 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/4` | 2.927 | 4 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/4` | 5.815 | 4 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/5` | 3.151 | 5 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/5` | 6.362 | 5 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/-1` | 2.315 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/-1` | 4.634 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/0` | 2.021 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/0` | 4.104 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/1` | 2.130 | 1 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/1` | 4.277 | 1 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/2` | 1.871 | 2 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/2` | 3.731 | 2 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/3` | 1.741 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/3` | 3.491 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/4` | 2.248 | 4 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/4` | 4.514 | 4 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/5` | 2.582 | 5 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/5` | 5.185 | 5 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/-1` | 1.741 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/-1` | 3.482 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/0/0` | 2.922 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/0/0` | 5.716 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/0/0` | 2.917 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/0/0` | 5.744 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/0/0` | 2.936 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/0/0` | 6.097 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/0/0` | 3.270 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/0/0` | 6.477 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/1/0` | 2.032 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/1/0` | 4.129 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/1/0` | 2.130 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/1/0` | 4.237 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/1/0` | 2.306 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/1/0` | 4.700 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/1/0` | 3.275 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/1/0` | 6.581 | 0 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/0/-1` | 2.103 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/0/-1` | 4.178 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/0/-1` | 2.115 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/0/-1` | 4.260 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/0/-1` | 2.242 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/0/-1` | 4.559 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/0/-1` | 2.355 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/0/-1` | 4.914 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/1/-1` | 1.786 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/1/-1` | 3.556 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/1/-1` | 1.993 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/1/-1` | 3.975 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/1/-1` | 2.176 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/1/-1` | 4.385 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/1/-1` | 2.480 | 3 |
-| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/1/-1` | 4.915 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/0` | 2.959 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/0` | 5.913 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/1` | 2.904 | 1 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/1` | 5.796 | 1 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/2` | 2.513 | 2 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/2` | 5.014 | 2 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/3` | 2.275 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/3` | 4.539 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/4` | 2.826 | 4 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/4` | 5.656 | 4 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/5` | 3.120 | 5 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/5` | 6.295 | 5 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/32/0/-1` | 2.243 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/32/0/-1` | 4.511 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/0` | 2.000 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/0` | 4.032 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/1` | 2.111 | 1 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/1` | 4.235 | 1 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/2` | 1.842 | 2 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/2` | 3.682 | 2 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/3` | 1.737 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/3` | 3.469 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/4` | 2.182 | 4 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/4` | 4.407 | 4 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/5` | 2.569 | 5 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/5` | 5.135 | 5 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/1/1/-1` | 1.737 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/1/1/-1` | 3.471 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/0/0` | 2.870 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/0/0` | 5.684 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/0/0` | 2.876 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/0/0` | 5.711 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/0/0` | 2.917 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/0/0` | 5.784 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/0/0` | 3.188 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/0/0` | 6.348 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/1/0` | 2.025 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/1/0` | 4.096 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/1/0` | 2.121 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/1/0` | 4.226 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/1/0` | 2.273 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/1/0` | 4.552 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/1/0` | 3.190 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/1/0` | 6.322 | 0 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/0/-1` | 2.033 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/0/-1` | 3.996 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/0/-1` | 2.090 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/0/-1` | 4.056 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/0/-1` | 2.185 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/0/-1` | 4.434 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/0/-1` | 2.382 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/0/-1` | 4.748 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/2/1/-1` | 1.749 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/2/1/-1` | 3.493 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/4/1/-1` | 1.906 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/4/1/-1` | 3.822 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/8/1/-1` | 2.110 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/8/1/-1` | 4.260 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/16384/16/1/-1` | 2.371 | 3 |
+| `FDMTCUDAFixture/BM_fdmt_execute_cuda_packed/32768/16/1/-1` | 4.770 | 3 |
 
 ### gpu_cfdmt_stages
 
-`dmt_bench`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.0 (a8cd3b63bf4f).
+`dmt_bench`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.0 (a544bc57d43f).
 
 | benchmark | time (ms) | fusion depth |
 | :--- | ---: | ---: |
-| `BM_cfdmt_cuda_execute/0/10` | 2.769 | — |
-| `BM_cfdmt_cuda_execute/1/10` | 5.124 | — |
-| `BM_cfdmt_cuda_execute/0/200` | 18.525 | — |
-| `BM_cfdmt_cuda_execute/1/200` | 29.623 | — |
-| `BM_cfdmt_cuda_stage_unpack/0/10` | 0.895 | — |
-| `BM_cfdmt_cuda_stage_forward_fft/0/10` | 1.504 | — |
-| `BM_cfdmt_cuda_stage_forward_fft/2/10` | 1.470 | — |
-| `BM_cfdmt_cuda_stage_forward_fft/8/10` | 1.522 | — |
+| `BM_cfdmt_cuda_execute/0/10` | 2.774 | — |
+| `BM_cfdmt_cuda_execute/1/10` | 5.102 | — |
+| `BM_cfdmt_cuda_execute/0/200` | 17.791 | — |
+| `BM_cfdmt_cuda_execute/1/200` | 29.394 | — |
+| `BM_cfdmt_cuda_stage_unpack/0/10` | 0.893 | — |
+| `BM_cfdmt_cuda_stage_forward_fft/0/10` | 1.533 | — |
+| `BM_cfdmt_cuda_stage_forward_fft/2/10` | 1.478 | — |
+| `BM_cfdmt_cuda_stage_forward_fft/8/10` | 1.503 | — |
 | `BM_cfdmt_cuda_stage_coherent_fused/0/10` | 0.720 | — |
 | `BM_cfdmt_cuda_stage_coherent_fused/0/200` | 1.012 | — |
-| `BM_cfdmt_cuda_stage_fdmt_per_trial/0/10` | 0.519 | — |
-| `BM_cfdmt_cuda_stage_fdmt_per_trial/0/200` | 1.947 | — |
+| `BM_cfdmt_cuda_stage_fdmt_per_trial/0/10` | 0.515 | — |
+| `BM_cfdmt_cuda_stage_fdmt_per_trial/0/200` | 1.932 | — |

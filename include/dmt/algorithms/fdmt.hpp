@@ -210,11 +210,11 @@ public:
      * kFDMTAutoFuse (default) picks a depth from the plan alone, with no
      * hardware detection (see get_fuse_levels()):
      * - CPU, mode "valid": each thread walks one group through the chunk in
-     *   time tiles of 512 or 256 samples, with the group's levels in two
+     *   time tiles of 512 samples, with the group's levels in two
      *   per-thread scratch buffers of a tile and its fused merges' tree
-     *   history in cache; the deepest depth (then the longer tile) whose
-     *   mean per-group working set is at most 1.75 MiB, with at least two
-     *   groups per thread. summary() reports the tile.
+     *   history in cache; the deepest depth whose mean per-group working
+     *   set over 256 samples is at most 1.75 MiB, with at least two groups
+     *   per thread. summary() reports the tile.
      * - CPU, modes "full" and "roll": each group runs the whole block level
      *   by level in two per-thread scratch buffers; the deepest depth whose
      *   two buffers fit in max(36 MiB / nthreads, 8 MiB) per thread.
@@ -225,12 +225,13 @@ public:
      *   a tile. An explicit depth is also
      *   clamped to 8 and reduced until a tile fits the device's opt-in shared
      *   memory.
-     * - GPU, mode "valid", float input, when that tile depth stays below 3
-     *   (many delays per channel): levels 0..3 are computed directly from
-     *   per-channel running sums, and the trials are summed directly from
-     *   level 4 when nothing reads the levels in between (see
+     * - GPU, mode "valid", float or packed input, when that tile depth
+     *   stays below 3 (many delays per channel): levels 0..3 are computed
+     *   directly from per-channel running sums, and the trials are summed
+     *   directly from level 4 when nothing reads the levels in between (see
      *   docs/pipeline_guide/performance.md). Output then equals the tree
-     *   within float rounding (exactly for integer-valued input); the
+     *   within float rounding (exactly for integer-valued input, and for
+     *   packed input while its integer sums stay below 2^24 units); the
      *   explicit depths and every other path stay bit-identical.
      * @param int_tree Performance parameter: for packed low-bit input, store
      * tree levels whose exact value bound fits as uint8/uint16 instead of
@@ -241,18 +242,20 @@ public:
      * runs each block in chunks of this many samples, so the tree state is
      * two levels of rows x chunk instead of rows x nsamps -- at high DM tens
      * of GB for a block whose input and output are a few hundred MB.
-     * Packed paths, integer-valued input, explicit fusion depths and the CPU
-     * tree are bit-identical for any chunk (valid mode is overlap-save inside
-     * the tree). Automatic GPU direct levels (float input, valid mode, many
-     * delays per channel) agree within float rounding across chunks and are
-     * not bit-identical. Fractional-delay FDMTFFT has a separate segmentation
-     * and guard error. Candidate lists are threshold-aware: a small numerical
-     * difference can split or join an excursion, and parallel overflow does
+     * Packed paths (on the GPU direct levels while their integer sums stay
+     * below 2^24 units), integer-valued input, explicit fusion depths and
+     * the CPU tree are bit-identical for any chunk (valid mode is
+     * overlap-save inside the tree). Automatic GPU direct levels (valid mode,
+     * many delays per channel) on other input agree within float rounding
+     * across chunks and are not bit-identical. Fractional-delay FDMTFFT has
+     * a separate segmentation and guard error. Candidate lists are
+     * threshold-aware: a small numerical difference can split or join an
+     * excursion, and parallel overflow does
      * not promise the same survivor order. Each chunk costs a little
      * cross-block history traffic (a few per cent at a few thousand samples).
      * 0 (default) = automatic: the
      * longest power of two >= 2048 whose state fits 2 GiB, capped at nsamps
-     * (GPU: the longest power of two >= 256 whose state fits a fixed 96 MiB
+     * (GPU: the longest power of two >= 512 whose state fits a fixed 96 MiB
      * cache target, the L40S's L2, when one does; see get_chunk_nsamps());
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.

@@ -101,7 +101,12 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
             before += w < warp ? warp_sums[w] : TP{0};
             total += warp_sums[w];
         }
-        TP acc = before + incl - run;
+        // Exclusive scan from the lane below (causal: no later sample).
+        TP excl = gpu_compat::shfl_up(incl, 1);
+        if (lane == 0) {
+            excl = TP{0};
+        }
+        TP acc = before + excl;
 #pragma unroll
         for (int k = 0; k < kPrefixRun; ++k) {
             acc += seg[(tid * kPrefixRun) + k];
@@ -116,6 +121,41 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
     }
 }
 
+/// Packed input to a transform engine (FDMTDirectRound): the tree's
+/// level-0 box means of packed input are the integer box sums rounded by
+/// their recipe on 2^-F (fdmt_box_weights.hpp), not the float weights, so
+/// each leaf applies the recipe to its exact uint32 box sum; rows accumulate
+/// in integer units (`round` null without box smearing: each leaf is one
+/// sample) and are stored as the level's type: integers as they are, float
+/// times `unit` (2^-F, or 1 without box smearing).
+struct FDMTDirectRound {
+    const FDMTBoxRound* round{nullptr};
+    int round_u64{0};
+    float unit{1.0F};
+};
+
+/// Rounded box mean of packed leaf box sum `sum` (FDMTDirectRound).
+__device__ __forceinline__ uint32_t
+direct_round_leaf(const FDMTDirectRound& rnd, int s, uint32_t sum) {
+    if (rnd.round == nullptr) {
+        return sum;
+    }
+    const FDMTBoxRound r = rnd.round[s];
+    return rnd.round_u64 != 0
+               ? static_cast<uint32_t>(box_round_apply<uint64_t>(sum, r))
+               : box_round_apply<uint32_t>(sum, r);
+}
+
+/// An integer-unit row value stored as TStore (FDMTDirectRound).
+template <typename TStore>
+__device__ __forceinline__ TStore direct_round_store(uint32_t acc, float unit) {
+    if constexpr (std::is_floating_point_v<TStore>) {
+        return static_cast<float>(acc) * unit;
+    } else {
+        return static_cast<TStore>(acc);
+    }
+}
+
 /**
  * @brief Level-K rows of one chunk from the running sums. Block: kRows rows
  * of one subband (blockIdx.y) and one kDirectTile tile of one beam
@@ -123,7 +163,10 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
  * passes of `cpass` channels; each lane accumulates its samples of every
  * row in registers across the passes.
  */
-template <typename TP = float, typename TOut = float>
+template <typename TP     = float,
+          typename TOut   = float,
+          bool kRound     = false,
+          typename TStore = TOut>
 __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
     const TP* __restrict__ prefix,
     int pitch,
@@ -132,15 +175,21 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
     const FDMTDirectSub* __restrict__ subs,
     const int32_t* __restrict__ leaf_off,
     const FDMTDirectLeaf* __restrict__ leaves,
-    TOut* __restrict__ out,
+    TStore* __restrict__ out,
     int row_stride,
     int64_t out_beam_stride,
     int cpass,
     int active,
-    int ntiles) {
-    // Float, or packed input: uint32_t running sums, integer leaf weights
-    // (the exact dyadic box weights, held exactly in the float `w`) and
-    // uint32_t / uint64_t rows; integer sums are exact.
+    int ntiles,
+    FDMTDirectRound rnd = {}) {
+    // Float, or packed input: uint32_t running sums, and either integer
+    // leaf weights (the search: the exact dyadic box weights, held exactly
+    // in the float `w`) and uint32_t / uint64_t rows, or (kRound, the
+    // transform) the rounded box means summed in uint32_t and stored as
+    // the level's int_tree type; integer sums are exact.
+    static_assert(!kRound || (std::is_same_v<TP, uint32_t> &&
+                              std::is_same_v<TOut, uint32_t>),
+                  "packed rounding: uint32 sums and rows");
     extern __shared__ __align__(16) unsigned char smem_bytes[];
     TP* smem               = reinterpret_cast<TP*>(smem_bytes);
     constexpr int kWarp    = gpu_compat::kLogicalWarp;
@@ -196,7 +245,14 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
                 // Sample t reads the window at e = t + span - shift.
                 const TP* p =
                     smem + ((lf.c - cb) * width) + sb.span - lf.shift + lane;
-                if constexpr (std::is_same_v<TOut, float>) {
+                if constexpr (kRound) {
+#pragma unroll
+                    for (int j = 0; j < kPer; ++j) {
+                        acc[q][j] += direct_round_leaf(
+                            rnd, lf.s,
+                            p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s]);
+                    }
+                } else if constexpr (std::is_same_v<TOut, float>) {
 #pragma unroll
                     for (int j = 0; j < kPer; ++j) {
                         acc[q][j] +=
@@ -220,12 +276,17 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
         if (r >= sb.nrows) {
             continue;
         }
-        TOut* o = out + (beam * out_beam_stride) +
-                  (static_cast<int64_t>(sb.row0 + r) * row_stride) + t0;
+        TStore* o = out + (beam * out_beam_stride) +
+                    (static_cast<int64_t>(sb.row0 + r) * row_stride) + t0;
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             if (lane + (kWarp * j) < n) {
-                o[lane + (kWarp * j)] = acc[q][j];
+                if constexpr (kRound) {
+                    o[lane + (kWarp * j)] =
+                        direct_round_store<TStore>(acc[q][j], rnd.unit);
+                } else {
+                    o[lane + (kWarp * j)] = acc[q][j];
+                }
             }
         }
     }
@@ -235,8 +296,12 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
  * @brief Rebuilds one level's tree history (ring layout, see
  * kernel_execute_iter) from the input window: coordinate i's head row over
  * the `delay` samples before stream position `pos`, its leaves summed as
- * the level-0 initialisation sums a box. Grid (delay / 256, coords, beams).
+ * the level-0 initialisation sums a box (kRound: packed input, the rounded
+ * box means summed in integer units as kernel_direct_level does, so the
+ * history holds the tree's value times `unit`). Grid (delay / 256, coords,
+ * beams).
  */
+template <bool kRound = false>
 __global__ void
 kernel_direct_rebuild_history(const float* __restrict__ win,
                               int window,
@@ -247,7 +312,8 @@ kernel_direct_rebuild_history(const float* __restrict__ win,
                               float* __restrict__ ring,
                               int64_t ring_stride,
                               int64_t ring_base,
-                              uint64_t pos) {
+                              uint64_t pos,
+                              FDMTDirectRound rnd = {}) {
     const auto k    = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
     const auto beam = static_cast<int64_t>(blockIdx.z);
     for (int i = static_cast<int>(blockIdx.y); i < ncoords;
@@ -258,15 +324,28 @@ kernel_direct_rebuild_history(const float* __restrict__ win,
         }
         const int tau = k - hc.delay; // sample time relative to pos
         float value   = 0.0F;
+        uint32_t acc  = 0U;
         for (int m = hc.leaf_lo; m < hc.leaf_hi; ++m) {
             const FDMTDirectLeaf lf = leaves[m];
             const float* x = win + ((beam * nchans + lf.c) * window) + window +
                              tau - lf.shift;
-            float sum      = x[0];
-            for (int j = 1; j <= lf.s; ++j) {
-                sum += x[-j];
+            if constexpr (kRound) {
+                // The window holds the packed codes, exact in float.
+                auto sum = static_cast<uint32_t>(x[0]);
+                for (int j = 1; j <= lf.s; ++j) {
+                    sum += static_cast<uint32_t>(x[-j]);
+                }
+                acc += direct_round_leaf(rnd, lf.s, sum);
+            } else {
+                float sum = x[0];
+                for (int j = 1; j <= lf.s; ++j) {
+                    sum += x[-j];
+                }
+                value += sum * lf.w;
             }
-            value += sum * lf.w;
+        }
+        if constexpr (kRound) {
+            value = direct_round_store<float>(acc, rnd.unit);
         }
         int slot = static_cast<int>(pos % static_cast<uint64_t>(hc.delay)) + k;
         slot -= slot >= hc.delay ? hc.delay : 0;
@@ -312,18 +391,7 @@ __global__ void kernel_direct_write_ring(TW* __restrict__ win_ring,
  * shared memory, computes warp-parallel prefix sums in shared memory, and
  * accumulates the slice's rows. Grid: (nsubs, ntiles, beams).
  */
-/// Packed input to a float-output engine (FDMTDirectRound): the tree's
-/// level-0 box means of packed input are the integer box sums rounded by
-/// their recipe on 2^-F (fdmt_box_weights.hpp), not the float weights, so
-/// each leaf applies the recipe to its exact uint32 box sum; rows accumulate
-/// in integer units and are stored as float times `unit` (2^-F, or 1
-/// without box smearing, when `round` is null and the leaf is one sample).
-struct FDMTDirectRound {
-    const FDMTBoxRound* round{nullptr};
-    int round_u64{0};
-    float unit{1.0F};
-};
-
+/// kRound: packed input to a float-output engine (FDMTDirectRound).
 template <typename TW     = float,
           typename TP     = float,
           typename TOut   = float,
@@ -511,16 +579,30 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
 /// Samples per lane of kernel_direct_top (a warp covers 32 * this).
 inline constexpr int kTopSampsPerLane = 8;
 
+/// Level-k value `v` as the direct top's element T: an int_tree integer
+/// times `unit` for float T (exact: the tree's merges convert so), else
+/// unchanged.
+template <typename T, typename TState>
+__device__ __forceinline__ T direct_top_value(TState v, float unit) {
+    if constexpr (std::is_integral_v<TState> && std::is_floating_point_v<T>) {
+        return static_cast<float>(v) * unit;
+    } else {
+        return v;
+    }
+}
+
 /**
  * @brief The direct top (fdmt_direct.hpp): final trial f over this chunk as
  * the sum of its level-k rows at their shifts, from the level's state for
  * t >= shift and the rows' rings (stream position `pos` = chunk start)
  * before. One warp per trial and 32 * kTopSampsPerLane samples; grid
- * (trials / warps, samples, beams).
+ * (trials / warps, samples, beams). An int_tree level k (TState uint8_t /
+ * uint16_t, float T) is read as float times `unit`, as the tree's merges
+ * and the rings hold it.
  */
-template <typename T = float>
+template <typename T = float, typename TState = T>
 __global__ __launch_bounds__(256) void kernel_direct_top(
-    const T* __restrict__ state,
+    const TState* __restrict__ state,
     int64_t state_beam_stride,
     int row_stride,
     const T* __restrict__ ring,
@@ -535,7 +617,8 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
     int64_t out_beam_stride,
     int out_row_stride,
     uint64_t pos,
-    int active) {
+    int active,
+    float unit = 1.0F) {
     constexpr int kWarp = 32;
     const int lane      = static_cast<int>(threadIdx.x) % kWarp;
     const int f =
@@ -543,10 +626,10 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
     if (f >= ntrials) {
         return;
     }
-    const auto beam = static_cast<int64_t>(blockIdx.z);
-    const int t0    = static_cast<int>(blockIdx.y) * kWarp * kTopSampsPerLane;
-    const T* st     = state + (beam * state_beam_stride);
-    const T* rg     = ring + (beam * ring_beam_stride);
+    const auto beam  = static_cast<int64_t>(blockIdx.z);
+    const int t0     = static_cast<int>(blockIdx.y) * kWarp * kTopSampsPerLane;
+    const TState* st = state + (beam * state_beam_stride);
+    const T* rg      = ring + (beam * ring_beam_stride);
     T acc[kTopSampsPerLane];
 #pragma unroll
     for (int j = 0; j < kTopSampsPerLane; ++j) {
@@ -554,14 +637,15 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
     }
     for (int m = leaf_off[f]; m < leaf_off[f + 1]; ++m) {
         const FDMTDirectTopLeaf lf = leaves[m];
-        const T* row   = st + (static_cast<int64_t>(lf.row) * row_stride);
-        const int tau0 = t0 + lane - lf.shift;
+        const TState* row = st + (static_cast<int64_t>(lf.row) * row_stride);
+        const int tau0    = t0 + lane - lf.shift;
         if (tau0 >= 0) { // the whole tile reads the state
 #pragma unroll
             for (int j = 0; j < kTopSampsPerLane; ++j) {
                 const int t = t0 + lane + (kWarp * j);
                 if (t < active) {
-                    acc[j] += row[tau0 + (kWarp * j)];
+                    acc[j] +=
+                        direct_top_value<T>(row[tau0 + (kWarp * j)], unit);
                 }
             }
             continue;
@@ -578,7 +662,8 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
             const int t   = t0 + lane + (kWarp * j);
             const int tau = tau0 + (kWarp * j);
             if (t < active) {
-                acc[j] += tau >= 0 ? row[tau] : rr[slot];
+                acc[j] +=
+                    tau >= 0 ? direct_top_value<T>(row[tau], unit) : rr[slot];
             }
             slot += step;
             slot -= slot >= h ? h : 0;
@@ -599,11 +684,12 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
  * @brief Stores each level-k row's newest min(ring_len, active) samples of
  * this chunk into its ring (after the chunk's trials have read it). One warp
  * per (row, segment of kAdvanceSegment-like 256 samples); grid (rows /
- * warps, segments, beams).
+ * warps, segments, beams). An int_tree level k is stored as float times
+ * `unit` (kernel_direct_top), so the rings serve every input type.
  */
-template <typename T = float>
+template <typename T = float, typename TState = T>
 __global__ __launch_bounds__(256) void kernel_direct_top_ring(
-    const T* __restrict__ state,
+    const TState* __restrict__ state,
     int64_t state_beam_stride,
     int row_stride,
     T* __restrict__ ring,
@@ -612,7 +698,8 @@ __global__ __launch_bounds__(256) void kernel_direct_top_ring(
     const int32_t* __restrict__ ring_len,
     int nrows,
     uint64_t pos,
-    int active) {
+    int active,
+    float unit = 1.0F) {
     constexpr int kWarp    = gpu_compat::kLogicalWarp;
     constexpr int kSegment = 256;
     const int lane         = static_cast<int>(threadIdx.x) % kWarp;
@@ -627,17 +714,17 @@ __global__ __launch_bounds__(256) void kernel_direct_top_ring(
     if (seg0 >= newest) {
         return;
     }
-    const auto beam = static_cast<int64_t>(blockIdx.z);
-    const T* row    = state + (beam * state_beam_stride) +
-                      (static_cast<int64_t>(r) * row_stride);
-    T* rr           = ring + (beam * ring_beam_stride) + ring_off[r];
-    const int first = active - newest;
-    const int end   = seg0 + kSegment < newest ? seg0 + kSegment : newest;
-    auto slot       = static_cast<int32_t>(
+    const auto beam   = static_cast<int64_t>(blockIdx.z);
+    const TState* row = state + (beam * state_beam_stride) +
+                        (static_cast<int64_t>(r) * row_stride);
+    T* rr             = ring + (beam * ring_beam_stride) + ring_off[r];
+    const int first   = active - newest;
+    const int end     = seg0 + kSegment < newest ? seg0 + kSegment : newest;
+    auto slot         = static_cast<int32_t>(
         direct_ring_slot(static_cast<int64_t>(pos) + first + seg0 + lane, h));
     const int32_t step = kWarp % h;
     for (int j = seg0 + lane; j < end; j += kWarp) {
-        rr[slot] = row[first + j];
+        rr[slot] = direct_top_value<T>(row[first + j], unit);
         slot += step;
         slot -= slot >= h ? h : 0;
     }

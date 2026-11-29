@@ -265,10 +265,10 @@ the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
 
 | search | GPU | CPU, 8 threads |
 | :--- | ---: | ---: |
-| full band, uint8 | 0.31 s per block (6.7× real time) | – |
+| full band, uint8 | 0.31 s per block (6.8× real time) | – |
 | full band, float32 | 0.34 s (6.2×) | – |
-| depth 4, uint8 | 1.02 s (2.05×) | 4.06 s (0.52×) |
-| depth 4, float32 | 2.07 s (1.02×) | 6.42 s (0.33×) |
+| depth 4, uint8 | 1.02 s (2.06×) | 4.06 s (0.52×) |
+| depth 4, float32 | 2.05 s (1.02×) | 6.45 s (0.33×) |
 
 (The suite does not time the CPU full-band search.)
 

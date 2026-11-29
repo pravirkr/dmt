@@ -59,12 +59,12 @@ differently.
 - **Every engine keeps up** on both backends at the reference point.
 - **FDMT's lead grows with the channel count.** It is the fastest engine on
   `meerkat_lband` and `cryopaf_lband` on both backends; on the GPU SDMT comes
-  close on `cryopaf_lband`. Brute-force DDMT takes 17× FDMT's time on the
+  close on `cryopaf_lband`. Brute-force DDMT takes 20× FDMT's time on the
   CPU with 4096 channels, 4× with 1152 and 1.2× with 512.
 - **With few channels the engines converge.** On `cryopaf_low` long
   dispersion sweeps make every tree level large and memory-bound, while DDMT
   and SDMT reuse each input window from cache. All five are within 2× of
-  each other on the CPU and 3.9× on the GPU, and DDMT-FFT is the fastest on
+  each other on the CPU and 3.8× on the GPU, and DDMT-FFT is the fastest on
   both backends.
 
 :::::{dropdown} Exact numbers (time per block, memory, input widths)
@@ -191,7 +191,7 @@ differently.
 - **FDMT** is linear in the block length on both backends, and so are DDMT
   and SDMT on the CPU: their distance to real time stays constant, so choose
   the block for latency. On the GPU, DDMT and SDMT cost more per sample on
-  long blocks with few channels (about 1.6× from 8192 to 65536 samples on
+  long blocks with few channels (about 1.5× from 8192 to 65536 samples on
   `cryopaf_low`).
 - **The Fourier-domain engines** get cheaper per sample with longer blocks,
   which amortise the overlap (the dispersion sweep).
@@ -314,15 +314,15 @@ engines are not run here (FDMT-FFT does not fit the budget).
 :alt: Real-time factor of the Parkes UWL depth-4 search against time resolution, GPU and 8 CPU threads, uint8 and float32
 ```
 
-- **The GPU keeps up at the native 64 µs on 8-bit input** (2.0× real time).
+- **The GPU keeps up at the native 64 µs on 8-bit input** (2.1× real time).
   Float32 fits the budget only with short chunks and runs at about real
   time.
 - **From 256 µs on, each halving of the resolution is 3–6× cheaper on the
-  GPU and 1.6–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
+  GPU and 3.3–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
   channels are smeared far beyond 256 µs anyway, so a real-time system can
   search at 256–512 µs and keep the 64 µs data around triggers.
 - **On the CPU, 64 µs** is for offline processing. From 512 µs on, 8-bit
-  input is slower than float32 on the CPU (1.4× at 512 µs, 2.9× at
+  input is slower than float32 on the CPU (1.3× at 512 µs, 1.2× at
   1024 µs).
 
 :::{dropdown} Exact numbers

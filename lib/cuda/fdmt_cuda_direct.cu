@@ -88,8 +88,8 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
                                     "): integer direct levels failed");
 }
 
-template <typename T>
-void FDMTCudaEngine::launch_top_ring_update(const T* level_state,
+template <typename T, typename TState>
+void FDMTCudaEngine::launch_top_ring_update(const TState* level_state,
                                             int64_t level_stride,
                                             cudaStream_t stream) {
     auto& t                = *m_top;
@@ -102,16 +102,17 @@ void FDMTCudaEngine::launch_top_ring_update(const T* level_state,
             reinterpret_cast<T*>(thrust::raw_pointer_cast(t.ring.data()));
         const dim3 rgrid((t.nrows + kWarps - 1) / kWarps,
                          (newest + kSegment - 1) / kSegment, m_nbeams);
-        detail::kernel_direct_top_ring<T><<<rgrid, kWarps * 32, 0, stream>>>(
-            level_state, level_stride, static_cast<int>(m_chunk), rings,
-            t.ring_size, thrust::raw_pointer_cast(t.ring_off.data()),
-            thrust::raw_pointer_cast(t.ring_len.data()), t.nrows, m_chunk_pos,
-            active);
+        detail::kernel_direct_top_ring<T, TState>
+            <<<rgrid, kWarps * 32, 0, stream>>>(
+                level_state, level_stride, static_cast<int>(m_chunk), rings,
+                t.ring_size, thrust::raw_pointer_cast(t.ring_off.data()),
+                thrust::raw_pointer_cast(t.ring_len.data()), t.nrows,
+                m_chunk_pos, active, m_int_unit);
     }
 }
 
-template <typename T>
-void FDMTCudaEngine::run_top_impl(const T* level_state,
+template <typename T, typename TState>
+void FDMTCudaEngine::run_top_impl(const TState* level_state,
                                   int64_t level_stride,
                                   T* out,
                                   int64_t out_beam_stride,
@@ -124,39 +125,46 @@ void FDMTCudaEngine::run_top_impl(const T* level_state,
     const int active     = static_cast<int>(m_active);
     auto* rings = reinterpret_cast<T*>(thrust::raw_pointer_cast(t.ring.data()));
     if (t.target_ring) {
-        const dim3 grid(t.ntrials, 1, m_nbeams);
-        gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
-        detail::kernel_direct_top_target<T><<<grid, kWarps * 32, 0, stream>>>(
-            level_state, level_stride, static_cast<int>(m_chunk), rings,
-            t.ring_size, thrust::raw_pointer_cast(t.ring_off.data()),
-            thrust::raw_pointer_cast(t.ring_len.data()),
-            thrust::raw_pointer_cast(t.leaf_off.data()),
-            thrust::raw_pointer_cast(t.leaves.data()),
-            thrust::raw_pointer_cast(t.out_row.data()), t.ntrials, out,
-            out_beam_stride, out_row_stride, m_chunk_pos, active, 0,
-            m_skew_nbatches > 1 ? 0 : -1, true);
-        gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
-                                        "): direct top target failed");
-        if (update_meta) {
-            m_top_stale     = false;
-            m_current_level = t.target;
+        if constexpr (std::is_same_v<T, TState>) {
+            const dim3 grid(t.ntrials, 1, m_nbeams);
+            gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
+            detail::kernel_direct_top_target<T>
+                <<<grid, kWarps * 32, 0, stream>>>(
+                    level_state, level_stride, static_cast<int>(m_chunk), rings,
+                    t.ring_size, thrust::raw_pointer_cast(t.ring_off.data()),
+                    thrust::raw_pointer_cast(t.ring_len.data()),
+                    thrust::raw_pointer_cast(t.leaf_off.data()),
+                    thrust::raw_pointer_cast(t.leaves.data()),
+                    thrust::raw_pointer_cast(t.out_row.data()), t.ntrials, out,
+                    out_beam_stride, out_row_stride, m_chunk_pos, active, 0,
+                    m_skew_nbatches > 1 ? 0 : -1, true);
+            gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                            "): direct top target failed");
+            if (update_meta) {
+                m_top_stale     = false;
+                m_current_level = t.target;
+            }
+            return;
+        } else {
+            // use_top(): the target rings take float level k only.
+            throw std::logic_error("FDMT (" DMT_GPU_NAME
+                                   "): integer level k for target rings");
         }
-        return;
     }
     const dim3 grid((t.ntrials + kWarps - 1) / kWarps,
                     (active + kSamps - 1) / kSamps, m_nbeams);
     gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
-    detail::kernel_direct_top<T><<<grid, kWarps * 32, 0, stream>>>(
+    detail::kernel_direct_top<T, TState><<<grid, kWarps * 32, 0, stream>>>(
         level_state, level_stride, static_cast<int>(m_chunk), rings,
         t.ring_size, thrust::raw_pointer_cast(t.ring_off.data()),
         thrust::raw_pointer_cast(t.ring_len.data()),
         thrust::raw_pointer_cast(t.leaf_off.data()),
         thrust::raw_pointer_cast(t.leaves.data()),
         thrust::raw_pointer_cast(t.out_row.data()), t.ntrials, out,
-        out_beam_stride, out_row_stride, m_chunk_pos, active);
+        out_beam_stride, out_row_stride, m_chunk_pos, active, m_int_unit);
     gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
                                     "): direct top failed");
-    launch_top_ring_update<T>(level_state, level_stride, stream);
+    launch_top_ring_update<T, TState>(level_state, level_stride, stream);
     gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
                                     "): direct top rings failed");
     if (update_meta) {
@@ -180,6 +188,7 @@ void FDMTCudaEngine::run_top_int(const TInt* level_state,
 void FDMTCudaEngine::configure_direct(SizeType requested) {
     m_direct.reset();
     m_direct_eligible     = false;
+    m_direct_packed       = {};
     const SizeType levels = kDirectLevels;
     // The packed search (exact integers) takes them too: its level-0
     // boxes use the plan's integer dyadic weights unrounded, so level K
@@ -208,8 +217,21 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     constexpr std::string_view kLimMsg =
         "FDMT (" DMT_GPU_NAME "): direct levels shared memory limit";
     const SizeType optin =
-        !packed ? gpu_utils::dynamic_smem_limit(detail::kernel_direct_level<>,
-                                                m_device_id, kLimMsg)
+        !packed        ? std::min(
+                             {gpu_utils::dynamic_smem_limit(
+                                  detail::kernel_direct_level<>, m_device_id, kLimMsg),
+                              gpu_utils::dynamic_smem_limit(
+                                  detail::kernel_direct_level<uint32_t, uint32_t, true,
+                                                              uint8_t>,
+                                  m_device_id, kLimMsg),
+                              gpu_utils::dynamic_smem_limit(
+                                  detail::kernel_direct_level<uint32_t, uint32_t, true,
+                                                              uint16_t>,
+                                  m_device_id, kLimMsg),
+                              gpu_utils::dynamic_smem_limit(
+                                  detail::kernel_direct_level<uint32_t, uint32_t, true,
+                                                              float>,
+                                  m_device_id, kLimMsg)})
         : m_search_u32 ? gpu_utils::dynamic_smem_limit(
                              detail::kernel_direct_level<uint32_t, uint32_t>,
                              m_device_id, kLimMsg)
@@ -229,6 +251,31 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
         if (static_cast<double>(plan.window + m_chunk + 1) * maxval >
             4294967295.0) {
             return;
+        }
+    } else {
+        // Packed transform input (launch_direct): level K is the integer sum
+        // of its leaves' rounded box means, summed in uint32_t, so it takes
+        // these levels when the largest level-K row fits. The running sums
+        // may wrap: a leaf reads only their difference, its box sum.
+        const SizeType mean_bits = m_plan.get_box_mean_bits();
+        for (const SizeType nbits : {1, 2, 4, 8, 16}) {
+            const uint64_t maxval = bit_pack_utils::max_sample_value(nbits);
+            uint64_t largest      = 0;
+            for (SizeType r = 0; r + 1 < plan.leaf_off.size(); ++r) {
+                uint64_t row = 0;
+                for (auto m = plan.leaf_off[r]; m < plan.leaf_off[r + 1]; ++m) {
+                    const auto len =
+                        static_cast<SizeType>(plan.leaves[m].s) + 1;
+                    row += m_use_box_smearing
+                               ? detail::box_round_apply<uint64_t>(
+                                     maxval * len,
+                                     detail::box_round(len, mean_bits))
+                               : maxval;
+                }
+                largest = std::max(largest, row);
+            }
+            m_direct_packed[nbits] =
+                largest <= std::numeric_limits<uint32_t>::max();
         }
     }
     auto d         = std::make_unique<DirectLevelsD>();
@@ -266,6 +313,10 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     };
     if (!packed) {
         opt_in(detail::kernel_direct_level<>);
+        // Packed input, by level K's int_tree type.
+        opt_in(detail::kernel_direct_level<uint32_t, uint32_t, true, uint8_t>);
+        opt_in(detail::kernel_direct_level<uint32_t, uint32_t, true, uint16_t>);
+        opt_in(detail::kernel_direct_level<uint32_t, uint32_t, true, float>);
     } else if (m_search_u32) {
         opt_in(detail::kernel_direct_level<uint32_t, uint32_t>);
     } else {
@@ -405,25 +456,55 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                                         "): skewed direct levels failed");
         return;
     }
-    detail::kernel_direct_prefix<Input>
-        <<<dim3(nchans, 1, m_nbeams), detail::kPrefixThreads, 0, stream>>>(
-            input, m_direct_win_in, d.window, nchans, active,
-            thrust::raw_pointer_cast(d.prefix.data()), d.pitch);
     constexpr int kRows = detail::kDirectRowsPerWarp * detail::kDirectWarps;
     const int ntiles = (active + detail::kDirectTile - 1) / detail::kDirectTile;
     const dim3 grid((d.max_rows + kRows - 1) / kRows, d.nsubs,
                     m_nbeams * ntiles);
     gpu_utils::check_kernel_launch_params(grid,
                                           dim3(detail::kDirectWarps * 32));
-    detail::kernel_direct_level<>
-        <<<grid, detail::kDirectWarps * 32, d.smem, stream>>>(
-            thrust::raw_pointer_cast(d.prefix.data()), d.pitch, d.window,
-            nchans, thrust::raw_pointer_cast(d.subs.data()),
-            thrust::raw_pointer_cast(d.leaf_off.data()),
-            thrust::raw_pointer_cast(d.leaves.data()),
-            reinterpret_cast<float*>(m_levels_d[d.levels].base),
-            static_cast<int>(m_chunk), level_beam_stride(d.levels), d.cpass,
-            active, ntiles);
+    if constexpr (detail::kFDMTPackedInput<Input>) {
+        // Packed input: level K exactly as the tree computes it, the
+        // integer sum of the leaves' rounded box means (exact uint32_t
+        // box sums from uint32_t running sums), in level K's type.
+        auto* prefix = reinterpret_cast<uint32_t*>(
+            thrust::raw_pointer_cast(d.prefix.data()));
+        detail::kernel_direct_prefix<Input, uint32_t>
+            <<<dim3(nchans, 1, m_nbeams), detail::kPrefixThreads, 0, stream>>>(
+                input, m_direct_win_in, d.window, nchans, active, prefix,
+                d.pitch);
+        const auto bm = box_means_for(input);
+        const detail::FDMTDirectRound rnd{
+            .round     = m_use_box_smearing ? bm.round : nullptr,
+            .round_u64 = bm.round_u64,
+            .unit      = m_use_box_smearing ? m_int_unit : 1.0F,
+        };
+        with_elem(m_levels_d[d.levels].type, [&](auto tag) {
+            using TStore = decltype(tag);
+            detail::kernel_direct_level<uint32_t, uint32_t, true, TStore>
+                <<<grid, detail::kDirectWarps * 32, d.smem, stream>>>(
+                    prefix, d.pitch, d.window, nchans,
+                    thrust::raw_pointer_cast(d.subs.data()),
+                    thrust::raw_pointer_cast(d.leaf_off.data()),
+                    thrust::raw_pointer_cast(d.leaves.data()),
+                    reinterpret_cast<TStore*>(m_levels_d[d.levels].base),
+                    static_cast<int>(m_chunk), level_beam_stride(d.levels),
+                    d.cpass, active, ntiles, rnd);
+        });
+    } else {
+        detail::kernel_direct_prefix<Input>
+            <<<dim3(nchans, 1, m_nbeams), detail::kPrefixThreads, 0, stream>>>(
+                input, m_direct_win_in, d.window, nchans, active,
+                thrust::raw_pointer_cast(d.prefix.data()), d.pitch);
+        detail::kernel_direct_level<>
+            <<<grid, detail::kDirectWarps * 32, d.smem, stream>>>(
+                thrust::raw_pointer_cast(d.prefix.data()), d.pitch, d.window,
+                nchans, thrust::raw_pointer_cast(d.subs.data()),
+                thrust::raw_pointer_cast(d.leaf_off.data()),
+                thrust::raw_pointer_cast(d.leaves.data()),
+                reinterpret_cast<float*>(m_levels_d[d.levels].base),
+                static_cast<int>(m_chunk), level_beam_stride(d.levels), d.cpass,
+                active, ntiles);
+    }
     gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
                                     "): direct levels failed");
 }
@@ -463,12 +544,34 @@ void FDMTCudaEngine::rebuild_direct_history(cudaStream_t stream) const {
         }
         const dim3 grid((d.hist_max_delay[l] + 255) / 256,
                         std::min(n, kMaxGridY), m_nbeams);
-        detail::kernel_direct_rebuild_history<<<grid, 256, 0, stream>>>(
+        const auto args = std::make_tuple(
             win, d.window, static_cast<int>(m_plan.get_nchans()),
             thrust::raw_pointer_cast(d.hist_coords[l].data()), n,
             thrust::raw_pointer_cast(d.hist_leaves.data()), ring,
             static_cast<int64_t>(m_ring_size),
             static_cast<int64_t>(m_fifo_size), m_next_pos);
+        if (m_direct_nbits != 0) {
+            // Packed direct chunks: the tree's rounded box means.
+            const auto bm = box_means(m_direct_nbits);
+            const detail::FDMTDirectRound rnd{
+                .round     = m_use_box_smearing ? bm.round : nullptr,
+                .round_u64 = bm.round_u64,
+                .unit      = m_use_box_smearing ? m_int_unit : 1.0F,
+            };
+            std::apply(
+                [&](auto... a) {
+                    detail::kernel_direct_rebuild_history<true>
+                        <<<grid, 256, 0, stream>>>(a..., rnd);
+                },
+                args);
+        } else {
+            std::apply(
+                [&](auto... a) {
+                    detail::kernel_direct_rebuild_history<>
+                        <<<grid, 256, 0, stream>>>(a...);
+                },
+                args);
+        }
     }
     gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
                                     "): direct history rebuild failed");
@@ -597,10 +700,14 @@ void FDMTCudaEngine::run_top(float* out,
                              int out_row_stride,
                              cudaStream_t stream) {
     const auto& t = *m_top;
-    run_top_impl<float>(
-        reinterpret_cast<const float*>(m_levels_d[t.level].base),
-        level_beam_stride(t.level), out, out_beam_stride, out_row_stride,
-        stream, true);
+    // Packed input on int_tree levels: level k may be uint8/uint16.
+    with_elem(m_levels_d[t.level].type, [&](auto tag) {
+        using TState = decltype(tag);
+        run_top_impl<float, TState>(
+            reinterpret_cast<const TState*>(m_levels_d[t.level].base),
+            level_beam_stride(t.level), out, out_beam_stride, out_row_stride,
+            stream, true);
+    });
 }
 
 void FDMTCudaEngine::update_top_rings(cudaStream_t stream) {
@@ -608,9 +715,12 @@ void FDMTCudaEngine::update_top_rings(cudaStream_t stream) {
         return;
     }
     const auto& t = *m_top;
-    launch_top_ring_update<float>(
-        reinterpret_cast<const float*>(m_levels_d[t.level].base),
-        level_beam_stride(t.level), stream);
+    with_elem(m_levels_d[t.level].type, [&](auto tag) {
+        using TState = decltype(tag);
+        launch_top_ring_update<float, TState>(
+            reinterpret_cast<const TState*>(m_levels_d[t.level].base),
+            level_beam_stride(t.level), stream);
+    });
     gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
                                     "): direct top rings failed");
     m_top_filled = std::min<SizeType>(static_cast<SizeType>(t.max_ring),

@@ -148,8 +148,10 @@ inline SizeType fdmt_chunk_nsamps(const plans::FDMTPlan& plan,
 }
 
 /// Shortest chunk fdmt_cache_chunk() considers: below it the per-chunk
-/// launches outweigh the cache gain.
-inline constexpr SizeType kFDMTMinCacheChunk = 256;
+/// launches outweigh the cache gain. RTX 6000 Ada, FDMTBoxcar, 256 vs 512
+/// samples: 20-30% slower on every preset; parkes_uwl at 512 us, where only
+/// 256 fits the target, 12.5 ms vs 8.7 ms with the budget rule's 4096.
+inline constexpr SizeType kFDMTMinCacheChunk = 512;
 
 /**
  * @brief GPU automatic chunk: the longest power of two, at least

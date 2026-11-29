@@ -2,7 +2,9 @@
 
 The studies use ``dmt_bench`` (developer microbenchmarks) and one
 ``dmt_bench_suite`` point, like the published suites (GPU: median of 3
-after warm-up; CPU: one measurement): CPU on 8 threads, one per core
+after warm-up; CPU: one measurement after 0.2 s of untimed calls, because
+the cores need tens of milliseconds of load to reach full clock and the
+study calls are short): CPU on 8 threads, one per core
 complex (``OMP_PLACES='{8}:8:8'``, ``OMP_PROC_BIND=true``, ``setarch -R``),
 GPU device-resident, each part started only when its core complexes or the
 GPU are idle (``--ignore-gate``).
@@ -58,6 +60,10 @@ from run_suite import (
 )
 
 # name -> (kind, binary, filter, extra environment)
+# Untimed warm-up before each CPU study point (seconds): the worker cores idle
+# near 1.5 GHz and need ~40 ms of load to reach full clock.
+CPU_WARMUP_S = 0.2
+
 STUDIES: dict[str, tuple[str, str, str, dict[str, str]]] = {
     "cpu_fused": (
         "cpu",
@@ -124,6 +130,7 @@ def run_study(name: str, build: Path, out_dir: Path, ctx: dict[str, str]) -> boo
         f"--benchmark_filter={regex}",
         "--benchmark_repetitions=1",
         "--benchmark_min_time=1x",
+        *([f"--benchmark_min_warmup_time={CPU_WARMUP_S}"] if kind == "cpu" else []),
         f"--benchmark_out={tmp}",
         "--benchmark_out_format=json",
         "--benchmark_context="
@@ -164,7 +171,7 @@ def summary_md(out_dir: Path) -> str:
         model = ctx.get("cpu_model" if name.startswith("cpu") else "gpu_model", "-")
         sha = ctx.get("dmt_build_git_sha", "-")[:12]
         method = (
-            "one measurement per point"
+            f"one measurement per point after {CPU_WARMUP_S} s of warm-up"
             if name.startswith("cpu")
             else "median of 3 after warm-up"
         )

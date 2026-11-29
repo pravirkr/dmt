@@ -282,4 +282,5 @@ preset given by `DMT_BENCH_CONFIG` (run one benchmark per process and
 compare `ProcessPeakRSS_MB`); the published memory figures come from the
 suites. CPU microbenchmarks run 8 threads only, like the suites; the
 studies the guide quotes are run by `run_studies.py` (GPU: median of 3
-after warm-up; CPU: one measurement; gated like the suites).
+after warm-up; CPU: one measurement after 0.2 s of warm-up; gated like
+the suites).

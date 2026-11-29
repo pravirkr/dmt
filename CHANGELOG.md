@@ -110,9 +110,19 @@ All notable changes to `dmt` are listed here. The format follows
   tree-history ring upfront inside `max_memory_bytes`; GPU `FDMTBoxcar` /
   `FDMTFFTBoxcar` budget device memory only (including host-input staging).
 - **Boxcar path selection and masks:** `max_boxcar` supports up to 2^20
-  samples; per-call kill masks work on any block length; GPU subband and CPU
-  packed searches favour faster skewed chunks where applicable; `drain()` no
-  longer allocates a zero input block.
+  samples; per-call kill masks work on any block length; GPU subband
+  searches favour faster skewed chunks where applicable, and CPU packed
+  searches take a skewed chunk first only when it is no shorter than the
+  tree's automatic chunk (where it is the faster path); the automatic GPU
+  chunk keeps state in the cache target only from 512 samples (Parkes UWL at
+  512 us: 12.5 -> 8.7 ms per block); `drain()` no longer allocates a zero
+  input block.
+- **Packed FDMT paths:** packed input to GPU `FDMT` takes the direct levels
+  and the direct top as float input does (exact while the integer sums stay
+  below 2^24 units, as on the tree); packed `FDMTBoxcar` searches fuse their
+  first tree levels on the CPU and GPU, bit-identical to the unfused integer
+  search, and the CPU integer search reads its history in contiguous runs;
+  the automatic CPU fusion depth always uses 512-sample time tiles.
 - **Python bindings:** GIL released around host transforms and history
   calls, engine construction, `estimate_memory` / `estimate_minimum_memory`
   and `pack_baseband`; `dmtlib.simulate.generate_pure_frb` wraps C++
@@ -183,6 +193,16 @@ All notable changes to `dmt` are listed here. The format follows
 - Internal `DMT_HD`, `DMT_D` and `DMT_H` macros from `dmt/common/types.hpp`.
 
 ### Fixed
+
+- GPU `FDMT::execute_tail()` and `FDMTBoxcar::drain(tail)` no longer read the
+  tail block's padding: two prefix scans let later samples into earlier
+  sums, so NaN padding made the last outputs non-finite and large padding
+  moved them; float results of the GPU direct levels and boxcar search move
+  by about an ulp.
+
+- GPU packed `FDMTBoxcar` with 16-bit input and level-0 boxes above 2^24
+  units equals the CPU exactly (the box mean passed through float, moving
+  `snr` at the 1e-7 level).
 
 - GPU `FDMTBoxcar::reset_history()` on the skewed path now clears carried
   top-level samples; failed per-call mask calls leave stream state unchanged.

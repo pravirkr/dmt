@@ -306,6 +306,173 @@ TEST_CASE("FDMT direct low levels stream exactly like the tree",
     }
 }
 
+TEST_CASE("FDMT direct levels wrap 16-bit running sums exactly",
+          "[fdmt_gpu][gpu]") {
+    // A direct chunk of a whole 66560-sample block plus its 1200-sample
+    // window, of 16-bit codes near 65535: the uint32 running sums wrap
+    // modulo 2^32, and their differences (every box) stay exact. Sums
+    // above 2^24 units round in float, as on the tree.
+    const SizeType nchans  = 64;
+    const SizeType block   = 66560;
+    const IndexType dt_max = 1200;
+    const auto make        = [&](Exec exec, SizeType fuse, SizeType c) {
+        return FDMT(kFMin, kFMax, nchans, block, kTsamp, dt_max, 0, 1, true,
+                    "valid", exec, 1, fuse, true, c);
+    };
+    FDMT cpu    = make(Exec::cpu(), kUnfused, 0);
+    FDMT direct = make(test::gpu_exec(), kFDMTAutoFuse, block);
+    REQUIRE(direct.get_fuse_levels() == 3);
+    REQUIRE(direct.get_chunk_nsamps() == block);
+    std::mt19937 gen(11);
+    // Even the smallest code keeps every running sum above 2^32.
+    constexpr int kMinCode = 64000;
+    REQUIRE(static_cast<uint64_t>(kMinCode) *
+                (block + static_cast<SizeType>(dt_max)) >
+            (uint64_t{1} << 32U));
+    std::uniform_int_distribution<int> code(kMinCode, 65535);
+    for (SizeType b = 0; b < 2; ++b) {
+        INFO("block " << b);
+        std::vector<uint8_t> wf(nchans * block * 2);
+        for (SizeType i = 0; i < nchans * block; ++i) {
+            const auto v    = static_cast<uint16_t>(code(gen));
+            wf[2 * i]       = static_cast<uint8_t>(v & 0xFFU);
+            wf[(2 * i) + 1] = static_cast<uint8_t>(v >> 8U);
+        }
+        std::vector<float> want(cpu.get_plan().get_dmt_size());
+        std::vector<float> got(direct.get_plan().get_dmt_size(), -777.0F);
+        cpu.execute(std::span<const uint8_t>(wf), 16, std::span<float>(want));
+        direct.execute(std::span<const uint8_t>(wf), 16, std::span<float>(got));
+        float scale = 0.0F;
+        for (const float v : want) {
+            scale = std::max(scale, std::abs(v));
+        }
+        REQUIRE_THAT(got, Catch::Matchers::Approx(want).margin(1e-5 * scale));
+    }
+}
+
+TEST_CASE("FDMT direct low levels take packed input like the tree",
+          "[fdmt_gpu][gpu]") {
+    // The plan of the test above, with packed input on the default
+    // int_tree levels: level 3 is the exact integer sum of the leaves'
+    // rounded box means (fdmt_box_weights.hpp), stored in level 3's type.
+    // Below 2^24 integer units every float sum of the tree is exact too, so
+    // 1/2/4-bit streams equal the tree bit for bit -- the CPU tree across
+    // direct chunks, tree chunks and the stepper (handed over through
+    // save_history()/load_history(), which rebuilds the levels' histories
+    // with the rounded box means), and a GPU tree engine streaming alone.
+    // 8/16-bit sums may exceed 2^24 units: equal within float rounding.
+    const SizeType nchans  = 64;
+    const SizeType nbeams  = 2;
+    const IndexType dt_max = 1200;
+    for (const SizeType nbits : {1, 2, 4, 8, 16}) {
+        for (const SizeType block : {SizeType{1500}, SizeType{300}}) {
+            for (const SizeType chunk : {SizeType{0}, SizeType{256}}) {
+                for (const bool smearing : {true, false}) {
+                    DYNAMIC_SECTION("nbits=" << nbits << " block=" << block
+                                             << " chunk=" << chunk
+                                             << " smearing=" << smearing) {
+                        const auto make = [&](Exec exec, SizeType fuse,
+                                              SizeType c) {
+                            return FDMT(kFMin, kFMax, nchans, block, kTsamp,
+                                        dt_max, 0, 1, smearing, "valid", exec,
+                                        nbeams, fuse, true, c);
+                        };
+                        FDMT cpu = make(Exec::cpu(), kUnfused, 0);
+                        FDMT direct =
+                            make(test::gpu_exec(), kFDMTAutoFuse, chunk);
+                        FDMT tree     = make(test::gpu_exec(), kUnfused, chunk);
+                        FDMT gpu_tree = make(test::gpu_exec(), kUnfused, chunk);
+                        FDMT stepper =
+                            make(test::gpu_exec(), kFDMTAutoFuse, block);
+                        const bool exact = nbits <= 4;
+                        REQUIRE(direct.get_fuse_levels() == 3);
+                        thrust::device_vector<float> hist(
+                            direct.history_state_size(), 0.0F);
+                        const DeviceSpan<float> hist_out(
+                            thrust::raw_pointer_cast(hist.data()), hist.size());
+                        const DeviceSpan<const float> hist_in(
+                            thrust::raw_pointer_cast(hist.data()), hist.size());
+                        direct.save_history(hist_out); // a cold stream
+                        const auto run_packed =
+                            [&](FDMT& f, const std::vector<uint8_t>& wf) {
+                                std::vector<float> dmt(
+                                    nbeams * f.get_plan().get_dmt_size(),
+                                    -777.0F);
+                                f.execute(std::span<const uint8_t>(wf), nbits,
+                                          std::span<float>(dmt));
+                                return beams(f, dmt);
+                            };
+                        const auto check = [&](const std::vector<float>& got,
+                                               const std::vector<float>& ref) {
+                            if (exact) {
+                                REQUIRE_THAT(got, Catch::Matchers::Equals(ref));
+                                return;
+                            }
+                            float scale = 0.0F;
+                            for (const float v : ref) {
+                                scale = std::max(scale, std::abs(v));
+                            }
+                            REQUIRE_THAT(got,
+                                         Catch::Matchers::Approx(ref).margin(
+                                             1e-5 * scale));
+                        };
+                        for (SizeType b = 0; b < 12; ++b) {
+                            INFO("block " << b);
+                            const auto wf = test::random_packed(
+                                nbeams * nchans, block, nbits,
+                                static_cast<unsigned>(31 + b + block + chunk +
+                                                      nbits));
+                            const auto expected = run_packed(cpu, wf.packed);
+                            std::vector<float> got;
+                            if (b % 4 == 3) {
+                                tree.load_history(hist_in);
+                                got = run_packed(tree, wf.packed);
+                                tree.save_history(hist_out);
+                            } else if (b % 6 == 5) {
+                                // The stepper runs the tree on the direct
+                                // engine's own (rebuilt) histories.
+                                stepper.load_history(hist_in);
+                                thrust::device_vector<uint8_t> d_wf(
+                                    wf.packed.begin(), wf.packed.end());
+                                thrust::device_vector<float> d_dmt(
+                                    nbeams * stepper.get_plan().get_dmt_size());
+                                stepper.reset(
+                                    DeviceSpan<const uint8_t>(
+                                        thrust::raw_pointer_cast(d_wf.data()),
+                                        d_wf.size()),
+                                    nbits,
+                                    DeviceSpan<float>(
+                                        thrust::raw_pointer_cast(d_dmt.data()),
+                                        d_dmt.size()));
+                                stepper.advance_until_remaining(0);
+                                stepper.finalize();
+                                std::vector<float> h(d_dmt.size());
+                                thrust::copy(d_dmt.begin(), d_dmt.end(),
+                                             h.begin());
+                                got = beams(stepper, h);
+                                stepper.save_history(hist_out);
+                            } else {
+                                // Consecutive direct blocks run from the
+                                // engine's own state; reload only after
+                                // another engine ran.
+                                if (b % 4 == 0 || b % 6 == 0) {
+                                    direct.load_history(hist_in);
+                                }
+                                got = run_packed(direct, wf.packed);
+                                direct.save_history(hist_out);
+                            }
+                            cudaDeviceSynchronize();
+                            check(got, expected);
+                            REQUIRE_THAT(run_packed(gpu_tree, wf.packed),
+                                         Catch::Matchers::Equals(expected));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("FDMT fusion depth resolution and memory usage", "[fdmt_gpu][gpu]") {
     const auto make = [](SizeType fuse) {
         return FDMT(704.0F, 1216.0F, 4096, 2048, 0.00008192F, 2048, 0, 1, true,

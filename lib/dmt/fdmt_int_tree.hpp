@@ -94,16 +94,16 @@ inline std::vector<FDMTLevelType> int_tree_level_types(
 }
 
 /**
- * @brief Exact maximum merged integer coordinate across all FDMT tree levels
+ * @brief Exact maximum integer coordinate of every FDMT tree level (index l)
  * for packed `nbits` search (using the plan's exact dyadic level-0 weights
  * `get_box_weights()`), saturating at `UINT64_MAX` if `nbits >= 32` or on
  * `uint64_t` overflow.
  */
-[[nodiscard]] inline uint64_t max_int_search_sample(const plans::FDMTPlan& plan,
-                                                    bool use_box_smearing,
-                                                    SizeType nbits) {
+[[nodiscard]] inline std::vector<uint64_t> int_search_level_max(
+    const plans::FDMTPlan& plan, bool use_box_smearing, SizeType nbits) {
     if (nbits == 0 || nbits >= 32) {
-        return std::numeric_limits<uint64_t>::max();
+        return std::vector<uint64_t>(plan.get_niters() + 1,
+                                     std::numeric_limits<uint64_t>::max());
     }
     const auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
         return a > (std::numeric_limits<uint64_t>::max() - b)
@@ -135,7 +135,8 @@ inline std::vector<FDMTLevelType> int_tree_level_types(
                     : maxval;
         }
     }
-    uint64_t max_bound = prev.empty() ? 0U : *std::ranges::max_element(prev);
+    std::vector<uint64_t> level_max(niters + 1, 0U);
+    level_max[0] = prev.empty() ? 0U : *std::ranges::max_element(prev);
     for (SizeType l = 1; l <= niters; ++l) {
         const auto& coords = pc.coordinates[l];
         std::vector<uint64_t> cur(coords.size(), 0U);
@@ -146,11 +147,23 @@ inline std::vector<FDMTLevelType> int_tree_level_types(
             }
         }
         if (!cur.empty()) {
-            max_bound = std::max(max_bound, *std::ranges::max_element(cur));
+            level_max[l] = *std::ranges::max_element(cur);
         }
         prev.swap(cur);
     }
-    return max_bound;
+    return level_max;
+}
+
+/**
+ * @brief Exact maximum merged integer coordinate across all FDMT tree levels
+ * for packed `nbits` search (the largest of int_search_level_max()),
+ * saturating at `UINT64_MAX` if `nbits >= 32` or on `uint64_t` overflow.
+ */
+[[nodiscard]] inline uint64_t max_int_search_sample(const plans::FDMTPlan& plan,
+                                                    bool use_box_smearing,
+                                                    SizeType nbits) {
+    const auto level_max = int_search_level_max(plan, use_box_smearing, nbits);
+    return *std::ranges::max_element(level_max);
 }
 
 /**

@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,7 +46,55 @@ std::vector<T> slice_block(const std::vector<T>& whole,
     return block;
 }
 
+/// execute_tail on non-integer float input (the GPU direct levels' prefix
+/// sums): with NaN or large padding, every output is finite and the same bit
+/// for bit, and no output reads a later sample.
+inline void check_fdmt_tail_padding(const Exec& exec) {
+    constexpr SizeType kNchans = 16;
+    constexpr SizeType kNsamps = 128;
+    constexpr SizeType kBlocks = 3;
+    constexpr SizeType kTail   = 45;
+    constexpr SizeType kTotal  = (kBlocks * kNsamps) + kTail;
+    const std::vector<IndexType> dts{0, 3, 8, 15, 24, 40};
+    const auto codes =
+        test_random::uniform_int<uint8_t>(kNchans * kTotal, 91, 76, 180);
+    std::vector<float> values(codes.size());
+    for (SizeType i = 0; i < codes.size(); ++i) {
+        values[i] = (static_cast<float>(codes[i]) - 128.0F) / 30.0F;
+    }
+    std::vector<std::vector<float>> tails;
+    for (const float pad : {1.0e4F, std::numeric_limits<float>::quiet_NaN()}) {
+        FDMT stream(plans::FDMTPlan(1200.0F, 1600.0F, kNchans, kNsamps, 0.001F,
+                                    dts, "valid"),
+                    true, exec);
+        std::vector<float> out(stream.get_plan().get_dmt_size());
+        for (SizeType k = 0; k < kBlocks; ++k) {
+            stream.execute(slice_block(values, kNchans, kTotal, k * kNsamps,
+                                       kNsamps, kNsamps, 0.0F),
+                           out);
+        }
+        stream.execute_tail(std::span<const float>(slice_block(
+                                values, kNchans, kTotal, kBlocks * kNsamps,
+                                kTail, kNsamps, pad)),
+                            kTail, out);
+        auto& t = tails.emplace_back();
+        for (SizeType r = 0; r < stream.get_plan().get_dmt_ndms(); ++r) {
+            t.insert(t.end(),
+                     out.begin() + static_cast<std::ptrdiff_t>(r * kNsamps),
+                     out.begin() +
+                         static_cast<std::ptrdiff_t>((r * kNsamps) + kTail));
+        }
+    }
+    for (SizeType i = 0; i < tails[0].size(); ++i) {
+        INFO("tail output " << i);
+        REQUIRE(std::isfinite(tails[1][i]));
+        REQUIRE(std::bit_cast<uint32_t>(tails[1][i]) ==
+                std::bit_cast<uint32_t>(tails[0][i]));
+    }
+}
+
 inline void check_fdmt_tail(const Exec& exec) {
+    check_fdmt_tail_padding(exec);
     constexpr SizeType kNchans = 16;
     constexpr SizeType kNsamps = 64;
     constexpr SizeType kBlocks = 3;
@@ -73,31 +122,48 @@ inline void check_fdmt_tail(const Exec& exec) {
         auto stream = make(kNsamps);
         std::vector<float> got(nrow * kTotal, 0.0F);
         std::vector<float> out(stream.get_plan().get_dmt_size());
+        // The same stream with other tail padding (NaN; packed: 0): the
+        // first n_tail outputs must not see it, bit for bit.
+        auto stream_nan = make(kNsamps);
+        std::vector<float> got_nan(nrow * kTotal, 0.0F);
+        std::vector<float> out_nan(stream_nan.get_plan().get_dmt_size());
         for (SizeType k = 0; k <= kBlocks; ++k) {
             const SizeType n = k < kBlocks ? kNsamps : kTail;
-            // Padding that must not matter: large values.
-            const auto fb = slice_block(fvalues, kNchans, kTotal, k * kNsamps,
-                                        n, kNsamps, 1.0e4F);
-            const auto pb = slice_block(values, kNchans, kTotal, k * kNsamps, n,
-                                        kNsamps, uint8_t{255});
-            if (k < kBlocks) {
-                if (nbits == 32) {
-                    stream.execute(fb, out);
+            for (const bool nan_pad : {false, true}) {
+                auto& s = nan_pad ? stream_nan : stream;
+                auto& o = nan_pad ? out_nan : out;
+                auto& g = nan_pad ? got_nan : got;
+                // Padding that must not matter: large values, or NaN.
+                const auto fb = slice_block(
+                    fvalues, kNchans, kTotal, k * kNsamps, n, kNsamps,
+                    nan_pad ? std::numeric_limits<float>::quiet_NaN() : 1.0e4F);
+                const auto pb =
+                    slice_block(values, kNchans, kTotal, k * kNsamps, n,
+                                kNsamps, nan_pad ? uint8_t{0} : uint8_t{255});
+                if (k < kBlocks) {
+                    if (nbits == 32) {
+                        s.execute(fb, o);
+                    } else {
+                        s.execute(std::span<const uint8_t>(pb), 8, o);
+                    }
+                } else if (nbits == 32) {
+                    s.execute_tail(std::span<const float>(fb), kTail, o);
                 } else {
-                    stream.execute(std::span<const uint8_t>(pb), 8, out);
+                    s.execute_tail(std::span<const uint8_t>(pb), 8, kTail, o);
                 }
-            } else if (nbits == 32) {
-                stream.execute_tail(std::span<const float>(fb), kTail, out);
-            } else {
-                stream.execute_tail(std::span<const uint8_t>(pb), 8, kTail,
-                                    out);
-            }
-            for (SizeType r = 0; r < nrow; ++r) {
-                for (SizeType t = 0; t < n; ++t) {
-                    got[(r * kTotal) + (k * kNsamps) + t] =
-                        out[(r * kNsamps) + t];
+                for (SizeType r = 0; r < nrow; ++r) {
+                    for (SizeType t = 0; t < n; ++t) {
+                        g[(r * kTotal) + (k * kNsamps) + t] =
+                            o[(r * kNsamps) + t];
+                    }
                 }
             }
+        }
+        for (SizeType i = 0; i < got.size(); ++i) {
+            INFO("output " << i);
+            REQUIRE(std::isfinite(got_nan[i]));
+            REQUIRE(std::bit_cast<uint32_t>(got_nan[i]) ==
+                    std::bit_cast<uint32_t>(got[i]));
         }
         for (SizeType r = 0; r < nrow; ++r) {
             for (SizeType t = 0; t < kTotal; ++t) {
@@ -330,6 +396,25 @@ inline void check_boxcar_tail(const Exec& exec) {
         append(got_const, masked_stream.drain(ftail, kTail, mask_a));
         CHECK(masked_stream.get_searched_nsamps() == kTotal);
         compare(got_const, want_const);
+        {
+            // NaN tail padding: the same candidates, bit for bit.
+            FDMTBoxcar nan_stream(plan(kNsamps), mcfg, true, exec);
+            std::vector<RawCandidate> got_nan;
+            for (SizeType k = 0; k < kBlocks; ++k) {
+                append(got_nan,
+                       nan_stream.execute(slice_block(dirty_a, kNchans, kTotal,
+                                                      k * kNsamps, kNsamps,
+                                                      kNsamps, 0.0F),
+                                          mask_a));
+            }
+            append(got_nan,
+                   nan_stream.drain(
+                       slice_block(dirty_a, kNchans, kTotal, kBlocks * kNsamps,
+                                   kTail, kNsamps,
+                                   std::numeric_limits<float>::quiet_NaN()),
+                       kTail, mask_a));
+            compare_exact(got_nan, got_const);
+        }
 
         // Changing mask on the final tail block (mask_a -> mask_b): under
         // kAllAboveThreshold, every endpoint < kTotal matches executing a

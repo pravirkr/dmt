@@ -596,7 +596,15 @@ def test_boxcar_packed_matches_float(subband_depth: int, backend: str) -> None:
     cfg.input_nbits = 8
     cfg.input_mean = 127.5
     cfg.noise_sigma = float(np.sqrt((256**2 - 1) / 12))
-    packed = FDMTBoxcar(plan, cfg, backend=backend)
+    budget = {}
+    if backend == "cpu":
+        # A budget below the tree path's keeps the packed CPU search on the
+        # skewed path (the tree is faster and taken first on this plan).
+        tree = FDMTBoxcar.estimate_memory(plan, cfg)
+        budget["max_memory_bytes"] = tree.usage.budgeted - 1
+    packed = FDMTBoxcar(plan, cfg, backend=backend, **budget)
+    if backend == "cpu":
+        assert "skewed" in packed.summary()
     cfg.input_nbits = 32
     cfg.input_mean = 0.0
     floating = FDMTBoxcar(plan, cfg, backend=backend)

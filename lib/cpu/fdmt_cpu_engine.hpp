@@ -183,13 +183,16 @@ public:
 
     /**
      * Shortest skewed chunk that packed (integer search) input takes before
-     * the tree path. 8-bit input, u32 state, 32768-sample blocks, EPYC 9334
-     * (2026-11-19, x real time, tree vs skewed): UWL subband plans with a
-     * 2.7-6.6 GiB tree 0.18-0.65 vs 0.73-1.73 (also depth 4: 0.12 vs 0.33);
-     * cryopaf and meerkat (1.4 and 2.0 GiB tree) skewed 4096 1.0-1.25x the
-     * tree, and skewed 2048 on 4096-sample blocks 0.95-1.35x. Float keeps
-     * the tree first (faster there on small plans). Chunks below 2048 were
-     * not timed against the tree, so they come after it.
+     * the tree path; a skewed chunk also goes first only when it is no
+     * shorter than the automatic chunk of a 4-byte-state tree. EPYC 9654,
+     * 8 threads, fused integer tree (2026-11-28, ms per block, skewed vs
+     * tree): meerkat 8-bit 286 vs 231 (2-bit 281 vs 243), cryopaf_lband
+     * 165 vs 106 (subband depth 1: 198 vs 128), cryopaf_low 201 vs 198,
+     * parkes_uwl 512 us 102 vs 90 (skewed 2048, tree 4096); 16-bit (uint64
+     * state, tree chunk 4096) meerkat 610 vs 449, cryopaf_low 782 vs 383.
+     * parkes_uwl 256 us (skewed 4096 352 vs tree 4096 404; tree chunk 2048)
+     * and 64 us (the tree does not fit 10 GiB) keep the skewed path. Float
+     * keeps the tree first. Chunks below 2048 come after the tree.
      */
     static constexpr SizeType kSkewFirstMinChunk = 2048;
 
@@ -270,13 +273,16 @@ public:
 
     // Automatic fusion budgets (kFDMTAutoFuse): exposed for white-box tests.
     // "full"/"roll" modes: per-thread scratch fits max(kFuseBudgetTotal /
-    // nthreads, kFuseBudgetPerThread). "valid" mode: time tiles of kFuseTiles
-    // within kFuseTileBudget and >= kFuseGroupsPerThread groups per thread.
-    static constexpr SizeType kFuseBudgetTotal          = SizeType{36} << 20;
-    static constexpr SizeType kFuseBudgetPerThread      = SizeType{8} << 20;
-    static constexpr std::array<SizeType, 2> kFuseTiles = {512, 256};
-    static constexpr SizeType kFuseTileBudget           = SizeType{1792} << 10;
-    static constexpr SizeType kFuseGroupsPerThread      = 2;
+    // nthreads, kFuseBudgetPerThread). "valid" mode: time tiles of
+    // kFuseTile samples; the depth's working set, taken at kFuseDepthTile
+    // samples, within kFuseTileBudget and >= kFuseGroupsPerThread groups per
+    // thread.
+    static constexpr SizeType kFuseBudgetTotal     = SizeType{36} << 20;
+    static constexpr SizeType kFuseBudgetPerThread = SizeType{8} << 20;
+    static constexpr SizeType kFuseTile            = 512;
+    static constexpr SizeType kFuseDepthTile       = 256;
+    static constexpr SizeType kFuseTileBudget      = SizeType{1792} << 10;
+    static constexpr SizeType kFuseGroupsPerThread = 2;
 
     void advance(SizeType levels, Stream /*stream*/) override;
 
@@ -391,6 +397,11 @@ private:
     SizeType m_search_nbits{32};
     bool m_search_upper{false};
     bool m_search_u32{false};
+    /// Fused integer search: levels 0 .. m_search_narrow - 1 (tiles and
+    /// stored levels, all below what the boxcar search reads) hold
+    /// uint16_t, the exact bound of every coordinate (int_search_level_max)
+    /// permitting; the rest TInt. The unfused search keeps TInt throughout.
+    SizeType m_search_narrow{0};
     std::unique_ptr<detail::FDMTSkewCpu> m_skew;
     /// Leaf level of the skewed engine (choose_skew; 0: automatic).
     SizeType m_skew_leaf{0};
@@ -414,6 +425,9 @@ private:
     float m_int_unit{1.0F};
 
     SizeType m_fuse_levels{0}; // resolved fuse_levels
+    // Bytes per element of the fused scratch levels: 4 (float and int_tree
+    // levels, uint32_t search state) or 8 (uint64_t search state).
+    SizeType m_fuse_elem{sizeof(float)};
     // Valid mode: the fused levels run in time tiles of this many samples
     // (0: one tile per chunk, the whole-chunk fused path).
     SizeType m_fuse_tile{0};
@@ -547,15 +561,18 @@ private:
     // on the ARM64 laptop, where 5 MB fell back to no fusion (+18%).
     //
     // Valid mode fuses in time tiles instead (initialise_fused_tiled): the
-    // deepest depth, then the longest tile of kFuseTiles, whose mean
-    // per-group working set (fused_tile_working_set) is at most
-    // kFuseTileBudget, with at least kFuseGroupsPerThread groups per thread
-    // for load balance -- again from the plan and thread count only. Tiles
-    // shorter than 256 samples lose more to per-merge overhead than they
-    // gain in locality. Fitted on a Xeon Gold 6348H at 8 threads (1 MiB L2
-    // per core): float input, 512 us, 1024 channels to DM 2000 (F=4, T=512,
-    // -31% against the untiled F=1) and 4096 channels to DM 1000 (F=7,
-    // T=256, -27%), each within 1% of the best (F, T) measured.
+    // deepest depth whose mean per-group working set (fused_tile_working_set)
+    // over kFuseDepthTile samples is at most kFuseTileBudget, with at least
+    // kFuseGroupsPerThread groups per thread for load balance -- again from
+    // the plan and thread count only. The depth was fitted on a Xeon Gold
+    // 6348H at 8 threads (1 MiB L2 per core): float input, 512 us, 1024
+    // channels to DM 2000 (F=4, -31% against the untiled F=1) and 4096
+    // channels to DM 1000 (F=7, -27%). The tile is always kFuseTile samples
+    // (capped at the chunk): on an EPYC 9654 at 4 and 8 threads, at the
+    // automatic depth of every benchmark plan where a working-set rule
+    // picked 256-sample tiles, 512 samples were 1.10-1.47x faster (float and
+    // 4-bit; meerkat_lband, cryopaf_lband, cryopaf_low), and shorter tiles
+    // lose more to per-merge overhead than they gain in locality.
     // (Constants defined in the public section above.)
 
     static constexpr SizeType round_up_64(SizeType n) noexcept {
@@ -665,21 +682,21 @@ private:
                           SizeType beam,
                           SizeType tid);
 
-    // Largest per-group scratch level buffer for fusion depth `fuse` (4
-    // bytes/element covers every storage type); two are live per thread.
+    // Largest per-group scratch level buffer for fusion depth `fuse`
+    // (m_fuse_elem bytes/element covers every storage type); two are live
+    // per thread.
     // `tile` > 0: rows of `tile` samples (the time-tiled path).
     [[nodiscard]] SizeType
     fused_scratch_bytes(SizeType fuse, SizeType tile = 0) const noexcept;
 
     // Mean over the level-F groups of the bytes one thread touches while it
     // walks a group in tiles of `tile` samples: its two scratch buffers
-    // (float-sized) and the tree-history rings of its fused merges.
+    // and the tree-history rings of its fused merges (m_fuse_elem bytes per
+    // element).
     [[nodiscard]] double fused_tile_working_set(SizeType fuse,
                                                 SizeType tile) const noexcept;
 
-    // Tile length for valid-mode fusion depth `fuse`: the longest of
-    // kFuseTiles within kFuseTileBudget (else the shortest), capped at the
-    // chunk.
+    // Tile length for valid-mode fusion: kFuseTile, capped at the chunk.
     [[nodiscard]] SizeType fuse_tile_for(SizeType fuse) const noexcept;
 
     // kFDMTAutoFuse (see kFuseBudgetTotal and kFuseTileBudget).
@@ -741,6 +758,30 @@ private:
      * of the block length).
      */
     void initialise_fused_tiled(SizeType fuse);
+
+    // Exact integer search (FDMTBoxcar, packed input): the time-tiled fused
+    // levels 1..fuse on TInt (uint32_t / uint64_t) state, with the search's
+    // own integer tree-history rings (`history`, same layout and slots as
+    // the unfused search's), so the fused search equals the unfused one bit
+    // for bit and streams across blocks unchanged.
+    template <typename TInt>
+    void initialise_fused_search(SizeType fuse, TInt* history);
+
+    // fused_merge_tile for the integer search: plain integer adds, the ring
+    // in raw integer units (no float canonical scale). Level l - 1 is TIn
+    // and level l TOut (uint16_t below m_search_narrow, else TInt); the
+    // rings stay TInt.
+    template <typename TIn, typename TOut, typename TInt>
+    void fused_merge_tile_search(const TIn* __restrict__ in,
+                                 SizeType in_base,
+                                 TOut* __restrict__ out,
+                                 bool to_level,
+                                 TInt* __restrict__ hist_b,
+                                 SizeType l,
+                                 SizeType c_begin,
+                                 SizeType c_end,
+                                 SizeType ts,
+                                 SizeType n) noexcept;
 
     // ---------------------------------------------------------------------
     // Tree levels

@@ -350,7 +350,7 @@ void bind_fdmt(py::module_& mod) {
             Each chunk costs a little cross-block
             history traffic. ``None`` (default) picks the longest power of
             two >= 2048 whose state fits 2 GiB, capped at ``nsamps`` (GPU:
-            the longest power of two >= 256 whose state fits a fixed 96 MiB
+            the longest power of two >= 512 whose state fits a fixed 96 MiB
             cache target, the L40S's L2, when one does; see :attr:`chunk_nsamps`); other values are
             rounded up to a multiple of 64. The stepper needs ``chunk_nsamps >= nsamps``.
         max_memory_bytes : int, optional

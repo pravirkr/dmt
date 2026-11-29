@@ -45,7 +45,7 @@ FDMTCudaEngine::FDMTCudaEngine(const plans::FDMTPlan& plan,
         // allocate().
         const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_pending
                                                                : nullptr);
-        init_device_structures(m_search_nbits == 32 ? cfg.fuse_levels : 0);
+        init_device_structures(cfg.fuse_levels);
     }
     if (m_mode == FDMTMode::kValid && !skew_history()) {
         m_hist_hash = detail::fdmt_tree_history_hash(m_plan, m_nbeams,
@@ -158,8 +158,13 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
     }
     m_levels_d.resize(m_plan.get_niters() + 1);
     const auto& pc_init = chunked ? relaid : m_plan.get_container();
+    // The path follows the float rule (float-sized tiles) for every search
+    // width; a uint64_t integer search then sizes its tiles by its element.
     configure_fusion(pc_init, fuse_levels);
     configure_direct(fuse_levels);
+    if (m_fused && m_search_nbits != 32 && !m_search_u32) {
+        configure_fusion(pc_init, fuse_levels, sizeof(uint64_t));
+    }
     configure_top(relaid);
     if (m_direct && m_direct->skewed) {
         for (const SizeType nbits : {1, 2, 4, 8, 16}) {
@@ -208,10 +213,8 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
         // packed-fallback calls never allocate mid-stream; search-only and
         // skewed engines keep only their active ring levels.
         const auto tree = m_plan.get_tree_history_size();
-        m_fifo_levels   = (m_search_nbits == 32 && m_fused)
-                              ? static_cast<SizeType>(m_fused->args.fuse)
-                              : 0;
-        m_fifo_size     = tree_history_through(m_fifo_levels);
+        m_fifo_levels = m_fused ? static_cast<SizeType>(m_fused->args.fuse) : 0;
+        m_fifo_size   = tree_history_through(m_fifo_levels);
         const bool need_full_ring =
             m_search_nbits == 32 && !m_search_only && !skew_history();
         if (need_full_ring) {
@@ -244,10 +247,12 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
                                        ? m_ring_low_base + m_ring_low_size
                                        : m_fifo_size);
         }
+        // The integer search's FIFOs hold its uint32_t / uint64_t state in
+        // top_words() floats per element (kernel_fused_levels).
+        for (auto& fifo : m_tree_fifo_d) {
+            fifo.resize(top_words() * m_nbeams * m_fifo_size, 0.0F);
+        }
         if (m_search_nbits == 32) {
-            for (auto& fifo : m_tree_fifo_d) {
-                fifo.resize(m_nbeams * m_fifo_size, 0.0F);
-            }
             m_tree_ring_d.resize(m_nbeams * m_ring_size, 0.0F);
         } else if (m_search_u32) {
             m_integer32_ring.resize(m_nbeams * m_ring_size, 0);
@@ -437,7 +442,8 @@ SizeType FDMTCudaEngine::auto_smem_bytes() const {
 }
 
 void FDMTCudaEngine::configure_fusion(const plans::FDMTPlanContainer& pc,
-                                      SizeType requested) {
+                                      SizeType requested,
+                                      SizeType elem_bytes) {
     m_fused.reset();
     const SizeType niters  = m_plan.get_niters();
     const SizeType deepest = std::min(
@@ -448,30 +454,34 @@ void FDMTCudaEngine::configure_fusion(const plans::FDMTPlanContainer& pc,
     const bool automatic  = requested == kFDMTAutoFuse;
     const SizeType budget = auto_smem_bytes();
     const SizeType optin  = automatic ? budget : fused_smem_limit();
+    // The tile plan counts float-sized elements.
+    const SizeType per_float = elem_bytes / sizeof(float);
     for (SizeType f = automatic ? deepest : std::min(requested, deepest);
          f >= 1; --f) {
         const auto plan = detail::build_fused_tile_plan(pc, niters, f);
         // Never wider than the (32-rounded) level-F row itself.
         const int max_tile =
             std::min(kMaxTile, ((plan.ntiles_nsamps + 31) / 32) * 32);
-        int tile = plan.max_tile_nsamps(budget, max_tile);
+        int tile = plan.max_tile_nsamps(budget / per_float, max_tile);
         if (automatic) {
             const int min_tile = std::min(kMinAutoTile, max_tile);
             if (tile < min_tile || 2 * plan.max_level0_halo > tile) {
                 continue;
             }
         } else if (tile < 64) {
-            tile = std::max(tile, plan.max_tile_nsamps(optin, max_tile));
+            tile = std::max(tile,
+                            plan.max_tile_nsamps(optin / per_float, max_tile));
         }
         if (tile > 0) {
-            adopt_fused_plan(plan, tile);
+            adopt_fused_plan(plan, tile, elem_bytes);
             return;
         }
     }
 }
 
 void FDMTCudaEngine::adopt_fused_plan(const detail::FDMTFusedTilePlan& plan,
-                                      int tile) {
+                                      int tile,
+                                      SizeType elem_bytes) {
     gpu_utils::set_device(m_device_id);
     auto fused           = std::make_unique<FusedLevelsD>();
     fused->group_info    = plan.group_info;
@@ -487,7 +497,7 @@ void FDMTCudaEngine::adopt_fused_plan(const detail::FDMTFusedTilePlan& plan,
     fused->args = detail::make_fused_tile_args(
         plan, tile, hist_len, nullptr, nullptr, nullptr, nullptr, nullptr, {});
     const auto [cap_a, cap_b] = plan.smem_floats(tile);
-    fused->smem_bytes         = (cap_a + cap_b) * sizeof(float);
+    fused->smem_bytes         = (cap_a + cap_b) * elem_bytes;
     fused->tile               = tile;
     fused->ntiles             = (plan.ntiles_nsamps + tile - 1) / tile;
     fused->ngroups            = plan.ngroups;

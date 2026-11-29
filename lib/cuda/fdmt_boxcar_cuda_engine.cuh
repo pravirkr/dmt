@@ -312,8 +312,14 @@ DMT_D inline void prefix_tile(BoxcarShared<T, kBlockThreads>& shared,
         }
     }
     __syncthreads();
-    T running = base + (inclusive - total) +
-                (warp > 0 ? shared.warp_totals[warp - 1] : T{0});
+    // Exclusive scan from the lane below: no later sample (nor the zeros
+    // past a short tail) enters a prefix.
+    T exclusive = shfl_up(inclusive, 1);
+    if (lane == 0) {
+        exclusive = T{0};
+    }
+    T running =
+        base + exclusive + (warp > 0 ? shared.warp_totals[warp - 1] : T{0});
 #pragma unroll
     for (int j = 0; j < kItems; ++j) {
         running += x[j];

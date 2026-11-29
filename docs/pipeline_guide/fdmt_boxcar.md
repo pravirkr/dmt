@@ -595,8 +595,9 @@ A **search latency** above 0 means the skewed path: subband rows return
 their candidates up to that many samples later, and the end of a stream
 needs `drain()` (not `flush()`) to search them. GPU subband searches take
 the skewed path when the budget gives it, and CPU subband searches on packed
-input with blocks over 2048 samples take it first (it is faster there), so
-plan for `drain()` whenever `est.search_latency > 0`.
+input take it first when its chunk is no shorter than the tree's automatic
+chunk (it is faster there, as on `parkes_uwl` at 64 and 256 µs), so plan for
+`drain()` whenever `est.search_latency > 0`.
 
 ### Memory budget and wide bands
 
@@ -729,13 +730,13 @@ point):
 
 | preset, backend | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 | `FDMTBoxcar`, wtsp 1.0 |
 | :--- | ---: | ---: | ---: |
-| `meerkat_lband` (4057 trials), GPU | 31.8 ms | 33.4 ms (13 widths) | 35.0 ms (163 widths) |
-| `cryopaf_lband` (1941 trials), GPU | 13.7 ms | 15.6 ms (14 widths) | 15.6 ms (219 widths) |
-| `cryopaf_lband`, subband depth 1, GPU | – | 19.4 ms | 21.2 ms |
-| `cryopaf_low` (1545 trials), GPU | 19.8 ms | 20.9 ms (13 widths) | 21.4 ms (195 widths) |
-| `meerkat_lband`, CPU | 224 ms | 230 ms | 231 ms |
-| `cryopaf_lband`, subband depth 1, CPU | 91.8 ms | 117 ms | 135 ms |
-| `cryopaf_low`, CPU | 169 ms | 178 ms | 197 ms |
+| `meerkat_lband` (4057 trials), GPU | 30.8 ms | 32.9 ms (13 widths) | 33.6 ms (163 widths) |
+| `cryopaf_lband` (1941 trials), GPU | 13.4 ms | 14.7 ms (14 widths) | 15.6 ms (219 widths) |
+| `cryopaf_lband`, subband depth 1, GPU | – | 18.6 ms | 21.0 ms |
+| `cryopaf_low` (1545 trials), GPU | 19.2 ms | 20.6 ms (13 widths) | 21.0 ms (195 widths) |
+| `meerkat_lband`, CPU | 192 ms | 197 ms | 200 ms |
+| `cryopaf_lband`, subband depth 1, CPU | 90.5 ms | 114 ms | 137 ms |
+| `cryopaf_low`, CPU | 168 ms | 179 ms | 202 ms |
 
 On the GPU the root merge the search saves costs about as much as scoring a
 dozen widths, so the full-band search adds 5–14%; a depth-1 subband search
@@ -753,10 +754,10 @@ blocks, subband depth 4: 218k searched rows, wtsp 1.5) runs within the
 
 | backend | input | chunk | time per block | real-time factor | working memory | peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| GPU | uint8 | 4096 | 1.02 s | 2.05× | 9.8 GiB | 9.6 GiB |
-| GPU | float32 | 1024 | 2.07 s | 1.02× | 9.6 GiB | 9.6 GiB |
+| GPU | uint8 | 4096 | 1.02 s | 2.06× | 9.8 GiB | 9.6 GiB |
+| GPU | float32 | 1024 | 2.05 s | 1.02× | 9.6 GiB | 9.6 GiB |
 | CPU, 8 threads | uint8 | 4096 | 4.06 s | 0.52× | 6.6 GiB | 6.7 GiB |
-| CPU, 8 threads | float32 | 2048 | 6.42 s | 0.33× | 9.7 GiB | 9.8 GiB |
+| CPU, 8 threads | float32 | 2048 | 6.45 s | 0.33× | 9.7 GiB | 9.8 GiB |
 
 *working memory* is the library's accounting plus the input block; *peak* is
 the measured device memory (GPU) or process resident set (CPU) in the same

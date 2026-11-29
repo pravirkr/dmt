@@ -1530,4 +1530,53 @@ TEST_CASE("FDMT GPU memory budget rejects what cannot fit",
 }
 #endif
 
+TEST_CASE("Packed FDMTBoxcar takes the skewed path first only from the "
+          "4-byte tree chunk",
+          "[fdmt_cpu][cpu][skew][boxcar]") {
+    // A skewed chunk (at most 4096) goes before the tree only when it is no
+    // shorter than the automatic chunk of a tree with 4-byte state; the
+    // uint64_t search state of 16-bit input halves its own tree chunk but
+    // takes the tree there too. An over-budget tree falls back to skewed.
+    const auto estimate = [](const plans::FDMTPlan& plan, SizeType bits,
+                             SizeType budget =
+                                 algorithms::kFDMTDefaultMaxMemory) {
+        BoxcarConfig cfg;
+        cfg.max_boxcar  = 64;
+        cfg.input_nbits = bits;
+        cfg.input_mean =
+            bits == 32 ? 0.0F : static_cast<float>((1U << bits) - 1) * 0.5F;
+        return algorithms::FDMTBoxcar::estimate_memory(
+            plan, cfg, true, Exec::cpu(8), 1, algorithms::kFDMTAutoFuse, 0,
+            budget);
+    };
+    SECTION("tree chunk 8192: every width takes the tree") {
+        const auto plan = make_plan(kMeerkatLband, 16384, 2000.0F);
+        const auto flt  = estimate(plan, 32);
+        REQUIRE(flt.search_path.empty());
+        REQUIRE(flt.chunk_nsamps == 8192);
+        for (const SizeType bits : {1, 8, 16}) {
+            INFO(bits << "-bit");
+            const auto est = estimate(plan, bits);
+            CHECK(est.search_path.empty());
+            CHECK(est.chunk_nsamps == (bits == 16 ? 4096 : 8192));
+        }
+        // A budget below the tree keeps the skewed path as the fallback.
+        const auto tree = estimate(plan, 8);
+        const auto skew = estimate(plan, 8, tree.usage.budgeted() - 1);
+        CHECK(skew.search_path.find("skewed") != std::string::npos);
+    }
+    SECTION("tree chunk 4096: packed input takes skewed 4096 first") {
+        const auto plan = make_plan(kMeerkatLband, 16384, 8000.0F);
+        const auto flt  = estimate(plan, 32);
+        REQUIRE(flt.search_path.empty());
+        REQUIRE(flt.chunk_nsamps == 4096);
+        for (const SizeType bits : {1, 8, 16}) {
+            INFO(bits << "-bit");
+            const auto est = estimate(plan, bits);
+            CHECK(est.search_path.find("skewed") != std::string::npos);
+            CHECK(est.chunk_nsamps == 4096);
+        }
+    }
+}
+
 } // namespace dmt
