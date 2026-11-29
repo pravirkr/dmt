@@ -5,8 +5,11 @@ Reads every ``bench/results/cfdmt/<machine>/suite_cfdmt_*.json`` written by
 
     bench/results/cfdmt/plots/{light,dark}/cfdmt_rtf.png
 
-plus ``bench/results/cfdmt/plots/cfdmt_summary.md`` (reference-point table), which
-the docs page includes. CohFDMT searches baseband voltages (one GUPPI node,
+plus ``bench/results/cfdmt/plots/cfdmt_summary.md`` (reference-point table, with
+the plan's memory estimate next to the measured peak), which the docs page
+includes. GPU: median of 3 after warm-up; CPU: one measurement. The
+reference point is measured once (sweep ``ref``) and drawn in every sweep.
+GPU points are device-resident. CohFDMT searches baseband voltages (one GUPPI node,
 64 x 2.93 MHz at 1312.5-1500 MHz, int8, t_p = 10 us, DM 50-60, see
 bench/suite/suite_cfdmt_common.hpp), so it has its own figures and is not
 compared with the filterbank algorithms.
@@ -18,9 +21,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import statistics
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import matplotlib as mpl
@@ -50,6 +54,7 @@ class Point:
     sweep: str
     params: dict[str, int]
     times: list[float] = field(default_factory=list)
+    peak_bytes: float = float("nan")  # RSS on the CPU, device memory on a GPU
     counters: dict[str, float] = field(default_factory=dict)
     skipped: str = ""
 
@@ -89,7 +94,20 @@ def load(results_dir: Path) -> tuple[list[Point], dict[str, dict[str, str]]]:
                     pt.counters[k] = b[k]
             if "rtf" in b:
                 pt.counters["rtf_data_s"] = b["rtf"] * t
-    return list(points.values()), contexts
+            pt.peak_bytes = float(
+                b.get("peak_device_bytes", b.get("peak_rss_bytes", "nan"))
+            )
+    return with_ref_in_sweeps(list(points.values())), contexts
+
+
+def with_ref_in_sweeps(points: list[Point]) -> list[Point]:
+    """Add the reference point (measured once) to every sweep."""
+    out: list[Point] = []
+    for p in points:
+        out.append(p)
+        if p.sweep == "ref":
+            out += [replace(p, sweep=s) for s, _, _ in SWEEPS]
+    return out
 
 
 def series_label(machine: str, backend: str, contexts: dict) -> str:
@@ -98,8 +116,7 @@ def series_label(machine: str, backend: str, contexts: dict) -> str:
         name = ctx.get("label") or ctx.get("cpu_model") or machine
         n = backend[3:]
         return f"{name}, {n} thread{'s' if n != '1' else ''}"
-    name = ctx.get("gpu_model") or f"{machine} GPU"
-    return f"{name}{' (host arrays)' if backend.endswith('_host') else ''}"
+    return ctx.get("gpu_model") or f"{machine} GPU"
 
 
 def rtf_figure(points: list[Point], contexts: dict, theme: dict) -> plt.Figure:
@@ -165,8 +182,7 @@ def rtf_figure(points: list[Point], contexts: dict, theme: dict) -> plt.Figure:
             ticks = sorted({p.params[key] for p in points if p.sweep == sweep})
             ax.set_xticks(ticks, [str(t) for t in ticks])
             ax.minorticks_off()
-    # Every series once, from whichever panel has it (the host-array series
-    # only run in some sweeps).
+    # Every series once, from whichever panel has it.
     legend: dict[str, object] = {}
     for ax in axes.flat:
         for h, lab in zip(*ax.get_legend_handles_labels(), strict=True):
@@ -197,21 +213,33 @@ def rtf_figure(points: list[Point], contexts: dict, theme: dict) -> plt.Figure:
     return fig
 
 
+def fmt_mib(b: float) -> str:
+    return "—" if math.isnan(b) else f"{b / 2**20:.0f} MiB"  # NaN: not measured
+
+
 def summary_md(points: list[Point], contexts: dict) -> str:
     ref = [p for p in points if p.sweep == "ref" and p.times]
     lines = [
         "| Platform | Time per block | Real-time factor | Coarse trials | DM rows |"
-        " Useful fraction | Engine memory |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        " Useful fraction | Engine memory (estimate) | Peak memory (measured) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for p in sorted(ref, key=lambda p: -p.rtf):
         c = p.counters
         lines.append(
             f"| {series_label(p.machine, p.backend, contexts)} | {p.time * 1e3:.1f} ms "
             f"| {p.rtf:.2f}× | {c.get('ndm_coh', 0):.0f} | {c.get('ndm', 0):.0f} "
-            f"| {100 * c.get('efficiency', 0):.0f}% | {c.get('mem_mib', 0):.0f} MiB |"
+            f"| {100 * c.get('efficiency', 0):.0f}% | {c.get('mem_mib', 0):.0f} MiB "
+            f"| {fmt_mib(p.peak_bytes)} |"
         )
-    skipped = [p for p in points if p.skipped]
+    # Once per point (the reference point appears in every sweep).
+    skipped = list(
+        {
+            (p.machine, p.backend, tuple(sorted(p.params.items()))): p
+            for p in points
+            if p.skipped
+        }.values()
+    )
     if skipped:
         lines += ["", "Skipped points:"]
         lines += [
@@ -220,6 +248,14 @@ def summary_md(points: list[Point], contexts: dict) -> str:
         ]
     versions = sorted({c.get("dmt_version", "?") for c in contexts.values()})
     lines += [
+        "",
+        (
+            "Time per block (GPU: median of 3 after warm-up; CPU: one "
+            "measurement). *Engine memory*: the plan's "
+            "estimate (`memory_estimate()`, a lower bound); *peak memory*: "
+            "process peak resident set size (CPU) or device memory in use "
+            "(GPU) of the same run."
+        ),
         "",
         f"dmt version(s): {', '.join(versions)}; FFTW planner: "
         f"{', '.join(sorted({c.get('fftw_planner', '?') for c in contexts.values()}))}.",
@@ -233,8 +269,6 @@ def main() -> None:
     args = ap.parse_args()
     results_dir = Path(args.results)
     points, contexts = load(results_dir)
-    # GPU timings are device-resident; the host-array series are not plotted.
-    points = [p for p in points if not p.backend.endswith("_host")]
     if not points:
         sys.exit(f"no CohFDMT results under {results_dir}/*/suite_cfdmt_*.json")
     out_root = results_dir / "plots"

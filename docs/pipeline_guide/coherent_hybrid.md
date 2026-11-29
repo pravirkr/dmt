@@ -223,32 +223,30 @@ box length, about `nchans` (no longer the number of channel samples summed).
 
 - **FFTW planning** matters for the non-power-of-two forward transforms.
   Use `dmtlib.set_fft_planner("measure")` together with a wisdom file (see
-  [Fourier-domain variants](fourier_variants.md)); it gave about 30% in the
-  CPU measurements.
+  [Fourier-domain variants](fourier_variants.md)).
 - **CPU.** On the CPU, a single-coarse-trial search is bound by the forward FFT. With
   several coarse trials, the per-trial inverse FFTs and the fine FDMT dominate.
   Both run at the speed of FFTW and the FDMT; the chirp, detection and
   alignment are fused into the per-channel inverse-FFT pass.
 - **GPU front end.** On the GPU, the block's front end (unpack, forward cuFFT, channel powers)
-  runs in fixed 24 MiB chunks of subbands (a quarter of the L40S's L2, on any
-  device), so each chunk's passes can stay on chip. The chunks also pace the
+  runs in fixed 24 MiB chunks of subbands (an L2-sized constant, the same on
+  any device), so each chunk's passes can stay on chip. The chunks also pace the
   host-array upload.
 - **GPU coherent stage.** The GPU coherent stage is one fused kernel per coarse trial: gather times
   chirp, an in-shared-memory inverse FFT, detection, normalisation and the
   delay-aligned write. It reads the spectrum once and writes the waterfall once.
   This covers power-of-two channel transforms of 16–4096 bins (`plan.mbin`),
-  which is what the automatic `nbin` gives. It runs at about the speed of a
-  device-to-device copy of the same bytes (0.86 ms per trial in the GUPPI
-  reference search on an L40S). Other lengths fall back to batched cuFFT
-  through a work buffer, about 4.7× slower for this stage. The output matches
+  which is what the automatic `nbin` gives (0.72 ms per trial in the GUPPI
+  reference search; study `gpu_cfdmt_stages`). Other lengths fall back to
+  batched cuFFT through a work buffer, which is slower. The output matches
   the CPU engine to 1e-4 relative.
 - **Fine FDMT.** With many coarse trials, the fine FDMT becomes the largest GPU cost per
-  trial: 1.9 ms per trial for DM 50–250, against 1.2 ms for the coherent
-  stage.
+  trial: 1.9 ms per trial for DM 50–250, against 1.0 ms for the coherent
+  stage (study `gpu_cfdmt_stages`).
 - **Host arrays.** The host-array `execute()` on the GPU uploads the block chunk by chunk on a
   copy stream. The front end of each chunk starts as soon as its bytes have
   landed, and the result comes back through pinned staging. It is bound by the
-  host-to-device copy: about 130 MB per block in the GUPPI reference search.
+  host-to-device copy: about 124 MiB per block in the GUPPI reference search.
   Pass device arrays (`DeviceSpan`, C++) to keep the input on the GPU.
 
 ```{seealso}

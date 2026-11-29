@@ -6,6 +6,11 @@
 // DMT_BENCH_CONFIG selects cryopaf_low (512 channels), cryopaf_lband (1152
 // channels), parkes_uwl (6656 channels) or meerkat_lband (4096 channels). Only
 // block length, DM range and input bit width are swept. See bench/README.md.
+//
+// GPU: median of 3 after warm-up; CPU: one measurement. Each timing follows
+// the streaming history fill that defines steady state (suite_main.cpp makes
+// one iteration and one repetition the default). CPU points run 8 threads
+// (DMT_BENCH_THREADS); GPU points are device-resident.
 
 #include <algorithm>
 #include <cmath>
@@ -192,7 +197,9 @@ inline const std::vector<SizeType>& kNsampsSweep = suite_config().nsamps_sweep;
 inline const std::vector<float>& kDmMaxSweep     = suite_config().dm_max_sweep;
 inline const std::vector<SizeType> kNbitsSweep   = {1, 2, 4, 8, 16, 32};
 
-enum class Sweep { kNsamps, kNdms, kNbits };
+/// kRef is the reference point (nsamps_ref, dm_max_ref, 32-bit input), shared
+/// by the three sweeps: it is registered once and the plotters add it to each.
+enum class Sweep { kRef, kNsamps, kNdms, kNbits };
 enum class Algo {
     kFDMT,
     kFDMTFFTFrac,
@@ -210,6 +217,8 @@ struct Point {
 
 inline std::string_view sweep_name(Sweep s) {
     switch (s) {
+    case Sweep::kRef:
+        return "ref";
     case Sweep::kNsamps:
         return "nsamps";
     case Sweep::kNdms:
@@ -236,62 +245,58 @@ inline std::string_view algo_name(Algo a) {
     return "?";
 }
 
-/// Every point of one sweep (the other two axes at their reference values).
+inline const Point kRefPoint{Sweep::kRef, kNsampsRef, kDmMaxRef, 32};
+
+/// The points of one sweep, without the reference point (registered once,
+/// as Sweep::kRef); sweep_points(Sweep::kRef) is that point alone.
 inline std::vector<Point> sweep_points(Sweep sweep) {
     std::vector<Point> points;
     switch (sweep) {
+    case Sweep::kRef:
+        points.push_back(kRefPoint);
+        break;
     case Sweep::kNsamps:
         for (const auto n : kNsampsSweep) {
-            points.push_back({sweep, n, kDmMaxRef, 32});
+            if (n != kNsampsRef) {
+                points.push_back({sweep, n, kDmMaxRef, 32});
+            }
         }
         break;
     case Sweep::kNdms:
         for (const auto dm : kDmMaxSweep) {
-            points.push_back({sweep, kNsampsRef, dm, 32});
+            if (dm != kDmMaxRef) {
+                points.push_back({sweep, kNsampsRef, dm, 32});
+            }
         }
         break;
     case Sweep::kNbits:
         for (const auto b : kNbitsSweep) {
-            points.push_back({sweep, kNsampsRef, kDmMaxRef, b});
+            if (b != 32) {
+                points.push_back({sweep, kNsampsRef, kDmMaxRef, b});
+            }
         }
         break;
     }
     return points;
 }
 
-/// CPU thread counts: DMT_BENCH_THREADS, e.g. "8" (the default: the
-/// published suite runs 8 threads only) or "1,8".
-inline std::vector<int> cpu_threads() {
-    const char* env        = std::getenv("DMT_BENCH_THREADS"); // NOLINT
-    const std::string spec = (env != nullptr) ? env : "8";
-    std::vector<int> threads;
-    std::size_t start = 0;
-    while (start < spec.size()) {
-        const auto end = spec.find(',', start);
-        threads.push_back(std::stoi(spec.substr(start, end - start)));
-        if (end == std::string::npos) {
-            break;
-        }
-        start = end + 1;
+/// CPU thread count: DMT_BENCH_THREADS (default 8, one thread per core
+/// complex; the published suite never runs fewer).
+inline int cpu_threads() {
+    const char* env = std::getenv("DMT_BENCH_THREADS"); // NOLINT
+    const int n     = (env != nullptr && *env != '\0') ? std::stoi(env) : 8;
+    if (n < 1) {
+        throw std::invalid_argument(
+            fmt::format("DMT_BENCH_THREADS={}: expected a thread count", n));
     }
-    return threads;
-}
-
-/// The multi-threaded CPU count (largest requested) used for DDMT and
-/// FDMT-FFT, whose single-thread runs are too slow to sweep.
-inline int cpu_threads_max() {
-    int best = 1;
-    for (const int t : cpu_threads()) {
-        best = std::max(best, t);
-    }
-    return best;
+    return n;
 }
 
 /**
  * Benchmark name, parsed by bench/scripts/plot_suite.py:
- * "suite/<sweep>/<algo>/<backend>/nsamps:<n>/dmmax:<dm>/nbits:<b>".
- * backend is "cpu<threads>", "cuda" (device-resident) or "cuda_host"
- * (host arrays, including PCIe transfers).
+ * "suite/<sweep>/<algo>/<backend>/nsamps:<n>/dmmax:<dm>/nbits:<b>", sweep
+ * "ref", "nsamps", "ndms" or "nbits"; backend is "cpu<threads>" or the GPU
+ * backend ("cuda"/"hip": device-resident input and output).
  */
 inline std::string
 bench_name(Algo algo, std::string_view backend, const Point& p) {
@@ -314,45 +319,64 @@ inline plans::FDMTPlan make_plan(const Point& p, SizeType subband_depth = 0) {
             kTsamp, dm_grid(p), "valid", subband_depth};
 }
 
-/// Memory budget in bytes: DMT_BENCH_MAX_GB (set by run_suite.py; 16 GB if
-/// unset). Points estimated above it are skipped, not run.
+/// Memory budget in bytes: DMT_BENCH_MAX_GB (GiB; set by run_suite.py,
+/// default 10, the library's default). It is every engine's
+/// max_memory_bytes: like the library's budget it bounds the memory the
+/// engine owns (get_memory_usage().total()), not the caller's input and
+/// output. Engines with a budget choose their path or chunk to fit it; a
+/// point whose engine is estimated above it (an engine without a budget, or
+/// one that cannot fit) is skipped, not run, on the CPU and the GPU alike.
 inline double memory_budget_bytes() {
     const char* env = std::getenv("DMT_BENCH_MAX_GB"); // NOLINT
-    const double gb = (env != nullptr) ? std::stod(env) : 16.0;
+    const double gb = (env != nullptr && *env != '\0') ? std::stod(env) : 10.0;
     return gb * 1024.0 * 1024.0 * 1024.0;
+}
+
+/// memory_budget_bytes() as the engines' max_memory_bytes argument.
+inline SizeType engine_budget() {
+    return static_cast<SizeType>(memory_budget_bytes());
 }
 
 inline SizeType packed_bytes(SizeType nsamps, SizeType nbits) {
     return kNchans * (((nsamps * nbits) + 7) / 8);
 }
 
-/// Estimated working-set bytes of one engine at point `p` (input, output and
-/// the engine's own estimate_memory()), used only for the skip decision. An
-/// engine whose estimate rejects the configuration (std::invalid_argument)
-/// counts as over any budget, so the point is skipped like the others.
-inline double estimate_bytes(Algo algo,
-                             const plans::FDMTPlan& plan,
-                             const Point& p,
-                             Exec exec) {
+/// Estimated memory of one engine at point `p`, for the skip decision: what
+/// the engine owns (its estimate_memory() at engine_budget(), compared with
+/// the budget) and the caller's input and output arrays (counted only
+/// against the device's free memory). An engine whose estimate rejects the
+/// configuration (std::invalid_argument: nothing fits the budget) counts as
+/// over any budget, so the point is skipped like the others.
+struct MemoryNeed {
+    double engine;
+    double arrays;
+};
+
+inline MemoryNeed estimate_bytes(Algo algo,
+                                 const plans::FDMTPlan& plan,
+                                 const Point& p,
+                                 Exec exec) {
     const double input =
         (p.nbits == 32)
             ? static_cast<double>(kNchans * p.nsamps) * sizeof(float)
             : static_cast<double>(packed_bytes(p.nsamps, p.nbits));
+    constexpr double kOver = std::numeric_limits<double>::max();
     try {
         switch (algo) {
         case Algo::kFDMT: {
             const double out =
                 static_cast<double>(plan.get_dmt_size()) * sizeof(float);
             const auto est = algorithms::FDMT::estimate_memory(
-                plan, true, exec, 1, algorithms::kFDMTAutoFuse, true);
-            return input + out + static_cast<double>(est.usage.total());
+                plan, true, exec, 1, algorithms::kFDMTAutoFuse, true, 0,
+                engine_budget());
+            return {static_cast<double>(est.usage.total()), input + out};
         }
         case Algo::kFDMTFFTFrac: {
             const double out =
                 static_cast<double>(plan.get_dmt_size()) * sizeof(float);
-            const auto est =
-                algorithms::FDMTFFT::estimate_memory(plan, true, exec, 1, true);
-            return input + out + static_cast<double>(est.usage.total());
+            const auto est = algorithms::FDMTFFT::estimate_memory(
+                plan, true, exec, 1, true, {}, engine_budget());
+            return {static_cast<double>(est.usage.total()), input + out};
         }
         case Algo::kDDMT:
         case Algo::kSDMT: {
@@ -365,7 +389,7 @@ inline double estimate_bytes(Algo algo,
                 (algo == Algo::kDDMT)
                     ? algorithms::DDMT::estimate_memory(dplan, p.nsamps, exec)
                     : algorithms::SDMT::estimate_memory(dplan, p.nsamps, exec);
-            return input + out + static_cast<double>(est.usage.total());
+            return {static_cast<double>(est.usage.total()), input + out};
         }
         case Algo::kDDMTFFT: {
             const auto dms = dm_grid(p);
@@ -377,13 +401,13 @@ inline double estimate_bytes(Algo algo,
                 dplan, p.nsamps, exec, 1,
                 algorithms::DDMTFFTOptions{
                     .method = algorithms::DDMTFFTMethod::kNUFFT});
-            return input + out + static_cast<double>(est.usage.total());
+            return {static_cast<double>(est.usage.total()), input + out};
         }
         }
     } catch (const std::invalid_argument&) {
-        return std::numeric_limits<double>::max();
+        return {kOver, 0.0};
     }
-    return 0.0;
+    return {0.0, 0.0};
 }
 
 /// The DM grids of a point: the requested Levin grid (every engine's input)
@@ -430,6 +454,19 @@ inline void set_counters(benchmark::State& state,
     state.counters["nthreads"]  = static_cast<double>(nthreads);
     state.counters["block_s"]   = static_cast<double>(p.nsamps) * kTsamp;
     set_grid_counters(state, plan, p);
+}
+
+/// FDMT-FFT overlap-save segment of the point ("segment_nsamps": output
+/// samples per segment), from the engine's estimate at the suite budget
+/// (engine_budget()): a segment shorter than the block shows that the
+/// budget, not speed, chose it.
+inline void set_segment_counter(benchmark::State& state,
+                                const plans::FDMTPlan& plan,
+                                Exec exec) {
+    state.counters["segment_nsamps"] =
+        static_cast<double>(algorithms::FDMTFFT::estimate_memory(
+                                plan, true, exec, 1, true, {}, engine_budget())
+                                .chunk_nsamps);
 }
 
 /// DDMT throughput in delay-and-sum additions per second (nchans x ndm per
@@ -482,8 +519,7 @@ inline std::vector<uint8_t> make_packed_input(SizeType nbytes) {
 }
 
 /// Candidate-search benchmarks: boxcars up to 100 ms (floor(0.1 s / tsamp)
-/// samples), at two width spacings per preset (every width and ~1.5x
-/// spacing at coarse sampling; 1.5x and 2x for UWL's 64 us).
+/// samples), at the preset's width spacings (wtsp_sweep()).
 inline SizeType max_boxcar_100ms() {
     return static_cast<SizeType>(std::floor(0.1 / kTsamp));
 }
@@ -529,10 +565,10 @@ rt_name(std::string_view backend, const RtPoint& p, bool packed) {
 
 inline bool rt_sweep_enabled() { return suite_config().name == "parkes_uwl"; }
 
-/// One benchmark point's warmed state, kept across its repetitions (Google
-/// Benchmark calls the function once per repetition): the context for `key`
-/// is built (and warmed) once, and the previous point's is released first,
-/// so at most one point's memory is held.
+/// One benchmark point's warmed state: the context for `key` is built (and
+/// warmed) once, also if a developer run asks for repetitions (Google
+/// Benchmark calls the function once per repetition), and the previous
+/// point's is released first, so at most one point's memory is held.
 struct ContextSlot {
     std::string key;
     std::shared_ptr<void> ctx;
@@ -554,8 +590,10 @@ std::shared_ptr<T> cached_context(const std::string& key, Make&& make) {
     return std::static_pointer_cast<T>(slot);
 }
 
+/// Boxcar width spacings: every width and ~1.5x at coarse sampling; 1.5x
+/// only for parkes_uwl's 64 us (its real-time sweep runs at 1.5 too).
 inline std::vector<float> wtsp_sweep() {
-    return suite_config().name == "parkes_uwl" ? std::vector<float>{1.5F, 2.0F}
+    return suite_config().name == "parkes_uwl" ? std::vector<float>{kRtWtsp}
                                                : std::vector<float>{1.0F, 1.5F};
 }
 

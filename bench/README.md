@@ -10,6 +10,7 @@ Three benchmark executables are built with `-DDMT_BUILD_BENCHMARKS=ON`:
 
 `bench/scripts/` holds the Python drivers: `run_suite.py` (runs one suite on
 one preset), `plot_suite.py`, `plot_uwl.py` and `plot_cfdmt.py` (plots and
+tables), `run_studies.py` (the developer studies behind the guide's tuning
 tables), and developer analysis scripts (`fdmt_cache_benchmark.py`,
 `fdmt_operations_costs.py`, sensitivity studies).
 
@@ -33,19 +34,34 @@ numbers are only comparable while they stay as they are.
 - **`cryopaf_lband`** is the CryoPAF production configuration, including the
   FDMTBoxcar search at subband depth 1.
 - **`cryopaf_low`** is the sparse-grid, few-channel, wide-fractional-band
-  regime where FDMT, DDMT, SDMT and DDMT-FFT trade places (5.7× operation
+  regime where FDMT, DDMT, SDMT and DDMT-FFT trade places (5.8× operation
   ratio).
 - **`parkes_uwl`** is the Parkes UWL search: FDMTBoxcar (and the FDMT
   transform) only, at subband depth 4 (16 subbands, their 15 staggered
   neighbours, then 8 + 7, 4 + 3, 2 + 1 and the full band). Its DM 2000
-  sweep is 16.23 s (253891 samples), eight reference blocks, so histories
-  are warmed before timing. It is not in the five-engine plots: FDMT-FFT
-  needs ~480 GiB of device memory and brute-force CPU DDMT takes hours.
+  sweep is 16.23 s; the plan's maximum delay, 253891 samples (16.25 s),
+  spans eight reference blocks, so histories are warmed before timing. It
+  is not in the five-engine plots: FDMT-FFT does not fit the 10 GiB budget
+  (even its shortest overlap-save segments need ~19 GiB on the CPU and
+  ~480 GiB on the GPU), and the other engines are not run on it.
   Tolerance 1.6 keeps the grid under 5000 trials (1.1 would need 12941).
 
 The CohFDMT baseband search has its own configuration (`cfdmt`, below).
 
 ## Suites
+
+**GPU: median of 3 after warm-up; CPU: one measurement.** The engine is
+built and its streaming history filled (the calls a cold stream needs before
+it returns whole blocks). A CPU point then times one call on one block, with
+no repetitions and no warm-up repetitions. A GPU point runs untimed calls for
+two seconds, then times three calls back to back and reports their median;
+the first GPU point of a run warms the card for 60 s first
+(`DMT_BENCH_GPU_PREHEAT` sets other seconds; `dmt_bench_suite` defaults to
+`--benchmark_min_time=1x --benchmark_repetitions=1`). CPU points run 8
+threads, one per core complex; GPU points are device-resident (input and
+output already on the GPU, timed with events). Host-array calls are part of
+the API but are not benchmarked: copying data to and from the device is the
+caller's part of a pipeline.
 
 `run_suite.py --suite <main|boxcar|cfdmt> --config <preset>` runs one suite
 and writes Google Benchmark JSON (machine description in its `context`) to
@@ -53,40 +69,52 @@ one directory per preset:
 
 ```text
 bench/results/
-├── meerkat_lband/  l40s-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
-├── cryopaf_lband/  l40s-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
-├── cryopaf_low/    l40s-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
-├── parkes_uwl/     l40s-epyc9654/{boxcar_cpu,boxcar_cuda}.json                       plots/
-└── cfdmt/          l40s-epyc9654/{suite_cfdmt_cpu,suite_cfdmt_cuda}.json             plots/
+├── meerkat_lband/  rtx6000ada-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
+├── cryopaf_lband/  rtx6000ada-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
+├── cryopaf_low/    rtx6000ada-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
+├── parkes_uwl/     rtx6000ada-epyc9654/{boxcar_cpu,boxcar_cuda}.json                       plots/
+├── cfdmt/          rtx6000ada-epyc9654/{suite_cfdmt_cpu,suite_cfdmt_cuda}.json             plots/
+└── studies/        rtx6000ada-epyc9654/{cpu_*,gpu_*}.json summary.md      (run_studies.py)
 ```
 
 **`main`** (`suite/...`): FDMT, FDMT-FFT (fractional delays), DDMT, SDMT and
 DDMT-FFT (NUFFT) on the same DM grid, in three sweeps through the reference
-point:
+point (32K samples, DM 0–2000, float32). The reference point is measured
+once (`suite/ref/...`) and the plotters add it to every sweep:
 
 - **nsamps**: 8K, 16K, 32K, 64K samples per block, at DM 0–2000.
 - **ndms**: DM 0–125, 0–250, 0–500, 0–1000 and 0–2000, at 32K samples.
-- **nbits**: 1, 2, 4, 8, 16-bit packed and float32 input.
+- **nbits**: 1, 2, 4, 8, 16-bit packed and float32 input. Every engine takes
+  packed input on both backends; FDMT-FFT and DDMT-FFT convert it to float
+  as it enters.
 
-CPU at 8 threads; CUDA with
-device-resident data. DDMT and SDMT points of more than 10¹⁰ additions run
-one repetition (they are compute-bound and stable). Points whose estimated
-memory exceeds `--max-gb` are skipped and listed in the summary.
+Every engine runs at its default memory budget (10 GiB for the FDMT
+engines); FDMT-FFT points record their overlap-save segment
+(`segment_nsamps`), so a segment the budget shortened would show. Every
+engine gets the same 10 GiB budget (`--max-gb`, its `max_memory_bytes`). As
+in the library, it bounds the memory the engine owns, not the caller's input
+and output: engines with a budget choose their path or chunk to fit it, and
+a point whose engine is estimated above it (an engine without a budget, or
+one that cannot fit) is skipped and listed in the summary, on the CPU and
+the GPU alike.
 
 **`boxcar`** (`BM_fdmt_boxcar_*`): FDMTBoxcar at the preset's reference
 point and subband depth, boxcars to 100 ms (`max_boxcar = floor(0.1 s /
-tsamp)`) at two width spacings (1.0 and 1.5; UWL 1.5 and 2.0), float32 and
+tsamp)`) at the preset's width spacings (1.0 and 1.5; UWL 1.5), float32 and
 packed 8-bit, with the default 10 GiB memory budget:
 
 - CPU (`BM_fdmt_boxcar_stream`): 8 threads.
 - GPU (`BM_fdmt_boxcar_cuda`): the FDMT transform alone (the floor), FDMT
-  plus a separate search of the plane, FDMTBoxcar at depth 0 and the
-  preset's depth, and FDMT-FFT with FDMTFFTBoxcar.
+  plus a separate search of the plane (both reference rows of the summary),
+  FDMTBoxcar at depth 0 and the preset's depth, and FDMT-FFT with
+  FDMTFFTBoxcar (not on `parkes_uwl`, where FDMT-FFT does not fit the
+  budget).
 - **`parkes_uwl` real-time sweep** (`BM_fdmt_boxcar_rt`, CPU at 8 threads
   and GPU): FDMTBoxcar at subband depth 4 on the UWL band at the native
   64 µs and downsampled to 256, 512 and 1024 µs, on blocks of the same
   2.097 s, each resolution with its own Levin grid and 100 ms widths: the
-  real-time factor and memory of searching at a coarser resolution.
+  real-time factor and memory of searching at a coarser resolution. Its
+  64 µs point is the preset's depth-4 reference point, measured once there.
 
 They warm the search histories first and report the real-time factor,
 working memory, chunk length and candidates per block. `DMT_BENCH_CHUNK`
@@ -99,8 +127,7 @@ screening and `{1, 2, 1}` trapezoid filters on both CPU and GPU. For focused
 A/B timing and candidate-parity tables, run
 `python bench/scripts/bench_boxcar_screen.py`.
 
-**Peak memory** is measured next to every `main` and `boxcar` timing, in the
-same run (`bench/suite/suite_memory.hpp`, `suite_memory_gpu.cuh`):
+**Peak memory** is measured next to every timing, in the same run (`bench/suite/suite_memory.hpp`, `suite_memory_gpu.cuh`):
 
 - `peak_rss_bytes`: the process's peak resident set size from the point's
   construction through warm-up and its timed blocks. On Linux the kernel's
@@ -116,12 +143,14 @@ same run (`bench/suite/suite_memory.hpp`, `suite_memory_gpu.cuh`):
   `get_memory_usage().total()` plus the input block.
 
 `plot_suite.py` and `plot_uwl.py` print them in the summaries (*allocated*
-against *peak*). The CohFDMT suite does not record them.
+against *peak*); `plot_cfdmt.py` prints the CohFDMT peak next to the plan's
+memory estimate (`mem_mib`, a lower bound).
 
 **`cfdmt`** (`cfdmt/...`): CohFDMT on one GUPPI node (64 × 2.93 MHz at
 1.31–1.50 GHz, int8 FTPRI, t_p = 10 µs, DM 50–60;
 `bench/suite/suite_cfdmt_common.hpp`), swept over t_p, input bit width, DM
-range width and block length.
+range width and block length; the reference point is measured once
+(`cfdmt/ref/...`).
 
 The Fourier-domain engines are FFT-bound, so the suite plans their FFTs
 with `FFTW_MEASURE` (`--fftw-planner`), keeping the wisdom in
@@ -130,23 +159,23 @@ time (at construction, outside the timed region).
 
 ## Reproducing the published numbers
 
-They come from one node: an AMD EPYC 9654 (up to 8 threads, one per CCD)
-and an NVIDIA L40S, results folder `l40s-epyc9654` (the runner's default
-`--machine`).
+They come from one node: an AMD EPYC 9654 (8 threads, one per CCD) and an
+NVIDIA RTX 6000 Ada, results folder `rtx6000ada-epyc9654` (the runners'
+default `--machine`).
 
 ```bash
 # 1. Release build with benchmarks (CUDA is detected automatically)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDMT_BUILD_BENCHMARKS=ON
-cmake --build build -j --target dmt_bench_suite
+cmake --build build -j --target dmt_bench_suite dmt_bench
 
-# 2. Run the suites (CPU, then GPU, for each)
-export OMP_PLACES='{8}:8:8'  # one thread per CCD, CCDs 1-8 (core 0 has kernel load)
+# 2. Run the suites (CPU, then GPU, for each; one thread per CCD, CCDs 1-8)
 for config in meerkat_lband cryopaf_lband cryopaf_low; do
   python bench/scripts/run_suite.py --config $config
   python bench/scripts/run_suite.py --suite boxcar --config $config
 done
 python bench/scripts/run_suite.py --suite boxcar --config parkes_uwl
 python bench/scripts/run_suite.py --suite cfdmt
+python bench/scripts/run_studies.py   # the guide's tuning tables
 
 # 3. Plots and tables (dmtlib importable for the operation-count plot)
 pip install -e ".[bench]"
@@ -163,24 +192,26 @@ Each plot script writes light and dark PNGs to
 `plots/summary.md`. The README's highlight figure comes from
 `meerkat_lband`; the docs Benchmarks page has a tab per preset plus the UWL
 and CohFDMT sections; both reference those files directly. Brute-force DDMT
-takes most of a `main` CPU run; `--quick` (1 repetition, short runs) is for
-smoke tests only.
+takes most of a `main` CPU run.
 
 ### Getting comparable numbers
 
 - Release build only; `run_suite.py` warns otherwise. The JSON records the
   dmt version, and `plot_suite.py` warns when result files disagree.
-- `--placement close` (the default) pins threads with
-  `OMP_PROC_BIND=close` and `OMP_PLACES` (default `cores`; the published
-  numbers use `'{8}:8:8'`, one thread on each of CCDs 1-8, idle during the
-  runs on the shared node). `--placement none` leaves them unbound. The
-  JSON records the placement, virtualisation and the load average before
-  and after each run.
+- CPU threads are pinned with `OMP_PROC_BIND=true` and `OMP_PLACES='{8}:8:8'`
+  (`--places`; one thread on each of CCDs 1-8; `--places none` leaves them
+  unbound). Before each CPU run the runner measures the busy fraction of
+  every core complex those places touch, and before each GPU run the GPU's
+  utilisation and other compute processes; it refuses to start when either
+  is busy (`--ignore-gate` runs anyway). The JSON records the placement,
+  the check, a SHA-256 of the benchmarked sources (`lib/`, `include/`,
+  `bench/` without `bench/results/`), virtualisation and the load average
+  before and after each run.
 - The FDMT is L3-bound. On CPUs whose L3 is split per core complex (AMD
-  EPYC: 32 MB per 8-core CCD), `OMP_PLACES=cores` packs 8 threads into one
-  CCD: the `cryopaf_low` transform (32768 samples, 8 threads) takes 606 ms
-  on the eight cores of one CCD (`'{8}:8'`) against 257 ms with one thread
-  per CCD (`'{8}:8:8'`).
+  EPYC: 32 MiB per 8-core CCD), `OMP_PLACES=cores` packs 8 threads into one
+  CCD: the `cryopaf_low` transform (32768 samples, 8 threads) takes 420 ms
+  on the eight cores of one CCD (`'{8}:8'`) against 167 ms with one thread
+  per CCD (`'{8}:8:8'`; studies `cpu_place_88` and `cpu_place_888`).
 - The runner starts the binaries under `setarch -R`. Google Benchmark 1.10
   re-executes itself to turn off ASLR, and the re-executed process inherits
   the one-core affinity libgomp gave the main thread. Running a binary by
@@ -193,15 +224,14 @@ smoke tests only.
 ```text
 --suite main       main | boxcar | cfdmt
 --config NAME      meerkat_lband (default) | cryopaf_lband | cryopaf_low | parkes_uwl
---machine NAME     results folder (default l40s-epyc9654)
+--machine NAME     results folder (default rtx6000ada-epyc9654)
 --label TEXT       display name in plots (default: the CPU / GPU model)
 --build-dir DIR    CMake build directory (default: build, build2, build*)
---threads 8        CPU thread counts (published numbers: 8)
---placement close  close: OMP_PROC_BIND=close; none: unbound
---repetitions 3    repetitions per point (plots use the median)
---max-gb GB        suite memory budget for skipping points (default 60% of RAM)
+--threads 8        CPU threads (published numbers: 8)
+--places SPEC      OMP_PLACES with OMP_PROC_BIND=true (default '{8}:8:8'); none: unbound
+--ignore-gate      run even when the core complexes or the GPU are busy
+--max-gb GIB       every engine's max_memory_bytes and skip budget, CPU and GPU (default 10)
 --no-cpu / --no-gpu (alias --no-cuda)
---quick            1 repetition, short minimum time
 --filter REGEX     extra filter AND-ed with the suite (e.g. 'FDMT/')
 --screen-mode SPEC boxcar screen mode(s): auto, prefix, kadane, none, all (unset: auto)
 --trapezoid MODE   boxcar trapezoid sweep: 0, 1, both
@@ -219,6 +249,8 @@ and a guard for the archived results:
 | Script | Role |
 |---|---|
 | `run_suite.py` | Runs the published suites (`--suite main\|boxcar\|cfdmt`) |
+| `run_studies.py` | Runs the developer studies behind the guide's tuning tables (fusion, packed input, placement, GPU packed and CohFDMT stages) into `bench/results/studies/<machine>/` with a `summary.md` |
+| `bench_context.py` | Placement, idle checks and source hash shared by the two runners |
 | `plot_suite.py`, `plot_uwl.py`, `plot_cfdmt.py` | Published plots and `summary.md` tables |
 | `golden_outputs.py` | Captures and compares outputs bit for bit (A/B checks of refactors) |
 | `bench_boxcar_screen.py` | Boxcar screen-mode A/B timing and candidate parity |
@@ -248,4 +280,6 @@ behind the CPU engine's (chunk, leaf level) order). `dmt_bench_mem`
 reports the tree and skewed-window FDMT transform's peak memory on the
 preset given by `DMT_BENCH_CONFIG` (run one benchmark per process and
 compare `ProcessPeakRSS_MB`); the published memory figures come from the
-suites.
+suites. CPU microbenchmarks run 8 threads only, like the suites; the
+studies the guide quotes are run by `run_studies.py` (GPU: median of 3
+after warm-up; CPU: one measurement; gated like the suites).

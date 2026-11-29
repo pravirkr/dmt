@@ -99,7 +99,7 @@ Notebooks from dispersion basics to the FDMT tree, DM grids, FDMT versus DDMT, b
 :link: benchmarks
 :link-type: doc
 
-Every engine on one shared cluster node (AMD EPYC 9654 CPU, NVIDIA L40S GPU), for three survey presets.
+Every engine on one shared cluster node (AMD EPYC 9654 CPU, NVIDIA RTX 6000 Ada GPU), for three survey presets.
 :::
 
 ::::

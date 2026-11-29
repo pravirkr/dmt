@@ -1,9 +1,9 @@
 // CPU half of dmt_bench_suite; see suite_common.hpp for the configuration.
 //
 // Every benchmark times steady-state streaming: the engine is constructed and
-// warmed up (one execute(), which also fills DDMT / valid-mode history)
-// outside the timed loop, and each iteration is one execute() of one block
-// into a preallocated output.
+// its history filled (one execute() for the FDMT engines, as many as a DDMT
+// engine needs to return the whole block) outside the timed region, then one
+// execute() of one block into a preallocated output is timed.
 
 #include <new>
 #include <span>
@@ -33,19 +33,19 @@ using algorithms::FDMT;
 using algorithms::FDMTFFT;
 using algorithms::SDMT;
 
-// Skips (without running) a point whose estimated memory exceeds the budget.
+// Skips (without running) a point whose engine is estimated over the budget.
 bool skip_if_over_budget(benchmark::State& state,
                          Algo algo,
                          const plans::FDMTPlan& plan,
                          const Point& p,
                          int nthreads) {
-    const double need   = estimate_bytes(algo, plan, p, Exec::cpu(nthreads));
+    const auto need     = estimate_bytes(algo, plan, p, Exec::cpu(nthreads));
     const double budget = memory_budget_bytes();
-    if (need > budget) {
-        state.SkipWithError(
-            fmt::format("skipped: needs ~{:.1f} GB, over the {:.1f} GB budget "
-                        "(DMT_BENCH_MAX_GB)",
-                        need / 1.0737e9, budget / 1.0737e9));
+    if (need.engine > budget) {
+        state.SkipWithError(fmt::format(
+            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB budget "
+            "(DMT_BENCH_MAX_GB)",
+            need.engine / 1.0737e9, budget / 1.0737e9));
         return true;
     }
     return false;
@@ -59,7 +59,8 @@ void bench_fdmt(benchmark::State& state, Point p, int nthreads) {
         return;
     }
     FDMT fdmt(kFMin, kFMax, kNchans, p.nsamps, kTsamp, dm_grid(p), true,
-              "valid", Exec::cpu(nthreads));
+              "valid", Exec::cpu(nthreads), 1, algorithms::kFDMTAutoFuse, true,
+              0, engine_budget());
     std::vector<float> dmt(plan.get_dmt_size());
     if (p.nbits == 32) {
         const auto wf = make_float_input(kNchans * p.nsamps);
@@ -89,19 +90,31 @@ void bench_fdmt_fft(benchmark::State& state, Point p, int nthreads) {
     }
     try {
         FDMTFFT fdmt(kFMin, kFMax, kNchans, p.nsamps, kTsamp, dm_grid(p), true,
-                     "valid", Exec::cpu(nthreads), 1, true);
-        const auto wf = make_float_input(kNchans * p.nsamps);
+                     "valid", Exec::cpu(nthreads), 1, true, {},
+                     engine_budget());
         std::vector<float> dmt(plan.get_dmt_size());
-        fdmt.execute(wf, dmt);
-        for (auto _ : state) {
+        if (p.nbits == 32) {
+            const auto wf = make_float_input(kNchans * p.nsamps);
             fdmt.execute(wf, dmt);
-            benchmark::DoNotOptimize(dmt.data());
+            for (auto _ : state) {
+                fdmt.execute(wf, dmt);
+                benchmark::DoNotOptimize(dmt.data());
+            }
+        } else {
+            // Packed rows are converted to float as they enter the engine.
+            const auto wf = make_packed_input(packed_bytes(p.nsamps, p.nbits));
+            fdmt.execute(std::span<const uint8_t>(wf), p.nbits, dmt);
+            for (auto _ : state) {
+                fdmt.execute(std::span<const uint8_t>(wf), p.nbits, dmt);
+                benchmark::DoNotOptimize(dmt.data());
+            }
         }
     } catch (const std::bad_alloc&) {
         state.SkipWithError("skipped: out of memory");
         return;
     }
     set_counters(state, plan, p, nthreads);
+    set_segment_counter(state, plan, Exec::cpu(nthreads));
     mem.report(state);
 }
 
@@ -192,55 +205,28 @@ void bench_ddmt_fft(benchmark::State& state, Point p, int nthreads) {
     set_ddmt_rate(state, plan, p);
 }
 
-// DDMT and SDMT points above this many channel-trial-sample additions per
-// call (about a second or more on 8 cores) run one repetition.
-constexpr double kSingleRepetitionAdds = 1.0e10;
-
 void register_cpu() {
-    const auto threads   = cpu_threads();
-    const int multi      = cpu_threads_max();
-    const auto cpu_label = [](int t) { return fmt::format("cpu{}", t); };
-    const auto add = [](const std::string& name, auto fn, Point p, int t) {
-        return benchmark::RegisterBenchmark(
-                   name, [fn, p, t](benchmark::State& s) { fn(s, p, t); })
+    const int t           = cpu_threads();
+    const std::string cpu = fmt::format("cpu{}", t);
+    const auto add        = [t](const std::string& name, auto fn, Point p) {
+        benchmark::RegisterBenchmark(
+            name, [fn, p, t](benchmark::State& s) { fn(s, p, t); })
             ->UseRealTime()
             ->Unit(benchmark::kMillisecond);
     };
-    // Brute-force DDMT calls run for seconds; one repetition of those is
-    // already stable and keeps the whole suite to minutes.
-    const auto add_ddmt = [&](const Point& p, int t) {
-        const double adds = static_cast<double>(kNchans) *
-                            static_cast<double>(dm_grid(p).size()) *
-                            static_cast<double>(p.nsamps);
-        for (auto* bm : {add(bench_name(Algo::kDDMT, cpu_label(t), p),
-                             bench_ddmt<DDMT, Algo::kDDMT>, p, t),
-                         add(bench_name(Algo::kSDMT, cpu_label(t), p),
-                             bench_ddmt<SDMT, Algo::kSDMT>, p, t)}) {
-            if (adds > kSingleRepetitionAdds) {
-                bm->Repetitions(1);
-            }
-        }
-    };
-
-    for (const auto sweep : {Sweep::kNsamps, Sweep::kNdms}) {
+    // Every engine at every point: the reference point once, then the rest
+    // of each sweep.
+    for (const auto sweep :
+         {Sweep::kRef, Sweep::kNsamps, Sweep::kNdms, Sweep::kNbits}) {
         for (const auto& p : sweep_points(sweep)) {
-            for (const int t : threads) {
-                add(bench_name(Algo::kFDMT, cpu_label(t), p), bench_fdmt, p, t);
-            }
-            add(bench_name(Algo::kFDMTFFTFrac, cpu_label(multi), p),
-                bench_fdmt_fft, p, multi);
-            add_ddmt(p, multi);
-            add(bench_name(Algo::kDDMTFFT, cpu_label(multi), p), bench_ddmt_fft,
-                p, multi);
+            add(bench_name(Algo::kFDMT, cpu, p), bench_fdmt, p);
+            add(bench_name(Algo::kFDMTFFTFrac, cpu, p), bench_fdmt_fft, p);
+            add(bench_name(Algo::kDDMT, cpu, p), bench_ddmt<DDMT, Algo::kDDMT>,
+                p);
+            add(bench_name(Algo::kSDMT, cpu, p), bench_ddmt<SDMT, Algo::kSDMT>,
+                p);
+            add(bench_name(Algo::kDDMTFFT, cpu, p), bench_ddmt_fft, p);
         }
-    }
-    for (const auto& p : sweep_points(Sweep::kNbits)) {
-        for (const int t : threads) {
-            add(bench_name(Algo::kFDMT, cpu_label(t), p), bench_fdmt, p, t);
-        }
-        add_ddmt(p, multi);
-        add(bench_name(Algo::kDDMTFFT, cpu_label(multi), p), bench_ddmt_fft, p,
-            multi);
     }
 }
 

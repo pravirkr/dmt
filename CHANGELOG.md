@@ -153,9 +153,24 @@ All notable changes to `dmt` are listed here. The format follows
   when under half of a block is valid, and debug logging says when the
   automatic block is held to the 1 GiB spectrum target.
 - **CPU SIMD:** AVX2 and ARM64 NEON prefix scans and AVX2 streaming stores on
-  the skewed-window path (previously AVX-512 only; ~18% faster packed
-  `FDMTBoxcar` on an x86-64-v3 build of `cryopaf_low`); integer `|` SIMD
+  the skewed-window path (previously AVX-512 only); integer `|` SIMD
   reductions in the prefix screen, which Clang vectorizes.
+- **Benchmark suite:** one measurement per point (one timed call after the
+  streaming history fill; no repetitions or medians), CPU on 8 threads only
+  (one per core complex, `OMP_PLACES='{8}:8:8'` by default) and GPU
+  device-resident only. Every engine gets a 10 GiB budget for the memory it
+  owns (`max_memory_bytes`, as in the library), and points whose engine
+  exceeds it are skipped on both backends (was 60% of RAM / 90% of free
+  device memory). The shared reference point is measured once
+  (`suite/ref/...`, `cfdmt/ref/...`) and the plotters reuse it in every
+  sweep. Added: CPU FDMT-FFT across input widths, CohFDMT measured peak memory
+  next to the plan estimate, the FDMT-FFT segment length per point. Dropped:
+  the duplicate `parkes_uwl` 64 µs GPU search point, its always-skipped
+  FDMT-FFT cases and `wtsp 2`, the host-array benchmarks, and 1-thread and
+  thread-scaling runs from `dmt_bench`. `run_suite.py` checks that the CPU
+  core complexes and the GPU are idle before each run and records the check,
+  the placement and a hash of the benchmarked sources; the new
+  `run_studies.py` runs the developer studies the guide quotes.
 
 ### Removed
 

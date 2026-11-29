@@ -6,13 +6,16 @@
 //
 // Reference search: one GUPPI node (64 x 2.9296875 MHz, 1312.5-1500 MHz,
 // int8 FTPRI), t_p = 10 us, DM 50-60 pc/cc, dt_step 16, automatic block.
-// Sweeps (through the reference point): t_p, input bit width, DM range width
-// (number of coarse trials) and block length.
+// Sweeps (through the reference point, which is registered once as sweep
+// "ref" and added to each sweep by plot_cfdmt.py): t_p, input bit width, DM
+// range width (number of coarse trials) and block length.
 //
-// Name, parsed by bench/scripts/plot_suite.py:
+// Name, parsed by bench/scripts/plot_cfdmt.py:
 //   "cfdmt/<sweep>/<backend>/tp:<us>/nbits:<b>/dmw:<w>/block:<n>"
-// with backend "cpu<threads>", "cuda"/"hip" (device-resident) or
-// "cuda_host"/"hip_host" (host arrays, PCIe included); block 0 = automatic.
+// with backend "cpu<threads>" or "cuda"/"hip" (device-resident); block 0 =
+// automatic. Every point also records its measured peak memory
+// (peak_rss_bytes; on the GPU peak_device_bytes) next to the plan's estimate
+// (mem_mib), which is a lower bound.
 
 #include <string>
 #include <string_view>
@@ -71,19 +74,28 @@ inline std::string_view sweep_name(Sweep s) {
     return "?";
 }
 
+/// The reference point, then each sweep without it.
 inline std::vector<Point> points() {
     std::vector<Point> pts{{Sweep::kRef, kTpRef, kNbitsRef, kDmWidthRef, 0}};
     for (const auto tp : kTpSweep) {
-        pts.push_back({Sweep::kTp, tp, kNbitsRef, kDmWidthRef, 0});
+        if (tp != kTpRef) {
+            pts.push_back({Sweep::kTp, tp, kNbitsRef, kDmWidthRef, 0});
+        }
     }
     for (const auto b : kNbitsSweep) {
-        pts.push_back({Sweep::kNbits, kTpRef, b, kDmWidthRef, 0});
+        if (b != kNbitsRef) {
+            pts.push_back({Sweep::kNbits, kTpRef, b, kDmWidthRef, 0});
+        }
     }
     for (const auto w : kDmWidthSweep) {
-        pts.push_back({Sweep::kDmWidth, kTpRef, kNbitsRef, w, 0});
+        if (w != kDmWidthRef) {
+            pts.push_back({Sweep::kDmWidth, kTpRef, kNbitsRef, w, 0});
+        }
     }
     for (const auto n : kBlockSweep) {
-        pts.push_back({Sweep::kBlock, kTpRef, kNbitsRef, kDmWidthRef, n});
+        if (n != 0) {
+            pts.push_back({Sweep::kBlock, kTpRef, kNbitsRef, kDmWidthRef, n});
+        }
     }
     return pts;
 }
@@ -107,7 +119,9 @@ inline std::string name(std::string_view backend, const Point& p) {
 }
 
 /// "rtf": seconds of baseband searched per second (one stride per call);
-/// "efficiency": stride / block; the rest describe the search.
+/// "efficiency": stride / block; "mem_mib": the plan's memory estimate (a
+/// lower bound; the measured peak is peak_rss_bytes / peak_device_bytes);
+/// the rest describe the search.
 inline void set_counters(benchmark::State& state,
                          const plans::CohFDMTPlan& plan,
                          int nthreads) {
@@ -129,7 +143,13 @@ inline void set_counters(benchmark::State& state,
     state.counters["nthreads"] = static_cast<double>(nthreads);
 }
 
-inline double estimate_bytes(const plans::CohFDMTPlan& plan) {
+/// The engine's memory (the plan's estimate, compared with the suite budget;
+/// CohFDMT takes no budget of its own) and, for the device check, the engine
+/// with the input and output arrays.
+inline double engine_bytes(const plans::CohFDMTPlan& plan) {
+    return static_cast<double>(plan.get_memory_estimate().total());
+}
+inline double device_bytes(const plans::CohFDMTPlan& plan) {
     const auto m = plan.get_memory_estimate();
     return static_cast<double>(m.total() + m.output + plan.get_input_size(0));
 }

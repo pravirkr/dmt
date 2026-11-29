@@ -37,8 +37,8 @@ working state is sized by the chunk, not the block.
 
 - **Default chunk.** The longest power of two ≥ 2048 whose state fits in
   2 GiB, capped at `nsamps`, and shorter on a GPU when that keeps the state
-  within a fixed 96 MiB cache target (the L40S's L2, so the choice does not
-  depend on the device). For `cryopaf_low` with 32 768-sample blocks: 5.5 GiB
+  within a fixed 96 MiB cache target (an L2-sized constant, so the choice
+  does not depend on the device). For `cryopaf_low` with 32 768-sample blocks: 5.5 GiB
   for the whole block, 1.4 GiB with the automatic 8192-sample chunk.
 - **Output.** Bit-identical for any chunk with packed input, integer-valued
   input, explicit fusion depths and the CPU tree. Automatic GPU direct levels

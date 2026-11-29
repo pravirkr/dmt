@@ -12,6 +12,12 @@ and writes, for both a light and a dark theme,
 plus ``bench/results/plots/summary.md`` (machines, reference-point numbers,
 real-time factors, skipped points), which the docs page includes verbatim.
 
+GPU: median of 3 after warm-up; CPU: one measurement (after the history
+fill). The reference point is measured once (sweep ``ref``) and drawn in
+every sweep.
+CPU series are the run's thread count (8 in the published suite); GPU series
+are device-resident.
+
     python bench/scripts/plot_suite.py [--results bench/results] [--no-ops]
 
 ``--reference`` instead plots the reference point of every preset side by side
@@ -27,10 +33,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -167,20 +174,20 @@ MARKERS = ["o", "s", "^", "D", "v", "P"]
 # --------------------------------------------------------------------------
 @dataclass
 class Result:
-    """All repetitions of one benchmark point on one machine."""
+    """One benchmark point on one machine (its measurement, or a skip)."""
 
     machine: str
     sweep: str
     algo: str
-    backend: str  # cpu<N>, cuda, cuda_host, hip, hip_host
+    backend: str  # cpu<N>, cuda, hip (device-resident)
     nsamps: int
     dm_max: float
     nbits: int
     times: list[float] = field(default_factory=list)  # seconds per block
     skipped: str = ""
     ndms: int = 0  # trials of the point's grid (benchmark counter)
-    # Peak memory per repetition (bytes): process peak RSS, and device
-    # memory above the point's starting level on the GPU.
+    # Peak memory (bytes): process peak RSS, and device memory above the
+    # point's starting level on the GPU.
     peak_rss: list[float] = field(default_factory=list)
     peak_device: list[float] = field(default_factory=list)
 
@@ -216,8 +223,10 @@ class Machine:
         return ctx.get("label") or ctx.get("cpu_model") or self.name
 
 
-# GPU backends; "<kind>_host" is the same engine fed from host arrays.
+# GPU backends (device-resident input and output).
 GPU_KINDS = ("cuda", "hip")
+# Sweeps drawn in the figures; the "ref" point belongs to all three.
+SWEEPS = ("nsamps", "ndms", "nbits")
 
 _UNIT = {"ns": 1e-9, "us": 1e-6, "ms": 1e-3, "s": 1.0}
 _CONTEXT_KEYS = (
@@ -230,6 +239,9 @@ _CONTEXT_KEYS = (
     "build_type",
     "date",
     "placement",
+    "omp_proc_bind",
+    "gate",
+    "source_tree_sha256",
     "virtualized",
     "load_start",
     "load_end",
@@ -308,7 +320,15 @@ def load(results_dir: Path) -> tuple[list[Result], dict[str, Machine]]:  # noqa:
     versions = {m.context.get("dmt_version") for m in machines.values()} - {None}
     if len(versions) > 1:
         print(f"warning: results come from different dmt versions: {sorted(versions)}")
-    return list(results.values()), machines
+    return with_ref_in_sweeps(list(results.values())), machines
+
+
+def with_ref_in_sweeps(results: list[Result]) -> list[Result]:
+    """Add the reference point (measured once) to every sweep."""
+    out: list[Result] = []
+    for r in results:
+        out += [replace(r, sweep=s) for s in SWEEPS] if r.sweep == "ref" else [r]
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -570,8 +590,6 @@ def kind_name(kind: str) -> str:
 def backend_tag(backend: str) -> str:
     if backend in GPU_KINDS:
         return ""
-    if backend.endswith("_host"):
-        return " · incl. PCIe"
     return f" · {backend[3:]} thr"
 
 
@@ -601,12 +619,8 @@ def runtime_figure(
     panels = platforms(results)
     fig, axes = new_panels(len(panels))
     for ax, (mname, kind) in zip(axes, panels, strict=False):
-        if kind == "cpu":
-            threads = cpu_backends(results, mname)
-            lines = [(a, threads[-1], False) for a in ALGOS]
-            lines += [("FDMT", t, True) for t in threads[:-1]]
-        else:
-            lines = [(a, kind, False) for a in ALGOS]
+        backend = cpu_backends(results, mname)[-1] if kind == "cpu" else kind
+        lines = [(a, backend, False) for a in ALGOS]
         ax.set_title(f"{machines[mname].platform(kind)} · {kind_name(kind)}")
         for algo, backend, variant in lines:
             pts = sorted(
@@ -629,8 +643,8 @@ def runtime_figure(
         ax.set_yscale("log")
         ax.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt_seconds))
         ax.margins(x=0.35)
-    axes[0].set_ylabel("time per block (median)")
-    finish(fig, axes, theme, title, subtitle, variant_label="1 thread")
+    axes[0].set_ylabel("time per block")
+    finish(fig, axes, theme, title, subtitle)
     return fig
 
 
@@ -641,21 +655,8 @@ def throughput_figure(
     panels = platforms(results)
     fig, axes = new_panels(len(panels))
     for ax, (mname, kind) in zip(axes, panels, strict=False):
-        if kind == "cpu":
-            threads = cpu_backends(results, mname)
-            lines = [
-                (a, threads[-1], False)
-                for a in ("FDMT", "DDMT", "SDMT", "FDMT-FFT", "DDMT-FFT")
-            ]
-            lines += [("FDMT", t, True) for t in threads[:-1]]
-        else:
-            lines = [
-                ("FDMT", kind, False),
-                ("DDMT", kind, False),
-                ("SDMT", kind, False),
-                ("FDMT-FFT", kind, False),
-                ("DDMT-FFT", kind, False),
-            ]
+        backend = cpu_backends(results, mname)[-1] if kind == "cpu" else kind
+        lines = [(a, backend, False) for a in ALGOS]
         ax.set_title(f"{machines[mname].platform(kind)} · {kind_name(kind)}")
         for algo, backend, variant in lines:
             pts = sorted(
@@ -683,7 +684,6 @@ def throughput_figure(
         "Real-time factor vs input sample width",
         f"{NCHANS} channels, {NSAMPS_REF} samples {TIMES} {NDMS_REF} DM trials;"
         f" above 1{TIMES} keeps up with the telescope",
-        variant_label="1 thread (CPU)",
     )
     return fig
 
@@ -841,7 +841,6 @@ def load_reference(results_root: Path) -> ReferenceRtf:
     for config in REFERENCE_CONFIGS:
         globals().update(CONFIGS[config])  # load() and Result.rtf read these
         results, machines = load(results_root / config)
-        results = [r for r in results if not r.backend.endswith("_host")]
         for mname, kind in platforms(results):
             backend = cpu_backends(results, mname)[-1] if kind == "cpu" else kind
             plat = machines[mname].platform(kind) + backend_tag(backend)
@@ -960,8 +959,9 @@ def _reference_table(results: list[Result], machines: dict[str, Machine]) -> lis
         (
             f"**Reference point**: {NSAMPS_REF} samples {TIMES} {NDMS_REF} DM "
             f"trials (DM 0-{DM_MAX_REF:g}, {NSAMPS_REF * TSAMP:.1f} s of data), "
-            "float32 input, median "
-            "time per block. FDMT-FFT and DDMT-FFT use fractional delays "
+            "float32 input, time per block (GPU: median of 3 after warm-up; CPU: "
+            "one measurement). FDMT-FFT and "
+            "DDMT-FFT use fractional delays "
             "(DDMT-FFT: NUFFT over the DM axis)."
         ),
         "",
@@ -1059,10 +1059,10 @@ def _boxcar_table(rows: list[tuple[str, dict[str, Any]]]) -> list[str]:
         return []
     by: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for mname, b in rows:
-        name = b["name"].split("/real_time")[0].split("/min_warmup_time")[0]
+        name = re.sub(r"/(min_warmup_time:[\d.]+/)?(real|manual)_time$", "", b["name"])
         by[(mname, name)].append(b)
 
-    def med(bs: list[dict[str, Any]], key: str) -> float:
+    def med(bs: list[dict[str, Any]], key: str) -> float:  # one value per point
         vals = [float(b[key]) for b in bs if key in b]
         return statistics.median(vals) if vals else float("nan")
 
@@ -1071,7 +1071,8 @@ def _boxcar_table(rows: list[tuple[str, dict[str, Any]]]) -> list[str]:
         (
             f"**FDMTBoxcar** (`run_suite.py --suite boxcar`): {NSAMPS_REF} "
             f"samples {TIMES} {NDMS_REF} DM trials, boxcars to 100 ms, "
-            "threshold 6, median time per block. *allocated*: the library's "
+            "threshold 6, time per block (GPU: median of 3 after warm-up; CPU: one "
+            "measurement). *allocated*: the library's "
             "own accounting plus the input block; *peak*: process peak RSS "
             "(CPU) or device memory in use (GPU), measured in the same run."
         ),
@@ -1135,9 +1136,14 @@ def _nbits_table(results: list[Result], machines: dict[str, Machine]) -> list[st
 
 
 def _skipped_list(results: list[Result]) -> list[str]:
+    # Once per point (the reference point appears in every sweep).
+    unique = {
+        (r.machine, r.algo, r.backend, r.nsamps, r.dm_max, r.nbits): r
+        for r in results
+        if r.skipped and not r.times
+    }
     skipped = sorted(
-        (r for r in results if r.skipped and not r.times),
-        key=lambda r: (r.machine, r.sweep, r.algo, r.nsamps, r.dm_max),
+        unique.values(), key=lambda r: (r.machine, r.algo, r.nsamps, r.dm_max)
     )
     if not skipped:
         return []
@@ -1198,9 +1204,6 @@ def main() -> None:
         results, machines = load(results_dir)
     except ValueError as exc:
         ap.error(str(exc))
-    # GPU timings are device-resident (no host<->device copies); the suite's
-    # host-array series are not plotted.
-    results = [r for r in results if not r.backend.endswith("_host")]
     if not results:
         sys.exit(f"no suite results under {results_dir}/*/suite_*.json")
     out_root = results_dir / "plots"

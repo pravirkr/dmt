@@ -1,14 +1,18 @@
 # Performance tuning
 
-The tuning measurements below come from the developer microbenchmarks
-(`dmt_bench`), each at the fixed geometry stated with it. The cross-algorithm
-numbers for the benchmark presets (CryoPAF, CryoPAF L-band and Parkes UWL)
-are on the [Benchmarks](../benchmarks.md) page; see also
+The tuning measurements below come from the developer studies
+(`bench/scripts/run_studies.py`, results in `bench/results/studies/`), each
+at the fixed geometry stated with it (GPU: median of 3 after warm-up; CPU:
+one measurement), 8 CPU
+threads one per core complex of an AMD EPYC 9654, device-resident data on
+an NVIDIA RTX 6000 Ada. The cross-algorithm numbers for the benchmark
+presets are on the [Benchmarks](../benchmarks.md) page; see also
 [the benchmark configurations](https://github.com/pravirkr/dmt/blob/main/bench/README.md).
 
-The FDMT engine (`FDMT`, on the CPU and CUDA backends) needs no tuning by
-default. Its two *performance parameters*, the constructor arguments
-`fuse_levels` and `int_tree`, default to the fastest settings measured, and
+The FDMT engine (`FDMT`, on the CPU and CUDA backends) rarely needs tuning.
+Its two *performance parameters*, the constructor arguments `fuse_levels`
+and `int_tree`, default to settings that are fast on the measured
+geometries (the exceptions are noted below), and
 neither changes the result by a single bit (the automatic GPU direct levels,
 described below, are the one exception). The *memory parameter*
 `chunk_nsamps`, the last constructor argument, bounds the tree state of large plans, also without
@@ -21,7 +25,7 @@ block size) and how memory is allocated.
 :sync: python
 
 ```python
-fdmt = FDMT(704.0, 1216.0, 4096, 16384, 8.192e-5, 2048, nthreads=1)
+fdmt = FDMT(704.0, 1216.0, 4096, 16384, 8.192e-5, 2048, nthreads=8)
 fdmt.fuse_levels       # depth chosen for this plan (fuse_levels=None default)
 fdmt = FDMT(704.0, 1216.0, 4096, 16384, 8.192e-5, 2048,
                fuse_levels=4, int_tree=True)  # explicit depth (advanced)
@@ -36,7 +40,7 @@ print(fdmt.memory_usage)  # bytes the engine holds
 // ..., exec, nbeams, fuse_levels = kFDMTAutoFuse, int_tree = true,
 //      chunk_nsamps = 0 (automatic)
 dmt::algorithms::FDMT fdmt(704.0F, 1216.0F, 4096, 16384, 8.192e-5F, 2048,
-                           0, 1, true, "valid", dmt::Exec::cpu(1), 1,
+                           0, 1, true, "valid", dmt::Exec::cpu(8), 1,
                            dmt::algorithms::kFDMTAutoFuse, true, 0);
 ```
 :::
@@ -50,15 +54,12 @@ $$\text{out}[t] = \text{tail}[t] + \text{head}[t - d]$$
 
 That is two loads and one store per output sample, for one addition. There is
 no arithmetic to optimize: the transform is memory-bandwidth bound, and
-the merge loop already runs at the bandwidth limit. An unfused merge level
-moves its three streams at over 90% of the bandwidth that a bare
-`c[i] = a[i] + b[i]` achieves on the same machine, and on an L40S the
-level-by-level kernels run at about 90% of the DRAM bandwidth.
+an unfused merge level streams its three arrays like a bare
+`c[i] = a[i] + b[i]` loop.
 
 Two consequences follow:
 
-- The early levels dominate (levels 0–3 are ~45% of the time), because
-  they have the most rows.
+- The early levels dominate, because they have the most rows.
 - The only way to go faster is to move fewer bytes. The two defaults below
   do that: one keeps the early levels on-chip (level fusion); the
   other stores them in fewer bytes (the integer tree).
@@ -77,16 +78,16 @@ DRAM.
   8\,\text{MiB})$ per thread (modes `"full"` and `"roll"`; valid mode uses
   time tiles, below). The scratch size follows from the plan
   (rows per channel group × `nsamps`), so the rule uses only the plan and
-  the thread count, with no hardware detection. On 1 thread with 4096
-  channels and `dt_max=2048`, this gives depths 9 / 7 / 5 at 4K / 16K / 64K
-  samples; at 8 threads, 6 / 4 / 2.
+  the thread count, with no hardware detection. On 8 threads with 4096
+  channels and `dt_max=2048`, this gives depths 6 / 4 / 2 at 4K / 16K / 64K
+  samples.
 - **CUDA:** one thread block handles a (channel group, time tile) pair in
   shared memory. Each fused level is computed over the tile plus a small
   left halo, the sum of the group's merge delays at the fused levels, which
   neighbouring tiles recompute. The automatic depth is the deepest $F$ whose
   tile of at least 128 samples fits a quarter of the SM's shared memory
-  (four resident blocks; 24 KiB on an L40S, at most 48 KiB), with a level-0
-  halo of at most half a tile.
+  (four resident blocks; at most 48 KiB), with a level-0 halo of at most
+  half a tile.
 
 ### Direct levels (CUDA, many delays per channel)
 
@@ -110,8 +111,9 @@ computes the ends of the tree directly instead:
   staggered subbands.
 - **Skewed windows and subband batching (ultra-wide plans).** When the tree
   history does not fit the memory budget (`max_memory_bytes`, 10 GiB by
-  default; `parkes_uwl`: 6656 channels, $\Delta t_{\max} = 253\,891$), storing full-delay rings at level 4 or full tree histories at
-  intermediate levels would take ~9–20 GB. Instead, every row $r$ at levels
+  default; `parkes_uwl`: 6656 channels, $\Delta t_{\max} = 253\,891$),
+  full-delay rings at level 4 or full tree histories at intermediate levels
+  would not fit it. Instead, every row $r$ at levels
   $K \dots k_{\text{top}}$ is evaluated on its skewed window
   $[T - s_{\text{lo}}(r) - \text{spread}(r),\; T - s_{\text{lo}}(r) + \text{chunk})$
   carrying only a causal ring of $\text{spread}(r) = s_{\text{hi}}(r) -
@@ -120,14 +122,14 @@ computes the ends of the tree directly instead:
   \text{chunk} + \text{spread}$) in a shared device ping-pong workspace, and
   `DirectTopD` reads level $k_{\text{top}}$ at relative offset $d -
   s_{\text{lo}}(r) \le \text{spread}(r)$. On `parkes_uwl` the full-band GPU
-  search (transform and boxcars) then fits in 2.1–2.8 GiB and runs 5.8× faster
-  than real time on an L40S (boxcar suite, uint8 and float32 input). A
+  search (transform and boxcars) then fits in 2.1–2.8 GiB and runs 6.8–6.9× faster
+  than real time (boxcar suite, uint8 and float32 input). A
   subband search (`subband_depth > 0`) needs the levels in between, so it
   takes the *windowed top* instead: level $k_{\text{top}}$ keeps each row's
   carried spread, and the levels above it are merged over their full windows
   with every searched row emitted at a fixed lag (see [skewed-window FDMT](skewed_window_fdmt.md#subband-search)):
-  `parkes_uwl` at depth 4 runs in 9.8 GiB (8-bit input, chunk 4096) instead
-  of the tree path's 15 GB.
+  `parkes_uwl` at depth 4 runs in 9.8 GiB (8-bit input, chunk 4096; boxcar
+  suite), where the tree path does not fit the budget.
 
 Integer-valued input gives the tree's values exactly. Float input agrees with
 the tree within rounding (a few 10⁻⁷ relative), so these engines are no longer
@@ -143,14 +145,15 @@ the rings when `save_history()` (or a stepper block) needs them, and after
 (on the skewed-window path, `save_history()` saves the compact raw and target
 rings directly; see [skewed-window FDMT](skewed_window_fdmt.md)).
 
-L40S, device-resident 32 768-sample blocks, transform only, default path
-(direct levels 0–3 and direct top), median of 3 runs (main suite):
+Device-resident 32 768-sample blocks, transform only, default path
+(direct levels 0–3 and direct top), median of 3 after warm-up (main suite
+reference point):
 
 | preset | time per block |
 | :--- | ---: |
-| `cryopaf_low` | 21.8 ms |
-| `cryopaf_lband` | 11.6 ms |
-| `meerkat_lband` | 25.7 ms |
+| `cryopaf_low` | 19.3 ms |
+| `cryopaf_lband` | 13.4 ms |
+| `meerkat_lband` | 28.8 ms |
 
 Fusion applies to `execute()` only. The stepper (`reset()` / `advance()`)
 always runs level by level, so every level stays inspectable. An explicit
@@ -174,34 +177,34 @@ and exceed the cache anyway.
 
 Level fusion splits the difference. The first $F$ levels form disjoint binary
 sub-trees of $2^F$ channels (for example 8 or 16), each merged depth-first
-on-chip, so levels $0 \dots F-1$ never touch DRAM. These early levels carry
-~45–50% of the transform's memory traffic. Above level $F$ the engine returns
+on-chip, so levels $0 \dots F-1$ never touch DRAM. These early levels have
+the most rows, so they carry much of the transform's memory traffic. Above
+level $F$ the engine returns
 to breadth-first merges in memory. Both parts are flat loops, with no
 recursion, dynamic allocation or redundant computation, so they vectorize
 and map onto GPU thread blocks.
 :::
 
 Measured on the CPU (float input, valid mode, box smearing, 4096 channels,
-`dt_max=2048`; AMD EPYC 9654, 1 thread and 8 threads one per CCD, minimum
-of 5 runs):
+`dt_max=2048`; 8 threads; study `cpu_fused`, every fixed depth 0–10 and
+the automatic one):
 
-| samples | threads | unfused | automatic (depth) | speedup |
-| ---: | ---: | ---: | ---: | ---: |
-| 4096 | 8 | 18.1 ms | 7.56 ms (8) | 2.40× |
-| 16 384 | 1 | 318.2 ms | 186.9 ms (9) | 1.70× |
-| 16 384 | 8 | 53.5 ms | 29.0 ms (8) | 1.85× |
-| 65 536 | 1 | 1285 ms | 750.1 ms (9) | 1.71× |
-| 65 536 | 8 | 193.8 ms | 111.5 ms (8) | 1.74× |
+| samples | unfused | automatic (depth) | speedup | best fixed depth |
+| ---: | ---: | ---: | ---: | :--- |
+| 4096 | 13.9 ms | 7.13 ms (8) | 2.0× | 7: 4.69 ms |
+| 16 384 | 37.9 ms | 20.1 ms (8) | 1.9× | 8: 18.2 ms |
+| 65 536 | 126.9 ms | 71.2 ms (8) | 1.8× | 8: 70.5 ms |
 
-:::{dropdown} How the automatic rule was fitted
+:::{dropdown} How close the automatic depth comes
 :icon: info
 
-The rule was fitted to fixed-depth sweeps (1, 2, 4 and 8 threads; 4K, 16K
-and 64K samples):
-
-- **1 thread:** it picks the best measured depth at 16K and 64K.
-- **2–8 threads:** it is within 3% of the best depth, except 4096 samples
-  (6–8.5%).
+At 8 threads the automatic depth (8) is the best fixed depth at 16K and
+64K samples, and within 7% of the best one (depth 7) at 4096 samples. The
+automatic runs build the same engine as an explicit depth 8 (same depth
+and time tile), yet measured slower at 4K and 16K samples (7.13 against
+5.03 ms, 20.1 against 18.2 ms); the cause is not known. Each point is one
+measurement, so differences of a few per cent are within the run-to-run
+scatter.
 :::
 
 The defaults are sized for x86 server CPUs (Xeon/EPYC): the whole-block
@@ -218,7 +221,7 @@ tiles (below).
 **Valid mode: time-tiled fusion.** At high DM the fused groups no longer fit
 in cache. For the `cryopaf_low` preset (512 channels at 512 µs, DM 0–2000) the
 plan has about 40 rows per input channel at every level from 0 to 4, and a
-whole-chunk level of one 16-channel group is several MB. Mode `"valid"`
+whole-chunk level of one 16-channel group is several MiB. Mode `"valid"`
 therefore walks each group through the chunk in time tiles of 512 or 256
 samples:
 
@@ -239,20 +242,20 @@ in float. It also requires at least two groups per thread. `summary()`
 reports the tile.
 
 **Valid mode on ultra-wide plans: skewed windows.** When the tree path does
-not fit the memory budget (`max_memory_bytes`, 10 GiB by default;
-`parkes_uwl`, 10.1 GB of tree history), the CPU engine (`FDMT` and
+not fit the memory budget (`max_memory_bytes`, 10 GiB by default; for
+example `parkes_uwl`), the CPU engine (`FDMT` and
 `FDMTBoxcar`, valid mode, `nbeams=1`, automatic fusion, any subband depth
 that leaves the fused levels below it, 8-bit through float32 input)
 automatically switches to the [skewed-window engine](skewed_window_fdmt.md).
 An `FDMTBoxcar` on packed input takes it first even when the tree fits
-(blocks longer than 2048 samples): 2.7-4x faster on 8-bit UWL subband
-searches, as fast or faster on small plans. It replaces the tree history with per-channel raw input rings and compact
+(blocks longer than 2048 samples). It replaces the tree history with
+per-channel raw input rings and compact
 per-row causal rings, evaluates level 4 from per-subband running-sum
 stripes, and fuses levels 4–8 inside each 256-channel group before merging
 the upper levels. It takes the longest chunk (4096 to 256) whose estimate
-fits the budget: on `parkes_uwl` 4096 for the full-band search (4.1 GB on
-8-bit input, 8.5 GB on float32) and for the depth-4 subband search on 8-bit
-input (6.4 GB), 2048 for depth 4 on float32 (9.1 GB).
+fits the budget: for the `parkes_uwl` depth-4 subband search, 4096 on 8-bit
+input (6.60 GiB) and 2048 on float32 (9.68 GiB; boxcar suite, input block
+included).
 
 **Why the FDMT is memory-bound, and why the regime matters.**
 
@@ -267,10 +270,13 @@ input (6.4 GB), 2048 for depth 4 on float32 (9.1 GB).
 
 | preset (DM 0–2000, piecewise Levin grid) | trials | FDMT rows per sample | brute force / FDMT operations |
 | :--- | ---: | ---: | ---: |
-| `cryopaf_low`: 512 channels, 704–1216 MHz, 512 µs, tolerance 1.1 | 1545 | 138k | 5.7× |
-| `cryopaf_lband`: 1152 channels, 1100–1714 MHz, 455.6 µs, tolerance 1.1 | 1941 | 88k | 25.5× |
-| `parkes_uwl`: 6656 channels, 704–4032 MHz, 64 µs, tolerance 1.6 | 4749 | 1864k | 17.0× |
+| `cryopaf_low`: 512 channels, 704–1216 MHz, 512 µs, tolerance 1.1 | 1545 | 137k | 5.8× |
+| `cryopaf_lband`: 1152 channels, 1100–1714 MHz, 455.6 µs, tolerance 1.1 | 1941 | 85k | 26.3× |
+| `parkes_uwl`: 6656 channels, 704–4032 MHz, 64 µs, tolerance 1.6 | 4749 | 1869k | 16.9× |
 | `meerkat_lband`: 4096 channels, 856–1712 MHz, 612.48 µs, tolerance 1.1 | 4057 | 165k | 100.9× |
+
+Rows and operation ratios come from the plans (`FDMTPlan.total_operations`
+against `nchans × ndm`), not from timings.
 
 The FDMT's cost is set by the delay range in samples, about
 $\log_2 N_\text{chan}$ levels of $\Delta t_\text{max}$ rows. The brute-force
@@ -278,40 +284,32 @@ cost is $N_\text{DM}\,N_\text{chan}$. Few channels and a sparse grid
 (trials many samples apart, as the Levin grid places them once smearing
 dominates) shrink the FDMT's advantage.
 
-Against whole-chunk fusion with plain stores, time-tiled fusion and streaming
-stores gave 1.4× on float32 input and 1.1–1.3× on packed input (8 threads,
-valid mode, box smearing, high-DM Levin grids), and let the fused levels
-scale past 8 threads on one socket.
+The big buffers are first-touched in parallel with huge pages requested.
+For the best throughput, run one engine per socket, or split the beams
+across sockets, and on AMD EPYC CPUs place one thread per CCD
+(`OMP_PLACES='{0}:8:8'`) so each thread gets its own 32 MiB L3 cache: the
+`cryopaf_low` reference-point FDMT (8 threads) takes 167 ms with one
+thread per CCD against 420 ms on the eight cores of one CCD (studies
+`cpu_place_888` and `cpu_place_88`).
 
-The big buffers are first-touched in parallel with huge pages requested, so
-runs that span sockets are no longer slower than one socket. For the best
-throughput, still run one engine per socket, or split the beams across
-sockets, and on AMD EPYC CPUs place one thread per CCD (`OMP_PLACES='{0}:8:8'`)
-so each thread gets its own 32 MB L3 cache.
-
-On CUDA (L40S, device-resident, 4096 channels, `dt_max=2048`, valid mode,
-minimum of 5 runs):
+On CUDA (device-resident, 4096 channels, `dt_max=2048`, valid mode; study
+`gpu_packed`):
 
 | input | samples | unfused | automatic (depth 3) | speedup | best fixed depth |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| float | 16 384 | 3.21 ms | 2.15 ms | 1.49× | 3: 2.15 ms |
-| float | 32 768 | 6.40 ms | 4.32 ms | 1.48× | 3: 4.31 ms |
-| 1-bit, `int_tree` | 16 384 | 1.97 ms | 1.70 ms | 1.16× | 3: 1.70 ms |
-| 1-bit, `int_tree` | 32 768 | 3.98 ms | 3.42 ms | 1.16× | 3: 3.41 ms |
+| float | 16 384 | 2.98 ms | 2.32 ms | 1.3× | 3: 2.32 ms |
+| float | 32 768 | 5.96 ms | 4.63 ms | 1.3× | 3: 4.63 ms |
+| 1-bit, `int_tree` | 16 384 | 2.02 ms | 1.74 ms | 1.2× | 3: 1.74 ms |
+| 1-bit, `int_tree` | 32 768 | 4.10 ms | 3.48 ms | 1.2× | 3: 3.49 ms |
 
 Fusion saves less on packed input, because the integer tree has already made
 the early levels small. Deeper tiles also cost more there: at depth 4 the
-tile shrinks to 160 samples, and 1-bit input becomes 26% *slower* than at
-depth 3 (float 16%). Depth 3 is the best for every input.
+tile shrinks to 160 samples, and 1-bit input becomes 29% *slower* than at
+depth 3 (float 26%). Depth 3 is the best for every input.
 
-:::{dropdown} Tile size against resident blocks
-:icon: info
-
-Smaller tiles at four resident blocks per SM beat larger tiles at two:
-the fused kernel is bound by load latency and instruction issue, not by the
-halo it recomputes (48 KiB / 384-sample tiles gave 5.17 ms, 24 KiB / 192
-samples 4.91 ms, float, before the 0.5.0 level-kernel change).
-:::
+Smaller tiles at four resident blocks per SM are preferred over larger
+tiles at two: the fused kernel is bound by load latency and instruction
+issue, not by the halo it recomputes.
 
 ## Packed low-bit input and the integer tree (`int_tree`)
 
@@ -382,28 +380,28 @@ On the CUDA backend, `execute(packed, nbits=...)` behaves the same way, and the
 host overload copies only the packed bytes over PCIe.
 
 Speedup over float input, both at the default configuration (automatic
-fusion, `int_tree` on; 4096 channels, `dt_max=2048`, 16 384 samples; minimum
-of 5 runs):
+fusion, `int_tree` on; 4096 channels, `dt_max=2048`, 16 384 samples;
+studies `cpu_packed` and `gpu_packed`):
 
-| input | AMD EPYC 9654, 1 thread | AMD EPYC 9654, 8 threads | L40S (device-resident) |
-| :--- | ---: | ---: | ---: |
-| 1-bit | 1.40× | 1.65× | 1.26× |
-| 2-bit | 1.09× | 1.61× | 1.26× |
-| 4-bit | 1.13× | 1.38× | 1.18× |
-| 8-bit | 1.11× | 1.20× | 1.09× |
-| 16-bit | 0.91× | 0.94× | 0.99× |
+| input | AMD EPYC 9654, 8 threads | RTX 6000 Ada (device-resident) |
+| :--- | ---: | ---: |
+| 1-bit | 1.7× | 1.3× |
+| 2-bit | 1.7× | 1.3× |
+| 4-bit | 0.9× | 1.2× |
+| 8-bit | 1.2× | 1.1× |
+| 16-bit | 1.0× | 0.9× |
 
-On one thread the automatic depth is slower than `fuse_levels=0` for 1- to
-4-bit input on this CPU (1-bit: 134 against 90 ms), which keeps that column
-low; on 8 threads the automatic depth is the faster one.
+On the CPU, 4-bit input with the integer tree and automatic fusion is
+slower than float input on this geometry (20.6 against 18.3 ms).
 
-Packed input without the integer tree runs no faster than float input: **the
-gain comes from the narrow tree state**. At 16 bits nearly every level stays
-float, so the per-channel unpack becomes a small net cost; pass 16-bit data
-as float if you already have it in that form. Against the original
-level-by-level float path (`fuse_levels=0`, `int_tree=False`), the default
-configuration with 1-bit input is 3.2× faster on 8 EPYC threads
-(56.7 → 17.5 ms) and 1.9× on the L40S (3.21 → 1.70 ms).
+Packed input without the integer tree runs at about the speed of float
+input: **the gain comes from the narrow tree state**. At 16 bits nearly
+every level stays float, so the per-channel unpack becomes a small net
+cost; pass 16-bit data as float if you already have it in that form.
+Against the original level-by-level float path (`fuse_levels=0`,
+`int_tree=False`), the default configuration with 1-bit input is 3.5×
+faster on 8 EPYC threads (36.6 → 10.5 ms) and 1.7× on the GPU
+(2.98 → 1.74 ms).
 
 :::{dropdown} Streaming stores on the integer levels
 :icon: info
@@ -414,11 +412,7 @@ of each output line, this matters for thread scaling: with ordinary stores
 a level stays dirty in the caches of the cores that wrote it, and the next
 level's threads, which read other rows, fetch those lines from other cores.
 On a multi-die CPU (such as multi-CCD AMD EPYC processors) that cross-die
-traffic dominated: before the integer levels were streamed, 1–4-bit input
-was 0.65–0.89× the float speed on 8 threads, and an unfused integer level
-was *slower* on 2 threads than on 1. Streaming them made 1–4-bit input
-2× faster on 8 threads, with no change on one thread and bit-identical
-results.
+traffic would dominate. The streaming stores change no result bit.
 :::
 
 ```{note}
@@ -430,23 +424,22 @@ construct the engine with `int_tree=False`.
 ## Threads, block size and construction
 
 - **Threads** (`nthreads`): on the CPU, scaling is good up to the point where
-  the memory bus saturates; on an AMD EPYC CPU, 8 threads give 6.2–6.7× over
-  1 thread (float input, automatic fusion). GPU backends ignore `nthreads`:
+  the memory bus saturates; on AMD EPYC CPUs place the threads one per CCD
+  (above). GPU backends ignore `nthreads`:
   compute runs on the device and the host-side work (staging host-memory
   calls) on one thread, so pass device arrays where host copies matter.
 - **Block size** (`nsamps`): in valid mode the overlap-save history makes the
   result independent of the block size, so choose it for latency and
-  throughput. Throughput is best between a few thousand and ~16K samples,
-  where the fused channel groups stay cache-resident. At 65 536 samples the
-  fused per-sample cost rises somewhat, while the unfused cost is flat. In
-  valid mode the tree state does not grow with the block beyond the chunk
+  throughput: the main suite's FDMT time grows linearly with the block
+  (8K to 64K samples), so the per-sample cost does not depend on it. In
+  valid mode the tree state does not grow with
+  the block beyond the chunk
   length (see
   {ref}`below <chunked-execution>`).
 - **Construction and memory:** the constructor computes the plan and
   allocates the working memory: the tree state (two levels of one chunk),
   the streaming history, and the per-thread fusion/unpack scratch (on CUDA:
-  device state, history, the plan and the fused-kernel tables; ~70 ms for
-  `cryopaf_low` and ~150 ms for `meerkat_lband` on the L40S node). On the CPU
+  device state, history, the plan and the fused-kernel tables). On the CPU
   `execute()` then allocates nothing (a test enforces this), so a streaming
   pipeline constructs once and calls `execute()` block after block.
   `fdmt.memory_usage` (Python) / `get_memory_usage()` (C++) reports the
@@ -463,8 +456,7 @@ construct the engine with `int_tree=False`.
 
 ```{tip}
 In Python, pass `out=` to `execute()` to reuse the output array too;
-otherwise every call allocates and page-faults a new one (~10% of the
-runtime at 16K samples).
+otherwise every call allocates and page-faults a new one.
 ```
 
 ### Estimating memory before construction
@@ -522,23 +514,21 @@ main lever.
 In `mode="valid"`, `execute()` runs each block in chunks of `chunk_nsamps`
 samples. The tree state is then two levels of rows × chunk instead of rows ×
 `nsamps`. That matters at high DM: the plan has up to ~10⁵ level-0 rows, and
-the state of a whole block would be tens of GB while the block's input and
-output are a few hundred MB. Valid mode is overlap-save inside the tree.
+the state of a whole block would be tens of GiB while the block's input and
+output are a few hundred MiB. Valid mode is overlap-save inside the tree.
 Packed paths, integer-valued input, explicit fusion depths and the CPU tree
 are bit-identical for any chunk; automatic GPU direct levels agree only within
 float rounding (see above). Each chunk costs a little extra cross-block
-history traffic, a few per cent at a few thousand samples.
+history traffic.
 
 - **Default** (`chunk_nsamps=None` in Python, `0` in C++): the longest power
   of two ≥ 2048 whose two state halves (all beams) fit 2 GiB, capped at
   `nsamps`. On a GPU the engine first tries the longest power of two ≥ 256
-  whose state halves fit a fixed 96 MiB cache target (the L40S's L2, so the
-  choice does not depend on the device), so each merge reads the level below
-  from L2 instead of DRAM; it falls back to the 2 GiB rule when even 256
-  samples do not fit. On the L40S this picks 512 for `cryopaf_low`
-  and 1024 for `cryopaf_lband`, 1.05× and 1.13× faster than the 2 GiB
-  rule's 8192 and 16384 (21.8 against 22.9 ms, 11.6 against 13.2 ms; the
-  gap was larger before the direct levels removed most tree merges). Read the value used with `fdmt.chunk_nsamps` (C++
+  whose state halves fit a fixed 96 MiB cache target (an L2-sized constant,
+  so the choice does not depend on the device), so each merge reads the
+  level below from L2 instead of DRAM; it falls back to the 2 GiB rule when
+  even 256 samples do not fit. This picks 512 for `cryopaf_low` and 1024
+  for `cryopaf_lband`. Read the value used with `fdmt.chunk_nsamps` (C++
   `get_chunk_nsamps()`); `nsamps` means whole blocks.
 - **Explicit** values are rounded up to a multiple of 64 and capped at
   `nsamps`. Pass a longer chunk if memory allows, or a shorter one to save
@@ -551,8 +541,9 @@ history traffic, a few per cent at a few thousand samples.
 
 Engine memory for the `cryopaf_low` preset (512 channels, 704–1216 MHz, 512 µs,
 DM 0–2000 in 1545 trials) with 32 768-sample blocks (16.8 s), CPU with 8
-threads (`fdmt.memory_usage`); `bench/scripts/bench_chunking.py` adds the
-timings and peak RSS on your machine:
+threads (`FDMT.estimate_memory`, equal to `fdmt.memory_usage`);
+`bench/scripts/bench_chunking.py` adds the timings and peak RSS on your
+machine:
 
 | execution | chunk | tree state | tree history | engine total |
 | :--- | ---: | ---: | ---: | ---: |
@@ -571,8 +562,8 @@ levels); the chunked state does not.
 
 | constructor argument | default | applies to | effect |
 | :--- | :--- | :--- | :--- |
-| `int_tree` | `True` | packed input, CPU + CUDA | uint8/uint16 tree levels where exact; 1.09–1.26× over float for ≤ 8-bit input on CUDA, 1.09–1.65× on the CPU (1 and 8 threads) |
-| `fuse_levels` | automatic (`None` in Python, `kFDMTAutoFuse` in C++) | `execute()`, CPU + CUDA | first levels computed on-chip; 1.70–2.40× on the CPU, 1.16–1.49× on CUDA |
+| `int_tree` | `True` | packed input, CPU + CUDA | uint8/uint16 tree levels where exact; 1.1–1.3× over float for ≤ 8-bit input on CUDA, 1.2–1.7× for 1-, 2- and 8-bit input on 8 CPU threads (4-bit 0.9×) |
+| `fuse_levels` | automatic (`None` in Python, `kFDMTAutoFuse` in C++) | `execute()`, CPU + CUDA | first levels computed on-chip; 1.8–2.0× on 8 CPU threads, 1.2–1.3× on CUDA |
 | `chunk_nsamps` | automatic (`None` in Python, `0` in C++) | `execute()` in valid mode, CPU + CUDA | tree state of one chunk instead of one block; bounds memory at high DM |
 
 Pass `fuse_levels=0, int_tree=False` to get the original level-by-level float
@@ -581,19 +572,19 @@ path, for example to compare against or to benchmark.
 ## Reproducing the numbers
 
 Build with benchmarks (`-DDMT_BUILD_BENCHMARKS=ON`, Release), then run from
-the build directory (the Python script from the repository root):
+the repository root:
 
 ```bash
-# CPU: fusion depth sweep, packed input x int_tree x fusion
-./bench/dmt_bench --benchmark_filter='BM_fdmt_fused|BM_fdmt_packed'
-# CUDA: device-resident, fusion depth sweep for float and 1-bit input
-./bench/dmt_bench --benchmark_filter='BM_fdmt_execute_cuda_packed'
+# CPU fusion sweep, CPU packed input, CUDA packed input and fusion, placement
+python bench/scripts/run_studies.py --only cpu_fused,cpu_packed,gpu_packed,cpu_place_888,cpu_place_88
 # Plan traffic model and fusion sweep from Python
 python bench/scripts/fdmt_cache_benchmark.py --section reuse --nchans 4096 --dt-max 2048
 python bench/scripts/fdmt_cache_benchmark.py --section fusion --nchans 4096 --dt-max 2048
 ```
 
-The `fuse` counter in each benchmark row is the depth actually used.
+`run_studies.py` writes one JSON per study and a `summary.md` table to
+`bench/results/studies/<machine>/`; the fusion depth column is the depth
+actually used.
 
 These are the tuning microbenchmarks (`dmt_bench`). The cross-algorithm
 numbers on the [Benchmarks](../benchmarks.md) page come from

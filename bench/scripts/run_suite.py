@@ -3,13 +3,20 @@
 One command per preset and suite; the JSON it writes is what plot_suite.py,
 plot_cfdmt.py and plot_uwl.py read:
 
-    export OMP_PLACES='{0}:8:8'
     python bench/scripts/run_suite.py                         # meerkat_lband
     python bench/scripts/run_suite.py --config cryopaf_lband
     python bench/scripts/run_suite.py --config cryopaf_low
     python bench/scripts/run_suite.py --suite boxcar          # each preset
     python bench/scripts/run_suite.py --suite boxcar --config parkes_uwl
     python bench/scripts/run_suite.py --suite cfdmt
+
+GPU: median of 3 after warm-up; CPU: one measurement, each after the
+streaming history fill that defines steady state. CPU points run 8 threads, one per core
+complex (``OMP_PLACES='{8}:8:8'``, ``OMP_PROC_BIND=true``, ``--places``);
+GPU points are device-resident. Before each CPU (GPU) run the runner checks
+that those core complexes (the GPU) are idle and refuses to start otherwise
+(``--ignore-gate``); the check, the placement and a hash of the benchmarked
+sources (``lib/``, ``include/``, ``bench/``) go into the JSON context.
 
 Every timed point also records its peak memory in the same run: process peak
 RSS (``peak_rss_bytes``; the kernel's high-water mark is reset per point) and,
@@ -22,7 +29,7 @@ Every result lands in ``bench/results/<config>/<machine>/`` (``cfdmt`` for
 real-time sweep at 64-1024 us) or ``suite_cfdmt_{cpu,<gpu>}.json``, where
 ``gpu`` is ``cuda`` or ``hip``, whichever the build has (Google Benchmark
 JSON with the machine description in its ``context``). The machine defaults
-to the reference node, ``l40s-epyc9654``. See bench/README.md.
+to the reference node, ``rtx6000ada-epyc9654``. See bench/README.md.
 """
 
 from __future__ import annotations
@@ -38,7 +45,16 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_context import (
+    DEFAULT_PLACES,
+    cpu_gate,
+    gpu_gate,
+    source_tree_sha256,
+)
+
 REPO = Path(__file__).resolve().parents[2]
+MACHINE = "rtx6000ada-epyc9654"  # the reference node
 BINARY = "dmt_bench_suite"
 SCREEN_MODES = ("auto", "prefix", "kadane", "none")
 
@@ -96,6 +112,7 @@ SOURCE_PATHS = (
     "lib",
     "include",
     "bench/suite",
+    "bench/bench_gpu_utils.cuh",
     "bench/CMakeLists.txt",
     "cmake",
     "CMakeLists.txt",
@@ -226,28 +243,38 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument(
         "--machine",
-        default="l40s-epyc9654",
-        help="results folder name (default l40s-epyc9654, the reference node)",
+        default=MACHINE,
+        help=f"results folder name (default {MACHINE}, the reference node)",
     )
     ap.add_argument("--label", help="display name in plots (default: CPU/GPU model)")
     ap.add_argument("--build-dir", help="CMake build directory (default: auto)")
     ap.add_argument(
         "--threads",
-        default="8",
-        help="CPU thread counts (default 8: the published suite runs 8 threads only)",
+        type=int,
+        default=8,
+        help="CPU threads (default 8, one per core complex: the published suite)",
     )
     ap.add_argument(
-        "--placement",
-        default="close",
-        choices=["close", "none"],
-        help="CPU thread placement: close (OMP_PROC_BIND=close OMP_PLACES=cores, "
-        "packed onto neighbouring cores) or none (unbound, scheduled by the OS "
-        "as a shared batch node runs them); recorded in the results",
+        "--places",
+        default=DEFAULT_PLACES,
+        help=f"OMP_PLACES of the CPU runs, with OMP_PROC_BIND=true (default "
+        f"{DEFAULT_PLACES!r}: one thread on each of the core complexes 1-8), "
+        "or 'none' for unbound threads; recorded in the results",
     )
     ap.add_argument(
-        "--repetitions", type=int, default=3, help="repetitions per point (default 3)"
+        "--ignore-gate",
+        action="store_true",
+        help="run even when the CPU core complexes or the GPU are busy "
+        "(the check result is recorded either way)",
     )
-    ap.add_argument("--max-gb", type=float, help="memory budget (default 60%% of RAM)")
+    ap.add_argument(
+        "--max-gb",
+        type=float,
+        default=10.0,
+        help="every engine's memory budget in GiB (max_memory_bytes: the memory "
+        "it owns, not the input and output arrays), CPU and GPU (default 10, "
+        "the library's default); points whose engine exceeds it are skipped",
+    )
     ap.add_argument("--cpu", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
         "--gpu",
@@ -277,7 +304,6 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         "704-4032 MHz at 64 us, subband depth 4; boxcar suite only); all DM "
         "0-2000, Levin tolerance 1.1 (UWL: 1.6)",
     )
-    ap.add_argument("--quick", action="store_true", help="1 repetition, short runs")
     ap.add_argument("--filter", default="", help="extra regex AND-ed with the suite")
     ap.add_argument(
         "--screen-mode",
@@ -313,6 +339,9 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     )
     args = ap.parse_args()
     screen_spec = validate_screen_mode(args.screen_mode)
+    if args.threads < 1:
+        ap.error("--threads must be at least 1")
+    bound = args.places != "none"
 
     binary = find_binary(args.build_dir)
     stale = stale_reason(binary)
@@ -346,16 +375,19 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         "ram_gb": f"{ram_gb():.0f}",
         "dmt_version": dmt_version(),
         "build_type": btype,
-        "threads": args.threads.replace(",", " "),
+        "threads": str(args.threads),
         "fftw_planner": args.fftw_planner,
+        "max_gib": f"{args.max_gb:g}",
         "config": args.config if args.suite != "cfdmt" else "-",
         "screen_mode": (
             screen_spec or os.environ.get("DMT_BENCH_SCREEN") or "auto"
             if args.suite == "boxcar"
             else "-"
         ),
-        "placement": args.placement,
+        "placement": args.places,
+        "omp_proc_bind": "true" if bound else "-",
         "virtualized": virtualized(),
+        "source_tree_sha256": source_tree_sha256(),
         # The binary's own identity (dmt_build_*) is added by the suite.
         "source_head": _run(["git", "rev-parse", "HEAD"]) or "unknown",
         "stale_binary": stale or "no",
@@ -365,16 +397,9 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     )
     env = {
         **os.environ,
-        "DMT_BENCH_THREADS": args.threads,
-        "DMT_BENCH_MAX_GB": f"{args.max_gb or 0.6 * ram_gb():.1f}",
-        **(
-            {
-                "OMP_PROC_BIND": os.environ.get("OMP_PROC_BIND", "close"),
-                "OMP_PLACES": os.environ.get("OMP_PLACES", "cores"),
-            }
-            if args.placement == "close"
-            else {}
-        ),
+        "DMT_BENCH_THREADS": str(args.threads),
+        "DMT_BENCH_MAX_GB": f"{args.max_gb:g}",
+        **({"OMP_PROC_BIND": "true", "OMP_PLACES": args.places} if bound else {}),
         # Planned once per size and machine (the first run pays for it, at
         # engine construction, outside the timed region).
         "DMT_FFTW_PLANNER": args.fftw_planner,
@@ -387,7 +412,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     if args.suite == "main" and args.config == "parkes_uwl":
         sys.exit(
             "parkes_uwl is benchmarked with --suite boxcar (FDMT-FFT needs "
-            "~50 GB and CPU DDMT hours on it)"
+            "~480 GiB on it and CPU DDMT hours)"
         )
     runs = []
     if args.suite == "boxcar":
@@ -404,14 +429,17 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             runs.append(("cpu", rf"^{prefix}/.*/cpu[0-9]+/"))
         if run_gpu:
             runs.append((gpu_kind, rf"^{prefix}/.*/{gpu_kind}/"))
-    if args.placement == "none":
+    if not bound:
         for key in ("OMP_PROC_BIND", "OMP_PLACES"):
             env.pop(key, None)
     for kind, pattern in runs:
         regex = pattern + (f".*{args.filter}" if args.filter else "")
         out = out_dir / f"{stem}_{kind}.json"
         run_env = env
-        if kind != "cpu":
+        if kind == "cpu":
+            ok, gate = cpu_gate(args.places) if bound else (True, "not checked")
+        else:
+            ok, gate = gpu_gate()
             # Thread binding is for the CPU runs; on a GPU run it would pin
             # the host threads that build the plans to a single core.
             run_env = {
@@ -419,6 +447,9 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
                 for k, v in env.items()
                 if k not in ("OMP_PROC_BIND", "OMP_PLACES") or k in os.environ
             }
+        print(f"[{kind}] gate: {gate}", flush=True)
+        if not ok and not args.ignore_gate:
+            sys.exit(f"[{kind}] not started: {gate} (--ignore-gate runs anyway)")
         # Google Benchmark >= 1.10 re-executes itself to disable ASLR. With
         # OMP_PROC_BIND set, libgomp has already bound the main thread to
         # its first place by then, and the re-executed process inherits that
@@ -429,11 +460,21 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             *([setarch, "-R"] if setarch else []),
             str(binary),
             f"--benchmark_filter={regex}",
-            f"--benchmark_repetitions={1 if args.quick else args.repetitions}",
-            f"--benchmark_min_time={'0.05s' if args.quick else '0.2s'}",
+            # One timing loop per point (also the suite binary's default):
+            # one CPU measurement, or the median of three GPU calls.
+            "--benchmark_repetitions=1",
+            "--benchmark_min_time=1x",
             f"--benchmark_out={out}",
             "--benchmark_out_format=json",
-            f"--benchmark_context={context_arg({**ctx, 'load_start': load_average()})}",
+            "--benchmark_context="
+            + context_arg(
+                {
+                    **ctx,
+                    "gate": gate,
+                    "omp_places": run_env.get("OMP_PLACES", "-"),
+                    "load_start": load_average(),
+                }
+            ),
         ]
         print(f"[{kind}] {binary.name} -> {out.relative_to(REPO)}", flush=True)
         start = time.monotonic()

@@ -58,8 +58,7 @@ fdmt.execute(waterfall, buf);   // every block
 
 In Python, `execute()` (including `FDMTFFT.execute()` and
 `execute_time_major()`) returns a view of the output buffer. Pass `out=` to
-reuse one buffer, about 10% faster for large blocks; without it every call
-allocates a new array.
+reuse one buffer; without it every call allocates a new array.
 
 ```python
 out = np.empty(fdmt.nbeams * fdmt.plan.dmt_size, dtype=np.float32)

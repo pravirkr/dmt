@@ -138,9 +138,8 @@ block if the constructor had no mask; on GPUs the device copies of the tables (t
 and tables are reported in `memory_usage.host`).
 
 The tables of a new mask are computed on the host when it first appears,
-with the instance's `nthreads` (also on GPUs, where it has no other use):
-a few milliseconds on the bench presets, 0.2 s per set on `parkes_uwl` at
-depth 4 with 8 threads (1.3 s with one). A change needs a set for the new
+with the instance's `nthreads` (also on GPUs, where it has no other use);
+the cost grows with the number of searched rows. A change needs a set for the new
 mask and, unless it only kills or only revives channels, one for the OR;
 the last three masks are cached. `skip_cold_prefix` keeps the constructor mask's
 warm-up. `reset_history()` clears the mask state, and `drain()` pads with
@@ -211,8 +210,9 @@ plan bounds every tree value below 2^32, else uint64. On the GPU the packed
 search computes levels 0–3 directly from integer running sums and, where the
 plan allows, sums the upper levels' rows straight from a lower level (the
 direct top of the float transform, see the performance guide), all in exact
-integers. 8-bit input then takes about the float32 search time (0.99–1.08×
-on the three presets, L40S). The CPU packed search does not fuse the lower
+integers. 8-bit input then takes about the float32 search time (0.97–1.09×
+at subband depth 0 on the three presets; boxcar suite). The CPU packed
+search does not fuse the lower
 levels and takes 1.1–1.7× the float32 time on 8 threads (the most on
 `cryopaf_lband`).
 
@@ -232,7 +232,7 @@ config = BoxcarConfig(
     detect_thresh=6.0,
     peak_mode=PeakFindingMode.CONTIGUOUS_PEAK_PER_WIDTH,
 )
-search = FDMTBoxcar(plan, config, nthreads=4)
+search = FDMTBoxcar(plan, config, nthreads=8)
 
 # Each block is a normalized float32 array of shape (256, 4096).
 for block in blocks:
@@ -465,15 +465,9 @@ The full band is never pruned. Each plane lists the subband trials it scores
 in `coord_indices` (the plan grid's `search_rows`), and `dm_idx` indexes the
 plane's own `dm_grid`.
 
-At depth 4, with a full-band grid at 10% loss and `subband_max_snr_loss` 0.1,
-on a GPU with 8-bit input:
-
-| Preset | Scored rows | Memory (budgeted) | Time per 32768-sample block |
-|---|---:|---:|---:|
-| Parkes UWL | 303,442 -> 99,433 | 7.77 -> 6.45 GiB | 1.64 -> 1.51 s |
-| MeerKAT L-band | 82,861 -> 36,914 | 0.63 -> 0.51 GiB | 94 -> 61 ms |
-
-Building the plan takes 0.2-0.5 s longer at depth 4 (one grid per subband).
+Pruning cuts the scored rows, and with them the boxcar's carried samples
+and the scoring time; the tree's own rows are unchanged. Building the plan
+takes longer (one grid per subband).
 
 The subband grids inherit the limits of `generate_dm_grid`'s S/N model: narrow
 subbands are dominated by intra-channel smearing, where it is optimistic.
@@ -503,8 +497,9 @@ What survives an overflow depends on `BoxcarConfig.overflow_policy`:
   deterministic. Each row has a store of `max_cands_per_dm` candidates,
   counted in `memory_usage.candidates` and the memory budget, so the cap
   must be in 1..1024 and is best small (e.g. 16): the `DROP_NEW` default of
-  4096 per row would be about 20 GB on a UWL-sized search (on GPUs an entry takes 32 bytes, on the CPU a full
-  candidate). On GPUs the brightest are kept per row inside the scoring
+  4096 per row would be about 27 GiB on the `parkes_uwl` depth-4 search
+  (217 941 rows × 4096 × 32 bytes; on GPUs an entry takes 32 bytes, on the
+  CPU a full candidate). On GPUs the brightest are kept per row inside the scoring
   kernel; when the stores can exceed `max_candidates`, a radix select on
   the device picks the global brightest at the end of the call.
 
@@ -519,8 +514,9 @@ Three constructor arguments touch memory, each with one job:
 - **`nsamps`** (the plan's block length) is your pipeline's I/O unit: it
   sets your input memory, your latency, and the per-call units
   (`max_candidates`, per-call kill masks). It is not a memory setting for
-  an `FDMTBoxcar` search: the FDMT's memory does not depend on it (Parkes
-  UWL depth 4 holds the same 3.86 GiB at 65536 and at 262144 samples), and
+  an `FDMTBoxcar` search: the FDMT's memory does not depend on it (the
+  Parkes UWL depth-4 example below needs the same minimum, 3.35 GiB, at
+  65536 and at 262144 samples), and
   any length works, since histories carry across calls. Two exceptions
   scale with the block: a kill mask on the CPU copies the block into a
   budgeted staging buffer, and the FDMT-FFT engines transform whole
@@ -577,22 +573,23 @@ low.max_memory_bytes # the smallest budget that builds
 
 Your pipeline's total is `est.usage.budgeted` plus its own input blocks
 (and, on a GPU, `est.usage.host` of host memory). Parkes UWL depth 4 (6656
-channels at 64 µs, DM 100–1100, `max_boxcar` 4096, 8-bit input,
-65536-sample blocks; L40):
+channels at 64 µs, DM 100–1100 on the piecewise Levin grid at tolerance
+1.6, 3135 trials; `max_boxcar` 4096, 8-bit input, 65536-sample blocks;
+estimates for an RTX 6000 Ada, scanned in 0.2 GiB steps):
 
 | `max_memory_bytes` | path, chunk | budgeted | `search_latency` |
 | :--- | :--- | :--- | :--- |
-| minimum | skewed, 256 | 3.86 GiB | 138833 samples (8.9 s) |
-| 6 GiB | skewed, 2048 | 5.69 GiB | 138833 |
-| 8–10 GiB | skewed, 4096 (2.8x real time) | 7.79 GiB | 138833 |
-| 10.2–10.6 GiB | direct, 512 (1.9x) | 10.14 GiB | 0 |
-| 11–11.5 GiB | direct, 1024 (2.7x) | 10.66 GiB | 0 |
-| 12 GiB | direct, 2048 (3.2x) | 11.71 GiB | 0 |
+| minimum (3.35 GiB) | skewed, 256 | 3.35 GiB | 138786 samples (8.9 s) |
+| 6–6.8 GiB | skewed, 2048 | 5.00 GiB | 138786 |
+| 7–8.6 GiB | skewed, 4096 | 6.89 GiB | 138786 |
+| 8.8–9.2 GiB | direct, 512 | 8.72 GiB | 0 |
+| 9.4–10.2 GiB (default 10) | direct, 1024 | 9.24 GiB | 0 |
+| 10.4–12.2 GiB | direct, 2048 | 10.29 GiB | 0 |
 
 `max_boxcar` and `subband_max_snr_loss` are the other levers: with
-`max_boxcar` 1536 the minimum is 2.26 GiB, and with
-`subband_max_snr_loss` 0.2 as well 1.63 GiB. Both change what is searched.
-Float input needs more (minimum 6.04 GiB here).
+`max_boxcar` 1536 the minimum is 2.03 GiB, and with
+`subband_max_snr_loss` 0.2 as well 1.41 GiB. Both change what is searched.
+Float input needs more (minimum 5.54 GiB here).
 
 A **search latency** above 0 means the skewed path: subband rows return
 their candidates up to that many samples later, and the end of a stream
@@ -617,12 +614,11 @@ a fast path that fits in the rest (rule 3 above):
 - **The tree path** when its streaming history fits: every preset except
   `parkes_uwl`. Exception: on the CPU, packed input with blocks longer
   than 2048 samples takes the skewed-window path first where it applies
-  (2.7-4x faster on 8-bit UWL subband searches, as fast or faster on small
-  plans; see
+  (see
   [memory budget](skewed_window_fdmt.md#memory-budget-and-chunk-length)).
 - **The skewed-window path** otherwise (a wide band at fine time
-  resolution with a long DM sweep: 6656 channels at 64 µs to DM 2000 keeps
-  10–14 GB of tree history). It keeps only the raw input of each channel's
+  resolution with a long DM sweep, such as 6656 channels at 64 µs to
+  DM 2000, whose tree history does not fit). It keeps only the raw input of each channel's
   own dispersion reach and recomputes the upper levels over short per-row
   windows ([](skewed_window_fdmt.md)), at the longest automatic chunk
   (4096 down to 256 samples) that fits; a longer chunk is faster.
@@ -722,31 +718,33 @@ preset (`bench/README.md`) with widths up to 100 ms
 (`max_boxcar = floor(0.1 s / tsamp)`) and the default memory budget:
 
 ```bash
-OMP_PLACES='{8}:8:8' python bench/scripts/run_suite.py --suite boxcar \
+python bench/scripts/run_suite.py --suite boxcar \
     --config meerkat_lband          # or cryopaf_lband, cryopaf_low, parkes_uwl
 ```
 
 On noise, with 32768-sample blocks, float32 input, warmed histories (NVIDIA
-L40S, device-resident; AMD EPYC 9654, 8 threads one per CCD; median of 3):
+RTX 6000 Ada, device-resident; AMD EPYC 9654, 8 threads one per CCD; GPU:
+median of 3 after warm-up; CPU: one measurement; the CPU `FDMT` column is the main suite's reference
+point):
 
 | preset, backend | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 | `FDMTBoxcar`, wtsp 1.0 |
 | :--- | ---: | ---: | ---: |
-| `meerkat_lband` (4057 trials), GPU | 25.7 ms | 27.8 ms (13 widths) | 29.4 ms (163 widths) |
-| `cryopaf_lband` (1941 trials), GPU | 11.6 ms | 12.8 ms (14 widths) | 13.8 ms (219 widths) |
-| `cryopaf_lband`, subband depth 1, GPU | – | 15.1 ms | 18.5 ms |
-| `cryopaf_low` (1545 trials), GPU | 21.8 ms | 22.5 ms (13 widths) | 23.4 ms (195 widths) |
-| `meerkat_lband`, CPU | 353 ms | 373 ms | 372 ms |
-| `cryopaf_lband`, subband depth 1, CPU | 141 ms | 185 ms | 208 ms |
-| `cryopaf_low`, CPU | 255 ms | 259 ms | 298 ms |
+| `meerkat_lband` (4057 trials), GPU | 31.8 ms | 33.4 ms (13 widths) | 35.0 ms (163 widths) |
+| `cryopaf_lband` (1941 trials), GPU | 13.7 ms | 15.6 ms (14 widths) | 15.6 ms (219 widths) |
+| `cryopaf_lband`, subband depth 1, GPU | – | 19.4 ms | 21.2 ms |
+| `cryopaf_low` (1545 trials), GPU | 19.8 ms | 20.9 ms (13 widths) | 21.4 ms (195 widths) |
+| `meerkat_lband`, CPU | 224 ms | 230 ms | 231 ms |
+| `cryopaf_lband`, subband depth 1, CPU | 91.8 ms | 117 ms | 135 ms |
+| `cryopaf_low`, CPU | 169 ms | 178 ms | 197 ms |
 
 On the GPU the root merge the search saves costs about as much as scoring a
-dozen widths, so the full-band search adds 3–11%; a depth-1 subband search
-on `cryopaf_lband` adds a fifth (wtsp 1.5) to a third (wtsp 1.0) more. On the CPU the scorer is a separate
+dozen widths, so the full-band search adds 5–14%; a depth-1 subband search
+on `cryopaf_lband` adds a quarter (wtsp 1.5) to a third (wtsp 1.0) more. On the CPU the scorer is a separate
 pass over each chunk's searched rows; the search takes 1.0–1.5× the
 transform time (the depth-1 `cryopaf_lband` search the most), still well
-faster than real time on 8 threads. Thanks to the width screen, scoring
-every integer width up to 100 ms costs about the same as a dozen widths on
-both backends. `working_bytes` in the results is the allocation plus the
+faster than real time on 8 threads. Thanks to the width screen, on the
+full-band searches scoring every integer width up to 100 ms costs 0–5% more
+than a dozen widths on the GPU and 1–11% more on the CPU. `working_bytes` in the results is the allocation plus the
 input block, not process RSS.
 
 The `parkes_uwl` search (6656 channels at 64 µs, 4749 trials, 2.1 s
@@ -755,22 +753,23 @@ blocks, subband depth 4: 218k searched rows, wtsp 1.5) runs within the
 
 | backend | input | chunk | time per block | real-time factor | working memory | peak |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| GPU | uint8 | 4096 | 1.17 s | 1.80× | 9.8 GiB | 9.6 GiB |
-| GPU | float32 | 1024 | 2.34 s | 0.90× | 9.6 GiB | 9.5 GiB |
-| CPU, 8 threads | uint8 | 4096 | 6.21 s | 0.34× | 6.6 GiB | 6.7 GiB |
-| CPU, 8 threads | float32 | 2048 | 9.89 s | 0.21× | 9.7 GiB | 9.8 GiB |
+| GPU | uint8 | 4096 | 1.02 s | 2.05× | 9.8 GiB | 9.6 GiB |
+| GPU | float32 | 1024 | 2.07 s | 1.02× | 9.6 GiB | 9.6 GiB |
+| CPU, 8 threads | uint8 | 4096 | 4.06 s | 0.52× | 6.6 GiB | 6.7 GiB |
+| CPU, 8 threads | float32 | 2048 | 6.42 s | 0.33× | 9.7 GiB | 9.8 GiB |
 
 *working memory* is the library's accounting plus the input block; *peak* is
 the measured device memory (GPU) or process resident set (CPU) in the same
 run. The GPU peak can be below the working memory because the accounting
 also counts host-side tables and the host candidate buffer. Float32 input on
 the GPU fits the 10 GiB budget only at 1024-sample chunks, which keeps it
-just below real time (0.90×); the 8-bit tree is narrower and fits 4096.
+at about real time (1.02×); the 8-bit tree is narrower and fits 4096.
 
-The full band alone takes 0.36 s on the GPU (5.8× real time, 2.1–2.8 GiB).
-Searching at a coarser resolution is much cheaper: at 256 µs the GPU runs
-depth 4 at 44–46× real time and 8 CPU threads keep up (3.5–4.2×), and at
-512 µs the CPU is 13–18× faster than real time (the real-time sweep on the
+The full band alone takes 0.31–0.34 s on the GPU (6.2–6.7× real time,
+2.1–2.8 GiB). Searching at a coarser resolution is much cheaper: at 256 µs
+the GPU runs depth 4 at 52–53× real time and 8 CPU threads keep up
+(5.6–5.9×), and at 512 µs the CPU is 21–29× faster than real time (the
+real-time sweep on the
 [Benchmarks](../benchmarks.md#parkes-uwl-search) page).
 
 ## FDMTFFTBoxcar
@@ -819,8 +818,9 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   input adds a float32 block on the CPU and a packed block on a GPU (see
   [Packed integer input](#packed-integer-input)).
   `estimate_minimum_memory()` reports the smallest budget an instance can be
-  built with. On `parkes_uwl` the CPU instance needs 19.45 GiB even at the
-  shortest segment, so the default budget raises; pass a larger
+  built with. On `parkes_uwl` (the suite's plan, 8 threads) the CPU
+  instance needs about 20 GiB even at the shortest segment, so the default
+  budget raises; pass a larger
   `max_memory_bytes`.
 - **End of stream.** `drain()` searches the last `output_latency` samples
   (`search_latency` is the same value under `FDMTBoxcar`'s name);

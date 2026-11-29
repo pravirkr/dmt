@@ -86,8 +86,9 @@ over the DM axis.
   $10^{-6}$), the rest brute force. `method_used` reports `"nufft"`,
   `"piecewise_nufft"` or `"brute"`.
 - **`method="brute"`** rotates every channel for every trial and bin. Exact
-  for any grid; the reference the NUFFT is tested against. One NUFFT run costs
-  about 20–100 brute-force trials, hence the 32-trial threshold.
+  for any grid; the reference the NUFFT is tested against. A NUFFT run has a
+  fixed cost that only pays off over many trials, hence the 32-trial
+  threshold.
 
 ### Piecewise-uniform Levin grid
 
@@ -130,8 +131,8 @@ Any grid of uniform segments of ≥ 32 trials is detected the same way.
 ## FFT planning
 
 CPU transforms use FFTW, and the engines are FFT-bound. `FFTW_ESTIMATE` (the
-default) plans instantly; `FFTW_MEASURE` plans are 1.3–1.5× faster for the
-non-power-of-two lengths used, but take about 2 s per length. For long-running
+default) plans instantly; `FFTW_MEASURE` plans run faster for the
+non-power-of-two lengths used, but take seconds per length. For long-running
 pipelines, measure once per machine and keep the wisdom.
 
 ::::{tab-set}
