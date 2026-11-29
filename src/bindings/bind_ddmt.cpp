@@ -3,6 +3,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -312,7 +313,7 @@ void bind_ddmt(py::module_& mod) {
                         "this instance was configured for {}",
                         nbeams, ddmt.get_nbeams()));
                 }
-                if (static_cast<SizeType>(shape[ndim - 2]) != nchans) {
+                if (std::cmp_not_equal(shape[ndim - 2], nchans)) {
                     throw std::invalid_argument(fmt::format(
                         "DDMT.execute: waterfall has {} channels, but "
                         "this instance was configured for {}",
@@ -328,7 +329,7 @@ void bind_ddmt(py::module_& mod) {
                 };
                 const auto expect =
                     checked_mul(checked_mul(nbeams, nchans), nsamps_in);
-                if (static_cast<SizeType>(waterfall.size()) != expect) {
+                if (std::cmp_not_equal(waterfall.size(), expect)) {
                     throw std::invalid_argument(fmt::format(
                         "DDMT.execute: waterfall has {} elements, expected "
                         "nbeams * nchans * nsamps = {}",

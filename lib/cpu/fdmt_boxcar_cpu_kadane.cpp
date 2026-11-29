@@ -328,7 +328,7 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
     }
 }
 
-template <typename T, typename C, bool kNoise>
+template <typename T, typename C, bool Noise>
 void FDMTBoxcarCpuEngine::lazy_score_tile(
     SizeType row_idx,
     SizeType beam,
@@ -423,7 +423,7 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(
     };
     local_tables.screen_ithr     = local_tables.ithr;
     const TileTables* tables_ptr = &local_tables;
-    if constexpr (!std::is_integral_v<T> || kNoise) {
+    if constexpr (!std::is_integral_v<T> || Noise) {
         if (precomputed_tables != nullptr) {
             tables_ptr = precomputed_tables;
         } else if (m_noise_ring.enabled()) {
@@ -432,8 +432,8 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(
     }
 
     auto* peaks = m_peaks.data() + (index * m_peak_count);
-    score_tile<T, Prefix, kNoise>(plane, dm, row, beam, tile_prefix, lookback,
-                                  start, n, peaks, row_idx, *tables_ptr);
+    score_tile<T, Prefix, Noise>(plane, dm, row, beam, tile_prefix, lookback,
+                                 start, n, peaks, row_idx, *tables_ptr);
     bool any_open = false;
     if (m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
         any_open = std::any_of(peaks, peaks + m_peak_count,

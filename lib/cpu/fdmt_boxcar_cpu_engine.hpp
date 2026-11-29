@@ -162,9 +162,9 @@ private:
                             SizeType t0,
                             SizeType n,
                             Prefix* out) noexcept;
-    /// `kNoise` (packed input under per-call masks): per-tile integer
+    /// `Noise` (packed input under per-call masks): per-tile integer
     /// cutoffs and S/N-ranked peaks; false is the unmasked code.
-    template <typename T, typename C, bool kNoise = false>
+    template <typename T, typename C, bool Noise = false>
     void score(const plans::BoxcarPlanePlan& plane,
                SizeType row_idx,
                SizeType dm,
@@ -191,7 +191,7 @@ private:
                                        bool cold,
                                        const double* group_thresh,
                                        double* range_min) const;
-    template <typename T, typename Prefix, bool kNoise = false>
+    template <typename T, typename Prefix, bool Noise = false>
     void score_tile(const plans::BoxcarPlanePlan& plane,
                     SizeType dm,
                     const BoxcarRow& row,
@@ -230,7 +230,7 @@ private:
     void save_row_carry(SizeType row_idx,
                         SizeType beam,
                         const FDMTSearchInput& in) noexcept;
-    template <typename T, typename C, bool kNoise = false>
+    template <typename T, typename C, bool Noise = false>
     void lazy_score_tile(SizeType row_idx,
                          SizeType beam,
                          const FDMTSearchInput& in,

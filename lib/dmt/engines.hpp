@@ -164,7 +164,7 @@ public:
     /// queued kernels, so they must stay valid until those complete.
     /// Returns false (and ignores `keep`) where unsupported.
     /// `fill`: the code packed rows flagged 2 read (FDMTInputPacked).
-    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/ = 0) {
+    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {
         return false;
     }
     /// Host search of one all-zero input block of the search bit depth

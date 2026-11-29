@@ -116,7 +116,13 @@ inline std::string device_name(const Device& dev) {
 struct CudaArrayInterface {
     py::object owner;
     std::vector<int64_t> shape;
-    DLTensor tensor{};
+    DLTensor tensor{.data        = nullptr,
+                    .device      = {.device_type = kDLCUDA, .device_id = 0},
+                    .ndim        = 0,
+                    .dtype       = {},
+                    .shape       = nullptr,
+                    .strides     = nullptr,
+                    .byte_offset = 0};
     bool read_only  = false;
     bool contiguous = true;
     /// The producer's stream (`stream` entry), when it states one: 1 is the

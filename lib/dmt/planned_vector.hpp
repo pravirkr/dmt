@@ -123,7 +123,7 @@ template <typename V> struct ZeroBytes {
 
 template <typename V> class Planned : public V, public PlannedBase {
     using Base = V;
-    using T    = typename V::value_type;
+    using T    = V::value_type;
 
 public:
     Planned() = default;

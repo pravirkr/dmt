@@ -6,7 +6,7 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-11-27
+## [0.9.0] - 2026-11-29
 
 ### Added
 
@@ -115,14 +115,16 @@ All notable changes to `dmt` are listed here. The format follows
   searches take a skewed chunk first only when it is no shorter than the
   tree's automatic chunk (where it is the faster path); the automatic GPU
   chunk keeps state in the cache target only from 512 samples (Parkes UWL at
-  512 us: 12.5 -> 8.7 ms per block); `drain()` no longer allocates a zero
+  512 us: 13.7 -> 9.0 ms per block); `drain()` no longer allocates a zero
   input block.
 - **Packed FDMT paths:** packed input to GPU `FDMT` takes the direct levels
   and the direct top as float input does (exact while the integer sums stay
   below 2^24 units, as on the tree); packed `FDMTBoxcar` searches fuse their
   first tree levels on the CPU and GPU, bit-identical to the unfused integer
-  search, and the CPU integer search reads its history in contiguous runs;
-  the automatic CPU fusion depth always uses 512-sample time tiles.
+  search; the CPU integer search reads its history in contiguous runs and,
+  when fused, keeps its low levels as 16-bit integers while their exact
+  bounds fit; the automatic CPU fusion depth always uses 512-sample time
+  tiles.
 - **Python bindings:** GIL released around host transforms and history
   calls, engine construction, `estimate_memory` / `estimate_minimum_memory`
   and `pack_baseband`; `dmtlib.simulate.generate_pure_frb` wraps C++
@@ -165,8 +167,10 @@ All notable changes to `dmt` are listed here. The format follows
 - **CPU SIMD:** AVX2 and ARM64 NEON prefix scans and AVX2 streaming stores on
   the skewed-window path (previously AVX-512 only); integer `|` SIMD
   reductions in the prefix screen, which Clang vectorizes.
-- **Benchmark suite:** one measurement per point (one timed call after the
-  streaming history fill; no repetitions or medians), CPU on 8 threads only
+- **Benchmark suite:** after the streaming history fill, a CPU point times one
+  call and a GPU point reports the median of three after two seconds of
+  untimed calls (the first GPU point of a run warms the card for 60 s; CPU
+  studies warm up for 0.2 s), CPU on 8 threads only
   (one per core complex, `OMP_PLACES='{8}:8:8'` by default) and GPU
   device-resident only. Every engine gets a 10 GiB budget for the memory it
   owns (`max_memory_bytes`, as in the library), and points whose engine
@@ -203,6 +207,10 @@ All notable changes to `dmt` are listed here. The format follows
 - GPU packed `FDMTBoxcar` with 16-bit input and level-0 boxes above 2^24
   units equals the CPU exactly (the box mean passed through float, moving
   `snr` at the 1e-7 level).
+
+- Python: a device array passed as `kill_mask` raises `TypeError` for every
+  array library, as documented (a Numba device array was copied to the host
+  silently).
 
 - GPU `FDMTBoxcar::reset_history()` on the skewed path now clears carried
   top-level samples; failed per-call mask calls leave stream state unchanged.

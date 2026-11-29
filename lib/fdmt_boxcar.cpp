@@ -306,7 +306,8 @@ public:
             if (!choice.index) {
                 if (choice.min_needed == std::numeric_limits<SizeType>::max() &&
                     unavailable) {
-                    throw *unavailable; // no listed entry can run
+                    // no listed entry can run
+                    throw std::invalid_argument(*unavailable);
                 }
                 return over(std::max(budget + 1, choice.min_needed), false);
             }

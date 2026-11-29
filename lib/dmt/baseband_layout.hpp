@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -152,7 +153,7 @@ make_decode_table(const BasebandFormat& format) {
             } else if (format.is_signed) {
                 // Two's complement of nbits bits.
                 const int half = 1 << (nbits - 1U);
-                v = static_cast<float>(static_cast<int>(code) >= half
+                v = static_cast<float>(std::cmp_greater_equal(code, half)
                                            ? static_cast<int>(code) - (2 * half)
                                            : static_cast<int>(code));
             } else {

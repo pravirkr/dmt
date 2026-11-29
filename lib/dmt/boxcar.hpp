@@ -472,7 +472,7 @@ public:
     }
     /// FDMTEngine::set_search_keep(): kill-mask rows read as zero by the
     /// transform itself, without a staging copy. False where unsupported.
-    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/ = 0) {
+    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {
         return false;
     }
     /// FDMTEngine::execute_search_zero(): host search of one all-zero block.
@@ -574,7 +574,9 @@ public:
     }
     /// Starts per-block noise: `support` holds each row's support with
     /// every channel active. The ring starts with the constructor entry.
+    // By value: overrides take ownership.
     virtual void enable_block_noise(
+        // NOLINTNEXTLINE(performance-unnecessary-value-param)
         std::shared_ptr<const std::vector<uint64_t>> /*unused*/) {
         throw std::invalid_argument(
             "FDMTBoxcar: per-call kill masks are not supported here");
@@ -583,6 +585,7 @@ public:
     /// call passes its checks. An execute() without one (drain() padding)
     /// repeats the last block's steady tables, with no transition and the
     /// constructor kill runs.
+    // NOLINTNEXTLINE(performance-unnecessary-value-param): overrides move it
     virtual void push_block_noise(BlockNoise /*unused*/) {
         throw std::invalid_argument(
             "FDMTBoxcar: per-call kill masks are not supported here");

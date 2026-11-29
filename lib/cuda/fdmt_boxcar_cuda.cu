@@ -497,7 +497,7 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     m_kill_runs = std::move(kill_runs);
     // FDMT reads killed rows as zero itself (one byte per row); other
     // drivers read a staging copy with the rows zeroed.
-    m_keep_in_transform = m_driver->set_search_keep(nullptr);
+    m_keep_in_transform = m_driver->set_search_keep(nullptr, 0.0F);
     // A subband search may have a search latency, so drain() may pad the
     // stream: its zero blocks are read as killed rows (execute_zero()).
     if ((!m_kill_runs.empty() || plan.get_subband_depth() > 0) &&
@@ -1222,7 +1222,7 @@ void FDMTBoxcarCudaEngine::set_keep(
     Stream queue,
     bool call_fill) {
     if (runs.empty()) {
-        (void)m_driver->set_search_keep(nullptr);
+        (void)m_driver->set_search_keep(nullptr, 0.0F);
         return;
     }
     if (m_keep_d.empty() || runs != m_keep_runs || call_fill != m_keep_fill) {

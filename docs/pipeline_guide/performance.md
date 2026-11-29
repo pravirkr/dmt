@@ -151,9 +151,9 @@ reference point):
 
 | preset | time per block |
 | :--- | ---: |
-| `cryopaf_low` | 18.6 ms |
-| `cryopaf_lband` | 13.0 ms |
-| `meerkat_lband` | 28.5 ms |
+| `cryopaf_low` | 18.9 ms |
+| `cryopaf_lband` | 12.9 ms |
+| `meerkat_lband` | 28.4 ms |
 
 Fusion applies to `execute()` only. The stepper (`reset()` / `advance()`)
 always runs level by level, so every level stays inspectable. An explicit
@@ -191,16 +191,16 @@ the automatic one):
 
 | samples | unfused | automatic (depth) | speedup | best fixed depth |
 | ---: | ---: | ---: | ---: | :--- |
-| 4096 | 11.1 ms | 5.09 ms (8) | 2.2× | 7: 4.68 ms |
-| 16 384 | 36.3 ms | 18.4 ms (8) | 2.0× | 7: 18.6 ms |
-| 65 536 | 120.7 ms | 71.1 ms (8) | 1.7× | 7: 71.5 ms |
+| 4096 | 11.0 ms | 5.01 ms (8) | 2.2× | 7: 4.76 ms |
+| 16 384 | 34.5 ms | 18.3 ms (8) | 1.9× | 7: 18.2 ms |
+| 65 536 | 120.5 ms | 70.9 ms (8) | 1.7× | 8: 71.3 ms |
 
 :::{dropdown} How close the automatic depth comes
 :icon: info
 
 At 8 threads the automatic depth (8) is as fast as the best fixed depth
-(7) at 16K and 64K samples, where fixed depths 7 and 8 lie within 2% of each
-other, and within 9% of the best one (depth 7) at 4096 samples. The
+at 16K samples (depth 7, 2% ahead of depth 8) and at 64K (depth 8, 6% ahead
+of depth 7), and within 5% of the best one (depth 7) at 4096 samples. The
 automatic runs build the same engine as an explicit depth 8 (same depth
 and time tile). Each point is one measurement after 0.2 s of warm-up, so
 differences of a few per cent are within the run-to-run scatter.
@@ -288,8 +288,8 @@ The big buffers are first-touched in parallel with huge pages requested.
 For the best throughput, run one engine per socket, or split the beams
 across sockets, and on AMD EPYC CPUs place one thread per CCD
 (`OMP_PLACES='{0}:8:8'`) so each thread gets its own 32 MiB L3 cache: the
-`cryopaf_low` reference-point FDMT (8 threads) takes 167 ms with one
-thread per CCD against 420 ms on the eight cores of one CCD (studies
+`cryopaf_low` reference-point FDMT (8 threads) takes 169 ms with one
+thread per CCD against 413 ms on the eight cores of one CCD (studies
 `cpu_place_888` and `cpu_place_88`).
 
 On CUDA (device-resident, 4096 channels, `dt_max=2048`, valid mode; study
@@ -297,15 +297,15 @@ On CUDA (device-resident, 4096 channels, `dt_max=2048`, valid mode; study
 
 | input | samples | unfused | automatic (depth 3) | speedup | best fixed depth |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| float | 16 384 | 2.96 ms | 2.24 ms | 1.3× | 3: 2.28 ms |
-| float | 32 768 | 5.91 ms | 4.51 ms | 1.3× | 3: 4.54 ms |
+| float | 16 384 | 2.96 ms | 2.22 ms | 1.3× | 3: 2.22 ms |
+| float | 32 768 | 5.92 ms | 4.46 ms | 1.3× | 3: 4.47 ms |
 | 1-bit, `int_tree` | 16 384 | 2.00 ms | 1.74 ms | 1.2× | 3: 1.74 ms |
-| 1-bit, `int_tree` | 32 768 | 4.03 ms | 3.47 ms | 1.2× | 3: 3.47 ms |
+| 1-bit, `int_tree` | 32 768 | 4.07 ms | 3.47 ms | 1.2× | 3: 3.48 ms |
 
 Fusion saves less on packed input, because the integer tree has already made
 the early levels small. Deeper tiles also cost more there: at depth 4 the
 tile shrinks to 160 samples, and 1-bit input becomes 26% *slower* than at
-depth 3 (float 24%). Depth 3 is the best for every input.
+depth 3 (float 27%). Depth 3 is the best for every input.
 
 Smaller tiles at four resident blocks per SM are preferred over larger
 tiles at two: the fused kernel is bound by load latency and instruction
@@ -396,8 +396,8 @@ input: **the gain comes from the narrow tree state**. At 16 bits nearly
 every level stays float, so the per-channel unpack becomes a small net
 cost; pass 16-bit data as float if you already have it in that form.
 Against the original level-by-level float path (`fuse_levels=0`,
-`int_tree=False`), the default configuration with 1-bit input is 3.2×
-faster on 8 EPYC threads (33.5 → 10.5 ms) and 1.7× on the GPU
+`int_tree=False`), the default configuration with 1-bit input is 3.4×
+faster on 8 EPYC threads (34.8 → 10.2 ms) and 1.7× on the GPU
 (2.96 → 1.74 ms).
 
 :::{dropdown} Streaming stores on the integer levels

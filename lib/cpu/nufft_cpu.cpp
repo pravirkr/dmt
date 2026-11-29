@@ -44,7 +44,7 @@ template <> struct kernel_vec_type<8> {
     using type = float __attribute__((vector_size(32)));
 };
 
-template <int KP> using kernel_vec_t = typename kernel_vec_type<KP>::type;
+template <int KP> using kernel_vec_t = kernel_vec_type<KP>::type;
 
 // Copy KP lanes into a real float[KP]. GNU vectors do not subscript reliably
 // in C++ (a reference or a dependent type is not an array), and handing the

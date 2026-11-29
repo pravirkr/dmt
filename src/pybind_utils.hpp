@@ -157,10 +157,23 @@ inline std::vector<T> copy_native_1d(const py::handle& src,
 /// Per-channel kill mask from None (no mask), or a 1-D bool or integer array
 /// or sequence of any integer dtype. Nonzero keeps the channel (stored as 1)
 /// and 0 drops it; the value is tested before any narrowing, so 256 or -1
-/// cannot wrap to 0. Floats are rejected rather than truncated.
+/// cannot wrap to 0. Floats are rejected rather than truncated. The mask is
+/// read on the host, so device arrays are rejected (some, like Numba's, would
+/// otherwise copy themselves to the host silently).
 inline std::vector<uint8_t> extract_kill_mask(const py::object& obj) {
     if (obj.is_none()) {
         return {};
+    }
+    bool on_device = py::hasattr(obj, "__cuda_array_interface__");
+    if (!on_device && py::hasattr(obj, "__dlpack_device__")) {
+        constexpr int kDLCPU = 1;
+        const auto dev = obj.attr("__dlpack_device__")().cast<py::tuple>();
+        on_device      = dev[0].cast<int>() != kDLCPU;
+    }
+    if (on_device) {
+        throw py::type_error(
+            "kill_mask must be a host array (NumPy or a sequence), got a "
+            "device array");
     }
     const auto arr = py::array::ensure(obj);
     if (!arr) {

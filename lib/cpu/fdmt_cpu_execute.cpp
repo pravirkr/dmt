@@ -1046,7 +1046,9 @@ void fdmt_init_lag_pass(const TS* __restrict__ wf_sub,
             fdmt_init_before<Mode, TAcc>(wf_sub, hist_sub, j, hist_len, nsamps);
         acc[i] = first ? v : fdmt_init_add<TAcc>(acc[i], v);
     }
-    if (first) {
+    // The branches differ; clang-tidy compares the two omp simd loops only
+    // by their directive.
+    if (first) { // NOLINT(bugprone-branch-clone)
 #pragma omp simd
         for (SizeType i = nb; i < nsamps; ++i) {
             acc[i] = static_cast<TAcc>(wf_sub[i - k]);
@@ -2157,9 +2159,13 @@ void FDMTCpuEngine::initialise_fused_search(SizeType fuse, TInt* history) {
                     }
                     SizeType in_base = c0b;
                     for (SizeType l = 1; l <= fuse; ++l) {
-                        const auto [cb, ce] = fused_coord_range(l, g, fuse);
-                        const bool last     = (l == fuse);
-                        const auto merge = [&]<typename TIn, typename TOut>() {
+                        // Not a structured binding: Clang cannot capture
+                        // one inside an OpenMP region.
+                        const auto range  = fused_coord_range(l, g, fuse);
+                        const SizeType cb = range.first;
+                        const SizeType ce = range.second;
+                        const bool last   = (l == fuse);
+                        const auto merge  = [&]<typename TIn, typename TOut>() {
                             fused_merge_tile_search<TIn, TOut, TInt>(
                                 reinterpret_cast<const TIn*>(cur), in_base,
                                 last ? reinterpret_cast<TOut*>(final_out)

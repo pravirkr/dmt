@@ -730,13 +730,13 @@ point):
 
 | preset, backend | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 | `FDMTBoxcar`, wtsp 1.0 |
 | :--- | ---: | ---: | ---: |
-| `meerkat_lband` (4057 trials), GPU | 30.8 ms | 32.9 ms (13 widths) | 33.6 ms (163 widths) |
-| `cryopaf_lband` (1941 trials), GPU | 13.4 ms | 14.7 ms (14 widths) | 15.6 ms (219 widths) |
-| `cryopaf_lband`, subband depth 1, GPU | – | 18.6 ms | 21.0 ms |
-| `cryopaf_low` (1545 trials), GPU | 19.2 ms | 20.6 ms (13 widths) | 21.0 ms (195 widths) |
-| `meerkat_lband`, CPU | 192 ms | 197 ms | 200 ms |
-| `cryopaf_lband`, subband depth 1, CPU | 90.5 ms | 114 ms | 137 ms |
-| `cryopaf_low`, CPU | 168 ms | 179 ms | 202 ms |
+| `meerkat_lband` (4057 trials), GPU | 30.2 ms | 32.5 ms (13 widths) | 33.6 ms (163 widths) |
+| `cryopaf_lband` (1941 trials), GPU | 13.4 ms | 14.7 ms (14 widths) | 15.5 ms (219 widths) |
+| `cryopaf_lband`, subband depth 1, GPU | – | 18.7 ms | 20.8 ms |
+| `cryopaf_low` (1545 trials), GPU | 18.9 ms | 20.3 ms (13 widths) | 20.8 ms (195 widths) |
+| `meerkat_lband`, CPU | 187 ms | 199 ms | 200 ms |
+| `cryopaf_lband`, subband depth 1, CPU | 90.8 ms | 116 ms | 136 ms |
+| `cryopaf_low`, CPU | 169 ms | 172 ms | 201 ms |
 
 On the GPU the root merge the search saves costs about as much as scoring a
 dozen widths, so the full-band search adds 5–14%; a depth-1 subband search
@@ -757,7 +757,7 @@ blocks, subband depth 4: 218k searched rows, wtsp 1.5) runs within the
 | GPU | uint8 | 4096 | 1.02 s | 2.06× | 9.8 GiB | 9.6 GiB |
 | GPU | float32 | 1024 | 2.05 s | 1.02× | 9.6 GiB | 9.6 GiB |
 | CPU, 8 threads | uint8 | 4096 | 4.06 s | 0.52× | 6.6 GiB | 6.7 GiB |
-| CPU, 8 threads | float32 | 2048 | 6.45 s | 0.33× | 9.7 GiB | 9.8 GiB |
+| CPU, 8 threads | float32 | 2048 | 6.42 s | 0.33× | 9.7 GiB | 9.8 GiB |
 
 *working memory* is the library's accounting plus the input block; *peak* is
 the measured device memory (GPU) or process resident set (CPU) in the same

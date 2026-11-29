@@ -556,7 +556,7 @@ class TestBoxcar:
         cfg = dmtlib.BoxcarConfig(16, detect_thresh=3.0, per_call_masks=True)
         host_s = dmtlib.FDMTBoxcar(_boxcar_plan(), cfg, backend=cuda)
         dev_s = dmtlib.FDMTBoxcar(_boxcar_plan(), cfg, backend=cuda)
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="host array"):
             dev_s.drain(
                 xp.asarray(masked_block), n_tail=100, kill_mask=xp.asarray(mask)
             )

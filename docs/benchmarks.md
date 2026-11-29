@@ -317,12 +317,12 @@ engines are not run here (FDMT-FFT does not fit the budget).
 - **The GPU keeps up at the native 64 µs on 8-bit input** (2.1× real time).
   Float32 fits the budget only with short chunks and runs at about real
   time.
-- **From 256 µs on, each halving of the resolution is 3–6× cheaper on the
-  GPU and 3.3–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
+- **From 256 µs on, each halving of the resolution is 3.8–4.4× cheaper on
+  the GPU and 3.3–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
   channels are smeared far beyond 256 µs anyway, so a real-time system can
   search at 256–512 µs and keep the 64 µs data around triggers.
 - **On the CPU, 64 µs** is for offline processing. From 512 µs on, 8-bit
-  input is slower than float32 on the CPU (1.3× at 512 µs, 1.2× at
+  input is no faster than float32 on the CPU (1.1× at 512 µs, 1.0× at
   1024 µs).
 
 :::{dropdown} Exact numbers

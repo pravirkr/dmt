@@ -660,7 +660,7 @@ void add_frb_track(std::span<float> waterfall,
     for (SizeType c = 0; c < nchans; ++c) {
         const auto start = toffset + shifts[c];
         const auto end   = start + static_cast<IndexType>(width);
-        if (start < 0 || end > static_cast<IndexType>(nsamps)) {
+        if (start < 0 || std::cmp_greater(end, nsamps)) {
             throw std::out_of_range(fmt::format(
                 "add_frb_track: injected pulse for channel {} falls outside "
                 "the waterfall (start={}, end={}, nsamps={}); choose a "
