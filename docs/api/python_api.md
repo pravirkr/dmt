@@ -72,13 +72,17 @@
 
 Every engine runs on the backend given by its keyword-only `backend=`
 argument (`"cpu"` by default; `"cuda"` or `"hip"` when that backend is in the
-build), with `nthreads` setting OpenMP threads on the CPU (or host-staging
-worker threads on a GPU, default 1) and `device` selecting the GPU ordinal.
+build), with `nthreads` setting OpenMP threads on the CPU (GPU backends
+ignore it) and `device` selecting the GPU ordinal.
 `available_backends()` lists the backends in the installed build; asking for any other raises `ValueError`. NumPy
 inputs and outputs work on every backend: a GPU backend copies the input to
 the device and the result back, and blocks until it is on the host. The
 stepper's `view_*` methods return host views of the current level (a host
 snapshot on a GPU).
+
+Packed `DDMT` / `SDMT` output is `int32` (`float32` on every other engine),
+and `kill_mask` is positional on the DDMT family but keyword-only on the FDMT
+family; see [quirks and gotchas](../pipeline_guide/quirks_and_gotchas.md).
 
 On a GPU backend, `execute()` (and DDMT's `execute_time_major()`), the FDMT
 steppers' `reset()`, and `save_history()`/`load_history()` of `FDMT`,

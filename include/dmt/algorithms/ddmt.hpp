@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "dmt/common/backend.hpp"
@@ -223,12 +224,16 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
     [[nodiscard]] int device() const noexcept;
     /// @brief Memory held now (see DDMTMemoryUsage, estimate_memory()).
     [[nodiscard]] DDMTMemoryUsage get_memory_usage() const noexcept;
+    /// @brief Human-readable summary: the plan (see DDMTPlan::summary()),
+    /// then the engine (DDMT or SDMT, backend, threads or device, beams) and
+    /// its memory breakdown.
+    [[nodiscard]] std::string summary() const;
 
     /**
      * @brief Dedisperses a beam-major float32 waterfall (nbeams, nchans,

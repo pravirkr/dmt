@@ -546,6 +546,16 @@ public:
     /// drain(tail, n_tail): valid samples per channel row of `tail`
     /// (SIZE_MAX: all nsamps).
     virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
+    /// The engine's own float (nbeams, nchans, nsamps) device block (GPU
+    /// FDMT-FFT search: host input is copied there, killed rows zeroed
+    /// there), planned at construction: test has_float_staging() before
+    /// allocate(), read float_staging() after it. A caller may write a block
+    /// there, after the search that last read it, and execute() it: killed
+    /// rows are then zeroed in place. None on the CPU.
+    [[nodiscard]] virtual bool has_float_staging() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual float* float_staging() noexcept { return nullptr; }
     /// Stream samples consumed so far (the next block's first sample).
     [[nodiscard]] virtual uint64_t stream_position() const noexcept = 0;
     /// Input samples a sample waits for before every row has searched it.

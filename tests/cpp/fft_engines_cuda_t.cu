@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 
 #include "fdmt_fft_stepper_cases.hpp"
 #include "fft_estimate_cases.hpp"
+#include "summary_cases.hpp"
 #include "test_helpers.hpp"
 
 // Robustness and parity of the GPU Fourier engines against the CPU ones:
@@ -36,9 +38,10 @@ using algorithms::FDMTFFT;
 
 namespace {
 
-constexpr float kFMin  = 1100.0F;
-constexpr float kFMax  = 1500.0F;
-constexpr float kTsamp = 0.001F;
+constexpr float kFMin        = 1100.0F;
+constexpr float kFMax        = 1500.0F;
+constexpr float kTsamp       = 0.001F;
+constexpr SizeType kNoBudget = std::numeric_limits<SizeType>::max();
 
 std::vector<float> noise(SizeType n, unsigned seed) {
     std::mt19937 rng(seed);
@@ -658,6 +661,45 @@ TEST_CASE("FDMTFFT valid streaming nsamps < dt_max",
     }
 }
 
+TEST_CASE("Engine summaries name the plan, backend and memory (gpu)",
+          "[fdmt_fft_gpu][gpu]") {
+    test::summary::check_summaries(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFT GPU max_memory_bytes shortens the segments",
+          "[fdmt_fft_gpu][gpu][budget]") {
+    fft_estimate::check_budget(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFT GPU execute_tail ends the stream", "[fdmt_fft_gpu][gpu]") {
+    const auto gpu = test::gpu_exec();
+    fft_estimate::check_tail(gpu);
+    SECTION("device memory: the padding reads as zero") {
+        const plans::FDMTPlan plan(kFMin, kFMax, 64, 1024, kTsamp, 48);
+        FDMTFFT a(plan, true, gpu);
+        FDMTFFT b(plan, true, gpu);
+        auto tail        = noise(64 * 1024, 9);
+        auto zero_padded = tail;
+        for (SizeType c = 0; c < 64; ++c) {
+            for (SizeType t = 200; t < 1024; ++t) {
+                tail[(c * 1024) + t]        = -3.0E3F;
+                zero_padded[(c * 1024) + t] = 0.0F;
+            }
+        }
+        thrust::device_vector<float> d_tail(tail.begin(), tail.end());
+        thrust::device_vector<float> d_zero(zero_padded.begin(),
+                                            zero_padded.end());
+        thrust::device_vector<float> out_a(plan.get_dmt_size());
+        thrust::device_vector<float> out_b(plan.get_dmt_size());
+        a.execute_tail(dcspan(d_tail), 200, dspan(out_a));
+        b.execute(dcspan(d_zero), dspan(out_b));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(to_host(out_a) == to_host(out_b));
+        CHECK_THROWS_AS(a.execute(dcspan(d_zero), dspan(out_a)),
+                        std::logic_error);
+    }
+}
+
 TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
           "[fdmt_fft_gpu][gpu][budget]") {
     const auto gpu = test::gpu_exec();
@@ -684,25 +726,27 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
     }
     SECTION("nothing is allocated") {
         // 2^16 beams: hundreds of GB of buffers and cuFFT work areas, sized
-        // (the plans are made), never allocated (an allocation would throw).
+        // (the plans are made), never allocated (an allocation would throw),
+        // under no budget.
         const SizeType beams = SizeType{1} << 16;
-        const auto e =
-            FDMTFFT::estimate_memory(1000.0F, 1500.0F, 256, 4096, 0.001F, 400,
-                                     0, 1, true, "valid", gpu, beams);
+        const auto e         = FDMTFFT::estimate_memory(
+            1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true, "valid", gpu,
+            beams, true, {}, kNoBudget);
         INFO("state " << e.usage.state << " history " << e.usage.history
                       << " workspace " << e.usage.workspace);
         CHECK(e.usage.total() > (SizeType{100} << 30));
     }
     SECTION("a configuration the device cannot hold fails clearly") {
-        // Terabytes: the free-memory check fails before anything is
-        // allocated.
+        // Terabytes under no budget: the free-memory check fails before
+        // anything is allocated.
         // A std::bad_alloc (Python MemoryError), with the requirement.
         CHECK_THROWS_AS(FDMTFFT(1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1,
-                                true, "full", gpu, SizeType{1} << 16),
+                                true, "full", gpu, SizeType{1} << 16, true, {},
+                                kNoBudget),
                         std::bad_alloc);
         CHECK_THROWS_WITH(
             FDMTFFT(1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true,
-                    "full", gpu, SizeType{1} << 16),
+                    "full", gpu, SizeType{1} << 16, true, {}, kNoBudget),
             Catch::Matchers::ContainsSubstring("this configuration needs") &&
                 Catch::Matchers::ContainsSubstring(
                     "is free on the device (nothing allocated)") &&

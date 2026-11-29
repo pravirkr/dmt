@@ -69,17 +69,22 @@ def box_outputs(
     weight = np.asarray(plan.box_weights, np.float64) * 2.0**-plan.box_fraction_bits
     out = np.zeros((ndm, n))
     t = np.arange(t0, t0 + n)
+    # Box sums as differences of a float64 prefix sum: cs[:, k] = x[:, :k].
+    cs = np.zeros((x.shape[0], x.shape[1] + 1))
+    np.cumsum(x, axis=1, out=cs[:, 1:])
     for d in range(ndm):
-        start = np.asarray(plan.trace_dm(d))
-        for c in range(x.shape[0]):
-            s = smearing[d, c]
-            if smear:
-                idx = t[:, None] + start[c] + np.arange(s + 1)[None, :]
-                out[d] += x[c, idx].sum(axis=1) * weight[s]
-            else:
-                # trace_dm gives the box's far end; the sample sits at
-                # point = far end - (lag + s - point) of that channel's row.
-                out[d] += x[c, t + start[c] + _point_offset(plan, d, c)]
+        first = t[None, :] + np.asarray(plan.trace_dm(d))[:, None]
+        assert first.min() >= 0
+        if smear:
+            s = smearing[d][:, None]
+            boxes = np.take_along_axis(cs, first + s + 1, axis=1)
+            boxes -= np.take_along_axis(cs, first, axis=1)
+            out[d] = (boxes * weight[smearing[d]][:, None]).sum(axis=0)
+        else:
+            # trace_dm gives the box's far end; the sample sits at
+            # point = far end - (lag + s - point) of that channel's row.
+            idx = first + _point_offsets(plan, d)[:, None]
+            out[d] = np.take_along_axis(x, idx, axis=1).sum(axis=0)
     return out
 
 
@@ -109,11 +114,12 @@ def _level0_rows(plan: FDMTPlan, d: int) -> tuple[np.ndarray, np.ndarray]:
     return rows, shift
 
 
-def _point_offset(plan: FDMTPlan, d: int, c: int) -> int:
-    # The sample the row reads sits lag + s - point after the box's far end.
+def _point_offsets(plan: FDMTPlan, d: int) -> np.ndarray:
+    # Per channel of trial d: the sample the row reads sits lag + s - point
+    # after the box's far end.
     rows, _ = _level0_rows(plan, d)
-    lag, s, point = plan.level0_boxes[rows[c]]
-    return int(lag + s - point)
+    boxes = np.asarray(plan.level0_boxes, dtype=np.int64)[rows]
+    return boxes[:, 0] + boxes[:, 1] - boxes[:, 2]
 
 
 def stream(engine: FDMT | FDMTFFT, blocks: list[np.ndarray], nsamps: int) -> np.ndarray:

@@ -81,9 +81,8 @@ fdmt.execute(std::span<const uint8_t>(packed), /*nbits=*/2, dmt_buf);
 ## GPUs
 
 The same class runs on a GPU with `dmt::Exec::cuda(device)` (or
-`dmt::Exec::hip(device)`); an optional second argument `nthreads` (default 1)
-caps the host worker threads that pipeline host-memory results through pinned
-buffers (pass `4` for multi-threaded host-output staging on large planes).
+`dmt::Exec::hip(device)`); GPU backends ignore `nthreads` and do their
+host-side work on one thread, so pass device memory where host copies matter.
 `dmt::available_backends()` lists what the build has. Host spans work on every
 backend. Device memory goes through `dmt::DeviceSpan` and an optional
 `dmt::Stream` (a `cudaStream_t` converts), asynchronously:
@@ -124,8 +123,8 @@ const auto last = search.drain();           // end of stream
 
 `BoxcarConfig` is an aggregate: set the fields you need by name. A final
 block shorter than `nsamps` goes in as a whole block whose first `n` samples
-are data, with `search.drain(block, n)`; `FDMT::execute_tail()` does the same
-for the plain transform. Candidate times refer to the lower edge
+are data, with `search.drain(block, n)`; `FDMT::execute_tail()` and
+`FDMTFFT::execute_tail()` do the same for the plain transforms. Candidate times refer to the lower edge
 `f_low_mhz` of the candidate's own subband.
 
 ## Stepper

@@ -1644,4 +1644,26 @@ TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history "
     }
 }
 
+TEST_CASE("FDMT subband noise grids are the plan's with its smearing",
+          "[fdmt_cpu][cpu]") {
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 12, 64, 0.001F, 20, 0, 1,
+                               "valid", 1);
+    const auto niters = plan.get_niters();
+    const auto& pc    = plan.get_container();
+    for (const bool smear : {true, false}) {
+        CAPTURE(smear);
+        const FDMT eng(plan, smear, Exec::cpu());
+        CHECK(eng.get_subband_variance_grid(niters, 0, 3) ==
+              eng.get_effective_variance_grid(3));
+        for (SizeType l = 0; l <= niters; ++l) {
+            for (SizeType s = 0; s < pc.grids[l].size(); ++s) {
+                CHECK(eng.get_subband_variance_grid(l, s, 2) ==
+                      plan.get_subband_variance_grid(l, s, 2, smear));
+                CHECK(eng.get_subband_sigma_grid(l, s, 2) ==
+                      plan.get_subband_sigma_grid(l, s, 2, smear));
+            }
+        }
+    }
+}
+
 } // namespace dmt

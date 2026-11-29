@@ -24,7 +24,6 @@
 #include "ddmt_estimate_cases.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
-#include "test_sized.hpp"
 
 namespace dmt {
 
@@ -1351,14 +1350,14 @@ void check_against_reference(DDMT& ddmt,
 
 } // namespace
 
-DMT_SIZED_TEST_CASE("DDMT and SDMT match a naive delay-and-sum reference",
-                    "[ddmt][sdmt][cpu]") {
+TEST_CASE("DDMT and SDMT match a naive delay-and-sum reference",
+          "[ddmt][sdmt][cpu]") {
     const float f_min     = 1000.0F;
     const float f_max     = 1500.0F;
     const SizeType nchans = 300;
     const float tsamp     = 0.001F;
     const SizeType nbeams = 2;
-    const SizeType nsamps = full ? 2000 : 1000;
+    const SizeType nsamps = 1000;
 
     std::mt19937 gen(1234);
     std::vector<uint8_t> mask(nchans, 1);

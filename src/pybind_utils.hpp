@@ -397,10 +397,13 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises
-// ValueError (std::invalid_argument).
+// ValueError (std::invalid_argument). GPU backends ignore nthreads, so one
+// call works for every backend.
 inline Exec make_exec(std::string_view backend, int nthreads, int device) {
     const auto b = parse_backend(backend);
-    return {.backend = b, .nthreads = nthreads, .device = device};
+    return {.backend  = b,
+            .nthreads = b == Backend::kCPU ? nthreads : 1,
+            .device   = device};
 }
 
 // The stepper's dmt buffer: the caller's (validated in place), or a new

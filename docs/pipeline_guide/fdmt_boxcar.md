@@ -11,7 +11,7 @@ other algorithms are unchanged.
 | :--- | :--- | :--- |
 | Transform | time-domain FDMT tree (integer delays) | Fourier-domain FDMT tree (fractional delays by default) |
 | Fused into the search | the root merge (root rows are never stored) | each overlap-save segment's inverse transform |
-| Input | float32, or packed 1/2/4/8/16-bit | float32 |
+| Input | float32, or packed 1/2/4/8/16-bit (exact integer search) | float32, or packed 1/2/4/8/16-bit (converted to float32 `code - input_mean`) |
 | Subband search | plan `subband_depth` (any depth below the root), with staggered subbands | full band only |
 | Kill mask | yes, in the noise model of every subband row; also per block | yes |
 | Latency | none, or `search_latency` samples for subband rows on the skewed path | `output_latency` samples (64 with fractional delays) |
@@ -181,6 +181,14 @@ channels; the engine does not estimate them. Float32 remains the default
   as `.view(np.uint8)`.
 - **C++.** The C++ overloads accept `std::span<const uint8_t>` or
   `DeviceSpan<const uint8_t>` with the same layout on CPU and GPU backends.
+- **`FDMTFFTBoxcar`.** It takes the same configuration and layout but has
+  no integer search: each packed block is converted to the float rows
+  `code - input_mean` and searched as float input of those values (the same
+  candidates, bit for bit). The float32 block is inside `max_memory_bytes`:
+  on the CPU it is a copy the instance adds; on a GPU it is the device block
+  host input is staged in anyway, and a device copy of one packed host block
+  is added.
+  The rest of this section is about `FDMTBoxcar`.
 
 :::{dropdown} Integer arithmetic and thresholds
 :icon: info
@@ -383,7 +391,10 @@ winning peak's width.
   sample are never searched, so no candidate lies past the end. The stream
   ends there: `execute()` raises until `reset_history()`.
   `get_searched_nsamps()` (`searched_nsamps` in Python) gives the stream
-  samples every row has searched so far.
+  samples every row has searched so far. For a short last block, pass the
+  whole block and its data length instead: `drain(block, n_tail=n)` searches
+  its first `n` samples, then drains. The padding after them reads as zero
+  (no candidate depends on it) and the stream ends at its `n`-th sample.
 - **Flush.** `flush()` only emits the open excursions: repeated flushes
   return no further candidates, it adds no samples and lets the input
   continue, with excursions split at that flush.
@@ -513,7 +524,8 @@ Three constructor arguments touch memory, each with one job:
   any length works, since histories carry across calls. Two exceptions
   scale with the block: a kill mask on the CPU copies the block into a
   budgeted staging buffer, and the FDMT-FFT engines transform whole
-  blocks (`FDMTFFTBoxcar` also reserves a device copy of one).
+  blocks (`FDMTFFTBoxcar` also reserves a device copy of one; with packed
+  input, a float32 copy on the CPU or a packed device copy on a GPU).
 - **`max_memory_bytes`** is the only memory setting. The default is a
   fixed 10 GiB; set it to what you give dmt on your machine or card. A
   larger budget can buy a faster configuration.
@@ -803,11 +815,20 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   construction raises `ValueError` with the memory at the shortest segment
   when nothing does. Shorter segments change the rows as blocking does (see
   Streaming). On a GPU the device copy of a host-memory block is reserved
-  inside this budget at construction, so host calls allocate nothing. On `parkes_uwl` the CPU instance needs 19.45
-  GiB even at the shortest segment, so the default budget raises; pass a
-  larger `max_memory_bytes`.
-- **Limits.** Float32 input only and plan `subband_depth=0`: subband rows exist
-  only in the Fourier domain and would each need an extra inverse transform.
+  inside this budget at construction, so host calls allocate nothing; packed
+  input adds a float32 block on the CPU and a packed block on a GPU (see
+  [Packed integer input](#packed-integer-input)).
+  `estimate_minimum_memory()` reports the smallest budget an instance can be
+  built with. On `parkes_uwl` the CPU instance needs 19.45 GiB even at the
+  shortest segment, so the default budget raises; pass a larger
+  `max_memory_bytes`.
+- **End of stream.** `drain()` searches the last `output_latency` samples
+  (`search_latency` is the same value under `FDMTBoxcar`'s name);
+  `drain(block, n_tail=n)` first searches a short last block, its padding
+  read as zero (the interpolation looks ahead).
+- **Limits.** Plan `subband_depth=0` only. The engine inverse-transforms
+  only each segment's root rows; searching subbands would need every
+  searched level's rows too, each an extra inverse transform.
 
 ```{seealso}
 - [Noise calibration](noise_calibration.md): the exact per-trial sigma.

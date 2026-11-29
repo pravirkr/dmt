@@ -5,6 +5,7 @@
 #include "dmt/gpu_utils.cuh"
 
 #include "fdmt_boxcar_reference.hpp"
+#include "fdmt_fft_boxcar_cases.hpp"
 #include "fdmt_fft_boxcar_estimates.hpp"
 #include "fdmt_fft_boxcar_reference.hpp"
 #include "test_helpers.hpp"
@@ -204,4 +205,84 @@ TEST_CASE("FDMTFFTBoxcar GPU budget does not count host candidates",
 TEST_CASE("FDMTFFTBoxcar estimate_memory equals the constructed instance (gpu)",
           "[boxcar][gpu][budget]") {
     check_fft_boxcar_estimates(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFTBoxcar GPU packed input equals float code - mean",
+          "[boxcar][gpu]") {
+    check_packed(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFTBoxcar GPU drain(tail) ends the stream at the tail",
+          "[boxcar][gpu]") {
+    check_drain_tail(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFTBoxcar GPU estimate_minimum_memory is the smallest budget",
+          "[boxcar][gpu][budget]") {
+    check_minimum_memory(test::gpu_exec());
+}
+
+TEST_CASE("FDMTFFTBoxcar GPU device packed blocks and tails match host ones",
+          "[boxcar][gpu]") {
+    const auto gpu = test::gpu_exec();
+    const plans::FDMTPlan plan(1100.0F, 1500.0F, 16, 512, 0.001F,
+                               std::vector<IndexType>{0, 6, 15, 31});
+    const auto dspan_u8 = [&](const thrust::device_vector<uint8_t>& d) {
+        return DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d.data()),
+                                         d.size(), {gpu.backend, gpu.device});
+    };
+    const auto dspan_f = [&](const thrust::device_vector<float>& d) {
+        return DeviceSpan<const float>(thrust::raw_pointer_cast(d.data()),
+                                       d.size(), {gpu.backend, gpu.device});
+    };
+    BoxcarConfig cfg;
+    cfg.max_boxcar    = 16;
+    cfg.detect_thresh = 4.0F;
+    cfg.noise_sigma   = 8.0F;
+    cfg.input_nbits   = 8;
+    cfg.input_mean    = 100.0F;
+    const auto in     = packed_blocks(plan, 3, 8, 100.0F, 8.0F);
+    FDMTFFTBoxcar host(plan, cfg, true, gpu);
+    FDMTFFTBoxcar dev(plan, cfg, true, gpu);
+    std::vector<RawCandidate> a;
+    std::vector<RawCandidate> b;
+    for (SizeType k = 0; k < 2; ++k) {
+        append(a, host.execute(std::span<const uint8_t>(in.packed[k])));
+        const thrust::device_vector<uint8_t> d(in.packed[k].begin(),
+                                               in.packed[k].end());
+        static_cast<void>(dev.execute(dspan_u8(d)));
+        append(b, dev.copy_result());
+    }
+    auto tail = in.packed[2];
+    for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+        std::fill(tail.begin() + static_cast<std::ptrdiff_t>(c * 512 + 300),
+                  tail.begin() + static_cast<std::ptrdiff_t>((c + 1) * 512),
+                  uint8_t{0xFF});
+    }
+    append(a, host.drain(std::span<const uint8_t>(tail), 300));
+    const thrust::device_vector<uint8_t> d_tail(tail.begin(), tail.end());
+    append(b, dev.drain(dspan_u8(d_tail), 300));
+    REQUIRE(a.size() > 4);
+    compare_exact(b, a);
+
+    BoxcarConfig fcfg = cfg;
+    fcfg.input_nbits  = 32;
+    fcfg.input_mean   = 0.0F;
+    FDMTFFTBoxcar fhost(plan, fcfg, true, gpu);
+    FDMTFFTBoxcar fdev(plan, fcfg, true, gpu);
+    auto ftail = in.floats[2];
+    for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+        std::fill(ftail.begin() + static_cast<std::ptrdiff_t>(c * 512 + 300),
+                  ftail.begin() + static_cast<std::ptrdiff_t>((c + 1) * 512),
+                  -900.0F);
+    }
+    std::vector<RawCandidate> fa;
+    std::vector<RawCandidate> fb;
+    append(fa, fhost.execute(in.floats[0]));
+    append(fb, fdev.execute(in.floats[0]));
+    append(fa, fhost.drain(std::span<const float>(ftail), 300));
+    const thrust::device_vector<float> d_ftail(ftail.begin(), ftail.end());
+    append(fb, fdev.drain(dspan_f(d_ftail), 300));
+    REQUIRE(fa.size() > 2);
+    compare_exact(fb, fa);
 }

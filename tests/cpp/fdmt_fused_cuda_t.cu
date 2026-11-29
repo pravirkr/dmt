@@ -449,7 +449,9 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (gpu)",
             std::bad_alloc,
             Catch::Matchers::MessageMatches(
                 Catch::Matchers::StartsWith(
-                    "FDMT (cuda): this configuration needs") &&
+                    "FDMT (" +
+                    std::string(to_string(test::gpu_exec().backend)) +
+                    "): this configuration needs") &&
                 Catch::Matchers::ContainsSubstring(
                     "is free on the device (nothing allocated)") &&
                 Catch::Matchers::ContainsSubstring("max_memory_bytes") &&

@@ -436,7 +436,8 @@ public:
     make_noise_model() const {
         const bool packed = config.input_nbits != 32;
         return std::make_unique<detail::BoxcarNoiseModel>(
-            plan, config, smear, std::max(1, exec.nthreads),
+            plan, config, smear,
+            exec.backend == Backend::kCPU ? std::max(1, exec.nthreads) : 1,
             packed ? std::span<const uint8_t>(ctor_mask)
                    : std::span<const uint8_t>{});
     }

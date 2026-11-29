@@ -23,10 +23,9 @@ All notable changes to `dmt` are listed here. The format follows
   default), `OverflowPolicy::kKeepBrightest`, `max_candidates_per_plane` and
   `plane_counts`, per-call kill masks on packed input, and
   `BoxcarConfig::per_call_masks`.
-- **GPU staging threads:** `Exec::cuda(device, nthreads)` /
-  `Exec::hip(device, nthreads)` (Python `nthreads=`, default 1, up to 4) caps
-  host-output staging workers; pass `nthreads=4` for 0.8.0 host-output speed on
-  large planes.
+- `FDMT::get_subband_variance_grid()` / `get_subband_sigma_grid()` (Python
+  too), as on `FDMTFFT`: the noise of every stepper subband view with the
+  engine's box smearing.
 - Keyword-only `out=` on host `FDMTFFT.execute` / `execute_time_major`
   (Python) and `dmt::dispersion_delay()` in `dmt/common/types.hpp`.
 - **Short final blocks:** `FDMT::execute_tail()` (valid mode) and
@@ -36,13 +35,35 @@ All notable changes to `dmt` are listed here. The format follows
   `FDMTBoxcar.drain(block, n_tail=..., kill_mask=...)`). Neither the first
   `n_tail` outputs nor any returned candidate depends on the padding; the
   stream then ends.
+- **`FDMTFFT` memory budget and short final block:** `max_memory_bytes` on
+  every `FDMTFFT` constructor and `estimate_memory()` (the last argument;
+  Python keyword-only), default 10 GiB as on the other engines: over it the
+  overlap-save segments are shortened until the instance fits, else
+  construction throws (`ValueError`; mode `roll` cannot be segmented).
+  `FDMTFFT::execute_tail()` (valid mode; host or device, float or packed;
+  Python `FDMTFFT.execute_tail(block, n_tail)`) reads the padding as zero:
+  with fractional delays the interpolation looks ahead, so the outputs before
+  stream time `block_start + n_tail` (`o < n_tail + output_latency`) are the
+  stream's, with zero signal after its end. The stream then ends.
+- **`FDMTFFTBoxcar` packed input, short final block and minimum memory:**
+  packed 1/2/4/8/16-bit input (`config.input_nbits`, host or device; Python
+  `uint8` arrays) is searched as the float rows `code - input_mean`, the
+  same candidates as float input of those values, from a float32 block held
+  inside `max_memory_bytes` (on the CPU an added copy; on a GPU the host-input
+  block, plus a device copy of one packed host block). `FDMTFFTBoxcar::drain(tail, n_tail)`
+  (host or device, float or packed; Python `drain(block, n_tail=...)`)
+  searches a short last block whose padding reads as zero, then drains.
+  `estimate_minimum_memory()` and `get_search_latency()` (Python
+  `search_latency`) as on `FDMTBoxcar`. Subband search stays unsupported.
+- `summary()` on `FDMTFFT`, `DDMT`, `SDMT`, `DDMTFFT` and `CohFDMT` (C++ and
+  Python), as on `FDMT`: the plan, then the engine and its memory.
 - **Mirrored baseband:** `BasebandFormat::descending` (subbands stored from
   the top down) and `BasebandFormat::lower_sideband` (inverted subband
   spectra), e.g. GUPPI `CHAN_BW < 0`, read directly by `CohFDMT` on the CPU
   and GPU (Python keyword-only `descending=`, `lower_sideband=`);
   `pack_baseband` writes them.
 - **Python device arrays on `FDMTBoxcar` and `FDMTFFTBoxcar`:** `execute()`
-  (and `FDMTBoxcar.drain(tail, ...)`) read PyTorch, CuPy, Numba and other
+  (and `drain(tail, ...)`) read PyTorch, CuPy, Numba and other
   DLPack / `__cuda_array_interface__` arrays in place, with `kill_mask=` and
   keyword-only `stream=`, and return host candidates.
 - **Python parity:** `CohFDMTPlan.fdmt_nsamps`, `fdmt_window_start`,
@@ -59,6 +80,20 @@ All notable changes to `dmt` are listed here. The format follows
 
 ### Changed
 
+- **GPU backends ignore `nthreads`:** compute runs on the device and all
+  host-side work (staging of host-memory calls, noise tables) runs on one
+  thread; `nthreads()` returns 1 on a GPU backend. Host-memory results of
+  16 MiB or more pipeline through two 8 MiB pinned buffers (0.8.0 used four
+  host threads); pass device arrays where host copies matter. Python
+  constructors accept `nthreads=` for every backend and ignore it on GPUs.
+- **`FDMTFFT` is bounded by `max_memory_bytes`:** an instance over the
+  10 GiB default (0.8.0 had no budget) now shortens its overlap-save segments
+  (the output moves at the float rounding level with integer delays, by the
+  interpolation kernel's tail with fractional ones) or throws; pass a larger
+  `max_memory_bytes` to keep the 0.8.0 segments.
+- **GPU error messages name the backend:** `(cuda)` on CUDA builds and
+  `(hip)` on HIP builds, e.g. `"FDMT (hip): ..."`; some messages said `(gpu)`
+  and HIP builds reported `(cuda)`.
 - **Breaking — strict Python host inputs:** waterfalls, packed arrays,
   in-place buffers and host `load_history` require exact dtype (`float32`,
   `uint8`, `complex64`) and C-contiguous layout, raising `ValueError` instead

@@ -62,7 +62,7 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
             run_skewed_ring(d.win_ring_u16);
         }
         gpu_utils::check_last_gpu_error(
-            "FDMT (cuda): integer skewed direct levels failed");
+            "FDMT (" DMT_GPU_NAME "): integer skewed direct levels failed");
         return;
     }
     auto* prefix =
@@ -84,8 +84,8 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
             thrust::raw_pointer_cast(d.leaves.data()), out,
             static_cast<int>(m_chunk), static_cast<int64_t>(m_half_elems),
             d.cpass, active, ntiles);
-    gpu_utils::check_last_gpu_error(
-        "FDMT (cuda): integer direct levels failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): integer direct levels failed");
 }
 
 template <typename T>
@@ -135,8 +135,8 @@ void FDMTCudaEngine::run_top_impl(const T* level_state,
             thrust::raw_pointer_cast(t.out_row.data()), t.ntrials, out,
             out_beam_stride, out_row_stride, m_chunk_pos, active, 0,
             m_skew_nbatches > 1 ? 0 : -1, true);
-        gpu_utils::check_last_gpu_error(
-            "FDMT (cuda): direct top target failed");
+        gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                        "): direct top target failed");
         if (update_meta) {
             m_top_stale     = false;
             m_current_level = t.target;
@@ -154,9 +154,11 @@ void FDMTCudaEngine::run_top_impl(const T* level_state,
         thrust::raw_pointer_cast(t.leaves.data()),
         thrust::raw_pointer_cast(t.out_row.data()), t.ntrials, out,
         out_beam_stride, out_row_stride, m_chunk_pos, active);
-    gpu_utils::check_last_gpu_error("FDMT (cuda): direct top failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct top failed");
     launch_top_ring_update<T>(level_state, level_stride, stream);
-    gpu_utils::check_last_gpu_error("FDMT (cuda): direct top rings failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct top rings failed");
     if (update_meta) {
         m_top_filled    = std::min<SizeType>(static_cast<SizeType>(t.max_ring),
                                              m_top_filled + m_active);
@@ -204,7 +206,7 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     const auto per_channel =
         static_cast<SizeType>(span + detail::kDirectTile + 1) * sizeof(float);
     constexpr std::string_view kLimMsg =
-        "FDMT (cuda): direct levels shared memory limit";
+        "FDMT (" DMT_GPU_NAME "): direct levels shared memory limit";
     const SizeType optin =
         !packed ? gpu_utils::dynamic_smem_limit(detail::kernel_direct_level<>,
                                                 m_device_id, kLimMsg)
@@ -259,7 +261,7 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
         d->kernel_setup.emplace_back([kernel, smem] {
             gpu_utils::raise_dynamic_smem(
                 kernel, smem,
-                "FDMT (cuda): direct levels shared-memory opt-in");
+                "FDMT (" DMT_GPU_NAME "): direct levels shared-memory opt-in");
         });
     };
     if (!packed) {
@@ -269,10 +271,10 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     } else {
         opt_in(detail::kernel_direct_level<uint32_t, uint64_t>);
     }
-    logging::debug("FDMT (cuda): levels 0..{} direct ({} subbands, {} "
-                   "leaves, window {}, {} channels per pass, {} B shared)",
-                   levels, d->nsubs, plan.leaves.size(), d->window, d->cpass,
-                   d->smem);
+    logging::debug(
+        "FDMT (" DMT_GPU_NAME "): levels 0..{} direct ({} subbands, {} "
+        "leaves, window {}, {} channels per pass, {} B shared)",
+        levels, d->nsubs, plan.leaves.size(), d->window, d->cpass, d->smem);
     m_direct_filled = static_cast<SizeType>(d->window);
     m_direct        = std::move(d);
     m_fused.reset();
@@ -399,8 +401,8 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                 launch_skewed_batch_mid<float>(b, lvl_ptr, stream);
             }
         }
-        gpu_utils::check_last_gpu_error(
-            "FDMT (cuda): skewed direct levels failed");
+        gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                        "): skewed direct levels failed");
         return;
     }
     detail::kernel_direct_prefix<Input>
@@ -422,7 +424,8 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
             reinterpret_cast<float*>(m_levels_d[d.levels].base),
             static_cast<int>(m_chunk), level_beam_stride(d.levels), d.cpass,
             active, ntiles);
-    gpu_utils::check_last_gpu_error("FDMT (cuda): direct levels failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct levels failed");
 }
 
 template <typename Input>
@@ -438,7 +441,8 @@ void FDMTCudaEngine::advance_direct_window(const Input& input,
     kernel_advance_history_window<Input><<<grid, block, 0, stream>>>(
         m_direct_win_out, m_direct_win_in, input, nsubs,
         static_cast<int>(m_active), d.window);
-    gpu_utils::check_last_gpu_error("FDMT (cuda): direct window update failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct window update failed");
     m_direct_filled = std::min<SizeType>(static_cast<SizeType>(d.window),
                                          m_direct_filled + m_active);
 }
@@ -466,8 +470,8 @@ void FDMTCudaEngine::rebuild_direct_history(cudaStream_t stream) const {
             static_cast<int64_t>(m_ring_size),
             static_cast<int64_t>(m_fifo_size), m_next_pos);
     }
-    gpu_utils::check_last_gpu_error(
-        "FDMT (cuda): direct history rebuild failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct history rebuild failed");
     m_direct_stale = false;
 }
 
@@ -486,7 +490,7 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
         static_cast<SizeType>(dplan.max_span + detail::kDirectTile + 1) *
         sizeof(float);
     constexpr std::string_view kLimMsg =
-        "FDMT (cuda): skewed direct levels shared memory limit";
+        "FDMT (" DMT_GPU_NAME "): skewed direct levels shared memory limit";
     const SizeType optin = [&]() -> SizeType {
         if (!packed) {
             return std::min(
@@ -553,7 +557,8 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
         d->kernel_setup.emplace_back([kernel, smem] {
             gpu_utils::raise_dynamic_smem(
                 kernel, smem,
-                "FDMT (cuda): skewed direct levels shared-memory opt-in");
+                "FDMT (" DMT_GPU_NAME
+                "): skewed direct levels shared-memory opt-in");
         });
     };
     if (!packed) {
@@ -573,7 +578,8 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
             detail::kernel_direct_level_skewed<uint16_t, uint32_t, uint64_t>);
     }
     logging::debug(
-        "FDMT (cuda): levels 0..{} skewed direct ({} slices, {} leaves, "
+        "FDMT (" DMT_GPU_NAME
+        "): levels 0..{} skewed direct ({} slices, {} leaves, "
         "win_ring {} MiB, max_span {}, max_extra {}, {} B shared)",
         k, d->nsubs, dplan.leaves.size(),
         (total_ring * (packed ? (m_search_nbits <= 8 ? 1 : 2) : 4)) >> 20,
@@ -605,7 +611,8 @@ void FDMTCudaEngine::update_top_rings(cudaStream_t stream) {
     launch_top_ring_update<float>(
         reinterpret_cast<const float*>(m_levels_d[t.level].base),
         level_beam_stride(t.level), stream);
-    gpu_utils::check_last_gpu_error("FDMT (cuda): direct top rings failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct top rings failed");
     m_top_filled = std::min<SizeType>(static_cast<SizeType>(t.max_ring),
                                       m_top_filled + m_active);
 }
@@ -633,8 +640,8 @@ void FDMTCudaEngine::rebuild_top_history(cudaStream_t stream) const {
             static_cast<int64_t>(m_ring_size),
             static_cast<int64_t>(m_fifo_size), m_next_pos);
     }
-    gpu_utils::check_last_gpu_error(
-        "FDMT (cuda): direct top history rebuild failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): direct top history rebuild failed");
     m_top_stale = false;
 }
 

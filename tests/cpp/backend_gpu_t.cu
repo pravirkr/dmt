@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/dmt.hpp"
 
 #include "test_gpu_compat.cuh"
 #include "test_helpers.hpp"
@@ -53,6 +54,36 @@ TEST_CASE("pointer_device finds the device of CUDA memory", "[backend][gpu]") {
     check_gpu_call(cudaFree(dev_ptr));
 }
 #endif
+
+TEST_CASE("GPU backends ignore nthreads", "[backend][gpu]") {
+    STATIC_REQUIRE(Exec::cuda(3).nthreads == 1);
+    STATIC_REQUIRE(Exec::hip(3).nthreads == 1);
+    Exec exec     = test::gpu_exec();
+    exec.nthreads = 8;
+    const algorithms::FDMT fdmt(1000.0F, 1500.0F, 16, 64, 0.001F, 8, 0, 1, true,
+                                "valid", exec);
+    CHECK(fdmt.nthreads() == 1);
+    const algorithms::FDMTFFT fft(1000.0F, 1500.0F, 16, 64, 0.001F, 8, 0, 1,
+                                  true, "valid", exec);
+    CHECK(fft.nthreads() == 1);
+    const algorithms::DDMT ddmt(1000.0F, 1500.0F, 16, 0.001F, 10.0F, 1.0F, 0.0F,
+                                exec);
+    CHECK(ddmt.nthreads() == 1);
+    const std::vector<float> dms{0.0F, 5.0F, 10.0F};
+    const algorithms::DDMTFFT ddmt_fft(1000.0F, 1500.0F, 16, 0.001F, dms, exec);
+    CHECK(ddmt_fft.nthreads() == 1);
+    const algorithms::FDMTBoxcar boxcar(fdmt.get_plan(), {}, true, exec);
+    CHECK(boxcar.nthreads() == 1);
+    // Nor does the pinned staging of a large host result (estimate only):
+    // two 8 MiB buffers once the output plane reaches 16 MiB.
+    const plans::FDMTPlan big(1000.0F, 1500.0F, 64, 131072, 0.001F, 64);
+    Exec one        = exec;
+    one.nthreads    = 1;
+    const auto est8 = algorithms::FDMT::estimate_memory(big, true, exec);
+    const auto est1 = algorithms::FDMT::estimate_memory(big, true, one);
+    CHECK(est8.host_pinned == SizeType{16} << 20);
+    CHECK(est8.host_pinned == est1.host_pinned);
+}
 
 TEST_CASE("stream_wait orders a consumer stream after a producer",
           "[backend][gpu]") {

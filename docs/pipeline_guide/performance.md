@@ -431,11 +431,9 @@ construct the engine with `int_tree=False`.
 
 - **Threads** (`nthreads`): on the CPU, scaling is good up to the point where
   the memory bus saturates; on an AMD EPYC CPU, 8 threads give 6.2–6.7× over
-  1 thread (float input, automatic fusion). On a GPU backend, `nthreads` (default 1) caps the
-  host worker threads that pipeline host-memory results through pinned buffers
-  (up to 4 on `FDMT`, `FDMTFFT`, `DDMTFFT`, `CohFDMT`; pass `nthreads=4` for
-  multi-threaded host-output staging on large planes; device-memory calls do
-  not use it).
+  1 thread (float input, automatic fusion). GPU backends ignore `nthreads`:
+  compute runs on the device and the host-side work (staging host-memory
+  calls) on one thread, so pass device arrays where host copies matter.
 - **Block size** (`nsamps`): in valid mode the overlap-save history makes the
   result independent of the block size, so choose it for latency and
   throughput. Throughput is best between a few thousand and ~16K samples,

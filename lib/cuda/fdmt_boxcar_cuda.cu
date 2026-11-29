@@ -641,8 +641,9 @@ void FDMTBoxcarCudaEngine::allocate() {
     gpu_utils::set_device(m_device);
     const auto planned = memory_usage();
     const auto before  = gpu_utils::device_memory_info();
-    gpu_utils::check_free_memory("FDMTBoxcar (cuda)", planned.budgeted(),
-                                 before, gpu_utils::kAdviceBoxcar);
+    gpu_utils::check_free_memory("FDMTBoxcar (" DMT_GPU_NAME ")",
+                                 planned.budgeted(), before,
+                                 gpu_utils::kAdviceBoxcar);
     try {
         // The transform first: its failure reports this engine's need.
         m_driver->allocate();
@@ -650,7 +651,7 @@ void FDMTBoxcarCudaEngine::allocate() {
     } catch (const std::logic_error&) {
         throw; // the transform's own plan check, not an allocation
     } catch (const std::exception& e) {
-        throw gpu_utils::allocation_failure("FDMTBoxcar (cuda)",
+        throw gpu_utils::allocation_failure("FDMTBoxcar (" DMT_GPU_NAME ")",
                                             planned.budgeted(), before, e,
                                             gpu_utils::kAdviceBoxcar);
     }
@@ -664,7 +665,7 @@ void FDMTBoxcarCudaEngine::allocate() {
             }
         }
     } catch (const std::bad_alloc& e) {
-        throw gpu_utils::allocation_failure("FDMTBoxcar (cuda)",
+        throw gpu_utils::allocation_failure("FDMTBoxcar (" DMT_GPU_NAME ")",
                                             planned.budgeted(), before, e,
                                             gpu_utils::kAdviceBoxcar);
     }
@@ -673,10 +674,11 @@ void FDMTBoxcarCudaEngine::allocate() {
         got.peaks != planned.peaks || got.workspace != planned.workspace ||
         got.candidates != planned.candidates ||
         got.staging != planned.staging || got.host != planned.host) {
-        throw std::logic_error(
-            "FDMTBoxcar (cuda): allocation differs from the planned sizes");
+        throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                               "): allocation differs from the planned sizes");
     }
-    gpu_utils::check_last_gpu_error("FDMTBoxcar (cuda): allocation failed");
+    gpu_utils::check_last_gpu_error("FDMTBoxcar (" DMT_GPU_NAME
+                                    "): allocation failed");
     m_allocated = true;
 }
 
@@ -707,7 +709,8 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
         // The transform copies each chunk into its own reserved buffer.
         (void)run_search({}, [&] {
             if (!keep_rows({})) {
-                throw std::logic_error("FDMTBoxcar (gpu): host staging "
+                throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                                       "): host staging "
                                        "without kept rows");
             }
             m_driver->search(waterfall, *this);
@@ -715,8 +718,8 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
         return copy_result({});
     }
     if (m_input_d.size() != waterfall.size()) {
-        throw std::logic_error(
-            "FDMTBoxcar (gpu): host float staging buffer not reserved");
+        throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                               "): host float staging buffer not reserved");
     }
     gpu_utils::check_gpu_call(cudaMemcpyAsync(raw(m_input_d), waterfall.data(),
                                               waterfall.size_bytes(),
@@ -768,13 +771,15 @@ FDMTBoxcarCudaEngine::execute(std::span<const uint8_t> waterfall) {
     validate_packed(waterfall.size());
     if (!m_driver->stages_host_input()) {
         throw std::logic_error(
-            "FDMTBoxcar (gpu): packed host input requires a staging driver");
+            "FDMTBoxcar (" DMT_GPU_NAME
+            "): packed host input requires a staging driver");
     }
     gpu_utils::set_device(m_device);
     m_work.wait();
     (void)run_search({}, [&] {
         if (!keep_rows({})) {
-            throw std::logic_error("FDMTBoxcar (gpu): host staging "
+            throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                                   "): host staging "
                                    "without kept rows");
         }
         m_driver->search(waterfall, m_config.input_nbits, *this);
@@ -789,7 +794,8 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
     return run_search(queue, [&] {
         if (!keep_rows(queue)) {
             throw std::logic_error(
-                "FDMTBoxcar (gpu): packed input requires a driver with kept "
+                "FDMTBoxcar (" DMT_GPU_NAME
+                "): packed input requires a driver with kept "
                 "rows");
         }
         m_driver->search(waterfall, m_config.input_nbits, *this, queue);
@@ -803,7 +809,8 @@ bool FDMTBoxcarCudaEngine::zero_blocks() const noexcept {
 
 CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
     if (!zero_blocks()) {
-        throw std::logic_error("FDMTBoxcar (gpu): no zero-block execute");
+        throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                               "): no zero-block execute");
     }
     gpu_utils::set_device(m_device);
     m_work.wait();
@@ -896,6 +903,22 @@ void FDMTBoxcarCudaEngine::set_search_stop(uint64_t stop) noexcept {
     m_search_stop = stop;
 }
 
+// A short last block (drain(tail)): the transform reads its padding as zero
+// where that matters (FDMT-FFT); the causal FDMT driver ignores it.
+void FDMTBoxcarCudaEngine::set_valid_nsamps(SizeType n_valid) noexcept {
+    m_driver->set_valid_nsamps(n_valid);
+}
+
+bool FDMTBoxcarCudaEngine::has_float_staging() const noexcept {
+    return m_config.input_nbits == 32 &&
+           m_input_d.size() ==
+               m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
+}
+
+float* FDMTBoxcarCudaEngine::float_staging() noexcept {
+    return has_float_staging() ? raw(m_input_d) : nullptr;
+}
+
 uint64_t FDMTBoxcarCudaEngine::stream_position() const noexcept {
     return m_position;
 }
@@ -925,14 +948,16 @@ SizeType FDMTBoxcarCudaEngine::block_noise_bytes() const noexcept {
 void FDMTBoxcarCudaEngine::enable_block_noise(
     std::shared_ptr<const std::vector<uint64_t>> support) {
     if (m_config.input_nbits != 32 && !m_keep_in_transform) {
-        throw std::logic_error("FDMTBoxcar (gpu): per-call kill masks on "
+        throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                               "): per-call kill masks on "
                                "packed input need a driver with kept rows");
     }
     gpu_utils::set_device(m_device);
     const SizeType full = m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
     if (!m_keep_in_transform && m_input_d.size() < full) {
         if (!m_allocated) {
-            throw std::logic_error("FDMTBoxcar (gpu): per-call masks declared "
+            throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
+                                   "): per-call masks declared "
                                    "on a driver without kept rows");
         }
         m_work.wait(); // the staging buffer may still be read
@@ -1433,7 +1458,7 @@ const float* FDMTBoxcarCudaEngine::slot_of(const NoiseTables* tables,
         slot->id           = tables->id;
         return raw(slot->device);
     }
-    throw std::logic_error("FDMTBoxcar (gpu): no free table slot");
+    throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME "): no free table slot");
 }
 
 void FDMTBoxcarCudaEngine::commit_block_noise(cudaStream_t stream) {

@@ -244,8 +244,7 @@ FDMTMemoryEstimate estimate_fdmt(const plans::FDMTPlan& plan,
         e.host_staging =
             (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
             e.usage.output;
-        e.host_pinned =
-            detail::host_staging_pinned_bytes(e.usage.output, exec.nthreads);
+        e.host_pinned = detail::host_staging_pinned_bytes(e.usage.output);
     }
     return e;
 }
@@ -336,7 +335,8 @@ const plans::FDMTPlan& FDMT::get_plan() const noexcept {
 SizeType FDMT::get_nbeams() const noexcept { return m_impl->m_cfg.nbeams; }
 Backend FDMT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
 int FDMT::nthreads() const noexcept {
-    return std::max(1, m_impl->m_cfg.exec.nthreads);
+    return backend() == Backend::kCPU ? std::max(1, m_impl->m_cfg.exec.nthreads)
+                                      : 1;
 }
 int FDMT::device() const noexcept {
     return m_impl->on_cpu() ? -1 : m_impl->m_cfg.exec.device;
@@ -532,6 +532,17 @@ FDMT::get_effective_variance_grid(SizeType boxcar_width) const {
 std::vector<float> FDMT::get_effective_sigma_grid(SizeType boxcar_width) const {
     return m_impl->m_plan.get_effective_sigma_grid(
         boxcar_width, m_impl->m_cfg.use_box_smearing);
+}
+std::vector<float> FDMT::get_subband_variance_grid(
+    SizeType level, SizeType subband, SizeType boxcar_width) const {
+    return m_impl->m_plan.get_subband_variance_grid(
+        level, subband, boxcar_width, m_impl->m_cfg.use_box_smearing);
+}
+std::vector<float> FDMT::get_subband_sigma_grid(SizeType level,
+                                                SizeType subband,
+                                                SizeType boxcar_width) const {
+    return m_impl->m_plan.get_subband_sigma_grid(
+        level, subband, boxcar_width, m_impl->m_cfg.use_box_smearing);
 }
 
 void FDMT::reset_history() noexcept {

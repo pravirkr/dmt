@@ -144,7 +144,8 @@ void bind_ddmt_fft(py::module_& mod) {
         f_min, f_max, nchans, tsamp, dm_max, dm_step, dm_min, dm_arr, levin, plan
             As for :class:`DDMT`.
         nthreads : int, optional
-            OpenMP threads (CPU) or host-staging worker cap (GPU; default 1).
+            OpenMP threads on the CPU backend (default 1); GPU backends
+            ignore it.
         nbits : int, optional
             Input precision: 32 (float) or 1, 2, 4, 8, 16 (packed).
         kill_mask : array_like, optional
@@ -280,6 +281,8 @@ void bind_ddmt_fft(py::module_& mod) {
             "memory_usage", &DDMTFFT::get_memory_usage,
             "DDMTFFTMemoryUsage: bytes held now (buffers are made by the "
             "calls that need them; see estimate_memory).")
+        .def("summary", &DDMTFFT::summary,
+             "Human-readable summary: plan, engine configuration and memory.")
         .def_property_readonly("backend",
                                [](const DDMTFFT& e) {
                                    return std::string(to_string(e.backend()));

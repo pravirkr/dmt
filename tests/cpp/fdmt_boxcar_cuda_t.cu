@@ -927,7 +927,8 @@ TEST_CASE("FDMTBoxcar GPU host input staged per chunk equals device input",
 
 TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (gpu)",
           "[boxcar][gpu][budget]") {
-    const Exec gpu     = test::gpu_exec();
+    const Exec gpu = test::gpu_exec();
+    const std::string name(to_string(gpu.backend));
     const SizeType big = algorithms::kFDMTDefaultMaxMemory;
     for (const auto& c : estimate_cases(gpu)) {
         INFO(c.name << " beams " << c.beams);
@@ -986,15 +987,16 @@ TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (gpu)",
                        algorithms::kFDMTAutoFuse, 0, SIZE_MAX / 2),
             std::bad_alloc,
             Catch::Matchers::MessageMatches(
-                Catch::Matchers::StartsWith(
-                    "FDMTBoxcar (cuda): this configuration needs") &&
+                Catch::Matchers::StartsWith("FDMTBoxcar (" + name +
+                                            "): this configuration needs") &&
                 Catch::Matchers::ContainsSubstring(
                     "is free on the device (nothing allocated)") &&
                 Catch::Matchers::ContainsSubstring("max_memory_bytes") &&
                 Catch::Matchers::ContainsSubstring(
                     "estimate_minimum_memory()") &&
                 !Catch::Matchers::ContainsSubstring("nsamps") &&
-                !Catch::Matchers::ContainsSubstring("FDMT (cuda): this")));
+                !Catch::Matchers::ContainsSubstring("FDMT (" + name +
+                                                    "): this")));
     }
 }
 

@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -73,7 +74,8 @@ public:
          SizeType nbeams,
          bool shared_sums   = false,
          bool estimate_only = false)
-        : m_plan(std::move(plan)),
+        : m_shared_sums(shared_sums),
+          m_plan(std::move(plan)),
           m_cfg{.nbeams           = require_nbeams(nbeams, shared_sums),
                 .exec             = exec,
                 .defer_allocation = estimate_only},
@@ -83,6 +85,7 @@ public:
         m_plan.seal();
     }
 
+    bool m_shared_sums; ///< SDMT
     // The engine holds a reference to m_plan; declaration order matters.
     plans::DDMTPlan m_plan;
     detail::DDMTEngineConfig m_cfg;
@@ -193,13 +196,36 @@ const plans::DDMTPlan& DDMT::get_plan() const noexcept {
 SizeType DDMT::get_nbeams() const noexcept { return m_impl->m_cfg.nbeams; }
 Backend DDMT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
 int DDMT::nthreads() const noexcept {
-    return std::max(1, m_impl->m_cfg.exec.nthreads);
+    return backend() == Backend::kCPU ? std::max(1, m_impl->m_cfg.exec.nthreads)
+                                      : 1;
 }
 int DDMT::device() const noexcept {
     return backend() == Backend::kCPU ? -1 : m_impl->m_cfg.exec.device;
 }
 DDMTMemoryUsage DDMT::get_memory_usage() const noexcept {
     return m_impl->m_engine->memory_usage();
+}
+std::string DDMT::summary() const {
+    const auto mem = get_memory_usage();
+    const auto mib = [](SizeType b) {
+        return static_cast<double>(b) / 1048576.0;
+    };
+    return get_plan().summary() +
+           fmt::format(
+               "*** {} ({}) ***\n{}, nbeams {}{}\n"
+               "Memory: plan {:.1f} MiB, history {:.1f} MiB, staging {:.1f} "
+               "MiB (total {:.1f} MiB)\n",
+               m_impl->m_shared_sums ? "SDMT" : "DDMT", to_string(backend()),
+               backend() == Backend::kCPU
+                   ? fmt::format("{} threads", nthreads())
+                   : fmt::format("device {}", device()),
+               get_nbeams(),
+               backend() == Backend::kCPU
+                   ? std::string{}
+                   : fmt::format(", host-call gulp {} samples",
+                                 get_gulp_size()),
+               mib(mem.plan), mib(mem.history), mib(mem.staging),
+               mib(mem.total()));
 }
 
 void DDMT::execute(std::span<const float> waterfall, std::span<float> dmt) {

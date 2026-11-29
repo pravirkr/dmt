@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "dmt/common/backend.hpp"
@@ -78,7 +79,7 @@ public:
     [[nodiscard]] const plans::CohFDMTPlan& get_plan() const noexcept;
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
     [[nodiscard]] int device() const noexcept;
@@ -97,6 +98,10 @@ public:
     [[nodiscard]] SizeType get_buffer_size() const noexcept;
     /// @brief Memory allocated by the engine
     [[nodiscard]] plans::CohFDMTMemoryUsage get_memory_usage() const noexcept;
+    /// @brief Human-readable summary: the plan (see CohFDMTPlan::summary()),
+    /// then the engine (backend, threads or device, block geometry) and its
+    /// memory breakdown.
+    [[nodiscard]] std::string summary() const;
 
     /**
      * @brief Memory an instance built with these arguments would allocate,

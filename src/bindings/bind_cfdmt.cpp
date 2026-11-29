@@ -355,7 +355,8 @@ void bind_cfdmt(py::module_& mod) {
         config : CohFDMTConfig
             The search.
         nthreads : int, optional
-            OpenMP threads (CPU) or host-staging worker cap (GPU; default 1).
+            OpenMP threads on the CPU backend (default 1); GPU backends
+            ignore it.
         backend : {'cpu', 'cuda', 'hip'}, optional
             Keyword-only. Where to run (default ``'cpu'``).
         device : int, optional
@@ -396,6 +397,8 @@ void bind_cfdmt(py::module_& mod) {
             },
             "Bytes allocated by the engine, by kind (``output`` is the "
             "caller's result buffer and not part of ``total``).")
+        .def("summary", &CohFDMT::summary,
+             "Human-readable summary: plan, engine configuration and memory.")
         .def_static(
             "estimate_memory",
             [](const CohFDMTConfig& config, int nthreads,
@@ -495,7 +498,8 @@ void bind_cfdmt(py::module_& mod) {
         seed : int, optional
             Noise seed.
         nthreads : int, optional
-            Threads for the transforms.
+            Threads for the transforms on the CPU backend; GPU backends
+            ignore it.
 
         Returns
         -------

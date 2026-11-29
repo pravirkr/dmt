@@ -228,7 +228,8 @@ void bind_ddmt(py::module_& mod) {
         plan : DDMTPlan, optional
             Pre-configured DDMT plan.
         nthreads : int, optional
-            OpenMP threads (CPU) or host-staging worker cap (GPU; default 1).
+            OpenMP threads on the CPU backend (default 1); GPU backends
+            ignore it.
         nbits : int, optional
             Bit precision per sample (32 for float, or 1, 2, 4, 8, 16 for packed integer).
         kill_mask : array_like, optional
@@ -285,6 +286,8 @@ void bind_ddmt(py::module_& mod) {
         .def_property_readonly(
             "memory_usage", &DDMT::get_memory_usage,
             "DDMTMemoryUsage: bytes held now (see estimate_memory).")
+        .def("summary", &DDMT::summary,
+             "Human-readable summary: plan, engine (DDMT or SDMT) and memory.")
         .def(
             "execute",
             [](DDMT& ddmt, const py::array& waterfall_obj,

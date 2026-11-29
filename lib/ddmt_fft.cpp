@@ -5,6 +5,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -220,7 +221,8 @@ const plans::DDMTPlan& DDMTFFT::get_plan() const noexcept {
 SizeType DDMTFFT::get_nbeams() const noexcept { return m_impl->m_cfg.nbeams; }
 Backend DDMTFFT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
 int DDMTFFT::nthreads() const noexcept {
-    return std::max(1, m_impl->m_cfg.exec.nthreads);
+    return backend() == Backend::kCPU ? std::max(1, m_impl->m_cfg.exec.nthreads)
+                                      : 1;
 }
 int DDMTFFT::device() const noexcept {
     return backend() == Backend::kCPU ? -1 : m_impl->m_cfg.exec.device;
@@ -230,6 +232,29 @@ DDMTFFTMemoryUsage DDMTFFT::get_memory_usage() const noexcept {
 }
 DDMTFFTOptions DDMTFFT::get_options() const noexcept {
     return m_impl->m_cfg.options;
+}
+std::string DDMTFFT::summary() const {
+    const auto mem = get_memory_usage();
+    const auto mib = [](SizeType b) {
+        return static_cast<double>(b) / 1048576.0;
+    };
+    const auto opt = get_options();
+    return get_plan().summary() +
+           fmt::format(
+               "*** DDMTFFT ({}) ***\n{}, nbeams {}, method {} (tolerance "
+               "{:g}), guard {}, max delay {} samples, suggested block {} "
+               "samples\n"
+               "Memory: plan {:.1f} MiB, history {:.1f} MiB, transform {:.1f} "
+               "MiB, workspace {:.1f} MiB, staging {:.1f} MiB (total {:.1f} "
+               "MiB)\n",
+               to_string(backend()),
+               backend() == Backend::kCPU
+                   ? fmt::format("{} threads", nthreads())
+                   : fmt::format("device {}", device()),
+               get_nbeams(), method_used(), opt.tolerance, opt.guard,
+               get_max_delay(), get_suggested_nsamps(), mib(mem.plan),
+               mib(mem.history), mib(mem.transform), mib(mem.workspace),
+               mib(mem.staging), mib(mem.total()));
 }
 std::string_view DDMTFFT::method_used() const noexcept {
     return m_impl->m_engine->method_used();

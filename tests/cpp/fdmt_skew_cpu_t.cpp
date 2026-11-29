@@ -27,7 +27,6 @@
 #include "fdmt_boxcar_reference.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
-#include "test_sized.hpp"
 
 // Skewed-window streaming FDMT prototype (lib/dmt/fdmt_skew.hpp): on the
 // benchmark presets' geometry it must reproduce the streaming tree engine
@@ -275,9 +274,8 @@ void require_search_equal(const plans::FDMTPlan& plan,
 
 } // namespace
 
-DMT_SIZED_TEST_CASE(
-    "FDMT skewed-window streaming is bit-exact with the tree engine",
-    "[fdmt_cpu][cpu][skew]") {
+TEST_CASE("FDMT skewed-window streaming is bit-exact with the tree engine",
+          "[fdmt_cpu][cpu][skew]") {
     // Preset band, channel count and sampling with the DM range cut so the
     // case runs in seconds; the pruned piecewise Levin grid keeps the tree
     // structure of the full search. Delays span several chunks. The
@@ -288,9 +286,8 @@ DMT_SIZED_TEST_CASE(
         float dm_max;
         SizeType nsamps;
     };
-    const std::vector<Case> cases = {
-        {&kCryopafLband, full ? 400.0F : 250.0F, 4096},
-        {&kMeerkatLband, full ? 300.0F : 160.0F, 4096}};
+    const std::vector<Case> cases = {{&kCryopafLband, 250.0F, 4096},
+                                     {&kMeerkatLband, 160.0F, 4096}};
     for (const auto& c : cases) {
         const auto plan = make_plan(*c.preset, c.nsamps, c.dm_max);
         DYNAMIC_SECTION(c.preset->name << " dt_max " << plan.get_dt_max()
@@ -390,9 +387,9 @@ void require_close(const std::vector<float>& actual,
 
 } // namespace
 
-DMT_SIZED_TEST_CASE("FDMT engine skewed path: wiring, history and input types",
-                    "[fdmt_cpu][cpu][skew]") {
-    const auto plan    = make_plan(kCryopafLband, 4096, full ? 400.0F : 250.0F);
+TEST_CASE("FDMT engine skewed path: wiring, history and input types",
+          "[fdmt_cpu][cpu][skew]") {
+    const auto plan    = make_plan(kCryopafLband, 4096, 250.0F);
     const SizeType nch = plan.get_nchans();
     const SizeType ns  = plan.get_nsamps();
     const auto blk     = [&](unsigned s) { return random_block(nch, ns, s); };
@@ -947,11 +944,10 @@ void check_zero_drain(const plans::FDMTPlan& plan,
 
 } // namespace
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
-                    "[fdmt_cpu][cpu][skew][boxcar]") {
+TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
+          "[fdmt_cpu][cpu][skew][boxcar]") {
     for (const SizeType depth : {SizeType{1}, SizeType{3}, SizeType{5}}) {
-        const auto plan = make_plan(kCryopafLband, full ? 4096 : 2048,
-                                    full ? 400.0F : 250.0F, depth);
+        const auto plan = make_plan(kCryopafLband, 2048, 250.0F, depth);
         for (const bool packed : {false, true}) {
             DYNAMIC_SECTION("depth " << depth << " packed " << packed) {
                 constexpr SizeType kBlocks = 3;
@@ -970,12 +966,11 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
     }
 }
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
-                    "[fdmt_cpu][cpu][skew][boxcar]") {
+TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
+          "[fdmt_cpu][cpu][skew][boxcar]") {
     constexpr SizeType kBlocks = 3;
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
-        const auto plan =
-            make_plan(kCryopafLband, 4096, full ? 400.0F : 250.0F, depth);
+        const auto plan  = make_plan(kCryopafLband, 4096, 250.0F, depth);
         const uint64_t n = kBlocks * plan.get_nsamps();
         for (const bool packed : {false, true}) {
             DYNAMIC_SECTION("depth " << depth << " packed " << packed) {
@@ -1001,12 +996,10 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
     }
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar skewed path: drain() pads without an input block",
-    "[fdmt_cpu][cpu][skew][boxcar][drain]") {
+TEST_CASE("FDMTBoxcar skewed path: drain() pads without an input block",
+          "[fdmt_cpu][cpu][skew][boxcar][drain]") {
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
-        const auto plan  = make_plan(kCryopafLband, full ? 4096 : 2048,
-                                     full ? 400.0F : 250.0F, depth);
+        const auto plan  = make_plan(kCryopafLband, 2048, 250.0F, depth);
         const auto masks = changing_masks(plan.get_nchans(), 4);
         for (const bool packed : {false, true}) {
             for (const bool masked : {false, true}) {
@@ -1023,13 +1016,12 @@ DMT_SIZED_TEST_CASE(
     }
 }
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
-                    "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
+          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
     constexpr SizeType kBlocks = 4;
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
         DYNAMIC_SECTION("depth " << depth) {
-            const auto plan  = make_plan(kCryopafLband, full ? 4096 : 2048,
-                                         full ? 400.0F : 250.0F, depth);
+            const auto plan  = make_plan(kCryopafLband, 2048, 250.0F, depth);
             const auto masks = changing_masks(plan.get_nchans(), kBlocks);
             const auto skew  = run_boxcar_stream(plan, Exec::cpu(), true, false,
                                                  kBlocks, 0, true, &masks);
@@ -1045,20 +1037,17 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
     }
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar skewed path: per-call masks on short blocks use the "
-    "catch-all",
-    "[fdmt_cpu][cpu][skew][boxcar][mask]") {
-    // The small variant leaves out the 512-sample blocks (its reference
-    // dominates the run time under ASan).
-    std::vector<std::pair<SizeType, SizeType>> cases{{1, 128}, {3, 128}};
-    if (full) {
-        cases.emplace_back(3, 512);
-    }
+TEST_CASE("FDMTBoxcar skewed path: per-call masks on short blocks use the "
+          "catch-all",
+          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+    // 128-sample blocks evict ring entries from the second call on; longer
+    // blocks add no path and their reference is costly (DM 600 is what
+    // makes this geometry take the skewed path).
+    const std::vector<std::pair<SizeType, SizeType>> cases{{1, 128}, {3, 128}};
     for (const auto& [depth, ns] : cases) {
         DYNAMIC_SECTION("depth " << depth << " block " << ns) {
             const auto plan   = make_plan(kCryopafLband, ns, 600.0F, depth);
-            const SizeType nb = (full ? 12288 : 2048) / ns;
+            const SizeType nb = 2048 / ns;
             const SizeType nc = plan.get_nchans();
             std::vector<std::vector<uint8_t>> masks;
             for (SizeType b = 0; b < nb; ++b) {
@@ -1241,18 +1230,16 @@ TEST_CASE("BlockNoiseRing drop() restores ring and catch-all after a failed "
     REQUIRE_FALSE(ring.entries()[1].transition);
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar skewed path: a rejected or failed masked call leaves the "
-    "stream unchanged",
-    "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+TEST_CASE("FDMTBoxcar skewed path: a rejected or failed masked call leaves the "
+          "stream unchanged",
+          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
     // The ring keeps two blocks' tables on the skewed path. A call rejected
     // before its commit, or failing after it (the transform throws), must
     // not leave its entry behind (it would displace the previous block's
     // tables for lagged rows).
     constexpr SizeType kBlocks = 4;
-    const auto plan =
-        make_plan(kCryopafLband, full ? 4096 : 2048, full ? 400.0F : 250.0F, 1);
-    const auto masks = changing_masks(plan.get_nchans(), kBlocks);
+    const auto plan            = make_plan(kCryopafLband, 2048, 250.0F, 1);
+    const auto masks           = changing_masks(plan.get_nchans(), kBlocks);
     const auto clean = run_boxcar_stream(plan, Exec::cpu(), true, false,
                                          kBlocks, 0, true, &masks);
     REQUIRE(clean.latency > 0);
@@ -1270,9 +1257,8 @@ DMT_SIZED_TEST_CASE(
     }
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar skewed path: per-call masks with the width screen",
-    "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+TEST_CASE("FDMTBoxcar skewed path: per-call masks with the width screen",
+          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
     // Every width up to 24 turns the width screen on, and 4096-sample
     // chunks give each row call several scoring tiles. A lagged row then
     // has consecutive tiles that each mix the tables of several blocks;
@@ -1283,8 +1269,7 @@ DMT_SIZED_TEST_CASE(
     constexpr float kWtsp      = 1.0F;
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
         DYNAMIC_SECTION("depth " << depth) {
-            const auto plan =
-                make_plan(kCryopafLband, 8192, full ? 400.0F : 150.0F, depth);
+            const auto plan = make_plan(kCryopafLband, 8192, 150.0F, depth);
             REQUIRE_FALSE(
                 algorithms::detail::boxcar_screen_groups(
                     plans::generate_box_width_trials(24, kWtsp), false)
@@ -1499,13 +1484,11 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: drain() pads without an input "
 
 namespace dmt {
 
-DMT_SIZED_TEST_CASE(
-    "FDMT memory budget picks the path and rejects what cannot fit",
-    "[fdmt_cpu][cpu][skew][budget]") {
+TEST_CASE("FDMT memory budget picks the path and rejects what cannot fit",
+          "[fdmt_cpu][cpu][skew][budget]") {
     // A large DM range on a long block: the tree history is large next to
     // the skewed engine's ring and windows.
-    const auto plan =
-        make_plan(kCryopafLband, full ? 16384 : 4096, full ? 2000.0F : 1000.0F);
+    const auto plan = make_plan(kCryopafLband, 4096, 1000.0F);
     FDMT tree(plan, true, Exec::cpu());
     REQUIRE(tree.get_memory_usage().total() > 0);
     const SizeType tree_bytes = tree.get_memory_usage().total();

@@ -110,7 +110,7 @@ struct FDMTMemoryEstimate {
     SizeType host_staging{0};
     /// GPU backends: pinned host bytes the first host-memory execute() or
     /// finalize() adds when the output plane reaches the staging threshold
-    /// (2 * min(max(1, nthreads), 4) * 8 MiB); 0 for smaller outputs,
+    /// (16 MiB); 0 for smaller outputs,
     /// device-memory calls, and the CPU.
     SizeType host_pinned{0};
 };
@@ -141,9 +141,9 @@ struct FDMTMemoryEstimate {
  *   allocated on the first host call outside max_memory_bytes (reported in
  *   get_memory_usage().workspace once allocated), and blocks until the
  *   result is on the host. When the output plane reaches the pinned-staging
- *   threshold (2 * min(max(1, nthreads), 4) * 8 MiB), device-to-host copies
- *   pipeline through that many pinned host bytes across up to min(nthreads, 4)
- *   host worker threads (reported in get_memory_usage().pinned and
+ *   threshold (16 MiB), device-to-host copies pipeline through two 8 MiB
+ *   pinned host buffers on the calling thread (reported in
+ *   get_memory_usage().pinned and
  *   estimate_memory().host_pinned). Device memory (`DeviceSpan`) works on
  *   GPU backends only (the CPU backend throws std::invalid_argument) and is
  *   asynchronous on the given Stream.
@@ -185,10 +185,10 @@ public:
      * - "roll": Roll FDMT transform using rotation of the input waterfall.
      * (default: "valid").
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
-     * `Exec::cpu(8)` or `Exec::cuda(0)`. On a GPU, `Exec::cuda(device,
-     * nthreads)` sets the host worker threads that stage a host-memory
-     * result through pinned buffers (see above). It takes the place of the
-     * old `nthreads` / `device_id` argument; an `int` does not convert to it.
+     * `Exec::cpu(8)` or `Exec::cuda(0)`. GPU backends ignore
+     * `exec.nthreads`: compute runs on the device and the host-side work on
+     * one thread. It takes the place of the old `nthreads` / `device_id`
+     * argument; an `int` does not convert to it.
      * @throws std::invalid_argument if `exec.backend` is not in this build
      * (see available_backends()).
      * @param nbeams Number of independent beams to process together
@@ -442,7 +442,7 @@ public:
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
 
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
 
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
@@ -796,6 +796,15 @@ public:
      */
     [[nodiscard]] std::vector<float>
     get_effective_sigma_grid(SizeType boxcar_width = 1) const;
+    /// @brief Noise variance of every row of one stepper subband view (merge
+    /// @p level, subband index @p subband), with this engine's box smearing:
+    /// FDMTPlan::get_subband_variance_grid().
+    [[nodiscard]] std::vector<float> get_subband_variance_grid(
+        SizeType level, SizeType subband, SizeType boxcar_width = 1) const;
+    /// @brief sqrt of get_subband_variance_grid(): divide a view's rows by
+    /// it for S/N.
+    [[nodiscard]] std::vector<float> get_subband_sigma_grid(
+        SizeType level, SizeType subband, SizeType boxcar_width = 1) const;
 
     /**
      * @brief Resets the internal history buffer for valid-mode streaming across

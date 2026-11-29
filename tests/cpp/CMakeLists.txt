@@ -156,9 +156,9 @@ dmt_enable_coverage(${TARGET_ALLOC_TESTS})
 
 # Device tests are tagged [gpu] (or [parity]); they run on this build's GPU
 # backend (test names prefixed with it) and are labelled `gpu`, so
-# `ctest -LE gpu` runs the host tests only. Full-size versions of the
-# expensive host tests are tagged [slow] and labelled `slow` instead of `cpu`
-# (test_sized.hpp); the CI test presets skip them. One label each:
+# `ctest -LE gpu` runs the host tests only. Host tests that need a long run
+# to exercise their logic are tagged [slow] and labelled `slow` instead of
+# `cpu`; the CI test presets skip them. One label each:
 # catch_discover_tests does not pass a label list through. Every test runs
 # on one thread (OMP_NUM_THREADS=1): ctest runs tests in parallel, one per
 # core.

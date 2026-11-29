@@ -19,8 +19,17 @@ namespace dmt::algorithms {
  * candidates and result views. Each overlap-save segment's DM rows are
  * searched straight from the inverse transform, so no DM-time plane is
  * allocated. Input is float32 (nbeams, nchans, nsamps), low frequency first,
- * normalized to zero mean and known common noise sigma; packed input and
- * subband search (plan subband_depth > 0) are not supported.
+ * normalized to zero mean and known common noise sigma, or packed unsigned
+ * codes (config.input_nbits 1/2/4/8/16, FDMT byte order, independent row
+ * padding) with input_mean and noise_sigma in code units: a packed block is
+ * searched as the float rows code - input_mean (equal to float input of
+ * those values), converted into a float32 block inside the budget: on the
+ * CPU a copy the instance adds, on a GPU the device block host input is
+ * staged in anyway, plus a device copy of one packed host block. Subband
+ * search (plan subband_depth > 0) is
+ * not supported: the FFT engines inverse-transform only the root rows of
+ * each segment, and searching subbands would need every searched level's
+ * rows too.
  *
  * The analytical S/N is FDMTBoxcar's: a merge's shift, integer or
  * fractional, is an all-pass operation that leaves each channel's noise
@@ -33,7 +42,8 @@ namespace dmt::algorithms {
  * get_output_latency() samples: a block searches stream samples
  * [block_start - latency, block_end - latency). Pending excursions cross
  * blocks; at end of stream drain() searches the last latency samples and
- * emits them (flush() only emits). Host calls block; device
+ * emits them (flush() only emits); drain(tail, n_tail) first searches a
+ * short last block. Host calls block; device
  * calls are asynchronous on the given stream. Not safe for concurrent calls.
  *
  * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB) bounds
@@ -77,6 +87,22 @@ public:
                     bool fractional_delays             = true,
                     SizeType max_memory_bytes          = kFDMTDefaultMaxMemory,
                     std::span<const uint8_t> kill_mask = {});
+    /**
+     * @brief The smallest configuration of these arguments: estimate_memory()
+     * at the smallest max_memory_bytes an instance can be built with (the
+     * result's max_memory_bytes; one byte less throws), as
+     * FDMTBoxcar::estimate_minimum_memory(). It walks the constructor's
+     * segment halving (a few estimates). Throws as estimate_memory() for
+     * anything but the budget.
+     */
+    [[nodiscard]] static FDMTBoxcarMemoryEstimate
+    estimate_minimum_memory(const plans::FDMTPlan& plan,
+                            BoxcarConfig config                = {},
+                            bool use_box_smearing              = true,
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
     ~FDMTFFTBoxcar();
     FDMTFFTBoxcar(FDMTFFTBoxcar&&) noexcept;
     FDMTFFTBoxcar& operator=(FDMTFFTBoxcar&&) noexcept;
@@ -86,6 +112,11 @@ public:
     [[nodiscard]] CandidateResultView execute(std::span<const float> waterfall);
     [[nodiscard]] CandidateDeviceResultView
     execute(DeviceSpan<const float> waterfall, Stream stream = {});
+    /// Packed input (config.input_nbits < 32): (nbeams, nchans, row bytes).
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const uint8_t> waterfall);
+    [[nodiscard]] CandidateDeviceResultView
+    execute(DeviceSpan<const uint8_t> waterfall, Stream stream = {});
     [[nodiscard]] CandidateResultView flush();
     [[nodiscard]] CandidateDeviceResultView flush_device(Stream stream = {});
     /**
@@ -98,6 +129,26 @@ public:
      * ends the stream: execute() throws until reset_history().
      */
     [[nodiscard]] CandidateResultView drain();
+    /**
+     * End of stream with a short last block: searches the first @p n_tail
+     * samples of each channel of @p tail, then drains as drain(). @p tail
+     * is a whole block, laid out as for execute() (float or packed by
+     * config.input_nbits; host or device memory); its samples from
+     * @p n_tail on are padding and read as zero signal (as drain()'s
+     * padding: the fractional delays look ahead), never searched.
+     * get_searched_nsamps() then ends at the tail's n_tail-th sample, and
+     * no candidate reaches past it. Device input is read on @p stream; the
+     * call returns host results, as drain().
+     * @throws std::invalid_argument unless 1 <= n_tail <= nsamps.
+     */
+    [[nodiscard]] CandidateResultView drain(std::span<const float> tail,
+                                            SizeType n_tail);
+    [[nodiscard]] CandidateResultView drain(std::span<const uint8_t> tail,
+                                            SizeType n_tail);
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const float> tail, SizeType n_tail, Stream stream = {});
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const uint8_t> tail, SizeType n_tail, Stream stream = {});
     /// FDMT output samples [0, n) whose trailing endpoints every row has
     /// searched (after drain(), the whole stream; for a chan_dm plan this is
     /// the raw FDMT count without subtracting
@@ -128,6 +179,10 @@ public:
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
     /// Samples by which the search lags the input (0 with integer delays).
     [[nodiscard]] SizeType get_output_latency() const noexcept;
+    /// The same value under FDMTBoxcar's name (and
+    /// FDMTBoxcarMemoryEstimate::search_latency): input samples a stream
+    /// sample waits for before every row has searched it.
+    [[nodiscard]] uint64_t get_search_latency() const noexcept;
     [[nodiscard]] Backend backend() const noexcept;
     [[nodiscard]] int device() const noexcept;
     [[nodiscard]] int nthreads() const noexcept;

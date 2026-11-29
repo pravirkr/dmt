@@ -29,9 +29,13 @@ inline void check_fft_boxcar_estimates(const dmt::Exec& exec) {
         SizeType beams;
         std::vector<uint8_t> kill;
     };
+    BoxcarConfig packed = cfg;
+    packed.input_nbits  = 4;
+    packed.input_mean   = 7.0F;
     const std::vector<Case> cases{{"default", cfg, 1, {}},
                                   {"keep brightest", keep, 2, {}},
-                                  {"kill mask", cfg, 2, kill}};
+                                  {"kill mask", cfg, 2, kill},
+                                  {"packed", packed, 2, kill}};
     const auto check = [](const algorithms::FDMTBoxcarMemoryEstimate& e,
                           const FDMTFFTBoxcar& f) {
         const auto got = f.get_memory_usage();

@@ -316,7 +316,8 @@ public:
     SizeType num_subbands() const override {
         if (!m_is_initialized) {
             throw std::logic_error(
-                "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+                "FDMT (" DMT_GPU_NAME
+                "): Stepper is not initialized. Call reset() first.");
         }
         return m_plan.get_container().grids[m_current_level].size();
     }
@@ -826,7 +827,8 @@ private:
     [[nodiscard]] const float* current_level_f32() const {
         if (m_levels_d[m_current_level].type != Elem::kF32) {
             throw std::logic_error(fmt::format(
-                "FDMT (cuda): level {} is stored as an integer type "
+                "FDMT (" DMT_GPU_NAME
+                "): level {} is stored as an integer type "
                 "(int_tree); construct with int_tree=false to inspect "
                 "intermediate levels.",
                 m_current_level));

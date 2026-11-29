@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -132,7 +133,8 @@ __global__ void kernel_fill(const void* __restrict__ src,
     }
 }
 
-// New history: the last L samples of [history (L) | block (nsamps)].
+// New history: the last L samples of [history (L) | block (nsamps)]; block
+// samples from n_valid on read as zero.
 template <int NB>
 __global__ void kernel_update_history(const void* __restrict__ src,
                                       int64_t row_len,
@@ -140,7 +142,8 @@ __global__ void kernel_update_history(const void* __restrict__ src,
                                       float* __restrict__ hist_next,
                                       int64_t nrows,
                                       int64_t nsamps,
-                                      int64_t len) {
+                                      int64_t len,
+                                      int64_t n_valid) {
     const auto i =
         (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
     if (i >= len) {
@@ -149,8 +152,9 @@ __global__ void kernel_update_history(const void* __restrict__ src,
     for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
         const auto q = nsamps + i;
         hist_next[(row * len) + i] =
-            q < len ? hist[(row * len) + q]
-                    : read_sample<NB>(src, row, row_len, q - len);
+            q < len             ? hist[(row * len) + q]
+            : q - len < n_valid ? read_sample<NB>(src, row, row_len, q - len)
+                                : 0.0F;
     }
 }
 
@@ -450,7 +454,7 @@ public:
           m_frac(cfg.fractional_delays),
           m_max_segment(cfg.max_segment),
           m_plan(&plan),
-          m_host(cfg.exec.device, cfg.exec.nthreads) {
+          m_host(cfg.exec.device) {
         if (m_nbeams == 0) {
             throw std::invalid_argument("FDMTFFT: nbeams must be positive");
         }
@@ -473,8 +477,9 @@ public:
     void set_kernel_attributes() const {
         for (const auto kernel :
              {kernel_tree_stage<true>, kernel_tree_stage<false>}) {
-            gpu_utils::raise_dynamic_smem(
-                kernel, m_stage_smem, "FDMTFFT (cuda): shared-memory opt-in");
+            gpu_utils::raise_dynamic_smem(kernel, m_stage_smem,
+                                          "FDMTFFT (" DMT_GPU_NAME
+                                          "): shared-memory opt-in");
         }
     }
 
@@ -485,7 +490,8 @@ public:
         gpu_utils::set_device(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
-        gpu_utils::check_free_memory("FDMTFFT (cuda)", planned.total(), before,
+        gpu_utils::check_free_memory("FDMTFFT (" DMT_GPU_NAME ")",
+                                     planned.total(), before,
                                      gpu_utils::kAdviceBlocks);
         try {
             m_deferred.materialize();
@@ -493,7 +499,7 @@ public:
                 fill();
             }
         } catch (const std::exception& e) {
-            throw gpu_utils::allocation_failure("FDMTFFT (cuda)",
+            throw gpu_utils::allocation_failure("FDMTFFT (" DMT_GPU_NAME ")",
                                                 planned.total(), before, e,
                                                 gpu_utils::kAdviceBlocks);
         }
@@ -504,7 +510,8 @@ public:
             got.history != planned.history ||
             got.workspace != planned.workspace) {
             throw std::logic_error(
-                "FDMTFFT (cuda): allocation differs from the planned sizes");
+                "FDMTFFT (" DMT_GPU_NAME
+                "): allocation differs from the planned sizes");
         }
         m_allocated = true;
     }
@@ -614,6 +621,10 @@ public:
         return m_seg.hop;
     }
 
+    void set_valid_nsamps(SizeType n_valid) noexcept override {
+        m_valid_nsamps = n_valid;
+    }
+
     [[nodiscard]] FDMTMemoryUsage memory_usage() const noexcept override {
         // The stepper's own geometry, when it is not the execute() one.
         const Geo* step           = m_step_geo_own.get();
@@ -675,7 +686,7 @@ public:
             out_stage(), s);
         m_device_work.mark(s);
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
-                                  "FDMTFFT (cuda): reset");
+                                  "FDMTFFT (" DMT_GPU_NAME "): reset");
         m_host_dmt = dmt;
     }
 
@@ -697,7 +708,7 @@ public:
         start_stepper(packed_input(m_step_in_d.data(), nbits), out_stage(), s);
         m_device_work.mark(s);
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
-                                  "FDMTFFT (cuda): reset");
+                                  "FDMTFFT (" DMT_GPU_NAME "): reset");
         m_host_dmt = dmt;
     }
 
@@ -750,7 +761,7 @@ public:
             m_view_valid = false;
             --levels;
         }
-        gpu_utils::check_last_gpu_error("FDMTFFT (cuda): advance");
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): advance");
         m_device_work.mark(s);
     }
 
@@ -791,7 +802,7 @@ public:
         if (m_mode == FDMTMode::kValid) {
             update_history(m_step_src, s);
         }
-        gpu_utils::check_last_gpu_error("FDMTFFT (cuda): finalize");
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): finalize");
         if (!m_host_dmt.empty()) {
             host_finish(m_host_dmt);
             m_host_dmt = {};
@@ -1014,6 +1025,8 @@ private:
     DevBuf<float2> m_out_spec; // [beam][ndm][nb]
 
     uint64_t m_search_pos{0}; // execute_search(): stream position
+    // Samples per row that are data (execute_tail()); later ones read zero.
+    SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
 
     // History [beam][chan][m_hist_len] (valid mode), double-buffered.
     SizeType m_hist_len{0};
@@ -1106,9 +1119,11 @@ private:
         // kernels can take (read-only queries; allocate() opts them in).
         const auto smem_limit = std::min(
             gpu_utils::dynamic_smem_limit(kernel_tree_stage<true>, m_device_id,
-                                          "FDMTFFT (cuda): shared memory"),
+                                          "FDMTFFT (" DMT_GPU_NAME
+                                          "): shared memory"),
             gpu_utils::dynamic_smem_limit(kernel_tree_stage<false>, m_device_id,
-                                          "FDMTFFT (cuda): shared memory"));
+                                          "FDMTFFT (" DMT_GPU_NAME
+                                          "): shared memory"));
         const auto budget = std::min<SizeType>(
             kNodeBudget, smem_limit / (2 * kTileBins * sizeof(float2)));
         const auto stages = fdmt_fft::plan_tree_stages(m_dag, budget, kMaxOut);
@@ -1236,7 +1251,8 @@ private:
                     1.0F / static_cast<float>(n));
             }
             gpu_utils::check_gpu_call(cudaDeviceSynchronize(),
-                                      "FDMTFFT (cuda): level-0 windows");
+                                      "FDMTFFT (" DMT_GPU_NAME
+                                      "): level-0 windows");
         };
         if (g->w0.pending()) {
             m_after_alloc.emplace_back(std::move(fill_w0));
@@ -1320,7 +1336,7 @@ private:
         return m_out_d.data();
     }
     void host_finish(std::span<float> dmt) {
-        gpu_utils::check_last_gpu_error("FDMTFFT (cuda): execute");
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
         const gpu_host::ChunkedStager::Segment seg{
             dmt.data(), m_out_d.data(),
             m_nbeams * m_ndms * m_nsamps_out * sizeof(float)};
@@ -1361,12 +1377,14 @@ private:
                 kernel_fill<static_cast<int>(NB)><<<grid, kBlock, 0, s>>>(
                     in.data, static_cast<int64_t>(in.row_len), hist,
                     m_has_kill ? m_keep.data() : nullptr, win, nrows,
-                    static_cast<int>(m_nchans), static_cast<int64_t>(m_nsamps),
+                    static_cast<int>(m_nchans),
+                    // Block samples from the valid count on read as zero.
+                    static_cast<int64_t>(std::min(m_nsamps, m_valid_nsamps)),
                     static_cast<int64_t>(g.n_fft), static_cast<int64_t>(p0),
                     static_cast<int64_t>(zeros),
                     static_cast<int64_t>(m_hist_len));
             },
-            "FDMTFFT (gpu)");
+            "FDMTFFT (" DMT_GPU_NAME ")");
     }
 
     void update_history(const Input& in, cudaStream_t s) {
@@ -1385,9 +1403,11 @@ private:
                         m_hist[m_hist_cur].data(),
                         m_hist[m_hist_cur ^ 1].data(), nrows,
                         static_cast<int64_t>(m_nsamps),
-                        static_cast<int64_t>(m_hist_len));
+                        static_cast<int64_t>(m_hist_len),
+                        static_cast<int64_t>(
+                            std::min(m_nsamps, m_valid_nsamps)));
             },
-            "FDMTFFT (gpu)");
+            "FDMTFFT (" DMT_GPU_NAME ")");
         m_hist_cur ^= 1;
     }
 
@@ -1543,7 +1563,7 @@ private:
             m_search_pos += m_nsamps;
         }
         update_history(in, s);
-        gpu_utils::check_last_gpu_error("FDMTFFT (cuda): execute");
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
     }
 
     // ---- stepper ----
@@ -1584,7 +1604,7 @@ private:
             static_cast<int64_t>(m_dag.ncoords[0]), static_cast<int64_t>(g.nb),
             static_cast<int64_t>(m_nchans * g.nb),
             static_cast<int64_t>(m_max_coords * g.nb));
-        gpu_utils::check_last_gpu_error("FDMTFFT (cuda): reset");
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): reset");
         m_step_in     = m_state[0].data();
         m_step_out    = m_state[1].data();
         m_step_dmt    = dmt;
@@ -1627,7 +1647,7 @@ private:
             // Defined values in the rows a partial batch leaves untouched.
             gpu_utils::check_gpu_call(
                 cudaMemsetAsync(m_view_spec.data(), 0, m_view_spec.bytes(), s),
-                "FDMTFFT (cuda): view");
+                "FDMTFFT (" DMT_GPU_NAME "): view");
         }
         m_view_d.reserve(m_max_coords * std::max(nsv, m_nsamps_out));
         const auto skip = m_geom.skip;
@@ -1656,7 +1676,7 @@ private:
                 static_cast<int64_t>(skip));
         }
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
-                                  "FDMTFFT (cuda): view");
+                                  "FDMTFFT (" DMT_GPU_NAME "): view");
         m_view_valid   = true;
         m_view_h_valid = false;
     }
@@ -1672,11 +1692,140 @@ private:
             gpu_utils::check_gpu_call(
                 cudaMemcpy(m_view_h.data(), m_view_d.data(), n * sizeof(float),
                            cudaMemcpyDeviceToHost),
-                "FDMTFFT (cuda): host view");
+                "FDMTFFT (" DMT_GPU_NAME "): host view");
             m_view_h_valid = true;
         }
         return m_view_h.data();
     }
+};
+
+// Packed rows -> float rows (code - mean); samples from n_valid on read 0.
+template <int NB>
+__global__ void kernel_unpack_minus_mean(const uint8_t* __restrict__ src,
+                                         int64_t row_len,
+                                         float* __restrict__ dst,
+                                         int64_t nrows,
+                                         int64_t nsamps,
+                                         int64_t n_valid,
+                                         float mean) {
+    const auto t =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (t >= nsamps) {
+        return;
+    }
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        dst[(row * nsamps) + t] =
+            t < n_valid ? read_sample<NB>(src, row, row_len, t) - mean : 0.0F;
+    }
+}
+
+class PackedFloatBlockCuda final : public detail::PackedFloatBlock {
+public:
+    PackedFloatBlockCuda(SizeType rows,
+                         SizeType nsamps,
+                         SizeType nbits,
+                         float mean,
+                         int device,
+                         bool defer)
+        : m_rows(rows),
+          m_nsamps(nsamps),
+          m_nbits(nbits),
+          m_row_bytes(bit_pack_utils::packed_row_bytes(nsamps, nbits)),
+          m_mean(mean),
+          m_device(device) {
+        if (!valid_nbits(nbits)) {
+            throw std::invalid_argument(
+                "FDMTFFTBoxcar: input_nbits must be 1, 2, 4, 8 or 16");
+        }
+        gpu_utils::set_device(m_device);
+        const gpu_utils::DeferScope scope(defer ? &m_deferred : nullptr);
+        m_packed.reserve(m_rows * m_row_bytes);
+    }
+    ~PackedFloatBlockCuda() override {
+        try {
+            gpu_utils::set_device(m_device);
+            m_reads.wait();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
+    PackedFloatBlockCuda(const PackedFloatBlockCuda&)            = delete;
+    PackedFloatBlockCuda& operator=(const PackedFloatBlockCuda&) = delete;
+    PackedFloatBlockCuda(PackedFloatBlockCuda&&)                 = delete;
+    PackedFloatBlockCuda& operator=(PackedFloatBlockCuda&&)      = delete;
+
+    [[nodiscard]] SizeType bytes() const noexcept override {
+        return m_packed.bytes();
+    }
+    void allocate() override {
+        gpu_utils::set_device(m_device);
+        m_deferred.materialize();
+    }
+    DeviceSpan<const float> unpack(DeviceSpan<const uint8_t> packed,
+                                   SizeType n_valid,
+                                   float* dst,
+                                   Stream stream) override {
+        if (packed.size() != m_rows * m_row_bytes) {
+            throw std::invalid_argument(
+                fmt::format("FDMTFFTBoxcar: expected {} packed bytes, got {}",
+                            m_rows * m_row_bytes, packed.size()));
+        }
+        gpu_utils::set_device(m_device);
+        const auto s = to_cuda(stream);
+        m_reads.order(s);
+        run(packed.data(), n_valid, dst, s);
+        return {dst, m_rows * m_nsamps, {detail::kGPUBackend, m_device}};
+    }
+    DeviceSpan<const float> upload(std::span<const uint8_t> packed,
+                                   SizeType n_valid,
+                                   float* dst) override {
+        if (packed.size() != m_rows * m_row_bytes) {
+            throw std::invalid_argument(
+                fmt::format("FDMTFFTBoxcar: expected {} packed bytes, got {}",
+                            m_rows * m_row_bytes, packed.size()));
+        }
+        gpu_utils::set_device(m_device);
+        m_reads.wait();
+        gpu_utils::check_gpu_call(
+            cudaMemcpy(m_packed.data(), packed.data(), packed.size_bytes(),
+                       cudaMemcpyHostToDevice),
+            "FDMTFFTBoxcar (" DMT_GPU_NAME "): packed upload");
+        run(m_packed.data(), n_valid, dst, nullptr);
+        return {dst, m_rows * m_nsamps, {detail::kGPUBackend, m_device}};
+    }
+    void release(Stream stream) override {
+        gpu_utils::set_device(m_device);
+        m_reads.mark(to_cuda(stream));
+    }
+
+private:
+    void run(const uint8_t* src, SizeType n_valid, float* dst, cudaStream_t s) {
+        const auto nrows = static_cast<int64_t>(m_rows);
+        const dim3 grid(blocks_for(static_cast<int64_t>(m_nsamps)),
+                        grid_y(nrows));
+        bit_pack_utils::dispatch_nbits(
+            m_nbits,
+            [&]<unsigned NB>() {
+                kernel_unpack_minus_mean<static_cast<int>(NB)>
+                    <<<grid, kBlock, 0, s>>>(
+                        src, static_cast<int64_t>(m_row_bytes), dst, nrows,
+                        static_cast<int64_t>(m_nsamps),
+                        static_cast<int64_t>(std::min(n_valid, m_nsamps)),
+                        m_mean);
+            },
+            "FDMTFFTBoxcar (" DMT_GPU_NAME ")");
+        gpu_utils::check_last_gpu_error("FDMTFFTBoxcar (" DMT_GPU_NAME
+                                        "): unpack");
+    }
+
+    SizeType m_rows;
+    SizeType m_nsamps;
+    SizeType m_nbits;
+    SizeType m_row_bytes;
+    float m_mean;
+    int m_device;
+    gpu_utils::PendingList m_deferred;
+    DevBuf<uint8_t> m_packed;
+    gpu_utils::DeviceWorkFence m_reads;
 };
 
 } // namespace
@@ -1685,6 +1834,17 @@ std::unique_ptr<detail::FDMTFFTEngine>
 detail::make_fdmt_fft_gpu(const plans::FDMTPlan& plan,
                           const detail::FDMTFFTEngineConfig& cfg) {
     return std::make_unique<FDMTFFTCudaEngine>(plan, cfg);
+}
+
+std::unique_ptr<detail::PackedFloatBlock>
+detail::make_packed_float_block_gpu(SizeType rows,
+                                    SizeType nsamps,
+                                    SizeType nbits,
+                                    float mean,
+                                    int device,
+                                    bool defer) {
+    return std::make_unique<PackedFloatBlockCuda>(rows, nsamps, nbits, mean,
+                                                  device, defer);
 }
 
 } // namespace dmt::algorithms

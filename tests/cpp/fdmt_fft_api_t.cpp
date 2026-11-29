@@ -14,6 +14,7 @@
 
 #include "dmt/engines.hpp"
 
+#include "summary_cases.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
 
@@ -173,6 +174,11 @@ TEST_CASE("FDMTFFT history save and load resume a stream",
     }
     FDMTFFT roll(kFMin, kFMax, kNch, kNs, kTsamp, 48, 0, 1, true, "roll");
     CHECK(roll.history_state_size() == 0);
+}
+
+TEST_CASE("Engine summaries name the plan, backend and memory",
+          "[cpu][fdmt_fft_cpu]") {
+    test::summary::check_summaries(Exec::cpu(2));
 }
 
 TEST_CASE("FDMTFFT rejects bad packed input", "[cpu][fdmt_fft_cpu]") {

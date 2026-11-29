@@ -37,6 +37,14 @@ inline constexpr Backend kGPUBackend = Backend::kHIP;
 inline constexpr Backend kGPUBackend = Backend::kCUDA;
 #endif
 
+// to_string(kGPUBackend) as a string literal, for error prefixes such as
+// "FDMT (" DMT_GPU_NAME "): ...".
+#ifdef DMT_ENABLE_HIP
+#define DMT_GPU_NAME "hip"
+#else
+#define DMT_GPU_NAME "cuda"
+#endif
+
 /// Throws std::invalid_argument: `what` needs device memory, which the
 /// `backend` engine does not have.
 [[noreturn]] void throw_no_device_memory(std::string_view what,
@@ -56,18 +64,13 @@ void check_device(const Device& view,
 
 // GPU host-memory D2H staging parameters (shared by ChunkedStager and the
 // memory estimators so the threshold and pinned footprint cannot drift).
+// GPU backends stage on one host thread: two pinned chunks, used for
+// results of at least that size.
 inline constexpr SizeType kHostStagingChunkBytes = SizeType{8} << 20;
-inline constexpr int kHostStagingMaxWorkers      = 4;
-
-[[nodiscard]] constexpr int host_staging_workers(int nthreads) noexcept {
-    return std::clamp(nthreads, 1, kHostStagingMaxWorkers);
-}
 
 [[nodiscard]] constexpr SizeType
-host_staging_pinned_bytes(SizeType output_bytes, int nthreads) noexcept {
-    const SizeType need =
-        SizeType{2} * static_cast<SizeType>(host_staging_workers(nthreads)) *
-        kHostStagingChunkBytes;
+host_staging_pinned_bytes(SizeType output_bytes) noexcept {
+    const SizeType need = SizeType{2} * kHostStagingChunkBytes;
     return output_bytes >= need ? need : 0;
 }
 
@@ -498,6 +501,10 @@ public:
     virtual void allocate() = 0;
     /// Output samples per overlap-save segment (the search chunk).
     [[nodiscard]] virtual SizeType segment_nsamps() const noexcept { return 0; }
+    /// Input samples per channel row that are data (FDMTFFT::execute_tail()):
+    /// later samples of a block read as zero, in the transform and in the
+    /// history it keeps. SIZE_MAX (the default) reads whole blocks.
+    virtual void set_valid_nsamps(SizeType n_valid) noexcept = 0;
 
     // Host memory: every backend. Packed input is (nbeams, nchans,
     // row bytes) at `nbits` (LSB first), or with `time_major` (nbeams,
@@ -562,6 +569,43 @@ std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_cpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
 std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_gpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
+
+/// Packed input of FDMTFFTBoxcar on a GPU: a float32 device block of `rows`
+/// rows of nsamps samples, filled from packed rows (LSB first, nbits per
+/// sample) as code - mean into a float block the caller owns, with a device
+/// copy of one packed host block.
+class PackedFloatBlock {
+public:
+    PackedFloatBlock()                                   = default;
+    virtual ~PackedFloatBlock()                          = default;
+    PackedFloatBlock(const PackedFloatBlock&)            = delete;
+    PackedFloatBlock& operator=(const PackedFloatBlock&) = delete;
+    PackedFloatBlock(PackedFloatBlock&&)                 = delete;
+    PackedFloatBlock& operator=(PackedFloatBlock&&)      = delete;
+    /// Device bytes (sized at construction; allocate() allocates them).
+    [[nodiscard]] virtual SizeType bytes() const noexcept = 0;
+    virtual void allocate()                               = 0;
+    /// Unpacks a device block into the device float rows @p dst on
+    /// @p stream (samples from n_valid on read zero), after the search that
+    /// last read @p dst (release()).
+    virtual DeviceSpan<const float> unpack(DeviceSpan<const uint8_t> packed,
+                                           SizeType n_valid,
+                                           float* dst,
+                                           Stream stream) = 0;
+    /// Copies a host block to the device, then unpack()s it (legacy stream).
+    virtual DeviceSpan<const float>
+    upload(std::span<const uint8_t> packed, SizeType n_valid, float* dst) = 0;
+    /// The search that read the last result was enqueued on @p stream: the
+    /// next unpack() waits for it.
+    virtual void release(Stream stream) = 0;
+};
+
+std::unique_ptr<PackedFloatBlock> make_packed_float_block_gpu(SizeType rows,
+                                                              SizeType nsamps,
+                                                              SizeType nbits,
+                                                              float mean,
+                                                              int device,
+                                                              bool defer);
 
 // ---------------------------------------------------------------------------
 // CohFDMT

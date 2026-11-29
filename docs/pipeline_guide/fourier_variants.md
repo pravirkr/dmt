@@ -44,6 +44,16 @@ per-sample noise.
 - **`FDMTFFT`, valid mode.** The output lags the input by
   `get_output_latency()` (Python `output_latency`) = 64: output `o` is stream
   time `block_start - 64 + o`. Full, roll and integer mode have no latency.
+- **End of stream.** `FDMTFFT.execute_tail(block, n_tail)` takes a whole block
+  whose first `n_tail` samples are data and reads the rest as zero (the
+  look-ahead would otherwise read the padding). Outputs `o < n_tail + 64`
+  are the stream's. A tail longer than `nsamps - 64` leaves its last samples
+  past that block: run it, zero padded, through `execute()` and end with
+  `execute_tail()` of a zero block and `n_tail + 64 - nsamps`.
+- **Memory.** `max_memory_bytes` (default 10 GiB) bounds what the constructor
+  allocates; over it the overlap-save segments are shortened, as on
+  `FDMTFFTBoxcar`. The stepper's state is allocated on its first use,
+  outside the budget.
 - **Box smearing.** `FDMTFFT` uses the FDMT's dyadic box-mean weights
   ({ref}`box means <box-mean>`) but never rounds the means, for packed input
   too.

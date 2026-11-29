@@ -12,9 +12,10 @@ FDMTCudaEngine::FDMTCudaEngine(const plans::FDMTPlan& plan,
       m_mode(cfg.mode),
       m_nbeams(cfg.nbeams),
       m_plan(plan),
-      m_host(cfg.exec.device, cfg.exec.nthreads) {
+      m_host(cfg.exec.device) {
     if (m_nbeams == 0) {
-        throw std::invalid_argument("FDMT (cuda): nbeams must be at least 1");
+        throw std::invalid_argument("FDMT (" DMT_GPU_NAME
+                                    "): nbeams must be at least 1");
     }
     m_search_nbits = cfg.search_nbits;
     m_search_u32 =
@@ -63,13 +64,13 @@ void FDMTCudaEngine::allocate() {
     gpu_utils::set_device(m_device_id);
     const auto planned = get_memory_usage();
     const auto before  = gpu_utils::device_memory_info();
-    gpu_utils::check_free_memory("FDMT (cuda)", planned.total(), before,
-                                 gpu_utils::kAdviceBudget);
+    gpu_utils::check_free_memory("FDMT (" DMT_GPU_NAME ")", planned.total(),
+                                 before, gpu_utils::kAdviceBudget);
     try {
         m_pending.materialize();
     } catch (const std::exception& e) {
-        throw gpu_utils::allocation_failure("FDMT (cuda)", planned.total(),
-                                            before, e,
+        throw gpu_utils::allocation_failure("FDMT (" DMT_GPU_NAME ")",
+                                            planned.total(), before, e,
                                             gpu_utils::kAdviceBudget);
     }
     if (m_fused) {
@@ -79,10 +80,11 @@ void FDMTCudaEngine::allocate() {
     const auto got = get_memory_usage();
     if (got.plan != planned.plan || got.state != planned.state ||
         got.history != planned.history || got.workspace != planned.workspace) {
-        throw std::logic_error(
-            "FDMT (cuda): allocation differs from the planned sizes");
+        throw std::logic_error("FDMT (" DMT_GPU_NAME
+                               "): allocation differs from the planned sizes");
     }
-    gpu_utils::check_last_gpu_error("FDMT (cuda): allocation failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): allocation failed");
     m_allocated = true;
 }
 
@@ -264,7 +266,8 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
             }
         }
     }
-    gpu_utils::check_last_gpu_error("FDMT (gpu): constructor failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): constructor failed");
 }
 
 std::string FDMTCudaEngine::summary() const {
@@ -273,7 +276,7 @@ std::string FDMTCudaEngine::summary() const {
         return static_cast<double>(b) / 1048576.0;
     };
     const auto summary = fmt::format(
-        "*** FDMT (cuda) ***\n"
+        "*** FDMT (" DMT_GPU_NAME ") ***\n"
         "Mode: {}, device {}, nbeams {}, chunk {} of {} samples, "
         "fuse_levels {}, int_tree {}\n"
         "Device memory: plan {:.1f} MiB, state {:.1f} MiB, history {:.1f} "
@@ -367,7 +370,8 @@ void FDMTCudaEngine::check_int32_extents() const {
     const auto check = [&](SizeType value, std::string_view what) {
         if (value > kMax) {
             throw std::invalid_argument(fmt::format(
-                "FDMT (cuda): per-beam {} ({} elements) exceeds the 32-bit "
+                "FDMT (" DMT_GPU_NAME
+                "): per-beam {} ({} elements) exceeds the 32-bit "
                 "index range of the CUDA backend ({}); use a smaller "
                 "chunk_nsamps or block (nsamps), or fewer DM trials",
                 what, value, kMax));
@@ -386,7 +390,8 @@ void FDMTCudaEngine::check_int32_extents() const {
 void FDMTCudaEngine::check_root_output() const {
     if (m_search_only) {
         throw std::logic_error(
-            "FDMT (cuda): this engine was built for the search only and "
+            "FDMT (" DMT_GPU_NAME
+            "): this engine was built for the search only and "
             "writes no root output");
     }
 }
@@ -395,7 +400,8 @@ void FDMTCudaEngine::check_tree_ring_extent(SizeType ring_elems) {
     if (ring_elems >
         static_cast<SizeType>(std::numeric_limits<uint32_t>::max())) {
         throw std::invalid_argument(fmt::format(
-            "FDMT (cuda): per-beam tree history ({} elements) exceeds the "
+            "FDMT (" DMT_GPU_NAME
+            "): per-beam tree history ({} elements) exceeds the "
             "unsigned 32-bit index range of the CUDA backend ({}); use "
             "fewer DM trials or a lower maximum DM",
             ring_elems, std::numeric_limits<uint32_t>::max()));
@@ -413,7 +419,7 @@ void FDMTCudaEngine::run_kernel_setup() {
 
 SizeType FDMTCudaEngine::max_optin_smem_bytes() const {
     return gpu_utils::max_shared_mem_per_block(
-        m_device_id, "FDMT (cuda): shared memory limit");
+        m_device_id, "FDMT (" DMT_GPU_NAME "): shared memory limit");
 }
 
 SizeType FDMTCudaEngine::auto_smem_bytes() const {
@@ -485,8 +491,10 @@ void FDMTCudaEngine::adopt_fused_plan(const detail::FDMTFusedTilePlan& plan,
     fused->tile               = tile;
     fused->ntiles             = (plan.ntiles_nsamps + tile - 1) / tile;
     fused->ngroups            = plan.ngroups;
-    gpu_utils::check_last_gpu_error("FDMT (cuda): fused plan upload failed");
-    logging::debug("FDMT (cuda): fusing levels 0..{} (tile {} samples, {} "
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): fused plan upload failed");
+    logging::debug("FDMT (" DMT_GPU_NAME
+                   "): fusing levels 0..{} (tile {} samples, {} "
                    "groups, {} B shared)",
                    plan.fuse, tile, plan.ngroups, fused->smem_bytes);
     m_fused = std::move(fused);
@@ -987,10 +995,10 @@ bool FDMTCudaEngine::configure_windowed_top(plans::FDMTPlanContainer& relaid,
         t->emit_off[l] = off;
         t->emit_lag[l] = lag;
     }
-    logging::debug("FDMT (cuda): windowed top from level {} (subband "
-                   "depth {}, level {} {} MiB)",
-                   top_k, sub_depth, top_k,
-                   (t->win_top.size() * sizeof(float)) >> 20);
+    logging::debug(
+        "FDMT (" DMT_GPU_NAME "): windowed top from level {} (subband "
+        "depth {}, level {} {} MiB)",
+        top_k, sub_depth, top_k, (t->win_top.size() * sizeof(float)) >> 20);
     m_top_filled = 0;
     m_top        = std::move(t);
     return true;
@@ -1121,9 +1129,9 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
                        sizeof(float) * top_words() >
                    kMaxRingBytes) {
                 if (level + step + 1 >= target) {
-                    logging::debug(
-                        "FDMT (cuda): skewed direct top rings over budget "
-                        "at every level; top disabled");
+                    logging::debug("FDMT (" DMT_GPU_NAME
+                                   "): skewed direct top rings over budget "
+                                   "at every level; top disabled");
                     fallback_skewed_direct();
                     return;
                 }
@@ -1169,7 +1177,8 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
         t->trials.resize(m_nbeams * plan.out_row.size() * m_chunk *
                          top_words());
     }
-    logging::debug("FDMT (cuda): level {} summed from level {} (skewed={}, "
+    logging::debug("FDMT (" DMT_GPU_NAME
+                   "): level {} summed from level {} (skewed={}, "
                    "target_ring={}, {} leaves, rings {} floats per beam)",
                    target, level, t->skewed, t->target_ring, plan.leaves.size(),
                    plan.ring_size);
@@ -1292,11 +1301,11 @@ GpuPathAttempt try_fdmt_gpu_path(const plans::FDMTPlan& plan,
         .engine     = nullptr,
         .needed     = used,
         .built_path = path,
-        .error =
-            fmt::format("FDMT (cuda): this configuration needs {:.2f} "
-                        "GiB, over max_memory_bytes ({:.2f} GiB)",
-                        static_cast<double>(used) / (1 << 30),
-                        static_cast<double>(cfg.max_memory_bytes) / (1 << 30)),
+        .error      = fmt::format(
+            "FDMT (" DMT_GPU_NAME "): this configuration needs {:.2f} "
+            "GiB, over max_memory_bytes ({:.2f} GiB)",
+            static_cast<double>(used) / (1 << 30),
+            static_cast<double>(cfg.max_memory_bytes) / (1 << 30)),
     };
 }
 } // namespace

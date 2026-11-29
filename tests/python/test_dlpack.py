@@ -488,17 +488,53 @@ class TestBoxcar:
         got = dev.execute(data, stream=stream)
         _same_candidates(got.candidates, want.candidates)
 
-    def test_fdmt_fft_boxcar_matches_host(self, cuda: str, xp: Lib) -> None:
-        cfg = dmtlib.BoxcarConfig(16, detect_thresh=4.0)
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_fdmt_fft_boxcar_matches_host(
+        self, packed: bool, cuda: str, xp: Lib
+    ) -> None:
+        """Device blocks and a device tail (garbage padding) as host ones."""
         rng = np.random.default_rng(33)
-        blocks = [rng.standard_normal((64, 256), np.float32) for _ in range(2)]
+        if packed:
+            cfg = dmtlib.BoxcarConfig(
+                16,
+                detect_thresh=4.0,
+                input_nbits=8,
+                input_mean=128.0,
+                noise_sigma=20.0,
+            )
+            blocks = [
+                rng.integers(80, 176, (64, 256)).astype(np.uint8) for _ in range(3)
+            ]
+            blocks[2][:, 100:] = 255
+        else:
+            cfg = dmtlib.BoxcarConfig(16, detect_thresh=4.0)
+            blocks = [rng.standard_normal((64, 256), np.float32) for _ in range(3)]
+            blocks[2][:, 100:] = 1.0e3
         host = dmtlib.FDMTFFTBoxcar(_boxcar_plan(), cfg, backend=cuda)
         dev = dmtlib.FDMTFFTBoxcar(_boxcar_plan(), cfg, backend=cuda)
-        for block in blocks:
+        for block in blocks[:2]:
             want = host.execute(block)
             got = dev.execute(xp.asarray(block))
             assert got.emitted_count == want.emitted_count
             _same_candidates(got.candidates, want.candidates)
+        want = host.drain(blocks[2], n_tail=100)
+        got = dev.drain(xp.asarray(blocks[2]), n_tail=100)
+        assert dev.searched_nsamps == host.searched_nsamps == 612
+        _same_candidates(got.candidates, want.candidates)
+
+    def test_fdmt_fft_short_tail(self, cuda: str, xp: Lib) -> None:
+        """FDMTFFT.execute_tail on a device block: the padding reads zero."""
+        rng = np.random.default_rng(35)
+        block = rng.standard_normal((64, 256), np.float32)
+        padded = block.copy()
+        padded[:, 100:] = 0.0
+        block[:, 100:] = 1.0e4
+        want = FDMTFFT(*FDMT_ARGS, backend=cuda).execute(padded)
+        dev = FDMTFFT(*FDMT_ARGS, backend=cuda)
+        got = dev.execute_tail(xp.asarray(block), 100)
+        np.testing.assert_array_equal(xp.get(got), want)
+        with pytest.raises(RuntimeError, match="execute_tail"):
+            dev.execute(xp.asarray(block))
 
     def test_short_tail(self, cuda: str, xp: Lib) -> None:
         """FDMT.execute_tail and FDMTBoxcar.drain(tail) on device blocks."""

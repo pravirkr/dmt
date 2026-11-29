@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <span>
-#include <thread>
 #include <vector>
 
 #include "dmt/common/types.hpp"
@@ -17,8 +15,8 @@
 /**
  * @file host_staging.cuh
  * @brief Host-memory staging for the GPU engines' host-memory entry points:
- * page-locked buffers, multi-threaded row copies, and a chunked pipeline
- * between pageable host memory and the device.
+ * page-locked buffers and a chunked pipeline between pageable host memory and
+ * the device. GPU backends do all host-side work on the calling thread.
  */
 
 namespace dmt::gpu_host {
@@ -70,64 +68,22 @@ private:
 };
 
 /**
- * @brief Runs f(i) for i in [0, n) on up to @p max_threads host threads when
- * the rows move enough bytes; staging copies between pageable and pinned
- * memory are otherwise bound by one core's memcpy bandwidth. When
- * @p max_threads <= 1, runs inline on the calling thread without spawning
- * threads.
- */
-template <typename F>
-void parallel_rows(SizeType n,
-                   SizeType bytes_total,
-                   int max_threads,
-                   const F& f) {
-    constexpr SizeType kBytesPerThread = SizeType{4} << 20;
-    const auto cap = static_cast<SizeType>(std::max(1, max_threads));
-    const auto hw  = static_cast<SizeType>(
-        std::max(1U, std::thread::hardware_concurrency()));
-    const auto nt =
-        std::min({n, cap, std::min<SizeType>(hw, 16),
-                  std::max<SizeType>(1, bytes_total / kBytesPerThread)});
-    if (nt <= 1) {
-        for (SizeType i = 0; i < n; ++i) {
-            f(i);
-        }
-        return;
-    }
-    std::vector<std::jthread> threads;
-    threads.reserve(nt);
-    for (SizeType t = 0; t < nt; ++t) {
-        threads.emplace_back([&f, n, nt, t] {
-            for (SizeType i = (n * t) / nt; i < (n * (t + 1)) / nt; ++i) {
-                f(i);
-            }
-        });
-    }
-}
-
-/**
  * @brief Host-memory transfers of a GPU engine on one stream.
  * @details
  * Host to device: a plain pageable cudaMemcpyAsync. The driver stages it
  * efficiently, and host-side staging threads measured no faster.
  *
  * Device to host: large results (at least pinned_min_bytes()) are cut into
- * kChunkBytes chunks, and m_workers host workers (clamped from the engine's
- * nthreads to [1, kMaxWorkers]) each drain every m_workers-th chunk through
- * their own two page-locked buffers: while one of a worker's chunks is on the
- * bus, the worker copies the other out with memcpy, so PCIe and the pageable
- * memcpy overlap. When m_workers == 1 the work runs inline on the calling
- * thread with no threads spawned; when m_workers > 1 each spawned thread sets
- * m_device_id before any GPU API call. The pinned footprint is fixed
- * (2 * m_workers chunks, taken on first use) whatever the result size.
- * Smaller results use one pageable copy.
+ * kChunkBytes chunks and drained on the calling thread through two
+ * page-locked buffers: while one chunk is on the bus, the other is copied
+ * out with memcpy, so PCIe and the pageable memcpy overlap. The pinned
+ * footprint is fixed (two chunks, taken on first use) whatever the result
+ * size. Smaller results use one pageable copy.
  */
 class ChunkedStager {
 public:
     static constexpr SizeType kChunkBytes =
         algorithms::detail::kHostStagingChunkBytes;
-    static constexpr int kMaxWorkers =
-        algorithms::detail::kHostStagingMaxWorkers;
 
     /// One contiguous piece of a transfer.
     struct Segment {
@@ -136,18 +92,17 @@ public:
         SizeType bytes;
     };
 
-    explicit ChunkedStager(int device_id = 0, int nthreads = 1) noexcept
-        : m_device_id(device_id),
-          m_workers(algorithms::detail::host_staging_workers(nthreads)) {}
+    explicit ChunkedStager(int device_id = 0) noexcept
+        : m_device_id(device_id) {}
     ~ChunkedStager() {
         bool has_gpu_res = (m_stream != nullptr);
-        for (int b = 0; b < 2 * m_workers; ++b) {
+        for (int b = 0; b < kBuffers; ++b) {
             has_gpu_res = has_gpu_res || (m_done[b] != nullptr);
         }
         if (has_gpu_res) {
             (void)cudaSetDevice(m_device_id);
         }
-        for (int b = 0; b < 2 * m_workers; ++b) {
+        for (int b = 0; b < kBuffers; ++b) {
             if (m_done[b] != nullptr) {
                 cudaEventDestroy(m_done[b]);
             }
@@ -165,7 +120,7 @@ public:
     /// to_host() triggers pin_buffers()).
     [[nodiscard]] SizeType pinned_bytes() const noexcept {
         SizeType total = 0;
-        for (int b = 0; b < 2 * m_workers; ++b) {
+        for (int b = 0; b < kBuffers; ++b) {
             total += m_pin[b].capacity();
         }
         return total;
@@ -173,7 +128,7 @@ public:
 
     /// Minimum D2H transfer size (bytes) that uses the pinned pipeline.
     [[nodiscard]] SizeType pinned_min_bytes() const noexcept {
-        return SizeType{2} * static_cast<SizeType>(m_workers) * kChunkBytes;
+        return SizeType{kBuffers} * kChunkBytes;
     }
 
     /// The stream the copies run on (created on first use); device work
@@ -227,10 +182,11 @@ public:
     }
 
 private:
-    /// Cuts the segments into chunks. Worker w (of m_workers) handles chunks
-    /// w, w + m_workers, ... in order, alternating between its pinned buffers
-    /// 2w and 2w + 1: ahead(buffer, chunk) for its next chunk, then
-    /// body(buffer, chunk) for the current one.
+    /// Cuts the segments into chunks and walks them in order, alternating
+    /// between the two pinned buffers: ahead(buffer, chunk) for the next
+    /// chunk, then body(buffer, chunk) for the current one. On an error the
+    /// stream is synchronized before rethrowing, so no copy is left in
+    /// flight into a buffer.
     template <typename Body, typename Ahead>
     void
     run(std::span<const Segment> segs, const Body& body, const Ahead& ahead) {
@@ -242,43 +198,20 @@ private:
                                   std::min(kChunkBytes, sg.bytes - off)});
             }
         }
-        const auto n = static_cast<int>(chunks.size());
-        std::exception_ptr error[kMaxWorkers];
-        auto work = [&](int w, bool bind_device) {
-            try {
-                if (bind_device) {
-                    // Fresh OS threads default to device 0; select the
-                    // engine's device before any runtime call so multi-GPU
-                    // runs never create a stray context on device 0.
-                    gpu_utils::set_device(m_device_id);
-                }
-                if (w < n) {
-                    ahead(2 * w, chunks[w]);
-                }
-                for (int k = w, j = 0; k < n; k += m_workers, ++j) {
-                    if (k + m_workers < n) {
-                        ahead((2 * w) + ((j + 1) % 2), chunks[k + m_workers]);
-                    }
-                    body((2 * w) + (j % 2), chunks[k]);
-                }
-            } catch (...) {
-                error[w] = std::current_exception();
+        const SizeType n = chunks.size();
+        try {
+            if (n > 0) {
+                ahead(0, chunks[0]);
             }
-        };
-        if (m_workers <= 1) {
-            work(0, false);
-        } else {
-            std::vector<std::jthread> threads;
-            threads.reserve(static_cast<SizeType>(m_workers));
-            for (int w = 0; w < m_workers; ++w) {
-                threads.emplace_back(work, w, true);
+            for (SizeType k = 0; k < n; ++k) {
+                if (k + 1 < n) {
+                    ahead(static_cast<int>((k + 1) % 2), chunks[k + 1]);
+                }
+                body(static_cast<int>(k % 2), chunks[k]);
             }
-        }
-        for (int w = 0; w < m_workers; ++w) {
-            if (error[w]) {
-                gpu_utils::check_gpu_call(cudaStreamSynchronize(m_stream));
-                std::rethrow_exception(error[w]);
-            }
+        } catch (...) {
+            (void)cudaStreamSynchronize(m_stream);
+            throw;
         }
     }
 
@@ -297,7 +230,7 @@ private:
         if (m_done[0] != nullptr) {
             return;
         }
-        for (int b = 0; b < 2 * m_workers; ++b) {
+        for (int b = 0; b < kBuffers; ++b) {
             m_pin[b].reserve(kChunkBytes);
             gpu_utils::check_gpu_call(
                 cudaEventCreateWithFlags(&m_done[b], cudaEventDisableTiming),
@@ -307,11 +240,12 @@ private:
         }
     }
 
+    static constexpr int kBuffers = 2;
+
     int m_device_id{0};
-    int m_workers{1};
     cudaStream_t m_stream{nullptr};
-    PinnedBuffer<uint8_t> m_pin[2 * kMaxWorkers];
-    cudaEvent_t m_done[2 * kMaxWorkers]{};
+    PinnedBuffer<uint8_t> m_pin[kBuffers];
+    cudaEvent_t m_done[kBuffers]{};
 };
 
 } // namespace dmt::gpu_host

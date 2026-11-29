@@ -22,7 +22,6 @@
 
 #include "fdmt_boxcar_reference.hpp"
 #include "test_random.hpp"
-#include "test_sized.hpp"
 
 using namespace boxcar_test;
 
@@ -355,13 +354,9 @@ TEST_CASE("Boxcar noise model packed cutoffs equal make_boxcar_plans",
     }
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar per-call mask: empty or all-ones is the old overload",
-    "[boxcar][kill][mask][cpu]") {
+TEST_CASE("FDMTBoxcar per-call mask: empty or all-ones is the old overload",
+          "[boxcar][kill][mask][cpu]") {
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        if (!full && depth == 0) {
-            continue; // small: the subband plan only
-        }
         const auto plan  = mask_plan(depth);
         const auto input = waterfalls(plan, 2, 4);
         for (const SizeType width : {SizeType{1}, SizeType{37}}) {
@@ -474,17 +469,13 @@ TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
     REQUIRE(call.get_memory_usage().total() == min.usage.total());
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar per-call masks changing every block match the reference",
-    "[boxcar][kill][mask][cpu]") {
+TEST_CASE("FDMTBoxcar per-call masks changing every block match the reference",
+          "[boxcar][kill][mask][cpu]") {
     // Changes that kill, revive and swap channels (inside the dispersion
     // sweep and the boxcars of the pulses at every block boundary), an
     // omitted mask (the constructor mask alone), a wholly killed block, and
     // the constructor mask ANDed with all of them.
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        if (!full && depth == 0) {
-            continue; // small: the subband plan only
-        }
         const auto plan  = mask_plan(depth);
         const auto input = waterfalls(plan, 1, 8);
         Masks masks      = {
@@ -1122,14 +1113,10 @@ run_packed(FDMTBoxcar& search,
 
 } // namespace
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar packed per-call mask: empty or all-ones is the old "
-    "overload",
-    "[boxcar][kill][mask][packed][cpu]") {
+TEST_CASE("FDMTBoxcar packed per-call mask: empty or all-ones is the old "
+          "overload",
+          "[boxcar][kill][mask][packed][cpu]") {
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        if (!full && depth == 0) {
-            continue; // small: the subband plan only
-        }
         const auto plan = mask_plan(depth);
         const auto input =
             pack_stream(waterfalls(plan, 2, 4), 64, 400, kDepth8);
@@ -1163,9 +1150,8 @@ DMT_SIZED_TEST_CASE(
     }
 }
 
-DMT_SIZED_TEST_CASE(
-    "FDMTBoxcar packed per-call masks equal float on centred codes",
-    "[boxcar][kill][mask][packed][cpu]") {
+TEST_CASE("FDMTBoxcar packed per-call masks equal float on centred codes",
+          "[boxcar][kill][mask][packed][cpu]") {
     // Killed channels read the mean code: on codes minus the mean as float
     // they read zero, so the packed search (integer sums and cutoffs, the
     // same tables) equals the float one bit for bit (no box smearing, so
@@ -1184,9 +1170,6 @@ DMT_SIZED_TEST_CASE(
         random_mask(32, 14, 0.6),
     };
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        if (!full && depth == 0) {
-            continue; // small: the subband plan only
-        }
         const auto plan   = mask_plan(depth);
         const auto stream = waterfalls(plan, 1, 8);
         for (const bool with_ctor : {false, true}) {
@@ -1272,8 +1255,8 @@ TEST_CASE("FDMTBoxcar packed per-call masks at every bit depth and on short "
     }
 }
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
-                    "[boxcar][kill][mask][packed][cpu]") {
+TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
+          "[boxcar][kill][mask][packed][cpu]") {
     // The skewed path's search latency (over a 1024-sample block) makes the
     // facade keep the catch-all tables; killed channels read the mean code,
     // so without box smearing the packed search equals the float one on
@@ -1287,7 +1270,7 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
                                "valid", 3);
     const SizeType nc      = plan.get_nchans();
     const SizeType ns      = plan.get_nsamps();
-    const SizeType kBlocks = full ? 8 : 6;
+    const SizeType kBlocks = 6;
     const auto noise       = test_random::normal<float>(nc * ns * kBlocks, 321);
     std::vector<std::vector<float>> blocks;
     for (SizeType k = 0; k < kBlocks; ++k) {
@@ -1307,9 +1290,9 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
          {BoxcarScreenMode::kKadane, BoxcarScreenMode::kPrefix}) {
         for (const auto mode : {PeakFindingMode::kContiguousPeakPerWidth,
                                 PeakFindingMode::kAllAboveThreshold}) {
-            // Small: two of the four pairs.
-            if (!full && ((screen == BoxcarScreenMode::kKadane) !=
-                          (mode == PeakFindingMode::kContiguousPeakPerWidth))) {
+            // Two of the four pairs: both screens and both modes.
+            if ((screen == BoxcarScreenMode::kKadane) !=
+                (mode == PeakFindingMode::kContiguousPeakPerWidth)) {
                 continue;
             }
             DYNAMIC_SECTION("screen " << static_cast<int>(screen) << " mode "

@@ -336,7 +336,7 @@ void copy_rows_to_device(void* dst,
                 static_cast<std::byte*>(dst) + (r0 * dpitch), dpitch,
                 static_cast<const std::byte*>(src) + (r0 * spitch), spitch,
                 width, n, cudaMemcpyHostToDevice, stream),
-            "FDMT (cuda): host search input copy failed");
+            "FDMT (" DMT_GPU_NAME "): host search input copy failed");
     }
 }
 } // namespace
@@ -361,7 +361,8 @@ void FDMTCudaEngine::execute_search(std::span<const float> waterfall,
     check_inputs(waterfall.size(), m_nbeams * m_plan.get_dmt_size());
     if (!m_search_only || m_search_nbits != 32) {
         throw std::logic_error(
-            "FDMT (cuda): host search needs a float search-only engine");
+            "FDMT (" DMT_GPU_NAME
+            "): host search needs a float search-only engine");
     }
     gpu_utils::set_device(m_device_id);
     // Default stream, as the host overloads of FDMTBoxcar.
@@ -517,8 +518,8 @@ void FDMTCudaEngine::execute_search(std::span<const uint8_t> waterfall,
     check_packed_inputs(waterfall.size(), nbits,
                         m_nbeams * m_plan.get_dmt_size());
     if (!m_search_only) {
-        throw std::logic_error(
-            "FDMT (cuda): host search needs a search-only engine");
+        throw std::logic_error("FDMT (" DMT_GPU_NAME
+                               "): host search needs a search-only engine");
     }
     gpu_utils::set_device(m_device_id);
     const Stream queue{};
@@ -936,7 +937,7 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
                    waterfall_h.size()),
                stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              "FDMT (cuda): reset");
+                              "FDMT (" DMT_GPU_NAME "): reset");
     m_host_dmt = dmt_h;
 }
 
@@ -954,19 +955,21 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
                    waterfall_h.size()),
                nbits, stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              "FDMT (cuda): reset");
+                              "FDMT (" DMT_GPU_NAME "): reset");
     m_host_dmt = dmt_h;
 }
 
 void FDMTCudaEngine::check_stepper_block() const {
     if (m_direct && m_direct->skewed) {
         throw std::logic_error(
-            "FDMT (cuda): the stepper is not supported on the skewed-window "
+            "FDMT (" DMT_GPU_NAME
+            "): the stepper is not supported on the skewed-window "
             "path; raise max_memory_bytes or use execute()");
     }
     if (m_chunk < m_plan.get_nsamps()) {
         throw std::logic_error(fmt::format(
-            "FDMT (cuda): the stepper runs whole blocks, but this engine "
+            "FDMT (" DMT_GPU_NAME
+            "): the stepper runs whole blocks, but this engine "
             "executes blocks of {} samples in chunks of {} "
             "(chunk_nsamps); construct with chunk_nsamps >= nsamps to "
             "step through levels.",
@@ -1010,15 +1013,15 @@ void FDMTCudaEngine::check_inputs(SizeType waterfall_size,
     const auto nsamps = m_plan.get_nsamps();
     if (waterfall_size != m_nbeams * nchans * nsamps) {
         throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of waterfall. "
+            fmt::format("FDMT (" DMT_GPU_NAME "): Invalid size of waterfall. "
                         "Expected {}, got {}",
                         m_nbeams * nchans * nsamps, waterfall_size));
     }
     if (dmt_size < m_nbeams * m_plan.get_dmt_size()) {
-        throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of dmt. Expected at "
-                        "least {}, got {}",
-                        m_nbeams * m_plan.get_dmt_size(), dmt_size));
+        throw std::invalid_argument(fmt::format(
+            "FDMT (" DMT_GPU_NAME "): Invalid size of dmt. Expected at "
+            "least {}, got {}",
+            m_nbeams * m_plan.get_dmt_size(), dmt_size));
     }
 }
 
@@ -1027,22 +1030,24 @@ void FDMTCudaEngine::check_packed_inputs(SizeType waterfall_bytes,
                                          SizeType dmt_size) const {
     if (nbits != 1 && nbits != 2 && nbits != 4 && nbits != 8 && nbits != 16) {
         throw std::invalid_argument(fmt::format(
-            "FDMT (cuda): nbits={} must be one of 1, 2, 4, 8, 16", nbits));
+            "FDMT (" DMT_GPU_NAME "): nbits={} must be one of 1, 2, 4, 8, 16",
+            nbits));
     }
     const auto row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
     const auto expected = m_nbeams * m_plan.get_nchans() * row_bytes;
     if (waterfall_bytes != expected) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT (cuda): Invalid size of packed waterfall (nbits={}). "
-            "Expected {} bytes, got {}",
-            nbits, expected, waterfall_bytes));
+        throw std::invalid_argument(
+            fmt::format("FDMT (" DMT_GPU_NAME
+                        "): Invalid size of packed waterfall (nbits={}). "
+                        "Expected {} bytes, got {}",
+                        nbits, expected, waterfall_bytes));
     }
     if (dmt_size < m_nbeams * m_plan.get_dmt_size()) {
-        throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of dmt. Expected at "
-                        "least {}, got {}",
-                        m_nbeams * m_plan.get_dmt_size(), dmt_size));
+        throw std::invalid_argument(fmt::format(
+            "FDMT (" DMT_GPU_NAME "): Invalid size of dmt. Expected at "
+            "least {}, got {}",
+            m_nbeams * m_plan.get_dmt_size(), dmt_size));
     }
 }
 
@@ -1085,7 +1090,8 @@ void FDMTCudaEngine::launch_fused_typed(const Input& input,
 }
 
 SizeType FDMTCudaEngine::fused_smem_limit() const {
-    constexpr std::string_view kMsg = "FDMT (cuda): fused shared memory limit";
+    constexpr std::string_view kMsg =
+        "FDMT (" DMT_GPU_NAME "): fused shared memory limit";
     const auto lim_smear = [&](auto mode_tag, auto chandm_tag, auto smear_tag) {
         constexpr FDMTMode Mode  = decltype(mode_tag)::value;
         constexpr bool HasChanDM = decltype(chandm_tag)::value;
@@ -1144,7 +1150,8 @@ void FDMTCudaEngine::launch_fused_kernel(const Input& input,
     if (f.smem_bytes > kDefaultSmemBytes - 1024) {
         gpu_utils::raise_dynamic_smem(
             kernel_fused_levels<Mode, Smear, Input, TOut, HasChanDM>,
-            f.smem_bytes, "FDMT (cuda): fused levels shared-memory opt-in");
+            f.smem_bytes,
+            "FDMT (" DMT_GPU_NAME "): fused levels shared-memory opt-in");
     }
     const bool valid = Mode == FDMTMode::kValid;
     // Valid mode: this chunk's samples only.
@@ -1226,7 +1233,8 @@ void FDMTCudaEngine::start(const Input& input,
     // two-blocks-old ping-pong buffer.
     if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
         throw std::logic_error(fmt::format(
-            "FDMT (cuda): the previous block's stepper run stopped at "
+            "FDMT (" DMT_GPU_NAME
+            "): the previous block's stepper run stopped at "
             "level "
             "{} of {}. In mode='valid' every block must be finalized "
             "before the next reset()/execute(), or its cross-block "
@@ -1335,7 +1343,8 @@ void FDMTCudaEngine::run_windowed_top(cudaStream_t stream, Consume&& consume) {
             consume(l, static_cast<const T*>(out));
         }
     }
-    gpu_utils::check_last_gpu_error("FDMT (cuda): windowed top failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): windowed top failed");
     m_top_stale     = false;
     m_current_level = root;
 }
@@ -1402,8 +1411,8 @@ int FDMTCudaEngine::execute_iter_levels(SizeType next_level,
                     reinterpret_cast<TOut*>(m_levels_d[next_level].base),
                     next_level, stream, regular_only, advance_hist);
             } else {
-                throw std::logic_error(
-                    "FDMT (cuda): invalid narrowing level transition");
+                throw std::logic_error("FDMT (" DMT_GPU_NAME
+                                       "): invalid narrowing level transition");
             }
         });
     });

@@ -98,7 +98,8 @@ void FDMTCudaEngine::reset_search_history(Stream queue) {
 void FDMTCudaEngine::advance(SizeType levels, Stream stream_in) {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     gpu_utils::set_device(m_device_id);
     m_host_level_valid         = false;
@@ -118,7 +119,8 @@ void FDMTCudaEngine::advance_until_remaining(SizeType remaining_levels,
                                              Stream stream) {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     const auto total_lvl = total_levels();
     if (remaining_levels >= total_lvl) {
@@ -133,7 +135,8 @@ void FDMTCudaEngine::advance_until_remaining(SizeType remaining_levels,
 DeviceSpan<const float> FDMTCudaEngine::view_level_data_device() const {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     const auto& shape = m_plan.get_container().state_shape[m_current_level];
     // The span covers through the last beam's valid elements.
@@ -153,7 +156,8 @@ cuda::std::span<const float>
 FDMTCudaEngine::view_subband_data(SizeType subband_idx) const {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     check_subband_idx(subband_idx);
     const auto& grid =
@@ -192,7 +196,8 @@ FDMTSubbandDeviceView
 FDMTCudaEngine::view_subband_device(SizeType subband_idx) const {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     check_subband_idx(subband_idx);
     const auto& grid =
@@ -218,7 +223,8 @@ FDMTCudaEngine::view_subband_device(SizeType subband_idx) const {
 void FDMTCudaEngine::finalize(Stream stream_in) {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     gpu_utils::set_device(m_device_id);
     cudaStream_t stream        = to_cuda(stream_in);
@@ -460,7 +466,8 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
 const float* FDMTCudaEngine::host_level_snapshot() const {
     if (!m_is_initialized) {
         throw std::logic_error(
-            "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+            "FDMT (" DMT_GPU_NAME
+            "): Stepper is not initialized. Call reset() first.");
     }
     const float* level_d = current_level_f32();
     if (!m_host_level_valid) {
@@ -480,11 +487,11 @@ const float* FDMTCudaEngine::host_level_snapshot() const {
 void FDMTCudaEngine::check_subband_idx(SizeType subband_idx) const {
     const auto nsubs = m_plan.get_container().grids[m_current_level].size();
     if (subband_idx >= nsubs) {
-        throw std::out_of_range(
-            fmt::format("FDMT (cuda): Subband index {} out of range "
-                        "(current level has {} "
-                        "subbands)",
-                        subband_idx, nsubs));
+        throw std::out_of_range(fmt::format("FDMT (" DMT_GPU_NAME
+                                            "): Subband index {} out of range "
+                                            "(current level has {} "
+                                            "subbands)",
+                                            subband_idx, nsubs));
     }
 }
 

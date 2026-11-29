@@ -700,8 +700,12 @@ void bind_fdmt_boxcar(py::module_& mod) {
         result and candidate fields, for contiguous float32 input of shape
         (channels, samples) or (beams, channels, samples). Each overlap-save
         segment's DM rows are searched straight from the inverse transform;
-        no DM-time plane is allocated. Full-band search only (plan
-        subband_depth 0). With fractional delays (the default) the search lags the input
+        no DM-time plane is allocated. Packed input (``config.input_nbits``
+        1/2/4/8/16, ``input_mean`` and ``noise_sigma`` in code units) is
+        searched as float ``code - input_mean``, through a float32 copy of
+        the block held inside ``max_memory_bytes``. Full-band search only
+        (plan subband_depth 0: the FFT engines inverse-transform only the
+        root rows). With fractional delays (the default) the search lags the input
         by output_latency samples; candidate sample indices are input-stream
         indices, comparable with FDMTBoxcar's. Channels with kill_mask 0 read
         as zero and are excluded from the noise model.
@@ -757,65 +761,156 @@ void bind_fdmt_boxcar(py::module_& mod) {
             allocating it (:class:`FDMTBoxcarMemoryEstimate`). Raises as the
             constructor would when nothing fits ``max_memory_bytes``.
             )doc")
+        .def_static(
+            "estimate_minimum_memory",
+            [](const plans::FDMTPlan& plan, BoxcarConfig config, bool smear,
+               int nthreads, SizeType nbeams, bool frac,
+               std::string_view backend, int device, const py::object& kill) {
+                const auto mask = extract_kill_mask(kill);
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return FDMTFFTBoxcar::estimate_minimum_memory(
+                    plan, config, smear, make_exec(backend, nthreads, device),
+                    nbeams, frac, mask);
+            },
+            "plan"_a, "config"_a = BoxcarConfig{}, "use_box_smearing"_a = true,
+            "nthreads"_a = 1, "nbeams"_a = 1, "fractional_delays"_a = true,
+            py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
+            "kill_mask"_a = py::none(),
+            R"doc(
+            The smallest configuration of these arguments: what
+            :meth:`estimate_memory` returns at the smallest
+            ``max_memory_bytes`` an ``FDMTFFTBoxcar`` can be built with (the
+            result's ``max_memory_bytes``; one byte less raises). A few
+            estimates long. Raises as :meth:`estimate_memory` for anything
+            but the budget.
+            )doc")
         .def(
             "execute",
             [](FDMTFFTBoxcar& search, const py::array& input) {
                 const auto& plan  = search.get_plan();
+                const auto& cfg   = search.get_config();
+                const bool packed = cfg.input_nbits != 32;
+                const auto row =
+                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                           : plan.get_nsamps();
                 const auto nchans = static_cast<py::ssize_t>(plan.get_nchans());
-                const auto nsamps = static_cast<py::ssize_t>(plan.get_nsamps());
-                if (!input.dtype().is(py::dtype::of<float>()) ||
+                const auto nrow   = static_cast<py::ssize_t>(row);
+                if (!input.dtype().is(packed ? py::dtype::of<uint8_t>()
+                                             : py::dtype::of<float>()) ||
                     (input.flags() & py::array::c_style) == 0 ||
                     !((input.ndim() == 2 && search.get_nbeams() == 1 &&
-                       input.shape(0) == nchans && input.shape(1) == nsamps) ||
+                       input.shape(0) == nchans && input.shape(1) == nrow) ||
                       (input.ndim() == 3 &&
                        input.shape(0) ==
                            static_cast<py::ssize_t>(search.get_nbeams()) &&
-                       input.shape(1) == nchans && input.shape(2) == nsamps))) {
+                       input.shape(1) == nchans && input.shape(2) == nrow))) {
                     throw std::invalid_argument(
-                        "FDMTFFTBoxcar: expected contiguous float32 of shape "
-                        "(channels, samples) or (beams, channels, samples)");
+                        "FDMTFFTBoxcar: expected contiguous float32 samples "
+                        "or packed uint8 bytes, with (channels, row_size) or "
+                        "(beams, channels, row_size) matching plan/config");
                 }
                 CandidateResultView view;
                 {
                     py::gil_scoped_release release;
-                    view = search.execute(
-                        std::span(static_cast<const float*>(input.data()),
-                                  static_cast<SizeType>(input.size())));
+                    if (packed) {
+                        view = search.execute(
+                            std::span(static_cast<const uint8_t*>(input.data()),
+                                      static_cast<SizeType>(input.size())));
+                    } else {
+                        view = search.execute(
+                            std::span(static_cast<const float*>(input.data()),
+                                      static_cast<SizeType>(input.size())));
+                    }
                 }
                 return own_result(view);
             },
             "waterfall"_a,
             R"doc(
             Search one block and return its candidates: C-contiguous float32
-            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, a NumPy
-            array or, on a GPU backend, a device array (as
-            :meth:`FDMTBoxcar.execute`; keyword-only ``stream``).
+            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)`` (packed
+            uint8 ``row_bytes`` per row when ``config.input_nbits`` < 32,
+            searched as float ``code - input_mean``), a NumPy array or, on
+            a GPU backend, a device array (as :meth:`FDMTBoxcar.execute`;
+            keyword-only ``stream``).
             )doc")
         .def(
             "execute",
             [](FDMTFFTBoxcar& search, const DeviceArray& waterfall,
                const py::object& stream) {
-                if (search.get_config().input_nbits != 32) {
-                    throw std::invalid_argument(
-                        "FDMTFFTBoxcar.execute: float32 input only");
-                }
                 return boxcar_execute_device(
                     search, "FDMTFFTBoxcar.execute", waterfall, stream,
-                    [&](auto in, Stream s) {
-                        // Float only (checked above): the packed branch of
-                        // the shared helper never runs.
-                        if constexpr (std::is_same_v<decltype(in),
-                                                     DeviceSpan<const float>>) {
-                            return search.execute(in, s);
-                        } else {
-                            return CandidateDeviceResultView{};
-                        }
-                    });
+                    [&](auto in, Stream s) { return search.execute(in, s); });
             },
             "waterfall"_a, py::kw_only(), "stream"_a = py::none(),
             "Device-memory overload of :meth:`execute` (GPU backends).")
+        .def(
+            "drain",
+            [](FDMTFFTBoxcar& search, const py::array& tail, SizeType n_tail) {
+                const auto& plan  = search.get_plan();
+                const auto& cfg   = search.get_config();
+                const bool packed = cfg.input_nbits != 32;
+                const auto row =
+                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                           : plan.get_nsamps();
+                if (!tail.dtype().is(packed ? py::dtype::of<uint8_t>()
+                                            : py::dtype::of<float>()) ||
+                    (tail.flags() & py::array::c_style) == 0) {
+                    throw std::invalid_argument(fmt::format(
+                        "FDMTFFTBoxcar.drain: tail must be a C-contiguous {} "
+                        "array",
+                        packed ? "uint8" : "float32"));
+                }
+                check_input_shape("FDMTFFTBoxcar.drain", "tail", tail,
+                                  search.get_nbeams(), plan.get_nchans(), row,
+                                  packed ? "nchans, row_bytes"
+                                         : "nchans, nsamps");
+                CandidateResultView view;
+                {
+                    const py::gil_scoped_release release;
+                    if (packed) {
+                        view = search.drain(
+                            std::span(static_cast<const uint8_t*>(tail.data()),
+                                      static_cast<SizeType>(tail.size())),
+                            n_tail);
+                    } else {
+                        view = search.drain(
+                            std::span(static_cast<const float*>(tail.data()),
+                                      static_cast<SizeType>(tail.size())),
+                            n_tail);
+                    }
+                }
+                return own_result(view);
+            },
+            "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
+            R"doc(
+            End of stream with a short last block: ``tail`` is a whole block
+            (as :meth:`execute`, NumPy or device array) whose first
+            ``n_tail`` samples per channel are data; the rest is padding,
+            read as zero signal and never searched. Searches them, then
+            drains as :meth:`drain`: :attr:`searched_nsamps` ends at the
+            tail's ``n_tail``-th sample and no candidate reaches past it.
+            Device tails are read on keyword-only ``stream``; the result is
+            on the host.
+            )doc")
+        .def(
+            "drain",
+            [](FDMTFFTBoxcar& search, const DeviceArray& tail, SizeType n_tail,
+               const py::object& stream) {
+                return boxcar_execute_device(
+                    search, "FDMTFFTBoxcar.drain", tail, stream,
+                    [&](auto in, Stream s) {
+                        return search.drain(in, n_tail, s);
+                    });
+            },
+            "tail"_a, py::kw_only(), "n_tail"_a, "stream"_a = py::none(),
+            "Device-memory overload of :meth:`drain` with a tail block.")
         .def_property_readonly("output_latency",
-                               &FDMTFFTBoxcar::get_output_latency);
+                               &FDMTFFTBoxcar::get_output_latency)
+        .def_property_readonly(
+            "search_latency", &FDMTFFTBoxcar::get_search_latency,
+            "Alias of :attr:`output_latency` under :class:`FDMTBoxcar`'s "
+            "name (and :attr:`FDMTBoxcarMemoryEstimate.search_latency`).");
     bind_boxcar_common(fdmt_fft_boxcar_cls,
                        R"doc(
             End of stream: search the stream up to its last sample and emit

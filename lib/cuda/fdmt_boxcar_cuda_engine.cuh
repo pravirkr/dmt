@@ -1037,6 +1037,9 @@ public:
     CandidateResultView copy_result(Stream queue) override;
 
     void set_search_stop(uint64_t stop) noexcept override;
+    void set_valid_nsamps(SizeType n_valid) noexcept override;
+    [[nodiscard]] bool has_float_staging() const noexcept override;
+    [[nodiscard]] float* float_staging() noexcept override;
     [[nodiscard]] uint64_t stream_position() const noexcept override;
     [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
