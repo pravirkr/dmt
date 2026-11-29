@@ -39,7 +39,7 @@ public:
           m_noverlap(noverlap),
           m_nthreads(std::max(1, nthreads)),
           m_table(make_decode_table(format)) {
-        if (m_groups.empty() || nbin <= 2 * noverlap || nfft == 0) {
+        if (m_groups.empty() || noverlap >= (nbin + 1) / 2 || nfft == 0) {
             throw std::invalid_argument(fmt::format(
                 "BasebandUnpackerCPU: invalid geometry (groups={}, nbin={}, "
                 "noverlap={}, nfft={})",

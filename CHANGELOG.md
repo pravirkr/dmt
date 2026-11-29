@@ -64,8 +64,8 @@ All notable changes to `dmt` are listed here. The format follows
   `pack_baseband` writes them.
 - **Python device arrays on `FDMTBoxcar` and `FDMTFFTBoxcar`:** `execute()`
   (and `drain(tail, ...)`) read PyTorch, CuPy, Numba and other
-  DLPack / `__cuda_array_interface__` arrays in place, with `kill_mask=` and
-  keyword-only `stream=`, and return host candidates.
+  DLPack / `__cuda_array_interface__` arrays in place, with `kill_mask=` (on
+  `FDMTBoxcar`) and keyword-only `stream=`, and return host candidates.
 - **Python parity:** `CohFDMTPlan.fdmt_nsamps`, `fdmt_window_start`,
   `row_offsets` and `channel_taper`; `DDMTPlan(..., kill_mask=)`;
   keyword-only `out=` on host `DDMT` / `SDMT` / `DDMTFFT` `execute` and
@@ -80,59 +80,20 @@ All notable changes to `dmt` are listed here. The format follows
 
 ### Changed
 
-- **GPU backends ignore `nthreads`:** compute runs on the device and all
-  host-side work (staging of host-memory calls, noise tables) runs on one
-  thread; `nthreads()` returns 1 on a GPU backend. Host-memory results of
-  16 MiB or more pipeline through two 8 MiB pinned buffers (0.8.0 used four
-  host threads); pass device arrays where host copies matter. Python
-  constructors accept `nthreads=` for every backend and ignore it on GPUs.
 - **`FDMTFFT` is bounded by `max_memory_bytes`:** an instance over the
   10 GiB default (0.8.0 had no budget) now shortens its overlap-save segments
   (the output moves at the float rounding level with integer delays, by the
   interpolation kernel's tail with fractional ones) or throws; pass a larger
   `max_memory_bytes` to keep the 0.8.0 segments.
-- **GPU error messages name the backend:** `(cuda)` on CUDA builds and
-  `(hip)` on HIP builds, e.g. `"FDMT (hip): ..."`; some messages said `(gpu)`
-  and HIP builds reported `(cuda)`.
-- **Breaking — strict Python host inputs:** waterfalls, packed arrays,
-  in-place buffers and host `load_history` require exact dtype (`float32`,
-  `uint8`, `complex64`) and C-contiguous layout, raising `ValueError` instead
-  of copying or casting.
 - **Breaking — keyword-only Python arguments:** `nbits=` on packed `FDMT` /
   `FDMTFFT` calls, `nsamps=` on packed `DDMT` / `SDMT` / `DDMTFFT` calls, and
   `dmt=` on all `FDMT.reset` / `FDMTFFT.reset` overloads.
-- **Breaking — `dmtlib.calculate_snr_loss`:** uses `generate_dm_grid`'s model
-  with keyword-only `pulse_width` (seconds), `chan_dm` and `kill_mask`.
 - **Deterministic GPU sizing and memory budgets:** engines size from arguments
   alone (fixed 96 MiB GPU `FDMT` cache target and 24 MiB `CohFDMT` chunks),
   check free device memory before allocating, and raise `std::bad_alloc`
   (`MemoryError`) on OOM. Plain float GPU `FDMT` allocates its full
   tree-history ring upfront inside `max_memory_bytes`; GPU `FDMTBoxcar` /
   `FDMTFFTBoxcar` budget device memory only (including host-input staging).
-- **Boxcar path selection and masks:** `max_boxcar` supports up to 2^20
-  samples; per-call kill masks work on any block length; GPU subband
-  searches favour faster skewed chunks where applicable, and CPU packed
-  searches take a skewed chunk first only when it is no shorter than the
-  tree's automatic chunk (where it is the faster path); the automatic GPU
-  chunk keeps state in the cache target only from 512 samples (Parkes UWL at
-  512 us: 13.7 -> 9.0 ms per block); `drain()` no longer allocates a zero
-  input block.
-- **Packed FDMT paths:** packed input to GPU `FDMT` takes the direct levels
-  and the direct top as float input does (exact while the integer sums stay
-  below 2^24 units, as on the tree); packed `FDMTBoxcar` searches fuse their
-  first tree levels on the CPU and GPU, bit-identical to the unfused integer
-  search; the CPU integer search reads its history in contiguous runs and,
-  when fused, keeps its low levels as 16-bit integers while their exact
-  bounds fit; the automatic CPU fusion depth always uses 512-sample time
-  tiles.
-- **Python bindings:** GIL released around host transforms and history
-  calls, engine construction, `estimate_memory` / `estimate_minimum_memory`
-  and `pack_baseband`; `dmtlib.simulate.generate_pure_frb` wraps C++
-  `libdmt.generate_pure_frb` (float `dt`; Numba version removed) and returns
-  the dispersed-sample count as an `int`.
-- **Breaking — `BoxcarConfig` is an aggregate:** its positional constructors
-  are removed; set fields by name (`BoxcarConfig{.max_boxcar = 64,
-  .detect_thresh = 7.0F}`). Python is unchanged.
 - **Breaking — `FDMTFFTBoxcar` argument order:** the constructor and
   `estimate_memory()` end with `(..., max_memory_bytes, kill_mask)` as on
   `FDMTBoxcar`; in Python `kill_mask` is keyword-only after
@@ -143,117 +104,9 @@ All notable changes to `dmt` are listed here. The format follows
   count raises `ValueError` instead of being read as channel-major. Wrong
   `ndim`, non-contiguous `CohFDMT` blocks and bad host `out=` buffers raise
   `ValueError` (was `RuntimeError` / `TypeError`).
-- **Dispersion constants are `double`:** `kDispConst` (`1 / 2.41e-4`),
-  `kDispConstMT`, `kDispConstLK` and `kDispConstSI`; `kDispConstD` is
-  removed. Candidate DMs and `CohFDMT` output move at the float rounding
-  level.
-- **`drain()` keeps the call's quotas:** `max_candidates`,
-  `max_candidates_per_plane` and `kKeepBrightest` now hold over the whole
-  drained tail, not each internal step.
 - **Logging without spdlog:** debug messages go to `stderr` under a mutex
   (`[dmt] [debug] ...`); spdlog is no longer a dependency and fmt is not
   installed.
-- **CMake:** `DMT_BUILD_PYTHON` defaults to `ON` only under `pip install`
-  (scikit-build-core), so a plain C++ configure needs no Python; a CMake
-  install no longer copies the Python module; FFTW is linked privately.
-- **Wheels:** Intel macOS wheels target `x86-64-v3` (AVX2/FMA) like the Linux
-  x86-64 ones; `matplotlib` joins the `tests` extra.
-- **`CohFDMT` memory:** the fine FDMT's output buffer holds only its root
-  output (it held the largest tree level), and the channel-power partials are
-  allocated only with `normalize=True`, on the CPU and GPU.
-  `CohFDMTPlan.summary()` names the `block_nsamps` that gives 80% valid output
-  when under half of a block is valid, and debug logging says when the
-  automatic block is held to the 1 GiB spectrum target.
-- **CPU SIMD:** AVX2 and ARM64 NEON prefix scans and AVX2 streaming stores on
-  the skewed-window path (previously AVX-512 only); integer `|` SIMD
-  reductions in the prefix screen, which Clang vectorizes.
-- **Benchmark suite:** after the streaming history fill, a CPU point times one
-  call and a GPU point reports the median of three after two seconds of
-  untimed calls (the first GPU point of a run warms the card for 60 s; CPU
-  studies warm up for 0.2 s), CPU on 8 threads only
-  (one per core complex, `OMP_PLACES='{8}:8:8'` by default) and GPU
-  device-resident only. Every engine gets a 10 GiB budget for the memory it
-  owns (`max_memory_bytes`, as in the library), and points whose engine
-  exceeds it are skipped on both backends (was 60% of RAM / 90% of free
-  device memory). The shared reference point is measured once
-  (`suite/ref/...`, `cfdmt/ref/...`) and the plotters reuse it in every
-  sweep. Added: CPU FDMT-FFT across input widths, CohFDMT measured peak memory
-  next to the plan estimate, the FDMT-FFT segment length per point. Dropped:
-  the duplicate `parkes_uwl` 64 µs GPU search point, its always-skipped
-  FDMT-FFT cases and `wtsp 2`, the host-array benchmarks, and 1-thread and
-  thread-scaling runs from `dmt_bench`. `run_suite.py` checks that the CPU
-  core complexes and the GPU are idle before each run and records the check,
-  the placement and a hash of the benchmarked sources; the new
-  `run_studies.py` runs the developer studies the guide quotes.
-
-### Removed
-
-- `BoxcarScreenMode::kKadaneSurrogate` (`KADANE_SURROGATE`); use `kKadane`.
-- `dmt::AlignedAllocator` and `dmt::AlignedVector` from `dmt/common/types.hpp`.
-- `dmt::kDispConstD` (`kDispConst` is now `double`) and the `BoxcarConfig`
-  positional constructors.
-- No-op `DDMTFFT::set_gulp_size()` / `get_gulp_size()` (C++ and Python).
-- `dmtlib.generate_optimal_dm_grid` and `generate_optimal_dt_grid`.
-- Internal `DMT_HD`, `DMT_D` and `DMT_H` macros from `dmt/common/types.hpp`.
-
-### Fixed
-
-- GPU `FDMT::execute_tail()` and `FDMTBoxcar::drain(tail)` no longer read the
-  tail block's padding: two prefix scans let later samples into earlier
-  sums, so NaN padding made the last outputs non-finite and large padding
-  moved them; float results of the GPU direct levels and boxcar search move
-  by about an ulp.
-
-- GPU packed `FDMTBoxcar` with 16-bit input and level-0 boxes above 2^24
-  units equals the CPU exactly (the box mean passed through float, moving
-  `snr` at the 1e-7 level).
-
-- Python: a device array passed as `kill_mask` raises `TypeError` for every
-  array library, as documented (a Numba device array was copied to the host
-  silently).
-
-- GPU `FDMTBoxcar::reset_history()` on the skewed path now clears carried
-  top-level samples; failed per-call mask calls leave stream state unchanged.
-- GPU kernel shared-memory opt-in limits are only ever raised across engines
-  in the same process.
-- GPU `FDMTBoxcar` falls back cleanly for wide boxes, applies kill masks
-  in-transform without a block staging copy, and handles plans with > 2^31
-  root elements; GPU `FDMTFFTBoxcar` excludes host results from
-  `max_memory_bytes`.
-- GPU `FDMT` stepper on the skewed path raises `std::invalid_argument`
-  (`ValueError`) instead of failing with a CUDA error; `CohFDMTPlan`
-  rejects automatic `nbin` > 2^20; NaN/inf saved history headers are rejected
-  under `-ffast-math`.
-- `CohFDMT` (CPU) no longer forms an output pointer before the start of a
-  waterfall row, and keeps the forward-FFT rows aligned for a manual `nbin`
-  that is not a multiple of 8 (e.g. `n_p=1, nbin=1026`). `CohFDMTPlan` rejects
-  a single channel (`nsub * n_p < 2`) with a clear message instead of a fine
-  FDMT error, and rejects sizes that overflow the index type.
-- `generate_pure_frb` computes in double and no longer writes negative or
-  spurious values into sample 0 when the sweep starts before the block.
-- CPU `FDMTFFT` stepper: `reset()` no longer keeps a pointer to the caller's
-  block (read again by `finalize()`); on CPU and GPU, `execute()` and
-  `reset()` in mode `"valid"` raise while a stepper block is unfinished, as
-  on `FDMT`. Python `reset()` keeps the running block's buffers when it is
-  rejected.
-- GPU `DDMTFFT` splits NUFFT runs until their grids fit the spread kernel's
-  dynamic shared memory (it failed on 64 KiB GPUs, e.g. `meerkat_lband`).
-  GPU engines take the per-block shared-memory limit where the opt-in limit
-  is 0 (ROCm), subtract each kernel's static shared memory, and set kernel
-  attributes only when they allocate, never in `estimate_memory()`.
-- GPU `FDMTBoxcar` sizes the packed-input width screen in floats (it reserved
-  twice that and dropped the screen for wide boxes on 64 KiB GPUs and for
-  3073–4096 on 99 KiB ones).
-- A NaN or infinity in one block no longer blinds the Kadane-screened search
-  for the rest of the stream: non-finite carries restart at 0 between calls.
-- HIP builds: `cudaMemcpy2D`, `hipHostFree` in the tests, `cuda::std` only
-  from a libhipcxx CMake found, and 64-bit warp shuffles as two 32-bit ones.
-- `find_package(FFTW)` and `find_package(dmt)` in one project no longer
-  fail on duplicate `FFTW::*` targets.
-- `DDMT` / `SDMT` reject plans whose delays or DM trial counts exceed `int`;
-  `BasebandFormat::levels_2bit` must be finite;
-  `FDMTBoxcar::estimate_minimum_memory()` steps the budget up when an
-  estimate falls short instead of by one byte.
 
 ## [0.8.0] - 2026-11-11
 

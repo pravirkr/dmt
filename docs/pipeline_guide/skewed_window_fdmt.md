@@ -200,9 +200,10 @@ float and packed, CPU and GPU.
   it (its tables are planned, its buffers deferred), with no headroom, and
   the first that fits is allocated.
   Float input takes the tree path when it fits. Packed input (an
-  `FDMTBoxcar` with input bits) and an automatic chunk takes the skewed
-  chunks 4096 and 2048 first, then the tree, then the shorter chunks
-  (blocks of 2048 samples or fewer keep the tree). The skewed path takes
+  `FDMTBoxcar` with input bits) and an automatic chunk tries the skewed
+  chunks 4096 and 2048 (shorter than the block) before the tree when no
+  shorter than the 4-byte-state tree's automatic chunk, then the tree, then
+  the shorter skewed chunks. The skewed path takes
   the first (chunk, leaf level) that fits from a list in speed order
   (`FDMTCpuEngine::skew_candidates`). A float ring prefers $K = 1$ at 4096, then $K = 2$, then $K = 1$ at 2048
   ahead of $K \ge 3$ at 4096; an 8-bit ring prefers $K = 2$ (its integer

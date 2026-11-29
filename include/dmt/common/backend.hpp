@@ -4,10 +4,9 @@
  * @file backend.hpp
  * @brief Execution backend selection and device-memory views.
  *
- * Every algorithm class (FDMT, FDMTFFT, DDMT, CohFDMT) takes an Exec as its
- * last constructor argument. The same header is installed for every build;
- * available() reports which backends this build of the library contains.
- * No GPU runtime header is included here.
+ * Every algorithm class takes an Exec constructor argument. The same header is
+ * installed for every build; available() reports which backends this build of
+ * the library contains. No GPU runtime header is included here.
  */
 
 #include <cstddef>

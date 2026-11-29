@@ -498,8 +498,7 @@ void bind_cfdmt(py::module_& mod) {
         seed : int, optional
             Noise seed.
         nthreads : int, optional
-            Threads for the transforms on the CPU backend; GPU backends
-            ignore it.
+            OpenMP threads for the CPU transforms (0 uses the default).
 
         Returns
         -------

@@ -15,7 +15,7 @@ and `int_tree`, default to settings that are fast on the measured
 geometries (the exceptions are noted below), and
 neither changes the result by a single bit (the automatic GPU direct levels,
 described below, are the one exception). The *memory parameter*
-`chunk_nsamps`, the last constructor argument, bounds the tree state of large plans, also without
+`chunk_nsamps` bounds the tree state of large plans, also without
 changing the result. You will rarely need to set any of them. This page
 explains what they do, what you control yourself (input format, threads,
 block size) and how memory is allocated.
@@ -122,7 +122,7 @@ input) computes the ends of the tree directly instead:
   \text{chunk} + \text{spread}$) in a shared device ping-pong workspace, and
   `DirectTopD` reads level $k_{\text{top}}$ at relative offset $d -
   s_{\text{lo}}(r) \le \text{spread}(r)$. On `parkes_uwl` the full-band GPU
-  search (transform and boxcars) then fits in 2.1–2.8 GiB and runs 6.8–6.9× faster
+  search (transform and boxcars) then fits in 2.1–2.8 GiB and runs 6.2–6.9× faster
   than real time (boxcar suite, uint8 and float32 input). A
   subband search (`subband_depth > 0`) needs the levels in between, so it
   takes the *windowed top* instead: level $k_{\text{top}}$ keeps each row's
@@ -131,10 +131,11 @@ input) computes the ends of the tree directly instead:
   `parkes_uwl` at depth 4 runs in 9.8 GiB (8-bit input, chunk 4096; boxcar
   suite), where the tree path does not fit the budget.
 
-Integer-valued input gives the tree's values exactly. Float input agrees with
-the tree within rounding (a few 10⁻⁷ relative), so these engines are no longer
-bit-identical with `fuse_levels=0` or across `chunk_nsamps`; explicit fusion
-depths still are. Fractional-delay FDMTFFT adds a separate guard and
+Integer-valued input (and packed input while its integer sums stay below
+$2^{24}$ units) gives the tree's values exactly. Float input (and packed
+input above $2^{24}$ units) agrees with the tree within rounding (a few 10⁻⁷
+relative), so these engines are no longer bit-identical with `fuse_levels=0`
+or across `chunk_nsamps`; explicit fusion depths still are. Fractional-delay FDMTFFT adds a separate guard and
 segmentation error, distinct from this tree contract. Candidate agreement is
 threshold-aware: a small numerical difference can split or join an excursion,
 and a saturated parallel buffer does not promise the same survivor order.
@@ -234,10 +235,10 @@ therefore walks each group through the chunk in time tiles of 512 samples:
 - On the CPU, valid mode is independent of the block length, so the output is
   bit-identical to the unfused path (automatic GPU direct levels excepted).
 
-The automatic depth is the deepest $F$ (then the longer tile) whose mean
-per-group working set is at most 1.75 MiB: two scratch tiles plus the rings,
-in float. It also requires at least two groups per thread. `summary()`
-reports the tile.
+The automatic depth is the deepest $F$ whose mean per-group working set over
+256 samples is at most 1.75 MiB (two scratch tiles plus the rings, in
+float), with at least two groups per thread; tiles are 512 samples.
+`summary()` reports the tile.
 
 **Valid mode on ultra-wide plans: skewed windows.** When the tree path does
 not fit the memory budget (`max_memory_bytes`, 10 GiB by default; for
@@ -329,8 +330,10 @@ accept them packed, with no float copy of the waterfall ever made:
   ≤ 0.5%). Packed input therefore differs from float input with the same
   values by at most $\sum_c 2^{-(f(L_c)+1)}$ per output sample; packed
   results are bit-identical with `int_tree` on and off, and across backends
-  (except on wide plans run by the GPU's skewed-window path, which agrees
-  within float rounding, see [skewed-window FDMT](skewed_window_fdmt.md)).
+  while integer sums on the GPU automatic direct levels stay below $2^{24}$
+  units (above $2^{24}$ units, and on wide plans run by the GPU's
+  skewed-window path, GPU output agrees within float rounding; see
+  [skewed-window FDMT](skewed_window_fdmt.md)).
   See {ref}`box means <box-mean>`.
 
 With `int_tree=True` (the default), every tree level whose exact value bound
@@ -513,9 +516,10 @@ samples. The tree state is then two levels of rows × chunk instead of rows ×
 `nsamps`. That matters at high DM: the plan has up to ~10⁵ level-0 rows, and
 the state of a whole block would be tens of GiB while the block's input and
 output are a few hundred MiB. Valid mode is overlap-save inside the tree.
-Packed paths, integer-valued input, explicit fusion depths and the CPU tree
-are bit-identical for any chunk; automatic GPU direct levels agree only within
-float rounding (see above). Each chunk costs a little extra cross-block
+Packed paths (on the GPU automatic direct levels while integer sums stay
+below $2^{24}$ units), integer-valued input, explicit fusion depths and the
+CPU tree are bit-identical for any chunk; automatic GPU direct levels
+otherwise agree within float rounding (see above). Each chunk costs a little extra cross-block
 history traffic.
 
 - **Default** (`chunk_nsamps=None` in Python, `0` in C++): the longest power

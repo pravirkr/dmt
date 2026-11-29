@@ -178,7 +178,7 @@ inline void check_packed(const dmt::Exec& exec) {
     bad.input_mean  = 300.0F;
     CHECK_THROWS_AS(FDMTFFTBoxcar(plan, bad, true, exec),
                     std::invalid_argument);
-    bad.input_mean = std::numeric_limits<float>::quiet_NaN();
+    dmt::test::set_float_bits(bad.input_mean, 0x7FC00000U);
     CHECK_THROWS_AS(FDMTFFTBoxcar(plan, bad, true, exec),
                     std::invalid_argument);
 }

@@ -1057,7 +1057,8 @@ public:
     [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
     void reset_history(Stream queue) override;
     void consume(SizeType level, const FDMTSearchInput& input) override;
-    void allocate() override;
+    using FDMTBoxcarEngine::allocate;
+    void allocate(SizeType extra_budgeted) override;
     void allocate_host();
     [[nodiscard]] FDMTBoxcarMemoryUsage memory_usage() const noexcept override;
     [[nodiscard]] SizeType chunk_nsamps() const noexcept override;

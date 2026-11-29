@@ -465,6 +465,17 @@ class TestStrictWaterfallInput:
         with pytest.raises(ValueError, match="C-contiguous"):
             libdmt.pack_baseband(v_noncontig)
 
+    def test_boxcar_execute_rejects_sequences_without_silent_copy(self) -> None:
+        plan = dmtlib.FDMTPlan(1000.0, 1500.0, 16, 64, 0.001, 8)
+        cfg = dmtlib.BoxcarConfig(8)
+        nested = [[0.0] * 64 for _ in range(16)]
+        for cls in (dmtlib.FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+            eng = cls(plan, cfg, nthreads=1)
+            with pytest.raises(TypeError):
+                eng.execute(nested)
+            with pytest.raises(TypeError):
+                eng.drain(nested, n_tail=32)
+
 
 class TestPlanAndHostParity:
     """Plan getters, kill masks and out= buffers the C++ API already had."""
@@ -540,3 +551,14 @@ class TestPlanAndHostParity:
         cfg = dmtlib.CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, format=fmt)
         with pytest.raises(ValueError, match="finite"):
             dmtlib.CohFDMTPlan(cfg)
+
+    @pytest.mark.parametrize("cls", [dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT])
+    def test_direct_engines_cold_start_empty_output(self, cls: type) -> None:
+        eng = cls(1000.0, 1500.0, 64, 0.001, 50.0, 1.0, nthreads=1)
+        assert eng.get_output_nsamps(16) == 0
+        wf = np.zeros((64, 16), dtype=np.float32)
+        got = eng.execute(wf)
+        assert got.shape == (51, 0)
+        out = np.empty((51, 0), dtype=np.float32)
+        got_out = eng.execute(wf, out=out)
+        assert got_out.shape == (51, 0)

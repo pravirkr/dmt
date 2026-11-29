@@ -105,18 +105,24 @@ def find_binary(build_dir: str | None) -> Path:
     )
 
 
-# Sources whose edits change dmt_bench_suite (the staleness check), a subset
-# of the paths whose changes, untracked files included, mark a build dirty
-# (cmake/dmtGitInfo.cmake).
+# Sources whose edits change the benchmark binaries (the staleness check), a
+# subset of the paths whose changes, untracked files included, mark a build
+# dirty (cmake/dmtGitInfo.cmake).
 SOURCE_PATHS = (
     "lib",
     "include",
     "bench/suite",
     "bench/bench_gpu_utils.cuh",
+    "bench/bench_mem_utils.hpp",
     "bench/CMakeLists.txt",
     "cmake",
     "CMakeLists.txt",
 )
+
+
+def source_files() -> list[str]:
+    """Paths and pathspecs whose edits change dmt_bench_suite or dmt_bench."""
+    return [*SOURCE_PATHS, ":(glob)bench/*_b.cpp", ":(glob)bench/*_b.cu"]
 
 
 def binary_identity(binary: Path) -> tuple[str, bool] | None:
@@ -143,7 +149,7 @@ def stale_reason(binary: Path) -> str:
         return ""  # no git here: nothing to compare against
     if sha != head:
         return f"it was built from {sha[:12]}, HEAD is {head[:12]}"
-    status = _run(["git", "status", "--porcelain", "-uall", "--", *SOURCE_PATHS])
+    status = _run(["git", "status", "--porcelain", "-uall", "--", *source_files()])
     edited = [REPO / line[3:].split(" -> ")[-1] for line in status.splitlines()]
     if edited and not dirty:
         return (

@@ -83,10 +83,10 @@ kernel_init_fdmt(const Input waterfall,
 
     // Box smearing writes each box's mean (fdmt_box_weights.hpp): the
     // dyadic float mean for float input; for packed input the exact integer
-    // box sum (uint32) rounded by its recipe, as integer units for integer
-    // TOut (int_tree, exact within the type's plan bound) or times 2^-F. The
-    // column helper is shared with the fused kernel, so both agree bit for
-    // bit.
+    // box sum (uint32, or uint64 when round_u64) rounded by its recipe, as
+    // integer units for integer TOut (int_tree, exact within the type's plan
+    // bound) or times 2^-F. The column helper is shared with the fused kernel,
+    // so both agree bit for bit.
     const auto put = [&](int i_dt, auto val) {
         state[buffer_offset + (static_cast<int64_t>(i_dt) * row_stride) +
               isamp] = static_cast<TOut>(val);
@@ -100,11 +100,8 @@ kernel_init_fdmt(const Input waterfall,
         (void)dt_first;
         (void)dt_last;
         if constexpr (detail::kFDMTPackedInput<Input>) {
-            using TAcc = detail::FDMTPackedBoxAcc<TOut>;
-            detail::fdmt_init_column_lag<UseBoxSmearing, TAcc>(
-                ndt, bx, od, isamp, get_sample, put, [&](int s, TAcc sum) {
-                    return detail::fdmt_packed_box_mean<TOut>(box, s, sum);
-                });
+            detail::fdmt_init_packed_column_lag<UseBoxSmearing, TOut>(
+                box, ndt, bx, od, isamp, get_sample, put);
         } else {
             detail::fdmt_init_column_lag<UseBoxSmearing, float>(
                 ndt, bx, od, isamp, get_sample, put,
@@ -113,11 +110,8 @@ kernel_init_fdmt(const Input waterfall,
         return;
     }
     if constexpr (detail::kFDMTPackedInput<Input>) {
-        using TAcc = detail::FDMTPackedBoxAcc<TOut>;
-        detail::fdmt_init_column<UseBoxSmearing, TAcc>(
-            dt_first, dt_last, isamp, get_sample, put, [&](int s, TAcc sum) {
-                return detail::fdmt_packed_box_mean<TOut>(box, s, sum);
-            });
+        detail::fdmt_init_packed_column<UseBoxSmearing, TOut>(
+            box, dt_first, dt_last, isamp, get_sample, put);
     } else {
         detail::fdmt_init_column<UseBoxSmearing, float>(
             dt_first, dt_last, isamp, get_sample, put,

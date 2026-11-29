@@ -648,6 +648,17 @@ class TestDDMT:
         with pytest.raises(ValueError, match="shape"):
             dev.execute(xp.asarray(np.zeros((2, 64, 128), dtype=np.float32)))
 
+    @pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT])
+    def test_cold_start_empty_output(self, cls: type, cuda: str, xp: Lib) -> None:
+        dev = cls(*DDMT_ARGS, backend=cuda)
+        assert dev.get_output_nsamps(16) == 0
+        wf = xp.asarray(np.zeros((64, 16), dtype=np.float32))
+        got = dev.execute(wf)
+        assert tuple(got.shape) == (51, 0)
+        out = xp.empty((51, 0), np.float32)
+        got_out = dev.execute(wf, out=out)
+        assert tuple(got_out.shape) == (51, 0)
+
     @pytest.mark.parametrize("method", ["brute", "nufft"])
     def test_ddmt_fft(self, method: str, cuda: str, xp: Lib) -> None:
         rng = np.random.default_rng(10)
@@ -1111,3 +1122,79 @@ class TestCudaArrayInterface:
         got = fdmt.execute(x)
         assert isinstance(got, cp.ndarray)
         np.testing.assert_array_equal(got.get(), want)
+
+
+class _DLPackMask:
+    """Host array wrapper with a configurable ``__dlpack_device__``."""
+
+    def __init__(self, arr: np.ndarray, device: object) -> None:
+        self._arr = arr
+        self._device = device
+
+    def __array__(
+        self,
+        dtype: Any = None,
+        copy: bool | None = None,  # noqa: ANN401
+    ) -> np.ndarray:
+        return np.array(self._arr, dtype=dtype, copy=copy)
+
+    def __dlpack_device__(self) -> object:
+        if isinstance(self._device, BaseException):
+            raise self._device
+        return self._device
+
+
+class _BadDLPackOnly:
+    """Non-array object whose ``__dlpack_device__`` raises or returns junk."""
+
+    def __init__(self, device: object) -> None:
+        self._device = device
+
+    def __dlpack_device__(self) -> object:
+        if isinstance(self._device, BaseException):
+            raise self._device
+        return self._device
+
+
+def test_kill_mask_dlpack_host_and_error_guards() -> None:
+    """CPU/pinned-host DLPack masks work; device and bad descriptors raise TypeError."""
+    mask = np.ones(16, dtype=np.uint8)
+    mask[[2, 9]] = 0
+    wf = np.ones((16, 64), dtype=np.float32)
+    dms = np.array([0.0, 5.0], dtype=np.float32)
+    want_ddmt = DDMT(
+        dmtlib.DDMTPlan(1000.0, 1500.0, 16, 0.001, dms, kill_mask=mask)
+    ).execute(wf)
+    plan = dmtlib.FDMTPlan(1000.0, 1500.0, 16, 64, 0.001, 8)
+    cfg = dmtlib.BoxcarConfig(8, detect_thresh=2.0, per_call_masks=True)
+    want_box = dmtlib.FDMTBoxcar(plan, cfg, nthreads=1).execute(wf, kill_mask=mask)
+
+    for dev in ((1, 0), (3, 0), (11, 0), (), BufferError("not exportable")):
+        wrapped = _DLPackMask(mask, dev)
+        got_ddmt = DDMT(
+            dmtlib.DDMTPlan(1000.0, 1500.0, 16, 0.001, dms, kill_mask=wrapped)
+        ).execute(wf)
+        np.testing.assert_array_equal(got_ddmt, want_ddmt)
+        got_box = dmtlib.FDMTBoxcar(plan, cfg, nthreads=1).execute(
+            wf, kill_mask=wrapped
+        )
+        np.testing.assert_array_equal(got_box.candidates, want_box.candidates)
+
+    for dev in ((2, 0), (10, 0)):
+        with pytest.raises(TypeError, match="host array"):
+            dmtlib.DDMTPlan(
+                1000.0, 1500.0, 16, 0.001, dms, kill_mask=_DLPackMask(mask, dev)
+            )
+        with pytest.raises(TypeError, match="host array"):
+            dmtlib.FDMTBoxcar(plan, cfg, nthreads=1).execute(
+                wf, kill_mask=_DLPackMask(mask, dev)
+            )
+
+    for bad in (
+        np.ndarray,
+        _BadDLPackOnly(BufferError("no dlpack")),
+        _BadDLPackOnly("not-a-tuple"),
+        _BadDLPackOnly(("bad-type", 0)),
+    ):
+        with pytest.raises(TypeError, match="1-D bool or integer array"):
+            dmtlib.DDMTPlan(1000.0, 1500.0, 16, 0.001, dms, kill_mask=bad)

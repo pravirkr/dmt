@@ -46,6 +46,20 @@ std::vector<T> slice_block(const std::vector<T>& whole,
     return block;
 }
 
+/// Fills [n, nsamps) of every channel in `block` via set_float_bits so NaN/Inf
+/// patterns are never passed by float value under -ffast-math.
+inline void fill_tail_bits(std::vector<float>& block,
+                           SizeType nchans,
+                           SizeType n,
+                           SizeType nsamps,
+                           uint32_t bits) noexcept {
+    for (SizeType c = 0; c < nchans; ++c) {
+        for (SizeType t = n; t < nsamps; ++t) {
+            dmt::test::set_float_bits(block[(c * nsamps) + t], bits);
+        }
+    }
+}
+
 /// execute_tail on non-integer float input (the GPU direct levels' prefix
 /// sums): with NaN or large padding, every output is finite and the same bit
 /// for bit, and no output reads a later sample.
@@ -63,7 +77,7 @@ inline void check_fdmt_tail_padding(const Exec& exec) {
         values[i] = (static_cast<float>(codes[i]) - 128.0F) / 30.0F;
     }
     std::vector<std::vector<float>> tails;
-    for (const float pad : {1.0e4F, std::numeric_limits<float>::quiet_NaN()}) {
+    for (const bool nan_pad : {false, true}) {
         FDMT stream(plans::FDMTPlan(1200.0F, 1600.0F, kNchans, kNsamps, 0.001F,
                                     dts, "valid"),
                     true, exec);
@@ -73,10 +87,12 @@ inline void check_fdmt_tail_padding(const Exec& exec) {
                                        kNsamps, kNsamps, 0.0F),
                            out);
         }
-        stream.execute_tail(std::span<const float>(slice_block(
-                                values, kNchans, kTotal, kBlocks * kNsamps,
-                                kTail, kNsamps, pad)),
-                            kTail, out);
+        auto tail_blk = slice_block(values, kNchans, kTotal, kBlocks * kNsamps,
+                                    kTail, kNsamps, 1.0e4F);
+        if (nan_pad) {
+            fill_tail_bits(tail_blk, kNchans, kTail, kNsamps, 0x7FC00000U);
+        }
+        stream.execute_tail(std::span<const float>(tail_blk), kTail, out);
         auto& t = tails.emplace_back();
         for (SizeType r = 0; r < stream.get_plan().get_dmt_ndms(); ++r) {
             t.insert(t.end(),
@@ -87,7 +103,8 @@ inline void check_fdmt_tail_padding(const Exec& exec) {
     }
     for (SizeType i = 0; i < tails[0].size(); ++i) {
         INFO("tail output " << i);
-        REQUIRE(std::isfinite(tails[1][i]));
+        const volatile uint32_t b = std::bit_cast<uint32_t>(tails[1][i]);
+        REQUIRE((b & 0x7F800000U) != 0x7F800000U);
         REQUIRE(std::bit_cast<uint32_t>(tails[1][i]) ==
                 std::bit_cast<uint32_t>(tails[0][i]));
     }
@@ -134,9 +151,11 @@ inline void check_fdmt_tail(const Exec& exec) {
                 auto& o = nan_pad ? out_nan : out;
                 auto& g = nan_pad ? got_nan : got;
                 // Padding that must not matter: large values, or NaN.
-                const auto fb = slice_block(
-                    fvalues, kNchans, kTotal, k * kNsamps, n, kNsamps,
-                    nan_pad ? std::numeric_limits<float>::quiet_NaN() : 1.0e4F);
+                auto fb = slice_block(fvalues, kNchans, kTotal, k * kNsamps, n,
+                                      kNsamps, 1.0e4F);
+                if (nan_pad) {
+                    fill_tail_bits(fb, kNchans, n, kNsamps, 0x7FC00000U);
+                }
                 const auto pb =
                     slice_block(values, kNchans, kTotal, k * kNsamps, n,
                                 kNsamps, nan_pad ? uint8_t{0} : uint8_t{255});
@@ -161,7 +180,8 @@ inline void check_fdmt_tail(const Exec& exec) {
         }
         for (SizeType i = 0; i < got.size(); ++i) {
             INFO("output " << i);
-            REQUIRE(std::isfinite(got_nan[i]));
+            const volatile uint32_t b = std::bit_cast<uint32_t>(got_nan[i]);
+            REQUIRE((b & 0x7F800000U) != 0x7F800000U);
             REQUIRE(std::bit_cast<uint32_t>(got_nan[i]) ==
                     std::bit_cast<uint32_t>(got[i]));
         }
@@ -225,10 +245,9 @@ inline void check_fdmt_tail(const Exec& exec) {
         std::vector<float> ref_out(tree_ref.get_plan().get_dmt_size());
         tree_ref.execute(fvals, ref_out);
 
-        const float qnan = std::bit_cast<float>(uint32_t{0x7FC00000U});
-        const float pinf = std::bit_cast<float>(uint32_t{0x7F800000U});
         std::vector<float> got_zero;
-        for (const float pad : {0.0F, 0.5F, qnan, pinf}) {
+        for (const uint32_t pad_bits :
+             {0x00000000U, 0x3F000000U, 0x7FC00000U, 0x7F800000U}) {
             FDMT skew_fdmt(splan, true, exec, 1, algorithms::kFDMTAutoFuse,
                            true, 0, skew_b);
             REQUIRE(skew_fdmt.get_chunk_nsamps() < kSkewSamps);
@@ -236,9 +255,11 @@ inline void check_fdmt_tail(const Exec& exec) {
             std::vector<float> got(ndms * kSkewTotal, 0.0F);
             for (SizeType k = 0; k <= kSkewBlocks; ++k) {
                 const SizeType n = k < kSkewBlocks ? kSkewSamps : kSkewTail;
-                const auto blk =
-                    slice_block(fvals, kSkewChans, kSkewTotal, k * kSkewSamps,
-                                n, kSkewSamps, k < kSkewBlocks ? 0.0F : pad);
+                auto blk = slice_block(fvals, kSkewChans, kSkewTotal,
+                                       k * kSkewSamps, n, kSkewSamps, 0.0F);
+                if (k == kSkewBlocks) {
+                    fill_tail_bits(blk, kSkewChans, n, kSkewSamps, pad_bits);
+                }
                 if (k < kSkewBlocks) {
                     skew_fdmt.execute(blk, out);
                 } else {
@@ -407,12 +428,11 @@ inline void check_boxcar_tail(const Exec& exec) {
                                                       kNsamps, 0.0F),
                                           mask_a));
             }
-            append(got_nan,
-                   nan_stream.drain(
-                       slice_block(dirty_a, kNchans, kTotal, kBlocks * kNsamps,
-                                   kTail, kNsamps,
-                                   std::numeric_limits<float>::quiet_NaN()),
-                       kTail, mask_a));
+            auto nan_tail =
+                slice_block(dirty_a, kNchans, kTotal, kBlocks * kNsamps, kTail,
+                            kNsamps, 0.0F);
+            fill_tail_bits(nan_tail, kNchans, kTail, kNsamps, 0x7FC00000U);
+            append(got_nan, nan_stream.drain(nan_tail, kTail, mask_a));
             compare_exact(got_nan, got_const);
         }
 
@@ -489,10 +509,9 @@ inline void check_boxcar_tail(const Exec& exec) {
             }
         }
 
-        const float qnan = std::bit_cast<float>(uint32_t{0x7FC00000U});
-        const float pinf = std::bit_cast<float>(uint32_t{0x7F800000U});
         std::vector<RawCandidate> want_skew;
-        for (const float pad : {0.0F, 0.5F, qnan, pinf}) {
+        for (const uint32_t pad_bits :
+             {0x00000000U, 0x3F000000U, 0x7FC00000U, 0x7F800000U}) {
             FDMTBoxcar skew_s(splan, scfg, true, exec, 1,
                               algorithms::kFDMTAutoFuse, 0,
                               min_est.max_memory_bytes);
@@ -504,9 +523,10 @@ inline void check_boxcar_tail(const Exec& exec) {
                                 kSkewSamps, kSkewSamps, 0.0F);
                 append(got_skew, skew_s.execute(fb));
             }
-            const auto ftail = slice_block(fvals, kSkewChans, kSkewTotal,
-                                           kSkewBlocks * kSkewSamps, kSkewTail,
-                                           kSkewSamps, pad);
+            auto ftail = slice_block(fvals, kSkewChans, kSkewTotal,
+                                     kSkewBlocks * kSkewSamps, kSkewTail,
+                                     kSkewSamps, 0.0F);
+            fill_tail_bits(ftail, kSkewChans, kSkewTail, kSkewSamps, pad_bits);
             append(got_skew, skew_s.drain(ftail, kSkewTail));
             CHECK(skew_s.get_searched_nsamps() == kSkewTotal);
             for (const auto& c : got_skew) {

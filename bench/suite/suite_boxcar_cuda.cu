@@ -195,6 +195,7 @@ void bench_separate(benchmark::State& state,
                     float wtsp,
                     BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                     bool trapezoid               = false) {
+    context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
     const auto plan   = make_plan(ref_point());
@@ -269,6 +270,7 @@ void bench_fft_fused(benchmark::State& state,
                      float wtsp,
                      BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                      bool trapezoid               = false) {
+    context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
     auto plan         = make_plan(ref_point());

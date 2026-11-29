@@ -136,14 +136,14 @@ struct FDMTDirectRound {
 
 /// Rounded box mean of packed leaf box sum `sum` (FDMTDirectRound).
 __device__ __forceinline__ uint32_t
-direct_round_leaf(const FDMTDirectRound& rnd, int s, uint32_t sum) {
+direct_round_leaf(const FDMTDirectRound& rnd, int s, uint64_t sum) {
     if (rnd.round == nullptr) {
-        return sum;
+        return static_cast<uint32_t>(sum);
     }
     const FDMTBoxRound r = rnd.round[s];
     return rnd.round_u64 != 0
                ? static_cast<uint32_t>(box_round_apply<uint64_t>(sum, r))
-               : box_round_apply<uint32_t>(sum, r);
+               : box_round_apply<uint32_t>(static_cast<uint32_t>(sum), r);
 }
 
 /// An integer-unit row value stored as TStore (FDMTDirectRound).
@@ -331,9 +331,9 @@ kernel_direct_rebuild_history(const float* __restrict__ win,
                              tau - lf.shift;
             if constexpr (kRound) {
                 // The window holds the packed codes, exact in float.
-                auto sum = static_cast<uint32_t>(x[0]);
+                auto sum = static_cast<uint64_t>(x[0]);
                 for (int j = 1; j <= lf.s; ++j) {
-                    sum += static_cast<uint32_t>(x[-j]);
+                    sum += static_cast<uint64_t>(x[-j]);
                 }
                 acc += direct_round_leaf(rnd, lf.s, sum);
             } else {

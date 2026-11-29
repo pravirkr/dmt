@@ -40,9 +40,10 @@ working state is sized by the chunk, not the block.
   within a fixed 96 MiB cache target (an L2-sized constant, so the choice
   does not depend on the device). For `cryopaf_low` with 32 768-sample blocks: 5.5 GiB
   for the whole block, 1.4 GiB with the automatic 8192-sample chunk.
-- **Output.** Bit-identical for any chunk with packed input, integer-valued
-  input, explicit fusion depths and the CPU tree. Automatic GPU direct levels
-  agree to float rounding.
+- **Output.** Bit-identical for any chunk with packed input (on the GPU
+  automatic direct levels while integer sums stay below $2^{24}$ units),
+  integer-valued input, explicit fusion depths and the CPU tree. Automatic GPU
+  direct levels otherwise agree within float rounding.
 - **Stepper.** It runs whole blocks: construct it with `chunk_nsamps=nsamps`.
 
 :::{dropdown} What the history holds

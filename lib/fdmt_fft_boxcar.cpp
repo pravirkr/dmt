@@ -131,7 +131,7 @@ public:
             [&] { return engine->memory_usage().budgeted() + stage_bytes; },
             [&] { return engine->chunk_nsamps(); });
         if (!estimate_only) {
-            engine->allocate();
+            engine->allocate(stager ? stage_bytes : 0);
             if (stager) {
                 stager->allocate();
             } else if (packed()) {

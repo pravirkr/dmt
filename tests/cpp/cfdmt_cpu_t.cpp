@@ -22,7 +22,6 @@
 
 namespace dmt {
 
-using algorithms::CohFDMT;
 using plans::CohFDMTPlan;
 
 using namespace test::cfdmt; // NOLINT(google-build-using-namespace)
@@ -212,6 +211,59 @@ TEST_CASE("CohFDMTPlan rejects invalid configurations", "[cfdmt][cpu]") {
     bad.block_nsamps = SizeType{1} << 61U;
     CHECK_THROWS_WITH(CohFDMTPlan(bad),
                       Catch::Matchers::ContainsSubstring("too large"));
+    // Huge manual nbin, 2-bit block spectrum/waterfall byte wrap, wrapped
+    // subband_groups sum, float band-edge overflow, and extreme delay/overlap
+    // conversions must all reject with std::invalid_argument before allocating.
+    bad = CohFDMTConfig{.f_center     = 1400.0F,
+                        .bw_sub       = 1.0F,
+                        .nsub         = 2,
+                        .t_p          = 1.0E-6F,
+                        .dm_min       = 0.0F,
+                        .dm_max       = 0.0F,
+                        .block_nsamps = 0,
+                        .nbin         = SizeType{1} << 59U};
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad              = CohFDMTConfig{.f_center     = 400.0F,
+                                     .bw_sub       = 1.0F,
+                                     .nsub         = 4,
+                                     .t_p          = 1.0E-6F,
+                                     .dm_min       = 10.0F,
+                                     .dm_max       = 10.0F,
+                                     .block_nsamps = SizeType{1} << 58U};
+    bad.format.nbits = 2;
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad                = small_config();
+    bad.nsub           = 2;
+    bad.subband_groups = {2, SizeType{1} << 63U, SizeType{1} << 63U};
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad          = small_config();
+    bad.f_center = 3.0E38F;
+    bad.bw_sub   = 2.0E38F;
+    bad.nsub     = 1;
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad = CohFDMTConfig{.f_center  = 100.0F,
+                        .bw_sub    = 10.0F,
+                        .nsub      = 2,
+                        .t_p       = 1.0E-6F,
+                        .dm_min    = 0.0F,
+                        .dm_max    = 1000.0F,
+                        .smear_tol = 1.0E-20F};
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad = CohFDMTConfig{.f_center = 100.0001F,
+                        .bw_sub   = 100.0F,
+                        .nsub     = 2,
+                        .t_p      = 1.0E-8F,
+                        .dm_min   = 1000.0F,
+                        .dm_max   = 1000.0F};
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+    bad = CohFDMTConfig{.f_center = 100.001F,
+                        .bw_sub   = 100.0F,
+                        .nsub     = 2,
+                        .t_p      = 1.0E-8F,
+                        .dm_min   = 2224.0F,
+                        .dm_max   = 2224.0F,
+                        .nbin     = 256};
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
 }
 
 TEST_CASE("CohFDMTPlan summary names the block for 80% valid output",

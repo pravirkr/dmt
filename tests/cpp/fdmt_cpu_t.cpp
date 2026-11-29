@@ -1469,6 +1469,16 @@ TEST_CASE("FDMT rejects incompatible configurations", "[fdmt_cpu][cpu]") {
                              32),
                         std::invalid_argument);
     }
+    SECTION("level-0 box width >= 2^29 samples") {
+        CHECK_THROWS_AS(plans::FDMTPlan(100.0F, 1.0E7F, 2, 16, 1.0E-3F,
+                                        std::vector<IndexType>{600000000},
+                                        "valid"),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(plans::FDMTPlan(100.0F, 1.0E7F, 2, 16, 1.0E-3F,
+                                        std::vector<IndexType>{0, 600000000},
+                                        "valid"),
+                        std::invalid_argument);
+    }
 }
 
 TEST_CASE("FDMT nbeams=1 is byte-identical to unbeamed execution",

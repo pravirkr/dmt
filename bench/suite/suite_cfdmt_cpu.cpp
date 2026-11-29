@@ -19,7 +19,7 @@ void bench_cpu(benchmark::State& state, const Point& p, int nthreads) {
     mem.begin();
     const plans::CohFDMTPlan plan(make_config(p));
     if (engine_bytes(plan) > memory_budget_bytes()) {
-        state.SkipWithMessage("over the DMT_BENCH_MAX_GB memory budget");
+        state.SkipWithError("over the DMT_BENCH_MAX_GB memory budget");
         return;
     }
     const algorithms::CohFDMT search(make_config(p), Exec::cpu(nthreads));

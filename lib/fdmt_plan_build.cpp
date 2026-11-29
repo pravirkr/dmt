@@ -525,6 +525,10 @@ void FDMTPlan::Impl::make_plan_iter0(
             static_cast<SizeType>(std::abs(min_dt_chan)),
             static_cast<SizeType>(std::abs(max_dt_chan)),
         });
+        if (m_chan_dm == 0.0 && max_dt_overall >= (SizeType{1} << 29U)) {
+            throw std::invalid_argument(
+                "FDMT: level-0 box width exceeds 2^29 samples");
+        }
 
         std::vector<IndexType> dt_sub;
         dt_sub.reserve(max_dt_chan - min_dt_chan + 1);
@@ -589,6 +593,10 @@ void FDMTPlan::Impl::make_level0_boxes() {
     m_container.level0_causal_delay = 0;
     m_container.level0_max_box_s    = m_container.state_shape[0].dt_max;
     if (m_chan_dm == 0.0) {
+        if (m_container.level0_max_box_s >= (SizeType{1} << 29U)) {
+            throw std::invalid_argument(
+                "FDMT: level-0 box width exceeds 2^29 samples");
+        }
         return;
     }
     if (m_mode != FDMTMode::kValid) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -221,10 +222,14 @@ private:
             .code = code, .bits = static_cast<uint8_t>(bytes * 8), .lanes = 1};
     }
 
-    /// C order with these byte strides (size-1 axes ignore their stride).
+    /// C order with these byte strides (0-length and size-1 axes ignore their
+    /// stride).
     static bool is_c_contiguous(const std::vector<int64_t>& shape,
                                 const std::vector<int64_t>& strides,
                                 int64_t itemsize) {
+        if (std::ranges::any_of(shape, [](int64_t dim) { return dim == 0; })) {
+            return true;
+        }
         int64_t expected = itemsize;
         for (auto i = static_cast<std::ptrdiff_t>(shape.size()) - 1; i >= 0;
              --i) {
@@ -335,6 +340,11 @@ public:
         }
         const auto& t = tensor();
         if (t.strides == nullptr) {
+            return true;
+        }
+        if (t.ndim > 0 &&
+            std::any_of(t.shape, t.shape + t.ndim,
+                        [](int64_t dim) noexcept { return dim == 0; })) {
             return true;
         }
         int64_t expected = 1;

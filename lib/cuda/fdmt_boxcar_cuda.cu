@@ -634,16 +634,16 @@ void FDMTBoxcarCudaEngine::allocate_host() {
     *m_oldest_h.data() = UINT64_MAX;
 }
 
-void FDMTBoxcarCudaEngine::allocate() {
+void FDMTBoxcarCudaEngine::allocate(SizeType extra_budgeted) {
     if (m_allocated) {
         return;
     }
     gpu_utils::set_device(m_device);
-    const auto planned = memory_usage();
-    const auto before  = gpu_utils::device_memory_info();
-    gpu_utils::check_free_memory("FDMTBoxcar (" DMT_GPU_NAME ")",
-                                 planned.budgeted(), before,
-                                 gpu_utils::kAdviceBoxcar);
+    const auto planned  = memory_usage();
+    const auto budgeted = planned.budgeted() + extra_budgeted;
+    const auto before   = gpu_utils::device_memory_info();
+    gpu_utils::check_free_memory("FDMTBoxcar (" DMT_GPU_NAME ")", budgeted,
+                                 before, gpu_utils::kAdviceBoxcar);
     try {
         // The transform first: its failure reports this engine's need.
         m_driver->allocate();
@@ -652,7 +652,7 @@ void FDMTBoxcarCudaEngine::allocate() {
         throw; // the transform's own plan check, not an allocation
     } catch (const std::exception& e) {
         throw gpu_utils::allocation_failure("FDMTBoxcar (" DMT_GPU_NAME ")",
-                                            planned.budgeted(), before, e,
+                                            budgeted, before, e,
                                             gpu_utils::kAdviceBoxcar);
     }
     allocate_host();
@@ -666,7 +666,7 @@ void FDMTBoxcarCudaEngine::allocate() {
         }
     } catch (const std::bad_alloc& e) {
         throw gpu_utils::allocation_failure("FDMTBoxcar (" DMT_GPU_NAME ")",
-                                            planned.budgeted(), before, e,
+                                            budgeted, before, e,
                                             gpu_utils::kAdviceBoxcar);
     }
     const auto got = memory_usage();
@@ -685,14 +685,17 @@ void FDMTBoxcarCudaEngine::allocate() {
 FDMTBoxcarCudaEngine::~FDMTBoxcarCudaEngine() {
     // Destruction must not release search buffers while queued work
     // still references them, including on a nondefault stream.
-    cudaSetDevice(m_device);
-    m_work.wait();
+    (void)cudaSetDevice(m_device);
+    try {
+        m_work.wait();
+    } catch (...) { // NOLINT(bugprone-empty-catch)
+    }
     for (auto& slot : m_slots) {
         if (slot->copied != nullptr) {
-            cudaEventDestroy(slot->copied);
+            (void)cudaEventDestroy(slot->copied);
         }
         if (slot->released != nullptr) {
-            cudaEventDestroy(slot->released);
+            (void)cudaEventDestroy(slot->released);
         }
     }
 }
@@ -747,6 +750,7 @@ FDMTBoxcarCudaEngine::run_search(Stream queue, const Search& search) {
     const auto stream = static_cast<cudaStream_t>(queue.native);
     // Before the table uploads, which go to the current device.
     gpu_utils::set_device(m_device);
+    m_work.order(stream);
     commit_block_noise(stream);
     try {
         begin_result(m_plan.get_nsamps(), queue);
@@ -850,9 +854,11 @@ CandidateResultView FDMTBoxcarCudaEngine::flush() {
 }
 
 CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
-    begin_result(0, queue);
-    const auto tasks  = m_rows.size() * m_beams;
+    gpu_utils::set_device(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
+    m_work.order(stream);
+    begin_result(0, queue);
+    const auto tasks = m_rows.size() * m_beams;
     kernel_flush_boxcar<<<(tasks + 127) / 128, 128, 0, stream>>>(
         raw(m_rows_d), m_rows.size(), m_peak_count, raw(m_peaks_d),
         raw(m_open_d), raw(m_widths_d), candidate_out(), raw(m_counts_d),
@@ -1013,6 +1019,7 @@ void FDMTBoxcarCudaEngine::drop_block_noise() noexcept {
 void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
     gpu_utils::set_device(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
+    m_work.order(stream);
     if (m_noise_ring.enabled()) {
         reset_block_noise();
     }

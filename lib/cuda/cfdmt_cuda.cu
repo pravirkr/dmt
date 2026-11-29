@@ -360,17 +360,21 @@ public:
     }
 
     ~CohFDMTCudaEngine() override {
-        gpu_utils::set_device(m_device_id);
+        (void)cudaSetDevice(m_device_id);
+        try {
+            m_fence.wait();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
         if (m_copy_stream != nullptr) {
-            cudaStreamSynchronize(m_copy_stream);
+            (void)cudaStreamSynchronize(m_copy_stream);
         }
         for (auto* e : m_chunk_ready) {
             if (e != nullptr) {
-                cudaEventDestroy(e);
+                (void)cudaEventDestroy(e);
             }
         }
         if (m_copy_stream != nullptr) {
-            cudaStreamDestroy(m_copy_stream);
+            (void)cudaStreamDestroy(m_copy_stream);
         }
     }
     CohFDMTCudaEngine(const CohFDMTCudaEngine&)            = delete;

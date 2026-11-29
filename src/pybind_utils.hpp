@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <dlpack/dlpack.h>
 #include <fmt/format.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -154,6 +155,27 @@ inline std::vector<T> copy_native_1d(const py::handle& src,
     return std::vector<T>(arr.data(), arr.data() + arr.size());
 }
 
+/// Whether `obj.__dlpack_device__()` reports a non-host device.
+inline bool has_non_host_dlpack_device(py::handle obj) {
+    if (py::isinstance<py::array>(obj) ||
+        !py::hasattr(obj, "__dlpack_device__")) {
+        return false;
+    }
+    int type = kDLCPU;
+    try {
+        const auto dev = py::tuple(obj.attr("__dlpack_device__")());
+        if (dev.empty()) {
+            return false;
+        }
+        type = dev[0].cast<int>();
+    } catch (const py::error_already_set&) {
+        return false;
+    } catch (const py::cast_error&) {
+        return false;
+    }
+    return type != kDLCPU && type != kDLCUDAHost && type != kDLROCMHost;
+}
+
 /// Per-channel kill mask from None (no mask), or a 1-D bool or integer array
 /// or sequence of any integer dtype. Nonzero keeps the channel (stored as 1)
 /// and 0 drops it; the value is tested before any narrowing, so 256 or -1
@@ -164,13 +186,8 @@ inline std::vector<uint8_t> extract_kill_mask(const py::object& obj) {
     if (obj.is_none()) {
         return {};
     }
-    bool on_device = py::hasattr(obj, "__cuda_array_interface__");
-    if (!on_device && py::hasattr(obj, "__dlpack_device__")) {
-        constexpr int kDLCPU = 1;
-        const auto dev = obj.attr("__dlpack_device__")().cast<py::tuple>();
-        on_device      = dev[0].cast<int>() != kDLCPU;
-    }
-    if (on_device) {
+    if (py::hasattr(obj, "__cuda_array_interface__") ||
+        has_non_host_dlpack_device(obj)) {
         throw py::type_error(
             "kill_mask must be a host array (NumPy or a sequence), got a "
             "device array");

@@ -238,11 +238,11 @@ differently.
 ::::
 
 - **CPU.** Packed 1–4-bit input runs the FDMT tree in narrow integer lanes,
-  1.0–1.4× faster than float32 (least on `meerkat_lband`).
-- **GPU.** Only `cryopaf_lband` gains from 1–2-bit input; on the other
-  presets float32 uses the faster direct bottom and top kernels.
+  1.1–1.4× faster than float32 (least on `meerkat_lband`).
+- **GPU.** Packed 1–4-bit input is 1.1–1.2× faster than float32 across all
+  three presets, using the same direct bottom and top kernels.
 - **16-bit** input is no faster than float32 for FDMT (slower on the GPU);
-  on the CPU DDMT and SDMT gain 4–15%.
+  on the CPU DDMT and SDMT gain 3–17%.
 - **DDMT** sums packed input two samples per instruction; **SDMT** shares sums
   only for float32 and 16-bit input on the GPU. **The Fourier-domain engines**
   transform complex floats whatever the input, so their curves are flat.

@@ -89,7 +89,7 @@ public:
           m_nfft(nfft),
           m_noverlap(noverlap),
           m_device_id(device_id) {
-        if (m_groups.empty() || nbin <= 2 * noverlap || nfft == 0) {
+        if (m_groups.empty() || noverlap >= (nbin + 1) / 2 || nfft == 0) {
             throw std::invalid_argument(fmt::format(
                 "BasebandUnpackerCUDA: invalid geometry (groups={}, nbin={}, "
                 "noverlap={}, nfft={})",

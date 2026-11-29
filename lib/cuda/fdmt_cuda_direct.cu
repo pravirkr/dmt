@@ -261,11 +261,16 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
         for (const SizeType nbits : {1, 2, 4, 8, 16}) {
             const uint64_t maxval = bit_pack_utils::max_sample_value(nbits);
             uint64_t largest      = 0;
+            bool leaf_fits        = true;
             for (SizeType r = 0; r + 1 < plan.leaf_off.size(); ++r) {
                 uint64_t row = 0;
                 for (auto m = plan.leaf_off[r]; m < plan.leaf_off[r + 1]; ++m) {
                     const auto len =
                         static_cast<SizeType>(plan.leaves[m].s) + 1;
+                    if (maxval * static_cast<uint64_t>(len) >
+                        std::numeric_limits<uint32_t>::max()) {
+                        leaf_fits = false;
+                    }
                     row += m_use_box_smearing
                                ? detail::box_round_apply<uint64_t>(
                                      maxval * len,
@@ -275,7 +280,7 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
                 largest = std::max(largest, row);
             }
             m_direct_packed[nbits] =
-                largest <= std::numeric_limits<uint32_t>::max();
+                leaf_fits && largest <= std::numeric_limits<uint32_t>::max();
         }
     }
     auto d         = std::make_unique<DirectLevelsD>();

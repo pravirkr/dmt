@@ -526,8 +526,11 @@ public:
     virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept   = 0;
     /// Allocates what a construction with
     /// FDMTEngineConfig::defer_allocation planned (the transform's too);
-    /// memory_usage() is unchanged. A no-op once allocated.
-    virtual void allocate() = 0;
+    /// `extra_budgeted` adds companion budgeted bytes (e.g. a packed stager)
+    /// to the pre-allocation device-memory check. memory_usage() is
+    /// unchanged. A no-op once allocated.
+    void allocate() { allocate(0); }
+    virtual void allocate(SizeType extra_budgeted) = 0;
     /// drain() padding: one block of zero input, searched without reading,
     /// staging or allocating an input block (a host call; candidates as
     /// execute() on zeros), where zero_blocks(). Otherwise drain() pushes a

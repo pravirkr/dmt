@@ -151,7 +151,13 @@ public:
     // host-memory execute() overloads.
     void init_device_structures(SizeType fuse_levels);
 
-    ~FDMTCudaEngine() override                       = default;
+    ~FDMTCudaEngine() override {
+        (void)cudaSetDevice(m_device_id);
+        try {
+            m_device_work.wait();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
     FDMTCudaEngine(const FDMTCudaEngine&)            = delete;
     FDMTCudaEngine& operator=(const FDMTCudaEngine&) = delete;
     FDMTCudaEngine(FDMTCudaEngine&&)                 = delete;

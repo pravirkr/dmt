@@ -117,7 +117,8 @@ struct FDMTBoxcarMemoryEstimate {
  * construction inside that budget (a few MiB to ~100 MiB, held whether
  * or not host input is used), so host calls allocate nothing. On the
  * skewed-window path (plans whose tree history exceeds the budget; on the
- * CPU also packed input with blocks over 2048 samples) the rows
+ * CPU also packed input when a skewed chunk >= 2048 and shorter than the
+ * block is no shorter than the 4-byte-state tree's automatic chunk) the rows
  * of a subband search are searched with a fixed per-row latency of up to
  * the dispersion delay from the subband to the bottom of the band (that of
  * the full-band search, get_search_latency()); flush() adds no samples,

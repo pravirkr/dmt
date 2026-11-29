@@ -118,13 +118,14 @@ struct FDMTMemoryEstimate {
 /**
  * @brief Fast Dispersion Measure Transform (FDMT).
  *
- * Runs on the backend chosen by the last constructor argument (`Exec`):
+ * Runs on the backend chosen by the `Exec` constructor argument:
  * CPU cores with OpenMP, or a GPU. Supports both single-shot transformation
- * and stepped execution for intermediate sub-band inspection. Packed paths,
+ * and stepped execution for intermediate sub-band inspection. Packed paths
+ * (on the GPU direct levels while their integer sums stay below 2^24 units),
  * integer-valued input, explicit fusion depths and the CPU tree are
- * bit-identical for the same plan. Automatic GPU direct levels agree with
- * that tree within float rounding (see fuse_levels) and are not bit-identical
- * across chunks.
+ * bit-identical for the same plan. Automatic GPU direct levels above that
+ * bound or on general float input agree with that tree within float rounding
+ * (see fuse_levels) and are not bit-identical across chunks.
  *
  * In short:
  * - Input: float32 (nbeams, nchans, nsamps), or packed unsigned 1/2/4/8/16-bit

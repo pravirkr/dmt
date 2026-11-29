@@ -1758,7 +1758,14 @@ public:
     }
     void allocate() override {
         gpu_utils::set_device(m_device);
-        m_deferred.materialize();
+        const auto before = gpu_utils::device_memory_info();
+        try {
+            m_deferred.materialize();
+        } catch (const std::exception& e) {
+            throw gpu_utils::allocation_failure(
+                "FDMTFFTBoxcar (" DMT_GPU_NAME ")", bytes(), before, e,
+                gpu_utils::kAdviceBoxcar);
+        }
     }
     DeviceSpan<const float> unpack(DeviceSpan<const uint8_t> packed,
                                    SizeType n_valid,

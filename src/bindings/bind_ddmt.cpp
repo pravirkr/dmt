@@ -650,9 +650,10 @@ void bind_ddmt(py::module_& mod) {
         Nothing is approximated. Integer output is bit-identical to DDMT;
         float32 output differs only by rounding (order of additions).
         Dense DM grids save the most additions (~7x fewer additions at 4096
-        channels and 2049 trials: ~3.5x faster than DDMT on a CPU, ~2.5x on
-        an NVIDIA L40S); coarse or sparse grids fall back to direct sums
-        per subband (where DDMT's uninterpreted loop has lower overhead).
+        channels and 2049 trials: ~3-3.5x faster than DDMT on a CPU, ~2x on
+        an NVIDIA RTX 6000 Ada); coarse or sparse grids fall back to direct
+        sums per subband (where DDMT's uninterpreted loop has lower
+        overhead).
 
         Same parameters, methods, backends and streaming behaviour as
         :class:`DDMT`. On a GPU, grids that share too little (sparse or

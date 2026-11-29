@@ -626,4 +626,38 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (gpu)",
     }
 }
 
+TEST_CASE("FDMT 16-bit packed level-0 boxes above 2^32 sum in 64 bits",
+          "[fdmt_gpu][gpu]") {
+    // At dt_max = 131074 across 100..200 MHz (nchans = 2), channel 0's
+    // level-0 box reaches 97093 >= 65538 samples: constant 16-bit code 65535
+    // exceeds 2^32 in the level-0 box sum across "full", "valid", and "roll".
+    constexpr SizeType kNchans = 2;
+    constexpr SizeType kNsamps = 131076;
+    constexpr IndexType kDtMin = 131073;
+    constexpr IndexType kDtMax = 131074;
+    const std::vector<uint8_t> wf(kNchans * kNsamps * sizeof(uint16_t), 0xFFU);
+    for (const char* mode : {"full", "valid", "roll"}) {
+        DYNAMIC_SECTION("mode=" << mode) {
+            FDMT cpu(100.0F, 200.0F, kNchans, kNsamps, 1e-4F, kDtMax, kDtMin, 1,
+                     true, mode, Exec::cpu(1), 1, kUnfused, true, 0);
+            FDMT gpu(100.0F, 200.0F, kNchans, kNsamps, 1e-4F, kDtMax, kDtMin, 1,
+                     true, mode, test::gpu_exec(), 1, kFDMTAutoFuse, true, 0);
+            REQUIRE(cpu.get_plan().get_box_weights().size() >= 65538);
+            std::vector<float> want(cpu.get_plan().get_dmt_size(), -777.0F);
+            std::vector<float> got(gpu.get_plan().get_dmt_size(), -777.0F);
+            cpu.execute(std::span<const uint8_t>(wf), 16,
+                        std::span<float>(want));
+            gpu.execute(std::span<const uint8_t>(wf), 16,
+                        std::span<float>(got));
+            // At sample kDtMax of the kDtMax trial, both channels sum full
+            // boxes of constant 65535 (~65535 per channel, ~2 * 65535 total).
+            const SizeType stride = cpu.get_plan().get_dmt_nsamps();
+            CHECK_THAT(want[stride + static_cast<SizeType>(kDtMax)] /
+                           static_cast<float>(kNchans),
+                       Catch::Matchers::WithinRel(65535.0F, 1e-2F));
+            REQUIRE_THAT(got, Catch::Matchers::Equals(want));
+        }
+    }
+}
+
 } // namespace dmt

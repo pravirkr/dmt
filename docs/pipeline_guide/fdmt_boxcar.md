@@ -138,7 +138,7 @@ block if the constructor had no mask; on GPUs the device copies of the tables (t
 and tables are reported in `memory_usage.host`).
 
 The tables of a new mask are computed on the host when it first appears,
-with the instance's `nthreads` (also on GPUs, where it has no other use);
+with the instance's `nthreads` (one thread on GPUs, which ignore `nthreads`);
 the cost grows with the number of searched rows. A change needs a set for the new
 mask and, unless it only kills or only revives channels, one for the OR;
 the last three masks are cached. `skip_cold_prefix` keeps the constructor mask's
@@ -210,11 +210,11 @@ plan bounds every tree value below 2^32, else uint64. On the GPU the packed
 search computes levels 0–3 directly from integer running sums and, where the
 plan allows, sums the upper levels' rows straight from a lower level (the
 direct top of the float transform, see the performance guide), all in exact
-integers. 8-bit input then takes about the float32 search time (0.97–1.09×
-at subband depth 0 on the three presets; boxcar suite). The CPU packed
-search does not fuse the lower
-levels and takes 1.1–1.7× the float32 time on 8 threads (the most on
-`cryopaf_lband`).
+integers. 8-bit input then takes about the float32 search time (0.92–0.96×
+at subband depth 0 on the three presets, 0.96–1.02× at depth 1 on
+`cryopaf_lband`; boxcar suite). The CPU packed search fuses its first tree
+levels (with `uint16` low levels where bounds fit) and takes 0.98–1.01× the
+float32 time on 8 threads.
 
 ## Running a search
 
@@ -250,7 +250,7 @@ consume(search.drain().candidates)  # end of stream
 #include <dmt/dmt.hpp>
 
 dmt::plans::FDMTPlan plan(700.0F, 1200.0F, 256, 4096, 0.001F, 512);
-dmt::BoxcarConfig config(256);
+dmt::BoxcarConfig config{.max_boxcar = 256};
 dmt::algorithms::FDMTBoxcar search(plan, config, true, dmt::Exec::cpu(4));
 auto result = search.execute(waterfall); // std::span<const float>
 // Consume result.candidates before the next result-changing operation.
@@ -259,12 +259,15 @@ auto last = search.drain(); // end of stream
 :::
 ::::
 
-The C++ and Python `BoxcarConfig` constructors accept the search settings
-directly, and the fields stay editable until you construct the search. They
-are validated when `FDMTBoxcar` combines them with its plan.
+In C++, `BoxcarConfig` is an aggregate (use designated initialisers); in
+Python its constructor accepts keyword settings directly, and the fields stay
+editable until you construct the search. They are validated when `FDMTBoxcar`
+combines them with its plan.
 
-Choose `backend="cuda", device=0` in a CUDA build. Python GPU calls stage
-input and block until candidates are available on the host. No full root
+Choose `backend="cuda", device=0` in a CUDA build. NumPy GPU calls stage
+input on the device, while device arrays (`__dlpack__` /
+`__cuda_array_interface__`) are read in place on `stream=`; both block until
+candidates are available on the host. No full root
 plane is copied to the host. `config` and `search_plans` properties return
 copies; modifying them does not reconfigure the constructed engine.
 
@@ -613,8 +616,9 @@ when every tree value fits 32 bits) and its pending peaks. The FDMT takes
 a fast path that fits in the rest (rule 3 above):
 
 - **The tree path** when its streaming history fits: every preset except
-  `parkes_uwl`. Exception: on the CPU, packed input with blocks longer
-  than 2048 samples takes the skewed-window path first where it applies
+  `parkes_uwl`. Exception: on the CPU, packed input takes the skewed-window
+  path first where it applies when a skewed chunk (2048 or 4096, shorter
+  than the block) is no shorter than the 4-byte-state tree's automatic chunk
   (see
   [memory budget](skewed_window_fdmt.md#memory-budget-and-chunk-length)).
 - **The skewed-window path** otherwise (a wide band at fine time
@@ -745,7 +749,7 @@ pass over each chunk's searched rows; the search takes 1.0–1.5× the
 transform time (the depth-1 `cryopaf_lband` search the most), still well
 faster than real time on 8 threads. Thanks to the width screen, on the
 full-band searches scoring every integer width up to 100 ms costs 0–5% more
-than a dozen widths on the GPU and 1–11% more on the CPU. `working_bytes` in the results is the allocation plus the
+than a dozen widths on the GPU and 0–17% more on the CPU. `working_bytes` in the results is the allocation plus the
 input block, not process RSS.
 
 The `parkes_uwl` search (6656 channels at 64 µs, 4749 trials, 2.1 s
@@ -766,10 +770,10 @@ also counts host-side tables and the host candidate buffer. Float32 input on
 the GPU fits the 10 GiB budget only at 1024-sample chunks, which keeps it
 at about real time (1.02×); the 8-bit tree is narrower and fits 4096.
 
-The full band alone takes 0.31–0.34 s on the GPU (6.2–6.7× real time,
+The full band alone takes 0.31–0.34 s on the GPU (6.2–6.9× real time,
 2.1–2.8 GiB). Searching at a coarser resolution is much cheaper: at 256 µs
-the GPU runs depth 4 at 52–53× real time and 8 CPU threads keep up
-(5.6–5.9×), and at 512 µs the CPU is 21–29× faster than real time (the
+the GPU runs depth 4 at 53× real time and 8 CPU threads keep up
+(5.7–6.1×), and at 512 µs the CPU is 26–29× faster than real time (the
 real-time sweep on the
 [Benchmarks](../benchmarks.md#parkes-uwl-search) page).
 

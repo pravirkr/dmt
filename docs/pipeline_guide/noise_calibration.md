@@ -30,8 +30,9 @@ several times the widest box, and keep boxcars to about 100 ms or less.
   `kill_mask=` when you query the plan directly.
 - **Kill masks.** Killed channels read as zero and drop out of the sum.
   `FDMTBoxcar`, `FDMTFFTBoxcar` and `FDMTFFT` apply their own `kill_mask=`.
-- **Stepper subbands.** `FDMTFFT.get_subband_sigma_grid(level, subband,
-  boxcar_width)` (or `FDMTPlan.get_subband_sigma_grid` with the mask) gives
+- **Stepper subbands.** `FDMT.get_subband_sigma_grid(level, subband,
+  boxcar_width)` and `FDMTFFT.get_subband_sigma_grid(level, subband,
+  boxcar_width)` (or `FDMTPlan.get_subband_sigma_grid` with the mask) give
   the sigma of each subband view.
 - **Per-block masks.** `FDMTBoxcar.execute(block, kill_mask=...)` uses the
   sigma of that block's mask (ANDed with the constructor's). For the first

@@ -74,7 +74,8 @@ def load(results_dir: Path) -> tuple[list[Point], dict[str, dict[str, str]]]:
     for path in sorted(results_dir.glob("*/suite_cfdmt_*.json")):
         data = json.loads(path.read_text())
         machine = path.parent.name
-        contexts.setdefault(machine, data.get("context", {}))
+        ctx = contexts.setdefault(machine, {})
+        ctx.update({k: v for k, v in data.get("context", {}).items() if v and v != "-"})
         for b in data.get("benchmarks", []):
             parts = b["name"].split("/")
             if parts[0] != "cfdmt" or b.get("run_type") == "aggregate":
@@ -82,7 +83,7 @@ def load(results_dir: Path) -> tuple[list[Point], dict[str, dict[str, str]]]:
             params = {k: int(v) for k, v in (p.split(":", 1) for p in parts[3:7])}
             key = (machine, parts[2], parts[1], tuple(sorted(params.items())))
             pt = points.setdefault(key, Point(machine, parts[2], parts[1], params))
-            if b.get("error_occurred"):
+            if b.get("error_occurred") or b.get("skipped"):
                 pt.skipped = b.get("error_message", "skipped")
                 continue
             t = b["real_time"] * unit[b.get("time_unit", "ns")]

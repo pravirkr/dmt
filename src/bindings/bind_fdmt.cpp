@@ -116,26 +116,17 @@ py::object fdmt_execute_device(Engine& eng,
     auto result = device_output<float>(call, waterfall.obj, out, shape);
     {
         const py::gil_scoped_release release;
-        if constexpr (requires {
-                          eng.execute_tail(call.span<const float>(input),
-                                           SizeType{1},
-                                           call.span<float>(result.tensor),
-                                           call.native_stream());
-                      }) {
-            if (n_tail.has_value()) {
-                if (nbits.has_value()) {
-                    eng.execute_tail(call.span<const uint8_t>(input), *nbits,
-                                     *n_tail, call.span<float>(result.tensor),
-                                     call.native_stream());
-                } else {
-                    eng.execute_tail(call.span<const float>(input), *n_tail,
-                                     call.span<float>(result.tensor),
-                                     call.native_stream());
-                }
-                return result.array;
+        if (n_tail.has_value()) {
+            if (nbits.has_value()) {
+                eng.execute_tail(call.span<const uint8_t>(input), *nbits,
+                                 *n_tail, call.span<float>(result.tensor),
+                                 call.native_stream());
+            } else {
+                eng.execute_tail(call.span<const float>(input), *n_tail,
+                                 call.span<float>(result.tensor),
+                                 call.native_stream());
             }
-        }
-        if (nbits.has_value()) {
+        } else if (nbits.has_value()) {
             eng.execute(call.span<const uint8_t>(input), *nbits,
                         call.span<float>(result.tensor), call.native_stream());
         } else {
@@ -329,12 +320,14 @@ void bind_fdmt(py::module_& mod) {
             tiles in ``mode='valid'``; shared-memory tiles on a GPU). 0 =
             original level-by-level path; ``None``
             (default) picks the depth from the plan (and ``nthreads`` on the
-            CPU). Packed paths, integer-valued input, explicit fusion depths
-            and the CPU tree are bit-identical. On a GPU in ``mode='valid'``
-            with float input and many delays per channel the default computes
-            the lowest and highest levels directly, equal to the tree within
-            float rounding (exactly for integer-valued input) and not
-            bit-identical across chunks.
+            CPU). Packed paths (on the GPU direct levels while their integer
+            sums stay below 2^24 units), integer-valued input, explicit fusion
+            depths and the CPU tree are bit-identical. On a GPU in
+            ``mode='valid'`` with float or packed input and many delays per
+            channel the default computes the lowest and highest levels
+            directly, equal to the tree within float rounding (exactly for
+            integer-valued input, and for packed input while its integer sums
+            stay below 2^24 units) and not bit-identical across chunks.
         int_tree : bool, optional
             Performance parameter: packed input stores tree levels as
             uint8/uint16 where the exact bound allows (default True). Set
@@ -343,10 +336,12 @@ void bind_fdmt(py::module_& mod) {
             Memory parameter (``mode='valid'`` only): ``execute`` runs each
             block in chunks of this many samples, so the tree state is two
             levels of ``rows x chunk`` instead of ``rows x nsamps`` (tens of
-            GB at high DM for a block of a few hundred MB). Packed paths,
-            integer-valued input, explicit fusion depths and the CPU tree are
-            bit-identical for any chunk. Automatic GPU direct levels agree
-            within float rounding and are not bit-identical across chunks.
+            GB at high DM for a block of a few hundred MB). Packed paths (on
+            the GPU direct levels while their integer sums stay below 2^24
+            units), integer-valued input, explicit fusion depths and the CPU
+            tree are bit-identical for any chunk. Automatic GPU direct levels
+            on other input agree within float rounding and are not
+            bit-identical across chunks.
             Each chunk costs a little cross-block
             history traffic. ``None`` (default) picks the longest power of
             two >= 2048 whose state fits 2 GiB, capped at ``nsamps`` (GPU:
@@ -377,9 +372,10 @@ void bind_fdmt(py::module_& mod) {
         any other ``__dlpack__`` or ``__cuda_array_interface__`` array on
         this instance's device) without a copy: the call is asynchronous on
         ``stream`` and the result is a device array of the input's library.
-        Packed paths, integer-valued input, explicit fusion depths and the
-        CPU tree are bit-identical. Automatic GPU direct levels agree within
-        float rounding.
+        Packed paths (on the GPU direct levels while their integer sums stay
+        below 2^24 units), integer-valued input, explicit fusion depths and
+        the CPU tree are bit-identical. Automatic GPU direct levels on other
+        input agree within float rounding.
 
         Working memory is allocated by the constructor (see
         :attr:`memory_usage` and :meth:`estimate_memory`). ``execute``

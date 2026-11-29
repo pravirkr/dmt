@@ -411,11 +411,13 @@ void bind_fdmt_boxcar(py::module_& mod) {
         CPU, device memory on a GPU (host copies and result storage are
         reported in ``memory_usage.host``, not budgeted). Plans whose FDMT tree
         history does not fit (UWL-like bands at high time resolution) run the
-        skewed-window path, as does packed input on the CPU with blocks over
-        2048 samples (faster there); their subband rows are then searched with a fixed
-        per-row latency of up to the dispersion delay to the bottom of the
-        band, so the final such samples of a stream are searched by a later
-        call or by :meth:`drain`. Raises ``ValueError`` when nothing fits. On a GPU host
+        skewed-window path, as does packed input on the CPU when a skewed chunk
+        (2048 or 4096, shorter than the block) is no shorter than the
+        4-byte-state tree's automatic chunk (faster there); their subband rows
+        are then searched with a fixed per-row latency of up to the dispersion
+        delay to the bottom of the band, so the final such samples of a stream
+        are searched by a later call or by :meth:`drain`. Raises ``ValueError``
+        when nothing fits. On a GPU host
         (NumPy) input is copied one chunk at a time into a buffer reserved
         inside that budget, so :meth:`execute` allocates nothing.
 
@@ -562,7 +564,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                 }
                 return own_result(view);
             },
-            "waterfall"_a, "kill_mask"_a = py::none(),
+            "waterfall"_a.noconvert(), "kill_mask"_a = py::none(),
             R"doc(
             Search one block and return its candidates.
 
@@ -825,7 +827,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                 }
                 return own_result(view);
             },
-            "waterfall"_a,
+            "waterfall"_a.noconvert(),
             R"doc(
             Search one block and return its candidates: C-contiguous float32
             ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)`` (packed

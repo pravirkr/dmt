@@ -249,18 +249,20 @@ struct FDMTBoxMeans {
     /// Rounded box mean of packed-input box sum `sum`: in integer units
     /// (exact as float) when `int_units`, else times 2^-F.
     [[nodiscard]] DMT_HD float
-    of_packed(int s, uint32_t sum, bool int_units) const {
+    of_packed(int s, uint64_t sum, bool int_units) const {
         const auto& r = round[s];
         const float v =
             round_u64 != 0
                 ? static_cast<float>(box_round_apply<uint64_t>(sum, r))
-                : static_cast<float>(box_round_apply<uint32_t>(sum, r));
+                : static_cast<float>(
+                      box_round_apply<uint32_t>(static_cast<uint32_t>(sum), r));
         return int_units ? v : v * unit;
     }
 };
 
-/// Accumulator of a packed-input level-0 box sum for level storage T: the
-/// uint64_t integer search state sums in 64 bits, every other type in 32.
+/// Default accumulator of a packed-input level-0 box sum for level storage T:
+/// the uint64_t integer search state sums in 64 bits, other types in 32 when
+/// box_round_fits_u32 holds (widened to uint64_t when box.round_u64 != 0).
 template <typename T>
 using FDMTPackedBoxAcc =
     std::conditional_t<std::is_same_v<T, uint64_t>, uint64_t, uint32_t>;
@@ -269,20 +271,78 @@ using FDMTPackedBoxAcc =
 /// the unfused init kernel and the fused tile so both agree bit for bit:
 /// uint64_t state applies its recipe in 64 bits, every other type takes
 /// FDMTBoxMeans::of_packed (in integer units for integer T).
-template <typename T>
+template <typename T, typename TSum>
 DMT_HD inline auto
-fdmt_packed_box_mean(const FDMTBoxMeans& box, int s, FDMTPackedBoxAcc<T> sum) {
+fdmt_packed_box_mean(const FDMTBoxMeans& box, int s, TSum sum) {
     if constexpr (std::is_same_v<T, uint64_t>) {
-        return box_round_apply<uint64_t>(sum, box.round[s]);
+        return box_round_apply<uint64_t>(static_cast<uint64_t>(sum),
+                                         box.round[s]);
     } else if constexpr (std::is_same_v<T, uint32_t>) {
         // Exact integer: through float it would round above 2^24.
         const auto& r = box.round[s];
         return box.round_u64 != 0
-                   ? static_cast<uint32_t>(box_round_apply<uint64_t>(sum, r))
-                   : box_round_apply<uint32_t>(sum, r);
+                   ? static_cast<uint32_t>(box_round_apply<uint64_t>(
+                         static_cast<uint64_t>(sum), r))
+                   : box_round_apply<uint32_t>(static_cast<uint32_t>(sum), r);
     } else {
-        return box.of_packed(s, sum, std::is_integral_v<T>);
+        return box.of_packed(s, static_cast<uint64_t>(sum),
+                             std::is_integral_v<T>);
     }
+}
+
+template <bool UseBoxSmearing,
+          typename TOut,
+          typename GetSample,
+          typename WriteRow>
+DMT_HD inline void fdmt_init_packed_column(const FDMTBoxMeans& box,
+                                           int dt_first,
+                                           int dt_last,
+                                           int t,
+                                           GetSample&& get_sample,
+                                           WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
+        if (box.round_u64 != 0) {
+            fdmt_init_column<true, uint64_t>(
+                dt_first, dt_last, t, get_sample, write_row,
+                [&](int s, uint64_t sum) {
+                    return fdmt_packed_box_mean<TOut>(box, s, sum);
+                });
+            return;
+        }
+    }
+    using TAcc = FDMTPackedBoxAcc<TOut>;
+    fdmt_init_column<UseBoxSmearing, TAcc>(
+        dt_first, dt_last, t, get_sample, write_row, [&](int s, TAcc sum) {
+            return fdmt_packed_box_mean<TOut>(box, s, sum);
+        });
+}
+
+template <bool UseBoxSmearing,
+          typename TOut,
+          typename GetSample,
+          typename WriteRow>
+DMT_HD inline void fdmt_init_packed_column_lag(const FDMTBoxMeans& box,
+                                               int ndt,
+                                               const int* box0,
+                                               const int* order0,
+                                               int t,
+                                               GetSample&& get_sample,
+                                               WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
+        if (box.round_u64 != 0) {
+            fdmt_init_column_lag<true, uint64_t>(
+                ndt, box0, order0, t, get_sample, write_row,
+                [&](int s, uint64_t sum) {
+                    return fdmt_packed_box_mean<TOut>(box, s, sum);
+                });
+            return;
+        }
+    }
+    using TAcc = FDMTPackedBoxAcc<TOut>;
+    fdmt_init_column_lag<UseBoxSmearing, TAcc>(
+        ndt, box0, order0, t, get_sample, write_row, [&](int s, TAcc sum) {
+            return fdmt_packed_box_mean<TOut>(box, s, sum);
+        });
 }
 
 /// Shared-memory and tree-history element of a fused tile writing level
@@ -572,7 +632,6 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
         const int w0  = width(0);
         const int lo0 = lo(0);
         TT* dst       = buf_a;
-        using TAcc    = FDMTPackedBoxAcc<TOut>;
         blk.for_each_row(nch, w0, [&](int c) {
             const int ch    = ch0 + c;
             const int coff  = a.coord_offset0[ch];
@@ -597,11 +656,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
                     const int* bx = a.box0 + (kFDMTBoxInts * coff);
                     const int* od = a.order0 + coff;
                     if constexpr (kFDMTPackedInput<Input>) {
-                        fdmt_init_column_lag<UseBoxSmearing, TAcc>(
-                            ndt, bx, od, t, get, put, [&](int s, TAcc sum) {
-                                return fdmt_packed_box_mean<TOut>(a.box, s,
-                                                                  sum);
-                            });
+                        fdmt_init_packed_column_lag<UseBoxSmearing, TOut>(
+                            a.box, ndt, bx, od, t, get, put);
                     } else {
                         fdmt_init_column_lag<UseBoxSmearing, float>(
                             ndt, bx, od, t, get, put, [&](int s, float sum) {
@@ -613,10 +669,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
                     return;
                 }
                 if constexpr (kFDMTPackedInput<Input>) {
-                    fdmt_init_column<UseBoxSmearing, TAcc>(
-                        dt_lo, dt_hi, t, get, put, [&](int s, TAcc sum) {
-                            return fdmt_packed_box_mean<TOut>(a.box, s, sum);
-                        });
+                    fdmt_init_packed_column<UseBoxSmearing, TOut>(
+                        a.box, dt_lo, dt_hi, t, get, put);
                 } else {
                     fdmt_init_column<UseBoxSmearing, float>(
                         dt_lo, dt_hi, t, get, put, [&](int s, float sum) {
