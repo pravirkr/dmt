@@ -56,6 +56,7 @@ Checks: >
   -performance-enum-size,
   portability-*,
   -portability-avoid-pragma-once,
+  -portability-simd-intrinsics,
   readability-*,
   -readability-avoid-nested-conditional-operator,
   -readability-function-cognitive-complexity,
