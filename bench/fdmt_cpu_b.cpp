@@ -28,16 +28,13 @@ static std::vector<T> generate_vector(size_t size, std::mt19937& gen) {
 class FDMTCPUFixture : public benchmark::Fixture {
 public:
     void SetUp(const ::benchmark::State& state) override {
-        f_min  = 704.0F;
-        f_max  = 1216.0F;
-        nchans = 4096;
-        tsamp  = 0.00008192F;
-        dt_max = 2048;
-        // If range is 0, fix nsamps for thread benchmarks
-        nsamps = (state.range(0) == 0) ? 1 << 16 : state.range(0);
-        // If second range is 0, use first range as nthreads
-        nthreads  = (state.range(1) == 0) ? static_cast<int>(state.range(0))
-                                          : static_cast<int>(state.range(1));
+        f_min     = 704.0F;
+        f_max     = 1216.0F;
+        nchans    = 4096;
+        tsamp     = 0.00008192F;
+        dt_max    = 2048;
+        nsamps    = state.range(0);
+        nthreads  = static_cast<int>(state.range(1));
         gen       = std::mt19937(std::random_device()());
         waterfall = generate_vector<float>(nchans * nsamps, gen);
     }
@@ -82,16 +79,6 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_overall)
     }
 }
 
-BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_execute_threads)
-(benchmark::State& state) {
-    FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, false, "full",
-              Exec::cpu(nthreads));
-    std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
-    for (auto _ : state) {
-        fdmt.execute(waterfall, dmt);
-    }
-}
-
 // Packed low-bit input. Args: (nsamps, nthreads, nbits [32 = float
 // reference], int_tree, fuse_levels [-1 = kFDMTAutoFuse, the default]). Valid
 // mode with box smearing -- the streaming default -- on the same
@@ -106,6 +93,7 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_packed)
               Exec::cpu(nthreads), 1, fuse, state.range(3) != 0);
     std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
     if (nbits == 32) {
+        fdmt.execute(waterfall, dmt); // history fill, untimed
         for (auto _ : state) {
             fdmt.execute(waterfall, dmt);
         }
@@ -115,6 +103,7 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_packed)
         std::uniform_int_distribution<int> dis(0, 255);
         std::generate(packed.begin(), packed.end(),
                       [&]() { return static_cast<uint8_t>(dis(gen)); });
+        fdmt.execute(std::span<const uint8_t>(packed), nbits, dmt); // untimed
         for (auto _ : state) {
             fdmt.execute(std::span<const uint8_t>(packed), nbits, dmt);
         }
@@ -126,7 +115,8 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_packed)
 
 // Level fusion. Args: (nsamps, nthreads, fuse_levels [-1 = kFDMTAutoFuse]).
 // Valid mode with box smearing (the streaming default); fuse 0 is the
-// original level-by-level path.
+// original level-by-level path. The fixed depths span the automatic choice
+// (8-9 at 8 threads), so the sweep shows how close it comes to the best.
 BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_fused)
 (benchmark::State& state) {
     const auto fuse = state.range(2) < 0
@@ -135,6 +125,7 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_fused)
     FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true, "valid",
               Exec::cpu(nthreads), 1, fuse);
     std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
+    fdmt.execute(waterfall, dmt); // history fill, untimed
     for (auto _ : state) {
         fdmt.execute(waterfall, dmt);
     }
@@ -145,35 +136,37 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_fused)
 
 constexpr size_t kMinNsamps = 1 << 11;
 constexpr size_t kMaxNsamps = 1 << 16;
+// CPU benchmarks run 8 threads (one per core complex), never fewer.
+constexpr int64_t kThreads = 8;
 
 BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_planBuffer) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2), {1, 8}})
+    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2),
+                   {kThreads}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 
 BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_execute) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2), {1, 8}})
+    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2),
+                   {kThreads}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 
 BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_overall) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2), {1, 8}})
-    ->MeasureProcessCPUTime()
-    ->UseRealTime();
-
-BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_execute_threads) // NOLINT
-    ->ArgsProduct({{0}, {1, 2, 4, 8, 10, 12, 16}})
+    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2),
+                   {kThreads}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 
 BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_fused) // NOLINT
-    ->ArgsProduct({{1 << 12, 1 << 14, 1 << 16}, {1, 8}, {0, 1, 2, 3, 4, -1}})
+    ->ArgsProduct({{1 << 12, 1 << 14, 1 << 16},
+                   {kThreads},
+                   {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 
 BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_packed) // NOLINT
-    ->ArgsProduct({{1 << 14}, {1, 8}, {32}, {0}, {0, -1}})
-    ->ArgsProduct({{1 << 14}, {1, 8}, {1, 2, 4, 8, 16}, {0, 1}, {0, -1}})
+    ->ArgsProduct({{1 << 14}, {kThreads}, {32}, {0}, {0, -1}})
+    ->ArgsProduct({{1 << 14}, {kThreads}, {1, 2, 4, 8, 16}, {0, 1}, {0, -1}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 

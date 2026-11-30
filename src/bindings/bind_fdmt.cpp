@@ -116,26 +116,17 @@ py::object fdmt_execute_device(Engine& eng,
     auto result = device_output<float>(call, waterfall.obj, out, shape);
     {
         const py::gil_scoped_release release;
-        if constexpr (requires {
-                          eng.execute_tail(call.span<const float>(input),
-                                           SizeType{1},
-                                           call.span<float>(result.tensor),
-                                           call.native_stream());
-                      }) {
-            if (n_tail.has_value()) {
-                if (nbits.has_value()) {
-                    eng.execute_tail(call.span<const uint8_t>(input), *nbits,
-                                     *n_tail, call.span<float>(result.tensor),
-                                     call.native_stream());
-                } else {
-                    eng.execute_tail(call.span<const float>(input), *n_tail,
-                                     call.span<float>(result.tensor),
-                                     call.native_stream());
-                }
-                return result.array;
+        if (n_tail.has_value()) {
+            if (nbits.has_value()) {
+                eng.execute_tail(call.span<const uint8_t>(input), *nbits,
+                                 *n_tail, call.span<float>(result.tensor),
+                                 call.native_stream());
+            } else {
+                eng.execute_tail(call.span<const float>(input), *n_tail,
+                                 call.span<float>(result.tensor),
+                                 call.native_stream());
             }
-        }
-        if (nbits.has_value()) {
+        } else if (nbits.has_value()) {
             eng.execute(call.span<const uint8_t>(input), *nbits,
                         call.span<float>(result.tensor), call.native_stream());
         } else {
@@ -144,6 +135,41 @@ py::object fdmt_execute_device(Engine& eng,
         }
     }
     return result.array;
+}
+
+// Host-memory execute_tail() of FDMT and FDMTFFT: float32 waterfall, or
+// packed at `nbits`; returns the DM-time array as execute() does.
+template <typename Engine>
+py::object fdmt_execute_tail_host(Engine& eng,
+                                  std::string_view name,
+                                  const py::array& waterfall_obj,
+                                  SizeType n_tail,
+                                  std::optional<SizeType> nbits,
+                                  const std::optional<py::array>& out) {
+    const auto& plan       = eng.get_plan();
+    const std::string what = fmt::format("{}.execute_tail", name);
+    if (nbits.has_value()) {
+        const auto packed =
+            require_contiguous_array<uint8_t>(waterfall_obj, what, "uint8");
+        check_packed_waterfall(eng, what, packed, *nbits);
+        const std::span<const uint8_t> in_span(packed.data(), packed.size());
+        return fdmt_execute_to_array(
+            eng, name, packed.ndim() == 3, static_cast<SizeType>(packed.size()),
+            eng.get_nbeams() * plan.get_nchans() *
+                packed_bytes(plan.get_nsamps(), *nbits),
+            out, [&](std::span<float> dmt) {
+                eng.execute_tail(in_span, *nbits, n_tail, dmt);
+            });
+    }
+    const auto waterfall =
+        require_contiguous_array<float>(waterfall_obj, what, "float32");
+    check_float_waterfall(eng, what, waterfall);
+    const std::span<const float> in_span(waterfall.data(), waterfall.size());
+    return fdmt_execute_to_array(
+        eng, name, waterfall.ndim() == 3,
+        static_cast<SizeType>(waterfall.size()),
+        eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(), out,
+        [&](std::span<float> dmt) { eng.execute_tail(in_span, n_tail, dmt); });
 }
 
 // Device-memory reset() of the FDMT and FDMTFFT steppers. Both buffers are
@@ -283,7 +309,8 @@ void bind_fdmt(py::module_& mod) {
             history kept across calls (bit-exact with one long call).
             ``'full'``: ``nsamps + dt_max`` outputs. ``'roll'``: circular.
         nthreads : int, optional
-            OpenMP threads on the CPU backend (default 1).
+            OpenMP threads on the CPU backend (default 1); GPU backends
+            ignore it.
         nbeams : int, optional
             Independent beams packed as ``(nbeams, nchans, nsamps)``.
         fuse_levels : int or None, optional
@@ -293,12 +320,14 @@ void bind_fdmt(py::module_& mod) {
             tiles in ``mode='valid'``; shared-memory tiles on a GPU). 0 =
             original level-by-level path; ``None``
             (default) picks the depth from the plan (and ``nthreads`` on the
-            CPU). Packed paths, integer-valued input, explicit fusion depths
-            and the CPU tree are bit-identical. On a GPU in ``mode='valid'``
-            with float input and many delays per channel the default computes
-            the lowest and highest levels directly, equal to the tree within
-            float rounding (exactly for integer-valued input) and not
-            bit-identical across chunks.
+            CPU). Packed paths (on the GPU direct levels while their integer
+            sums stay below 2^24 units), integer-valued input, explicit fusion
+            depths and the CPU tree are bit-identical. On a GPU in
+            ``mode='valid'`` with float or packed input and many delays per
+            channel the default computes the lowest and highest levels
+            directly, equal to the tree within float rounding (exactly for
+            integer-valued input, and for packed input while its integer sums
+            stay below 2^24 units) and not bit-identical across chunks.
         int_tree : bool, optional
             Performance parameter: packed input stores tree levels as
             uint8/uint16 where the exact bound allows (default True). Set
@@ -307,14 +336,16 @@ void bind_fdmt(py::module_& mod) {
             Memory parameter (``mode='valid'`` only): ``execute`` runs each
             block in chunks of this many samples, so the tree state is two
             levels of ``rows x chunk`` instead of ``rows x nsamps`` (tens of
-            GB at high DM for a block of a few hundred MB). Packed paths,
-            integer-valued input, explicit fusion depths and the CPU tree are
-            bit-identical for any chunk. Automatic GPU direct levels agree
-            within float rounding and are not bit-identical across chunks.
+            GB at high DM for a block of a few hundred MB). Packed paths (on
+            the GPU direct levels while their integer sums stay below 2^24
+            units), integer-valued input, explicit fusion depths and the CPU
+            tree are bit-identical for any chunk. Automatic GPU direct levels
+            on other input agree within float rounding and are not
+            bit-identical across chunks.
             Each chunk costs a little cross-block
             history traffic. ``None`` (default) picks the longest power of
             two >= 2048 whose state fits 2 GiB, capped at ``nsamps`` (GPU:
-            the longest power of two >= 256 whose state fits a fixed 96 MiB
+            the longest power of two >= 512 whose state fits a fixed 96 MiB
             cache target, the L40S's L2, when one does; see :attr:`chunk_nsamps`); other values are
             rounded up to a multiple of 64. The stepper needs ``chunk_nsamps >= nsamps``.
         max_memory_bytes : int, optional
@@ -341,9 +372,10 @@ void bind_fdmt(py::module_& mod) {
         any other ``__dlpack__`` or ``__cuda_array_interface__`` array on
         this instance's device) without a copy: the call is asynchronous on
         ``stream`` and the result is a device array of the input's library.
-        Packed paths, integer-valued input, explicit fusion depths and the
-        CPU tree are bit-identical. Automatic GPU direct levels agree within
-        float rounding.
+        Packed paths (on the GPU direct levels while their integer sums stay
+        below 2^24 units), integer-valued input, explicit fusion depths and
+        the CPU tree are bit-identical. Automatic GPU direct levels on other
+        input agree within float rounding.
 
         Working memory is allocated by the constructor (see
         :attr:`memory_usage` and :meth:`estimate_memory`). ``execute``
@@ -563,7 +595,7 @@ void bind_fdmt(py::module_& mod) {
             "Backend this instance runs on ('cpu', 'cuda', ...).")
         .def_property_readonly(
             "nthreads", &FDMT::nthreads,
-            "OpenMP threads (CPU) or host-staging worker cap (GPU).")
+            "OpenMP threads on the CPU; 1 on a GPU backend.")
         .def_property_readonly("device", &FDMT::device,
                                "Device ordinal (GPU backend); -1 on the CPU.")
         .def_property_readonly(
@@ -680,6 +712,27 @@ void bind_fdmt(py::module_& mod) {
             numpy.ndarray
                 1D float32 array of shape ``(n_dm,)`` of theoretical standard deviations.
             )doc")
+        .def(
+            "get_subband_variance_grid",
+            [](const FDMT& fdmt, SizeType level, SizeType subband,
+               SizeType boxcar_width) {
+                return as_pyarray(fdmt.get_subband_variance_grid(level, subband,
+                                                                 boxcar_width));
+            },
+            py::arg("level"), py::arg("subband"), py::arg("boxcar_width") = 1,
+            "Noise variance of every row of stepper subband ``subband`` at "
+            "merge ``level``, with this engine's box smearing "
+            "(:meth:`FDMTPlan.get_subband_variance_grid`).")
+        .def(
+            "get_subband_sigma_grid",
+            [](const FDMT& fdmt, SizeType level, SizeType subband,
+               SizeType boxcar_width) {
+                return as_pyarray(
+                    fdmt.get_subband_sigma_grid(level, subband, boxcar_width));
+            },
+            py::arg("level"), py::arg("subband"), py::arg("boxcar_width") = 1,
+            "Square root of :meth:`get_subband_variance_grid`: divide a "
+            "subband view's rows by it for S/N.")
         // execute takes 2d or 3d array as input, and returns 2d or 3d array as
         // output
         .def(
@@ -821,38 +874,11 @@ void bind_fdmt(py::module_& mod) {
             "copies; see above.")
         .def(
             "execute_tail",
-            [](FDMT& fdmt, const py::array& waterfall_obj, SizeType n_tail,
+            [](FDMT& fdmt, const py::array& waterfall, SizeType n_tail,
                const std::optional<SizeType> nbits,
                const std::optional<py::array>& out) -> py::object {
-                const auto& plan = fdmt.get_plan();
-                if (nbits.has_value()) {
-                    const auto packed = require_contiguous_array<uint8_t>(
-                        waterfall_obj, "FDMT.execute_tail", "uint8");
-                    check_packed_waterfall(fdmt, "FDMT.execute_tail", packed,
-                                           *nbits);
-                    const std::span<const uint8_t> in_span(packed.data(),
-                                                           packed.size());
-                    return fdmt_execute_to_array(
-                        fdmt, "FDMT", packed.ndim() == 3,
-                        static_cast<SizeType>(packed.size()),
-                        fdmt.get_nbeams() * plan.get_nchans() *
-                            packed_bytes(plan.get_nsamps(), *nbits),
-                        out, [&](std::span<float> dmt) {
-                            fdmt.execute_tail(in_span, *nbits, n_tail, dmt);
-                        });
-                }
-                const auto waterfall = require_contiguous_array<float>(
-                    waterfall_obj, "FDMT.execute_tail", "float32");
-                check_float_waterfall(fdmt, "FDMT.execute_tail", waterfall);
-                const std::span<const float> in_span(waterfall.data(),
-                                                     waterfall.size());
-                return fdmt_execute_to_array(
-                    fdmt, "FDMT", waterfall.ndim() == 3,
-                    static_cast<SizeType>(waterfall.size()),
-                    fdmt.get_nbeams() * plan.get_nchans() * plan.get_nsamps(),
-                    out, [&](std::span<float> dmt) {
-                        fdmt.execute_tail(in_span, n_tail, dmt);
-                    });
+                return fdmt_execute_tail_host(fdmt, "FDMT", waterfall, n_tail,
+                                              nbits, out);
             },
             py::arg("waterfall").noconvert(), py::arg("n_tail"),
             py::kw_only(), py::arg("nbits") = py::none(),
@@ -1168,7 +1194,8 @@ void bind_fdmt(py::module_& mod) {
             Output time alignment, as for :class:`FDMT`. After a cold start
             the first :attr:`startup_samples` outputs are incomplete.
         nthreads : int, optional
-            OpenMP / FFTW threads.
+            OpenMP / FFTW threads on the CPU backend; GPU backends ignore
+            it.
         nbeams : int, optional
             Packed independent beams.
         backend : {'cpu', 'cuda', 'hip'}, optional
@@ -1191,6 +1218,15 @@ void bind_fdmt(py::module_& mod) {
             Keyword-only. Per-channel mask of bool or any integer dtype
             (nonzero = keep, 0 = kill; floats raise ``TypeError``); killed
             channels read as zero.
+        max_memory_bytes : int, optional
+            Keyword-only. Budget for what the constructor allocates
+            (``memory_usage.total``; default 10 GiB). Over it, the
+            overlap-save segments are shortened (each try halves the
+            transform length) until the instance fits; ``ValueError`` when
+            nothing fits (mode ``'roll'`` cannot be segmented). Under the
+            budget the output does not depend on it. The stepper state, the
+            time-major unpack buffer and GPU host-call staging are
+            allocated on first use, outside the budget.
 
         On a GPU backend :meth:`execute`, :meth:`reset` and the history
         methods also take device arrays without a copy, as for :class:`FDMT`.
@@ -1210,20 +1246,22 @@ void bind_fdmt(py::module_& mod) {
                          bool use_box_smearing, std::string_view mode,
                          int nthreads, SizeType nbeams,
                          std::string_view backend, int device,
-                         bool fractional_delays, const py::object& kill_mask) {
+                         bool fractional_delays, const py::object& kill_mask,
+                         SizeType max_memory_bytes) {
                  const auto mask = extract_kill_mask(kill_mask);
                  // Pure C++ from here: other Python threads run meanwhile.
                  const py::gil_scoped_release release;
                  return FDMTFFT(f_min, f_max, nchans, nsamps, tsamp, dt_max,
                                 dt_min, dt_step, use_box_smearing, mode,
                                 make_exec(backend, nthreads, device), nbeams,
-                                fractional_delays, mask);
+                                fractional_delays, mask, max_memory_bytes);
              }),
              "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a,
              "dt_max"_a, "dt_min"_a = 0, "dt_step"_a = 1,
              "use_box_smearing"_a = true, "mode"_a = "valid", "nthreads"_a = 1,
              "nbeams"_a = 1, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
-             "fractional_delays"_a = true, "kill_mask"_a = py::none())
+             "fractional_delays"_a = true, "kill_mask"_a = py::none(),
+             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory)
         .def(
             py::init([](float f_min, float f_max, SizeType nchans,
                         SizeType nsamps, float tsamp, const py::object& dt_grid,
@@ -1231,7 +1269,8 @@ void bind_fdmt(py::module_& mod) {
                         const py::object& dm_arr, bool use_box_smearing,
                         std::string_view mode, int nthreads, SizeType nbeams,
                         std::string_view backend, int device,
-                        bool fractional_delays, const py::object& kill_mask) {
+                        bool fractional_delays, const py::object& kill_mask,
+                         SizeType max_memory_bytes) {
                 const auto [type, obj] =
                     resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1243,14 +1282,14 @@ void bind_fdmt(py::module_& mod) {
                     return std::make_unique<FDMTFFT>(
                         f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
                         use_box_smearing, mode, exec, nbeams, fractional_delays,
-                        mask);
+                        mask, max_memory_bytes);
                 }
                 const auto dm_grid_v = extract_dm_grid(obj);
                 const py::gil_scoped_release release;
                 return std::make_unique<FDMTFFT>(
                     f_min, f_max, nchans, nsamps, tsamp, dm_grid_v,
                     use_box_smearing, mode, exec, nbeams, fractional_delays,
-                    mask);
+                    mask, max_memory_bytes);
             }),
             py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
             py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
@@ -1260,23 +1299,26 @@ void bind_fdmt(py::module_& mod) {
             py::arg("nthreads") = 1, py::arg("nbeams") = 1,
             py::arg("backend") = "cpu", py::arg("device") = 0,
             py::arg("fractional_delays") = true,
-            py::arg("kill_mask")         = py::none())
+            py::arg("kill_mask")         = py::none(),
+            py::arg("max_memory_bytes") = algorithms::kFDMTDefaultMaxMemory)
         .def(py::init([](const FDMTPlan& plan, bool use_box_smearing,
                          int nthreads, SizeType nbeams,
                          std::string_view backend, int device,
-                         bool fractional_delays, const py::object& kill_mask) {
+                         bool fractional_delays, const py::object& kill_mask,
+                         SizeType max_memory_bytes) {
                  const auto mask = extract_kill_mask(kill_mask);
                  // Pure C++ from here: other Python threads run meanwhile.
                  const py::gil_scoped_release release;
                  return std::make_unique<FDMTFFT>(
                      plan, use_box_smearing,
                      make_exec(backend, nthreads, device), nbeams,
-                     fractional_delays, mask);
+                     fractional_delays, mask, max_memory_bytes);
              }),
              "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
              "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
              "device"_a = 0, "fractional_delays"_a = true,
              "kill_mask"_a = py::none(),
+             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory,
              "Build from a prepared :class:`FDMTPlan` (its mode and, for "
              "``subband_depth > 0``, its staggered subbands, which the "
              "stepper's ``num_subbands``/``view_subband`` then include).")
@@ -1287,7 +1329,7 @@ void bind_fdmt(py::module_& mod) {
                SizeType dt_step, bool use_box_smearing, std::string_view mode,
                int nthreads, SizeType nbeams, std::string_view backend,
                int device, bool fractional_delays,
-               const py::object& kill_mask) {
+               const py::object& kill_mask, SizeType max_memory_bytes) {
                 const auto mask = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
@@ -1295,13 +1337,14 @@ void bind_fdmt(py::module_& mod) {
                     f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
                     dt_step, use_box_smearing, mode,
                     make_exec(backend, nthreads, device), nbeams,
-                    fractional_delays, mask);
+                    fractional_delays, mask, max_memory_bytes);
             },
             "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a, "dt_max"_a,
             "dt_min"_a = 0, "dt_step"_a = 1, "use_box_smearing"_a = true,
             "mode"_a = "valid", "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
             "backend"_a = "cpu", "device"_a = 0, "fractional_delays"_a = true,
             "kill_mask"_a = py::none(),
+             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory,
             R"doc(
             Memory an ``FDMTFFT`` built with the same arguments would allocate,
             without allocating it (:class:`FDMTMemoryEstimate`;
@@ -1311,7 +1354,8 @@ void bind_fdmt(py::module_& mod) {
             every working buffer is sized, not allocated. GPU backends make
             their cuFFT plans (for the exact work-area sizes) but allocate no
             buffer or work area; the CUDA context is not counted. One overload
-            per constructor, with the same arguments.
+            per constructor, with the same arguments; raises ``ValueError``
+            as the constructor would when nothing fits ``max_memory_bytes``.
             )doc")
         .def_static(
             "estimate_memory",
@@ -1320,7 +1364,8 @@ void bind_fdmt(py::module_& mod) {
                const py::object& dm_grid, const py::object& dm_arr,
                bool use_box_smearing, std::string_view mode, int nthreads,
                SizeType nbeams, std::string_view backend, int device,
-               bool fractional_delays, const py::object& kill_mask) {
+               bool fractional_delays, const py::object& kill_mask,
+                         SizeType max_memory_bytes) {
                 const auto [type, obj] =
                     resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1332,14 +1377,14 @@ void bind_fdmt(py::module_& mod) {
                     return FDMTFFT::estimate_memory(
                         f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
                         use_box_smearing, mode, exec, nbeams, fractional_delays,
-                        mask);
+                        mask, max_memory_bytes);
                 }
                 const auto dm_grid_v = extract_dm_grid(obj);
                 const py::gil_scoped_release release;
                 return FDMTFFT::estimate_memory(
                     f_min, f_max, nchans, nsamps, tsamp, dm_grid_v,
                     use_box_smearing, mode, exec, nbeams, fractional_delays,
-                    mask);
+                    mask, max_memory_bytes);
             },
             py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
             py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
@@ -1349,24 +1394,27 @@ void bind_fdmt(py::module_& mod) {
             py::arg("nthreads") = 1, py::arg("nbeams") = 1,
             py::arg("backend") = "cpu", py::arg("device") = 0,
             py::arg("fractional_delays") = true,
-            py::arg("kill_mask")         = py::none())
+            py::arg("kill_mask")         = py::none(),
+            py::arg("max_memory_bytes") = algorithms::kFDMTDefaultMaxMemory)
         .def_static(
             "estimate_memory",
             [](const FDMTPlan& plan, bool use_box_smearing, int nthreads,
                SizeType nbeams, std::string_view backend, int device,
-               bool fractional_delays, const py::object& kill_mask) {
+               bool fractional_delays, const py::object& kill_mask,
+                         SizeType max_memory_bytes) {
                 const auto mask = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
                 return FDMTFFT::estimate_memory(
                     plan, use_box_smearing,
                     make_exec(backend, nthreads, device), nbeams,
-                    fractional_delays, mask);
+                    fractional_delays, mask, max_memory_bytes);
             },
             "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
             "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
             "device"_a = 0, "fractional_delays"_a = true,
-            "kill_mask"_a = py::none())
+            "kill_mask"_a = py::none(),
+             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory)
         .def_property_readonly(
             "memory_usage", &FDMTFFT::get_memory_usage,
             "Engine-owned buffers in bytes (:class:`FDMTMemoryUsage`), "
@@ -1391,6 +1439,8 @@ void bind_fdmt(py::module_& mod) {
             "suggested_nsamps", &FDMTFFT::get_suggested_nsamps,
             "Valid mode: block length keeping >= 80% of every transform as "
             "output (else the plan's nsamps).")
+        .def("summary", &FDMTFFT::summary,
+             "Human-readable summary: plan, engine configuration and memory.")
         .def_property_readonly(
             "startup_samples", &FDMTFFT::get_startup_samples,
             "Leading outputs after construction or reset_history() whose "
@@ -1593,6 +1643,48 @@ void bind_fdmt(py::module_& mod) {
             "Run the transform on device memory (GPU backends), without "
             "copies; asynchronous on ``stream``. Arguments and result as for "
             ":meth:`FDMT.execute` with device arrays.")
+        .def(
+            "execute_tail",
+            [](FDMTFFT& fdmt, const py::array& waterfall, SizeType n_tail,
+               const std::optional<SizeType> nbits,
+               const std::optional<py::array>& out) -> py::object {
+                return fdmt_execute_tail_host(fdmt, "FDMTFFT", waterfall,
+                                              n_tail, nbits, out);
+            },
+            py::arg("waterfall").noconvert(), py::arg("n_tail"),
+            py::kw_only(), py::arg("nbits") = py::none(),
+            py::arg("out") = py::none(),
+            R"doc(
+            The stream's last, short block (mode ``"valid"``): a whole block
+            (as :meth:`execute`; packed with ``nbits=``) whose first
+            ``n_tail`` samples per channel are data; the rest is padding and
+            reads as zero. Output sample ``o`` is stream time ``block_start -
+            output_latency + o``: the outputs with ``o < n_tail +
+            output_latency`` are the stream's (zero signal after its end),
+            later ones the padding's. With fractional delays a tail longer
+            than ``nsamps - output_latency`` leaves its last samples past
+            this output: pass it zero padded to :meth:`execute` and end with
+            ``execute_tail`` of a zero block and ``n_tail = n_tail +
+            output_latency - nsamps``. The stream then ends:
+            :meth:`execute`, :meth:`execute_time_major`, :meth:`execute_tail`,
+            :meth:`reset` and :meth:`save_history` raise ``RuntimeError``
+            until :meth:`reset_history` or :meth:`load_history`. NumPy or
+            device arrays (GPU backends; then asynchronous on keyword-only
+            ``stream``).
+            )doc")
+        .def(
+            "execute_tail",
+            [](FDMTFFT& fdmt, const DeviceArray& waterfall, SizeType n_tail,
+               const std::optional<SizeType> nbits, const py::object& out,
+               const py::object& stream) {
+                return fdmt_execute_device(fdmt, "FDMTFFT.execute_tail",
+                                           waterfall, nbits, out, stream,
+                                           n_tail);
+            },
+            py::arg("waterfall"), py::arg("n_tail"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            py::arg("stream") = py::none(),
+            "Device-memory overload of :meth:`execute_tail` (GPU backends).")
         .def(
             "reset",
             [](const py::object& self, const DeviceArray& waterfall_packed,

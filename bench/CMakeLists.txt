@@ -89,9 +89,11 @@ target_link_libraries(
 
 # Published benchmark suite (bench/suite): one fixed configuration shared by
 # FDMT, FDMT-FFT and DDMT on CPU and GPU (CUDA or HIP), run by bench/scripts/run_suite.py
-# and plotted by bench/scripts/plot_suite.py. See bench/README.md.
+# and plotted by bench/scripts/plot_suite.py. See bench/README.md. Its own main()
+# (suite_main.cpp) makes one measurement per point the default.
 set(TARGET_BENCHMARKS_SUITE ${PROJECT_NAME}_bench_suite)
 set(BENCH_SOURCES_SUITE
+    ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cpu.cpp
@@ -124,7 +126,7 @@ if(DMT_GPU_BACKEND STREQUAL "CUDA")
 endif()
 target_link_libraries(
   ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
-                                     benchmark::benchmark_main
+                                     benchmark::benchmark
 )
 if(DMT_GPU_BACKEND)
   target_link_libraries(${TARGET_BENCHMARKS_SUITE} PRIVATE ${DMT_GPU_OPTIONS} ${DMT_GPU_LIBRARIES})

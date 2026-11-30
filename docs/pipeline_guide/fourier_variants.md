@@ -44,6 +44,16 @@ per-sample noise.
 - **`FDMTFFT`, valid mode.** The output lags the input by
   `get_output_latency()` (Python `output_latency`) = 64: output `o` is stream
   time `block_start - 64 + o`. Full, roll and integer mode have no latency.
+- **End of stream.** `FDMTFFT.execute_tail(block, n_tail)` takes a whole block
+  whose first `n_tail` samples are data and reads the rest as zero (the
+  look-ahead would otherwise read the padding). Outputs `o < n_tail + 64`
+  are the stream's. A tail longer than `nsamps - 64` leaves its last samples
+  past that block: run it, zero padded, through `execute()` and end with
+  `execute_tail()` of a zero block and `n_tail + 64 - nsamps`.
+- **Memory.** `max_memory_bytes` (default 10 GiB) bounds what the constructor
+  allocates; over it the overlap-save segments are shortened, as on
+  `FDMTFFTBoxcar`. The stepper's state is allocated on its first use,
+  outside the budget.
 - **Box smearing.** `FDMTFFT` uses the FDMT's dyadic box-mean weights
   ({ref}`box means <box-mean>`) but never rounds the means, for packed input
   too.
@@ -76,8 +86,9 @@ over the DM axis.
   $10^{-6}$), the rest brute force. `method_used` reports `"nufft"`,
   `"piecewise_nufft"` or `"brute"`.
 - **`method="brute"`** rotates every channel for every trial and bin. Exact
-  for any grid; the reference the NUFFT is tested against. One NUFFT run costs
-  about 20–100 brute-force trials, hence the 32-trial threshold.
+  for any grid; the reference the NUFFT is tested against. A NUFFT run has a
+  fixed cost that only pays off over many trials, hence the 32-trial
+  threshold.
 
 ### Piecewise-uniform Levin grid
 
@@ -120,8 +131,8 @@ Any grid of uniform segments of ≥ 32 trials is detected the same way.
 ## FFT planning
 
 CPU transforms use FFTW, and the engines are FFT-bound. `FFTW_ESTIMATE` (the
-default) plans instantly; `FFTW_MEASURE` plans are 1.3–1.5× faster for the
-non-power-of-two lengths used, but take about 2 s per length. For long-running
+default) plans instantly; `FFTW_MEASURE` plans run faster for the
+non-power-of-two lengths used, but take seconds per length. For long-running
 pipelines, measure once per machine and keep the wisdom.
 
 ::::{tab-set}

@@ -1469,6 +1469,16 @@ TEST_CASE("FDMT rejects incompatible configurations", "[fdmt_cpu][cpu]") {
                              32),
                         std::invalid_argument);
     }
+    SECTION("level-0 box width >= 2^29 samples") {
+        CHECK_THROWS_AS(plans::FDMTPlan(100.0F, 1.0E7F, 2, 16, 1.0E-3F,
+                                        std::vector<IndexType>{600000000},
+                                        "valid"),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(plans::FDMTPlan(100.0F, 1.0E7F, 2, 16, 1.0E-3F,
+                                        std::vector<IndexType>{0, 600000000},
+                                        "valid"),
+                        std::invalid_argument);
+    }
 }
 
 TEST_CASE("FDMT nbeams=1 is byte-identical to unbeamed execution",
@@ -1640,6 +1650,28 @@ TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history "
                     dmt_multi.begin() +
                         static_cast<std::ptrdiff_t>((b + 1) * buffer_size)),
                 dmt_single);
+        }
+    }
+}
+
+TEST_CASE("FDMT subband noise grids are the plan's with its smearing",
+          "[fdmt_cpu][cpu]") {
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 12, 64, 0.001F, 20, 0, 1,
+                               "valid", 1);
+    const auto niters = plan.get_niters();
+    const auto& pc    = plan.get_container();
+    for (const bool smear : {true, false}) {
+        CAPTURE(smear);
+        const FDMT eng(plan, smear, Exec::cpu());
+        CHECK(eng.get_subband_variance_grid(niters, 0, 3) ==
+              eng.get_effective_variance_grid(3));
+        for (SizeType l = 0; l <= niters; ++l) {
+            for (SizeType s = 0; s < pc.grids[l].size(); ++s) {
+                CHECK(eng.get_subband_variance_grid(l, s, 2) ==
+                      plan.get_subband_variance_grid(l, s, 2, smear));
+                CHECK(eng.get_subband_sigma_grid(l, s, 2) ==
+                      plan.get_subband_sigma_grid(l, s, 2, smear));
+            }
         }
     }
 }

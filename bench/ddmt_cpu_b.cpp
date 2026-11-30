@@ -146,9 +146,10 @@ BENCHMARK_DEFINE_F(DDMTCPUPackedFixture, BM_ddmt_cpu_packed_execute)
 // Registration
 // ============================================================================
 
-// Float execution: nsamps in {2048, 8192}, threads in {1, 8}, beams = 1
+// CPU benchmarks run 8 threads (one per core complex), never fewer.
+// Float execution: nsamps in {2048, 8192}, threads = 8, beams = 1
 BENCHMARK_REGISTER_F(DDMTCPUFloatFixture, BM_ddmt_cpu_float_execute)
-    ->ArgsProduct({{2048, 8192}, {1, 8}, {1}})
+    ->ArgsProduct({{2048, 8192}, {8}, {1}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
 
@@ -261,12 +262,12 @@ template <typename Engine> void BM_ddmt_cpu_dm_grid(benchmark::State& state) {
 }
 
 BENCHMARK_TEMPLATE(BM_ddmt_cpu_dm_grid, DDMT)
-    ->ArgsProduct({{0, 1, 2}, {1, 8}})
+    ->ArgsProduct({{0, 1, 2}, {8}})
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();
 
 BENCHMARK_TEMPLATE(BM_ddmt_cpu_dm_grid, SDMT)
-    ->ArgsProduct({{0, 1, 2}, {1, 8}})
+    ->ArgsProduct({{0, 1, 2}, {8}})
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();
 
@@ -280,13 +281,11 @@ template <typename Engine> void BM_ddmt_cpu_construct(benchmark::State& state) {
 }
 
 BENCHMARK_TEMPLATE(BM_ddmt_cpu_construct, DDMT)
-    ->Arg(1)
     ->Arg(8)
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();
 
 BENCHMARK_TEMPLATE(BM_ddmt_cpu_construct, SDMT)
-    ->Arg(1)
     ->Arg(8)
     ->Unit(benchmark::kMillisecond)
     ->UseRealTime();

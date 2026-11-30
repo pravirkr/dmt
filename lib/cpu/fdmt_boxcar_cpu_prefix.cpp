@@ -175,7 +175,7 @@ void FDMTBoxcarCpuEngine::prefix_tile(const FDMTSearchInput& input,
     }
 }
 
-template <typename T, typename C, bool kNoise>
+template <typename T, typename C, bool Noise>
 void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
                                 SizeType row_idx,
                                 SizeType dm,
@@ -244,7 +244,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
     // Float rows: the thresholds of the row (TileTables), per tile under
     // per-call masks; the screen's per-width thresholds and the group
     // minima follow them.
-    // Packed rows under per-call masks (kNoise): the integer cutoffs of
+    // Packed rows under per-call masks (Noise): the integer cutoffs of
     // the tile's tables likewise.
     TileTables tables{
         .thr         = plane.raw_thresh_lut.data() + (dm * m_filters),
@@ -312,7 +312,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
                     groups_for = nullptr;
                 }
             }
-        } else if constexpr (kNoise) {
+        } else if constexpr (Noise) {
             (void)tile_tables(plane, dm, row_idx, start, n, tid, tables);
             if (!m_groups.empty() &&
                 (tables.mixed || tables.screen_ithr != igroups_for)) {
@@ -345,9 +345,8 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
             }
         }
         if (hit || open) {
-            score_tile<T, Prefix, kNoise>(plane, dm, row, beam, prefix,
-                                          lookback, start, n, peaks, row_idx,
-                                          tables);
+            score_tile<T, Prefix, Noise>(plane, dm, row, beam, prefix, lookback,
+                                         start, n, peaks, row_idx, tables);
             open = any_open();
         }
         // Slide the last lookback prefixes in front of the next tile.
@@ -469,7 +468,7 @@ bool FDMTBoxcarCpuEngine::screen_tile_int(const plans::BoxcarPlanePlan& plane,
     return false;
 }
 
-template <typename T, typename Prefix, bool kNoise>
+template <typename T, typename Prefix, bool Noise>
 void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                                      SizeType dm,
                                      const BoxcarRow& row,
@@ -495,19 +494,19 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
         const SizeType width = plane.widths[f];
         const SizeType w_edge =
             m_config.use_trapezoid ? trapezoid_edge_width(plane.widths[f]) : 0;
-        // Float rows and packed rows under per-call masks (kNoise) take
+        // Float rows and packed rows under per-call masks (Noise) take
         // the tile's tables; other packed rows the planes'. Mixed tiles go
         // in runs of samples with one table each; otherwise the tile is one
         // run. The per-sample body stays inline here: moved into a lambda
         // the scorer ran 35% slower, even forced inline.
         constexpr bool kInt = std::is_integral_v<T>;
         const float* thr_row =
-            kInt && !kNoise ? plane.raw_thresh_lut.data() + (dm * m_filters)
-                            : tables.thr;
+            kInt && !Noise ? plane.raw_thresh_lut.data() + (dm * m_filters)
+                           : tables.thr;
         const float* inv_row =
-            kInt && !kNoise ? plane.inv_sigma_lut.data() + (dm * m_filters)
-                            : tables.inv;
-        const bool mixed = (!kInt || kNoise) && tables.mixed;
+            kInt && !Noise ? plane.inv_sigma_lut.data() + (dm * m_filters)
+                           : tables.inv;
+        const bool mixed = (!kInt || Noise) && tables.mixed;
         for (SizeType t_run = 0; t_run < n;) {
             SizeType t_end      = n;
             float threshold     = thr_row[f];
@@ -523,7 +522,7 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                                           : n;
                 threshold = table_thr(table, tables.thr, row_idx, m_filters)[f];
                 inv_sigma = table_inv(table, tables.inv, row_idx, m_filters)[f];
-                if constexpr (kNoise) {
+                if constexpr (Noise) {
                     ithreshold =
                         table_ithr(table, tables.ithr, row_idx, m_filters)[f];
                 }
@@ -542,7 +541,7 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                 if constexpr (kInt) {
                     above = valid && sum >= ithreshold;
                     if (above &&
-                        (kNoise ||
+                        (Noise ||
                          m_config.peak_mode ==
                              PeakFindingMode::kContiguousPeakAcrossWidths)) {
                         snr = static_cast<float>(
@@ -575,7 +574,7 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                         emit_peak(peak);
                     }
                 } else {
-                    if constexpr (kNoise) {
+                    if constexpr (Noise) {
                         boxcar_integer_snr_peak_step(
                             peaks[f], above, snr, sum, sample,
                             static_cast<uint32_t>(f), emit_peak);

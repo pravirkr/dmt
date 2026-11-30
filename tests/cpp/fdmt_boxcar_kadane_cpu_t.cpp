@@ -6,6 +6,7 @@
 #include <numbers>
 #include <random>
 #include <span>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -332,5 +333,189 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
              {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
             require_bit_exact(run_fft(screen), ref);
         }
+    }
+}
+
+namespace {
+
+std::vector<std::vector<uint8_t>>
+make_random_packed(const plans::FDMTPlan& plan,
+                   SizeType beams,
+                   SizeType blocks,
+                   SizeType nbits,
+                   uint32_t seed) {
+    std::mt19937 rng(seed);
+    const SizeType bytes =
+        beams * plan.get_nchans() *
+        bit_pack_utils::packed_row_bytes(plan.get_nsamps(), nbits);
+    std::vector<std::vector<uint8_t>> out(blocks, std::vector<uint8_t>(bytes));
+    for (auto& block : out) {
+        for (auto& byte : block) {
+            byte = static_cast<uint8_t>(rng() & 0xFFU);
+        }
+    }
+    return out;
+}
+
+// Packed search with an explicit fusion depth and chunk, blocks then drain.
+StreamRun run_packed_fused(const plans::FDMTPlan& plan,
+                           const BoxcarConfig& cfg,
+                           const std::vector<std::vector<uint8_t>>& blocks,
+                           SizeType beams,
+                           SizeType fuse,
+                           SizeType chunk,
+                           SizeType* fuse_out = nullptr) {
+    FDMTBoxcar search(plan, cfg, true, Exec::cpu(2), beams, fuse, chunk);
+    if (fuse_out != nullptr) {
+        *fuse_out = search.get_fuse_levels();
+    }
+    // These cases exercise the tree path, not the skewed window.
+    REQUIRE(search.summary().find("skewed") == std::string::npos);
+    StreamRun run;
+    for (const auto& block : blocks) {
+        append_view(run, search.execute(std::span<const uint8_t>(block)));
+    }
+    append_view(run, search.drain());
+    return run;
+}
+
+BoxcarConfig packed_cfg(SizeType nbits, float thresh) {
+    BoxcarConfig cfg    = make_cfg(32, 1.5F, thresh);
+    cfg.input_nbits     = nbits;
+    const double levels = std::ldexp(1.0, static_cast<int>(nbits));
+    cfg.input_mean      = static_cast<float>((levels - 1.0) / 2.0);
+    cfg.noise_sigma =
+        static_cast<float>(std::sqrt(((levels * levels) - 1.0) / 12.0));
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
+          "[fdmt_boxcar][packed][fusion][cpu]") {
+    // Tree path (explicit chunk; two beams never take the skewed window):
+    // delays up to 900 samples exceed the 512-sample fusion tile, and 2000
+    // samples in chunks of 1024 leave a partial tile.
+    const plans::FDMTPlan plan(1200.0F, 1600.0F, 64, 2000, 0.001F, 900);
+    for (const SizeType nbits : {1, 2, 4, 8, 16}) {
+        for (const SizeType beams : {1, 2}) {
+            DYNAMIC_SECTION("nbits=" << nbits << " beams=" << beams) {
+                const auto cfg    = packed_cfg(nbits, 4.5F);
+                const auto blocks = make_random_packed(plan, beams, 3, nbits,
+                                                       700U + nbits + beams);
+                SizeType fuse     = 0;
+                const auto fused =
+                    run_packed_fused(plan, cfg, blocks, beams,
+                                     algorithms::kFDMTAutoFuse, 1024, &fuse);
+                REQUIRE(fuse > 0);
+                REQUIRE_FALSE(fused.candidates.empty());
+                require_bit_exact(
+                    fused, run_packed_fused(plan, cfg, blocks, beams, 0, 1024));
+            }
+        }
+    }
+    SECTION("saturated input reaches the 16-bit level bounds") {
+        // Nearly every sample at the largest code: the fused tiles' uint16_t
+        // levels then hold their exact bounds, which a level one past the
+        // narrow ones would wrap.
+        for (const SizeType nbits : {1, 2, 4, 8, 16}) {
+            DYNAMIC_SECTION("nbits=" << nbits) {
+                auto blocks =
+                    make_random_packed(plan, 1, 3, nbits, 800U + nbits);
+                for (auto& block : blocks) {
+                    for (auto& byte : block) {
+                        byte = (byte < 8U) ? uint8_t{0} : uint8_t{0xFF};
+                    }
+                }
+                const auto cfg = packed_cfg(nbits, 4.5F);
+                SizeType fuse  = 0;
+                const auto fused =
+                    run_packed_fused(plan, cfg, blocks, 1,
+                                     algorithms::kFDMTAutoFuse, 1024, &fuse);
+                REQUIRE(fuse > 0);
+                REQUIRE_FALSE(fused.candidates.empty());
+                require_bit_exact(
+                    fused, run_packed_fused(plan, cfg, blocks, 1, 0, 1024));
+            }
+        }
+    }
+    SECTION("chan_dm plan") {
+        // Level-0 boxes from the plan's (lag, s) table, random and nearly
+        // saturated codes.
+        const plans::FDMTPlan cd(1100.0F, 1714.0F, 64, 2000, 455.6e-6F, 600, 0,
+                                 1, "valid", 0, 150.0);
+        for (const SizeType nbits : {2, 8}) {
+            for (const bool saturated : {false, true}) {
+                DYNAMIC_SECTION("nbits=" << nbits
+                                         << " saturated=" << saturated) {
+                    auto blocks =
+                        make_random_packed(cd, 1, 3, nbits, 900U + nbits);
+                    if (saturated) {
+                        for (auto& block : blocks) {
+                            for (auto& byte : block) {
+                                byte = (byte < 8U) ? uint8_t{0} : uint8_t{0xFF};
+                            }
+                        }
+                    }
+                    const auto cfg   = packed_cfg(nbits, 4.5F);
+                    SizeType fuse    = 0;
+                    const auto fused = run_packed_fused(
+                        cd, cfg, blocks, 1, algorithms::kFDMTAutoFuse, 1024,
+                        &fuse);
+                    REQUIRE(fuse > 0);
+                    REQUIRE_FALSE(fused.candidates.empty());
+                    require_bit_exact(
+                        fused, run_packed_fused(cd, cfg, blocks, 1, 0, 1024));
+                }
+            }
+        }
+    }
+    SECTION("subband search, fusion at its cap") {
+        const plans::FDMTPlan sub(1200.0F, 1600.0F, 64, 2000, 0.001F, 900, 0, 1,
+                                  "valid", 1);
+        const auto cfg    = packed_cfg(4, 4.5F);
+        const auto blocks = make_random_packed(sub, 1, 3, 4, 731U);
+        SizeType fuse     = 0;
+        const auto fused  = run_packed_fused(sub, cfg, blocks, 1,
+                                             sub.get_niters(), 1024, &fuse);
+        // The engine's cap (below the searched subbands) or the plan's.
+        CHECK(fuse == std::min(sub.get_niters() - sub.get_subband_depth(),
+                               sub.get_max_fuse_levels()));
+        REQUIRE(fuse > 0);
+        require_bit_exact(fused,
+                          run_packed_fused(sub, cfg, blocks, 1, 0, 1024));
+    }
+    SECTION("subband depth 2, two beams") {
+        const plans::FDMTPlan sub(1200.0F, 1600.0F, 64, 2000, 0.001F, 900, 0, 1,
+                                  "valid", 2);
+        for (const SizeType nbits : {2, 8}) {
+            const auto cfg    = packed_cfg(nbits, 4.5F);
+            const auto blocks = make_random_packed(sub, 2, 3, nbits, 741U);
+            SizeType fuse     = 0;
+            const auto fused  = run_packed_fused(
+                sub, cfg, blocks, 2, algorithms::kFDMTAutoFuse, 1024, &fuse);
+            REQUIRE(fuse > 0);
+            REQUIRE_FALSE(fused.candidates.empty());
+            require_bit_exact(fused,
+                              run_packed_fused(sub, cfg, blocks, 2, 0, 1024));
+        }
+    }
+    SECTION("uint64 search state") {
+        const plans::FDMTPlan u64_plan(700.0F, 1200.0F, 8, 1000, 0.001F,
+                                       std::vector<IndexType>{0, 32, 16384},
+                                       "valid", 1);
+        REQUIRE_FALSE(
+            algorithms::detail::int_search_fits_u32(u64_plan, true, 16));
+        const auto cfg    = packed_cfg(16, 2.5F);
+        const auto blocks = make_random_packed(u64_plan, 1, 20, 16, 733U);
+        SizeType fuse     = 0;
+        // Explicit depth: the automatic one stays 0 here (16384-sample
+        // rings exceed the tile budget).
+        const auto fused =
+            run_packed_fused(u64_plan, cfg, blocks, 1, 2, 0, &fuse);
+        REQUIRE(fuse > 0);
+        REQUIRE_FALSE(fused.candidates.empty());
+        require_bit_exact(fused,
+                          run_packed_fused(u64_plan, cfg, blocks, 1, 0, 0));
     }
 }

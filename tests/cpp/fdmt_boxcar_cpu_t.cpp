@@ -14,7 +14,6 @@
 #include "fdmt_tail_cases.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
-#include "test_sized.hpp"
 
 using namespace boxcar_test;
 
@@ -88,8 +87,8 @@ TEST_CASE("FDMTBoxcar CPU searches boxes wider than 4096", "[boxcar][cpu]") {
     compare(actual, expected);
 }
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
-                    "[boxcar][cpu]") {
+TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
+          "[boxcar][cpu]") {
     // chan_dm 20: coherently dedispersed channels (plan level-0 boxes);
     // subband loss 0.3: subband DM grids (pruned tree-subband rows).
     for (const auto [chan_dm, sub_loss] :
@@ -100,10 +99,6 @@ DMT_SIZED_TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
             2, chan_dm, sub_loss);
         const auto input = waterfalls(plan, 2, 4);
         for (const bool smear : {true, false}) {
-            // Small: no box smearing on the plain plan only.
-            if (!full && !smear && (chan_dm != 0.0 || sub_loss != 0.0F)) {
-                continue;
-            }
             for (const auto mode :
                  {PeakFindingMode::kContiguousPeakPerWidth,
                   PeakFindingMode::kContiguousPeakAcrossWidths,

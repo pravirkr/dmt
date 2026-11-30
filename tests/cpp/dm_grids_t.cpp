@@ -18,8 +18,6 @@
 
 #include "dmt/ddmt_fft_common.hpp"
 
-#include "test_sized.hpp"
-
 namespace dmt {
 
 namespace {
@@ -232,13 +230,13 @@ TEST_CASE("generate_dm_grid: kill_mask", "[grid][cpu]") {
                     std::invalid_argument);
 }
 
-DMT_SIZED_TEST_CASE("generate_dm_grid: piecewise grids are DDMTFFT NUFFT runs",
-                    "[grid][cpu]") {
+TEST_CASE("generate_dm_grid: piecewise grids are DDMTFFT NUFFT runs",
+          "[grid][cpu]") {
+    // The UWL channels at 512 us sampling: the same wide-band grid with
+    // about a third of the trials. (With 4-8x fewer channels the piecewise
+    // grid can be up to ~1% coarser than this bound near chan_dm.)
     for (const double chan_dm : {0.0, 413.0}) {
-        if (!full && chan_dm == 0.0) {
-            continue; // small: the chan_dm grid only
-        }
-        auto c          = uwl();
+        auto c          = band(704.0, 4032.0, 6656, 512e-6);
         c.chan_dm       = chan_dm;
         c.max_snr_loss  = 0.1;
         const auto cont = plans::generate_dm_grid(c, 0.0, 2000.0);
@@ -255,7 +253,9 @@ DMT_SIZED_TEST_CASE("generate_dm_grid: piecewise grids are DDMTFFT NUFFT runs",
         }
         // DDMTFFT sums every trial by NUFFT runs.
         const std::vector<float> dms(pw.begin(), pw.end());
-        const plans::DDMTPlan plan(704.0F, 4032.0F, 6656, 64e-6F, dms);
+        const plans::DDMTPlan plan(static_cast<float>(c.f_min),
+                                   static_cast<float>(c.f_max), c.nchans,
+                                   static_cast<float>(c.tsamp), dms);
         const algorithms::ddmt_fft::DelayModel model(plan, 0);
         SizeType covered = 0;
         for (const auto& r : model.runs) {
@@ -263,6 +263,8 @@ DMT_SIZED_TEST_CASE("generate_dm_grid: piecewise grids are DDMTFFT NUFFT runs",
                 covered += r.count;
             }
         }
+        INFO("chan_dm " << chan_dm << " trials " << dms.size() << " runs "
+                        << model.runs.size());
         CHECK(covered == dms.size());
     }
 }

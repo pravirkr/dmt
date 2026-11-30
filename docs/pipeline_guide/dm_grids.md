@@ -44,7 +44,9 @@ Both take `piecewise=True`: uniform segments, split where the step halves or
 doubles, each at the smallest step inside it and at least `min_run`
 trials long. That is the grid `DDMTFFT` needs for its NUFFT path
 ([Fourier-domain variants](fourier_variants.md)). It never spaces trials
-wider than the plain grid.
+wider than the plain grid, but its trials sit at different DMs, so near a
+coherent `chan_dm` (below) on plans with far fewer channels than Parkes UWL
+its worst-case S/N loss can slightly exceed the plain grid's.
 
 `calculate_snr_loss` evaluates the model of `generate_dm_grid` for any grid,
 so you can check a hand-made or Levin grid against the same target.

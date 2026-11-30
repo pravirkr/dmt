@@ -392,8 +392,9 @@ void bind_plans(py::module_& mod) {
             The root (``level=plan.niters, subband=0``) equals
             :meth:`get_effective_variance_grid`. ``kill_mask`` (keyword-only)
             leaves killed channels out, as for
-            :meth:`get_effective_variance`; ``FDMTFFT.get_subband_sigma_grid``
-            applies the engine's own mask.
+            :meth:`get_effective_variance`; ``FDMT.get_subband_sigma_grid`` and
+            ``FDMTFFT.get_subband_sigma_grid`` apply the engine's own box
+            smearing (and, on ``FDMTFFT``, its mask).
             )doc")
         .def(
             "get_subband_sigma_grid",

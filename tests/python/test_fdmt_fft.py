@@ -521,3 +521,84 @@ def test_fdmt_fft_execute_out_buffer() -> None:
 
     with pytest.raises(ValueError, match="elements"):
         eng.execute(wf, out=np.empty(eng.plan.dmt_size - 1, dtype=np.float32))
+
+
+@pytest.mark.parametrize("nbits", [None, 8])
+def test_execute_tail_matches_one_pass(nbits: int | None) -> None:
+    """Integer delays: whole blocks then a short tail give the single pass."""
+    nchans, nsamps, tail, nblocks = 16, 128, 23, 3
+    total = nblocks * nsamps + tail
+    rng = np.random.default_rng(5)
+    values = rng.integers(0, 256, (nchans, total)).astype(np.uint8)
+    data = values if nbits else values.astype(np.float32)
+    kw = {"nbits": nbits} if nbits else {}
+    args = (1200.0, 1600.0, nchans)
+    whole = FDMTFFT(*args, total, 0.001, 24, fractional_delays=False)
+    want = whole.execute(data, **kw)
+    stream = FDMTFFT(*args, nsamps, 0.001, 24, fractional_delays=False)
+    parts = [
+        stream.execute(
+            np.ascontiguousarray(data[:, k * nsamps : (k + 1) * nsamps]), **kw
+        )
+        for k in range(nblocks)
+    ]
+    block = np.full((nchans, nsamps), 255, dtype=data.dtype)  # padding
+    block[:, :tail] = data[:, nblocks * nsamps :]
+    last = stream.execute_tail(block, tail, **kw)
+    got = np.concatenate([*parts, last[:, :tail]], axis=1)
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=2e-2)
+    with pytest.raises(RuntimeError, match="execute_tail"):
+        stream.execute(block, **kw)
+    with pytest.raises(RuntimeError, match="execute_tail"):
+        stream.save_history()
+    stream.reset_history()
+    with pytest.raises(ValueError, match="n_tail"):
+        stream.execute_tail(block, 0, **kw)
+
+
+def _check_tail_padding(backend: str) -> None:
+    """Fractional delays read ahead: the padding reads as zero."""
+    rng = np.random.default_rng(6)
+    args = (1000.0, 1500.0, 64, 512, 0.001, 40)
+    block = rng.standard_normal((64, 512), dtype=np.float32)
+    padded = block.copy()
+    padded[:, 200:] = 0.0
+    block[:, 200:] = 1.0e4
+    want = FDMTFFT(*args, backend=backend).execute(padded)
+    eng = FDMTFFT(*args, backend=backend)
+    got = eng.execute_tail(block, 200)
+    np.testing.assert_array_equal(got, want)
+    assert eng.output_latency == 64
+
+
+def test_execute_tail_padding_cpu() -> None:
+    _check_tail_padding("cpu")
+
+
+def test_execute_tail_padding_gpu(gpu_backend: str) -> None:
+    _check_tail_padding(gpu_backend)
+
+
+def _check_budget(backend: str) -> None:
+    """max_memory_bytes shortens the segments; estimate equals instance."""
+    args = (1000.0, 1500.0, 64, 4096, 0.001, 80)
+    est = FDMTFFT.estimate_memory(*args, backend=backend)
+    tight = est.usage.total - 1
+    capped = FDMTFFT.estimate_memory(*args, backend=backend, max_memory_bytes=tight)
+    assert capped.usage.total <= tight
+    assert capped.chunk_nsamps < est.chunk_nsamps
+    fft = FDMTFFT(*args, backend=backend, max_memory_bytes=tight)
+    assert _fft_usage(capped.usage) == _fft_usage(fft.memory_usage)
+    with pytest.raises(ValueError, match="over max_memory_bytes"):
+        FDMTFFT(*args, backend=backend, max_memory_bytes=est.usage.history)
+    with pytest.raises(ValueError, match="mode 'roll'"):
+        FDMTFFT(*args, mode="roll", backend=backend, max_memory_bytes=1 << 20)
+    assert "FDMTFFT (" + backend + ")" in fft.summary()
+
+
+def test_max_memory_bytes_cpu() -> None:
+    _check_budget("cpu")
+
+
+def test_max_memory_bytes_gpu(gpu_backend: str) -> None:
+    _check_budget(gpu_backend)

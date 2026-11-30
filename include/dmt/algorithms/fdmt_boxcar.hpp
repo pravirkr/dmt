@@ -117,7 +117,8 @@ struct FDMTBoxcarMemoryEstimate {
  * construction inside that budget (a few MiB to ~100 MiB, held whether
  * or not host input is used), so host calls allocate nothing. On the
  * skewed-window path (plans whose tree history exceeds the budget; on the
- * CPU also packed input with blocks over 2048 samples) the rows
+ * CPU also packed input when a skewed chunk >= 2048 and shorter than the
+ * block is no shorter than the 4-byte-state tree's automatic chunk) the rows
  * of a subband search are searched with a fixed per-row latency of up to
  * the dispersion delay from the subband to the bottom of the band (that of
  * the full-band search, get_search_latency()); flush() adds no samples,
@@ -168,7 +169,8 @@ struct FDMTBoxcarMemoryEstimate {
  * block kept, plus 3 cached, plus a catch-all when blocks are short) from
  * the start, so it stays at its estimate.
  * The noise tables of a new mask are computed on the host with
- * exec.nthreads threads (on GPUs too); the last three masks are cached.
+ * exec.nthreads threads (one thread on a GPU backend); the last three masks
+ * are cached.
  * skip_cold_prefix keeps the constructor mask's warm-up. reset_history()
  * clears the mask state; drain() pads with the last block's mask.
  * get_search_plans() shows the constructor mask's tables only.

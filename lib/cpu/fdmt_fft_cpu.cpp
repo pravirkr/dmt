@@ -320,6 +320,9 @@ public:
     [[nodiscard]] SizeType segment_nsamps() const noexcept override {
         return m_seg_hop;
     }
+    void set_valid_nsamps(SizeType n_valid) noexcept override {
+        m_valid_nsamps = n_valid;
+    }
     [[nodiscard]] FDMTMemoryUsage memory_usage() const noexcept override {
         SizeType work = (m_deferred.size(m_search_rows) + m_unpacked.size() +
                          m_view_time.size()) *
@@ -518,6 +521,8 @@ private:
     std::vector<uint8_t> m_kill; // per channel, 1 = keep (empty: all)
     SizeType m_max_segment;      // transform length cap (0: none)
     bool m_search;               // allocate the search rows up front
+    // Samples per row that are data (execute_tail()); later ones read zero.
+    SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
 
     const plans::FDMTPlan* m_plan; // owned by the FDMTFFT facade
     fdmt_fft::Geometry m_geom;     // single-transform geometry
@@ -914,7 +919,7 @@ private:
     }
 
     [[nodiscard]] Source float_source(std::span<const float> wf) const {
-        return {.f = wf.data(), .nsamps = m_nsamps};
+        return {.f = wf.data(), .nsamps = m_nsamps, .n_valid = m_valid_nsamps};
     }
 
     [[nodiscard]] Source packed_source(std::span<const uint8_t> packed,
@@ -931,7 +936,8 @@ private:
         return {.p         = packed.data(),
                 .row_bytes = row_bytes,
                 .nbits     = nbits,
-                .nsamps    = m_nsamps};
+                .nsamps    = m_nsamps,
+                .n_valid   = m_valid_nsamps};
     }
 
     [[nodiscard]] bool killed(SizeType c) const noexcept {

@@ -595,9 +595,12 @@ TEST_CASE("FDMT automatic fusion depth matches CPU engine budget constants",
 
 TEST_CASE("FDMT automatic fusion depth in valid mode matches tile constants",
           "[fdmt_cpu][cpu]") {
-    using Engine              = detail::fdmt_cpu::FDMTCpuEngine;
-    constexpr double kBudget  = static_cast<double>(Engine::kFuseTileBudget);
-    constexpr SizeType kTile  = Engine::kFuseTiles.back();
+    using Engine             = detail::fdmt_cpu::FDMTCpuEngine;
+    constexpr double kBudget = static_cast<double>(Engine::kFuseTileBudget);
+    // The depth's working set is taken at kFuseDepthTile samples; the
+    // engine always runs kFuseTile-sample tiles (C31: 256-sample tiles were
+    // slower at the same depth on every benchmark plan).
+    constexpr SizeType kTile  = Engine::kFuseDepthTile;
     constexpr SizeType kMinGr = Engine::kFuseGroupsPerThread;
     const auto working_set    = [](const plans::FDMTPlan& plan, SizeType fuse,
                                    SizeType tile) {
@@ -640,6 +643,9 @@ TEST_CASE("FDMT automatic fusion depth in valid mode matches tile constants",
             const auto& shapes = plan.get_container().state_shape;
             const auto depth   = fdmt.get_fuse_levels();
             REQUIRE(depth >= 1);
+            CHECK(fdmt.summary().find("time tiles of " +
+                                      std::to_string(Engine::kFuseTile)) !=
+                  std::string::npos);
             CHECK(working_set(plan, depth, kTile) <= kBudget);
             const auto next = depth + 1;
             if (next <= plan.get_niters()) {

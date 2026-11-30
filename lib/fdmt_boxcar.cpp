@@ -306,7 +306,8 @@ public:
             if (!choice.index) {
                 if (choice.min_needed == std::numeric_limits<SizeType>::max() &&
                     unavailable) {
-                    throw *unavailable; // no listed entry can run
+                    // no listed entry can run
+                    throw std::invalid_argument(*unavailable);
                 }
                 return over(std::max(budget + 1, choice.min_needed), false);
             }
@@ -436,7 +437,8 @@ public:
     make_noise_model() const {
         const bool packed = config.input_nbits != 32;
         return std::make_unique<detail::BoxcarNoiseModel>(
-            plan, config, smear, std::max(1, exec.nthreads),
+            plan, config, smear,
+            exec.backend == Backend::kCPU ? std::max(1, exec.nthreads) : 1,
             packed ? std::span<const uint8_t>(ctor_mask)
                    : std::span<const uint8_t>{});
     }
@@ -614,7 +616,7 @@ public:
         }
         for (auto it = cache.begin(); it != cache.end(); ++it) {
             if (it->first == mask) {
-                auto hit = *it;
+                auto hit = std::move(*it); // it is erased next
                 cache.erase(it);
                 cache.push_back(hit);
                 return hit.second;

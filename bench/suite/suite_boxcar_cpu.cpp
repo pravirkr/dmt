@@ -1,9 +1,10 @@
 // CPU half of the boxcar suite (run_suite.py --suite boxcar): streaming
 // FDMTBoxcar at the reference point of the selected configuration
 // (DMT_BENCH_CONFIG), float32 and packed 8-bit, at the preset's subband
-// depth, boxcars to 100 ms at the preset's two width spacings. parkes_uwl
-// adds the real-time sweep (BM_fdmt_boxcar_rt, suite_common.hpp): depth 4
-// at 64, 256, 512 and 1024 us on 2.097 s blocks.
+// depth, boxcars to 100 ms at the preset's width spacings. parkes_uwl runs
+// only the real-time sweep (BM_fdmt_boxcar_rt, suite_common.hpp): depth 4 at
+// 64, 256, 512 and 1024 us on 2.097 s blocks; its 64 us point is the
+// reference point.
 
 #include <algorithm>
 #include <cmath>
@@ -29,9 +30,8 @@ namespace dmt::bench_suite {
 namespace {
 
 /// A warmed FDMTBoxcar and its noise input, built once per benchmark point
-/// (cached_context): construction, input generation and the history
-/// warm-up (several blocks on parkes_uwl) are serial or untimed work that
-/// would otherwise repeat for every repetition.
+/// (cached_context): construction, input generation and the history fill
+/// (several blocks on parkes_uwl) are untimed.
 struct CpuContext {
     std::unique_ptr<algorithms::FDMTBoxcar> search;
     std::vector<float> input;
@@ -56,8 +56,9 @@ std::shared_ptr<CpuContext> cpu_context(const std::string& key,
         const bool packed    = config.input_nbits != 32;
         const SizeType n     = plan.get_nchans() * plan.get_nsamps();
         const SizeType block = plan.get_nsamps();
-        // FDMTBoxcar holds itself to its memory budget (10 GiB by default):
-        // a configuration it rejects is reported as skipped.
+        // FDMTBoxcar holds itself to the suite budget (engine_budget(),
+        // 10 GiB by default): a configuration it rejects is reported as
+        // skipped.
         const char* chunk_env = std::getenv("DMT_BENCH_CHUNK"); // NOLINT
         const SizeType chunk =
             chunk_env != nullptr ? static_cast<SizeType>(std::stoull(chunk_env))
@@ -65,7 +66,7 @@ std::shared_ptr<CpuContext> cpu_context(const std::string& key,
         try {
             ctx->search = std::make_unique<algorithms::FDMTBoxcar>(
                 std::move(plan), config, true, Exec::cpu(threads), 1,
-                algorithms::kFDMTAutoFuse, chunk);
+                algorithms::kFDMTAutoFuse, chunk, engine_budget());
         } catch (const std::invalid_argument& e) {
             ctx->error = e.what();
             return ctx;
@@ -175,8 +176,8 @@ void bench_fdmt_boxcar_stream(
                             static_cast<int64_t>(input_size));
 }
 
-/// One real-time sweep point at the largest thread count, default memory
-/// budget; warm histories outside the timed region.
+/// One real-time sweep point, default memory budget; histories filled
+/// outside the timed region.
 void bench_rt_cpu(benchmark::State& state,
                   RtPoint p,
                   bool packed,
@@ -251,7 +252,7 @@ void bench_rt_cpu(benchmark::State& state,
     if (rt_sweep_enabled()) {
         return false;
     }
-    const std::vector<int> thread_counts        = cpu_threads();
+    const int threads                           = cpu_threads();
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
     std::vector<SizeType> depths{suite_config().subband_depth};
@@ -266,26 +267,24 @@ void bench_rt_cpu(benchmark::State& state,
             const std::string sb_tag = sb == suite_config().subband_depth
                                            ? std::string{}
                                            : fmt::format("/sb:{}", sb);
-            for (const auto threads : thread_counts) {
-                for (const bool packed : {false, true}) {
-                    for (const bool trap : trapezoids) {
-                        for (const auto screen : screens) {
-                            benchmark::RegisterBenchmark(
-                                fmt::format(
-                                    "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
-                                    "cpu{}{}",
-                                    suite_config().name, packed ? "uint8/" : "",
-                                    wtsp, sb_tag, threads,
-                                    boxcar_mode_suffix(screen, trap)),
-                                [threads, wtsp, sb, packed, screen,
-                                 trap](benchmark::State& state) {
-                                    bench_fdmt_boxcar_stream(state, threads,
-                                                             wtsp, sb, packed,
-                                                             screen, trap);
-                                })
-                                ->UseRealTime()
-                                ->Unit(benchmark::kMillisecond);
-                        }
+            for (const bool packed : {false, true}) {
+                for (const bool trap : trapezoids) {
+                    for (const auto screen : screens) {
+                        benchmark::RegisterBenchmark(
+                            fmt::format(
+                                "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
+                                "cpu{}{}",
+                                suite_config().name, packed ? "uint8/" : "",
+                                wtsp, sb_tag, threads,
+                                boxcar_mode_suffix(screen, trap)),
+                            [threads, wtsp, sb, packed, screen,
+                             trap](benchmark::State& state) {
+                                bench_fdmt_boxcar_stream(state, threads, wtsp,
+                                                         sb, packed, screen,
+                                                         trap);
+                            })
+                            ->UseRealTime()
+                            ->Unit(benchmark::kMillisecond);
                     }
                 }
             }
@@ -298,7 +297,7 @@ void bench_rt_cpu(benchmark::State& state,
     if (!rt_sweep_enabled()) {
         return false;
     }
-    const int threads                           = cpu_threads_max();
+    const int threads                           = cpu_threads();
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
     for (const auto& p : rt_points()) {
@@ -315,10 +314,7 @@ void bench_rt_cpu(benchmark::State& state,
                             bench_rt_cpu(s, p, packed, threads, screen, trap);
                         })
                         ->UseRealTime()
-                        ->Unit(benchmark::kMillisecond)
-                        // Multi-second blocks are stable; the warm-up
-                        // dominates.
-                        ->Repetitions(p.tsamp < 1e-4F ? 1 : 3);
+                        ->Unit(benchmark::kMillisecond);
                 }
             }
         }

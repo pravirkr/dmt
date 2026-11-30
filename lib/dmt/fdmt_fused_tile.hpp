@@ -249,15 +249,111 @@ struct FDMTBoxMeans {
     /// Rounded box mean of packed-input box sum `sum`: in integer units
     /// (exact as float) when `int_units`, else times 2^-F.
     [[nodiscard]] DMT_HD float
-    of_packed(int s, uint32_t sum, bool int_units) const {
+    of_packed(int s, uint64_t sum, bool int_units) const {
         const auto& r = round[s];
         const float v =
             round_u64 != 0
                 ? static_cast<float>(box_round_apply<uint64_t>(sum, r))
-                : static_cast<float>(box_round_apply<uint32_t>(sum, r));
+                : static_cast<float>(
+                      box_round_apply<uint32_t>(static_cast<uint32_t>(sum), r));
         return int_units ? v : v * unit;
     }
 };
+
+/// Default accumulator of a packed-input level-0 box sum for level storage T:
+/// the uint64_t integer search state sums in 64 bits, other types in 32 when
+/// box_round_fits_u32 holds (widened to uint64_t when box.round_u64 != 0).
+template <typename T>
+using FDMTPackedBoxAcc =
+    std::conditional_t<std::is_same_v<T, uint64_t>, uint64_t, uint32_t>;
+
+/// Level-0 box mean of packed-input box sum `sum` stored as T, shared by
+/// the unfused init kernel and the fused tile so both agree bit for bit:
+/// uint64_t state applies its recipe in 64 bits, every other type takes
+/// FDMTBoxMeans::of_packed (in integer units for integer T).
+template <typename T, typename TSum>
+DMT_HD inline auto
+fdmt_packed_box_mean(const FDMTBoxMeans& box, int s, TSum sum) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
+        return box_round_apply<uint64_t>(static_cast<uint64_t>(sum),
+                                         box.round[s]);
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+        // Exact integer: through float it would round above 2^24.
+        const auto& r = box.round[s];
+        return box.round_u64 != 0
+                   ? static_cast<uint32_t>(box_round_apply<uint64_t>(
+                         static_cast<uint64_t>(sum), r))
+                   : box_round_apply<uint32_t>(static_cast<uint32_t>(sum), r);
+    } else {
+        return box.of_packed(s, static_cast<uint64_t>(sum),
+                             std::is_integral_v<T>);
+    }
+}
+
+template <bool UseBoxSmearing,
+          typename TOut,
+          typename GetSample,
+          typename WriteRow>
+DMT_HD inline void fdmt_init_packed_column(const FDMTBoxMeans& box,
+                                           int dt_first,
+                                           int dt_last,
+                                           int t,
+                                           GetSample&& get_sample,
+                                           WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
+        if (box.round_u64 != 0) {
+            fdmt_init_column<true, uint64_t>(
+                dt_first, dt_last, t, get_sample, write_row,
+                [&](int s, uint64_t sum) {
+                    return fdmt_packed_box_mean<TOut>(box, s, sum);
+                });
+            return;
+        }
+    }
+    using TAcc = FDMTPackedBoxAcc<TOut>;
+    fdmt_init_column<UseBoxSmearing, TAcc>(
+        dt_first, dt_last, t, get_sample, write_row, [&](int s, TAcc sum) {
+            return fdmt_packed_box_mean<TOut>(box, s, sum);
+        });
+}
+
+template <bool UseBoxSmearing,
+          typename TOut,
+          typename GetSample,
+          typename WriteRow>
+DMT_HD inline void fdmt_init_packed_column_lag(const FDMTBoxMeans& box,
+                                               int ndt,
+                                               const int* box0,
+                                               const int* order0,
+                                               int t,
+                                               GetSample&& get_sample,
+                                               WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
+        if (box.round_u64 != 0) {
+            fdmt_init_column_lag<true, uint64_t>(
+                ndt, box0, order0, t, get_sample, write_row,
+                [&](int s, uint64_t sum) {
+                    return fdmt_packed_box_mean<TOut>(box, s, sum);
+                });
+            return;
+        }
+    }
+    using TAcc = FDMTPackedBoxAcc<TOut>;
+    fdmt_init_column_lag<UseBoxSmearing, TAcc>(
+        ndt, box0, order0, t, get_sample, write_row, [&](int s, TAcc sum) {
+            return fdmt_packed_box_mean<TOut>(box, s, sum);
+        });
+}
+
+/// Shared-memory and tree-history element of a fused tile writing level
+/// type TOut: the exact integer search (uint32_t / uint64_t state) keeps
+/// its integers (float is exact only to 2^24); float and the int_tree
+/// types (exact in float at their bounds) use float.
+template <typename TOut>
+using FDMTFusedTileElem = std::conditional_t<std::is_same_v<TOut, uint32_t> ||
+                                                 std::is_same_v<TOut, uint64_t>,
+                                             TOut,
+                                             float>;
 
 /// Whether level-0 input type Input is packed low-bit (exact integers).
 template <typename Input> inline constexpr bool kFDMTPackedInput    = false;
@@ -327,18 +423,18 @@ template <FDMTMode Mode> DMT_HD inline bool fdmt_in_range(int t, int L) {
  * the output at sample t. Mirrors kernel_execute_iter's arithmetic for each
  * mode.
  */
-template <FDMTMode Mode> struct FDMTFusedMergeRow {
-    const float* tail; // in-window sample 0 of the tail row
-    const float* head; // of the head row, shifted by the delay; or nullptr
+template <FDMTMode Mode, typename T = float> struct FDMTFusedMergeRow {
+    const T* tail; // in-window sample 0 of the tail row
+    const T* head; // of the head row, shifted by the delay; or nullptr
     int d;
-    const float* thist; // valid-mode tree history of the coordinate
-    float hist_scale;   // canonical history -> tile units
+    const T* thist;   // valid-mode tree history of the coordinate
+    float hist_scale; // canonical history -> tile units (float T only)
 
-    DMT_HD FDMTFusedMergeRow(const float* in,
+    DMT_HD FDMTFusedMergeRow(const T* in,
                              int w_in,
                              int lo_in,
                              const int* coord,
-                             const float* thist_in,
+                             const T* thist_in,
                              float hist_scale_in)
         : tail(in + (coord[0] * w_in) - lo_in),
           head(coord[1] < 0 ? nullptr
@@ -347,15 +443,17 @@ template <FDMTMode Mode> struct FDMTFusedMergeRow {
           thist(thist_in != nullptr ? thist_in + coord[3] : nullptr),
           hist_scale(hist_scale_in) {}
 
-    [[nodiscard]] DMT_HD float cell(int t) const {
-        const float tail_val = tail[t];
+    [[nodiscard]] DMT_HD T cell(int t) const {
+        const T tail_val = tail[t];
         if (head == nullptr) {
             return tail_val; // copy coordinate (zero beyond the tail in kFull)
         }
-        float head_val;
+        T head_val;
         if constexpr (Mode == FDMTMode::kValid) {
             if (t >= d) {
                 head_val = head[t];
+            } else if constexpr (std::is_integral_v<T>) {
+                head_val = (thist != nullptr) ? thist[t] : T{0};
             } else {
                 head_val = (thist != nullptr) ? thist[t] * hist_scale : 0.0F;
             }
@@ -372,12 +470,13 @@ template <FDMTMode Mode> struct FDMTFusedMergeRow {
  * FIFO update as kernel_advance_tree_history), from level l-1 in `in`. Each
  * history sample taken from the block is written by the tile whose output
  * range [t0, t0 + T) contains it; samples shifted from the previous history
- * (blocks shorter than the delay) by tile 0. The history is in canonical
- * units: tile values are scaled by `to_canonical`.
+ * (blocks shorter than the delay) by tile 0. A float history is in
+ * canonical units (tile values scaled by `to_canonical`); an integer one
+ * holds the tile's integers.
  */
-template <typename Block>
+template <typename Block, typename T>
 DMT_HD inline void fdmt_fused_tree_history(const Block& blk,
-                                           const float* in,
+                                           const T* in,
                                            int w_in,
                                            int lo_in,
                                            const int* coords,
@@ -387,12 +486,13 @@ DMT_HD inline void fdmt_fused_tree_history(const Block& blk,
                                            int tile,
                                            int t0,
                                            int t_end,
-                                           const float* thist_in,
-                                           float* thist_out,
+                                           const T* thist_in,
+                                           T* thist_out,
                                            float to_canonical) {
     if (thist_out == nullptr || max_delay <= 0) {
         return;
     }
+    (void)to_canonical; // float T only
     blk.for_each_row(nrows, max_delay, [&](int r) {
         const int* coord = coords + (FDMTFusedTileArgs::kCoordInfo * r);
         const int head   = coord[1];
@@ -402,20 +502,23 @@ DMT_HD inline void fdmt_fused_tree_history(const Block& blk,
             if (head < 0 || k >= d) {
                 return;
             }
-            float val;
+            T val;
             if (nsamps >= d || k >= d - nsamps) {
                 const int p =
                     (nsamps >= d) ? (nsamps - d + k) : (k - (d - nsamps));
                 if (p < t0 || p >= t_end) {
                     return;
                 }
-                val = in[(head * w_in) + (p - lo_in)] * to_canonical;
+                val = in[(head * w_in) + (p - lo_in)];
+                if constexpr (!std::is_integral_v<T>) {
+                    val *= to_canonical;
+                }
             } else {
                 if (tile != 0) {
                     return;
                 }
                 val =
-                    (thist_in != nullptr) ? thist_in[hoff + k + nsamps] : 0.0F;
+                    (thist_in != nullptr) ? thist_in[hoff + k + nsamps] : T{0};
             }
             thist_out[hoff + k] = val;
         };
@@ -433,7 +536,7 @@ DMT_HD inline void fdmt_fused_tree_history(const Block& blk,
  *                row_base + c.
  * @param out     This beam's level-F state (row k at k * L_F), stored as
  *                TOut.
- * @param smem    cap_a + cap_b floats of scratch (see
+ * @param smem    cap_a + cap_b elements of scratch (see
  *                FDMTFusedTilePlan::smem_floats()).
  * @param hist0   This beam's level-0 input history (valid mode) or nullptr.
  * @param thist_in / thist_out This beam's tree history, previous / next block
@@ -441,7 +544,9 @@ DMT_HD inline void fdmt_fused_tree_history(const Block& blk,
  *
  * Shared memory holds levels 0..F-1 in level F's units: integer units
  * (exact integers, see fdmt_box_weights.hpp) when TOut is an integer type,
- * canonical box-mean units otherwise. The tree history is canonical.
+ * canonical box-mean units otherwise; stored as FDMTFusedTileElem<TOut>.
+ * The float tree history is canonical; the integer search's holds its
+ * integers.
  */
 template <FDMTMode Mode,
           bool UseBoxSmearing,
@@ -456,10 +561,11 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
                             const FDMTFusedTileArgs& a,
                             int tile,
                             int group,
-                            float* smem,
+                            FDMTFusedTileElem<TOut>* smem,
                             const float* hist0,
-                            const float* thist_in,
-                            float* thist_out) {
+                            const FDMTFusedTileElem<TOut>* thist_in,
+                            FDMTFusedTileElem<TOut>* thist_out) {
+    using TT          = FDMTFusedTileElem<TOut>;
     constexpr int kLI = FDMTFusedTileArgs::kLevelInfo;
     constexpr int kCI = FDMTFusedTileArgs::kCoordInfo;
     const int* gi     = a.group_info + (group * a.group_stride());
@@ -474,8 +580,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
     const auto nrows  = [&](int l) { return lvl[(kLI * l) + 1]; };
     const auto lo     = [&](int l) { return t0 - lvl[(kLI * l) + 2]; };
     const auto width  = [&](int l) { return t_end - lo(l); };
-    float* buf_a      = smem;
-    float* buf_b      = smem + a.cap_a;
+    TT* buf_a         = smem;
+    TT* buf_b         = smem + a.cap_a;
     const auto buf    = [&](int l) { return (l % 2 == 0) ? buf_a : buf_b; };
     // Value of one tile unit in canonical units: integer level-F storage
     // keeps integer units 2^-F (packed input only).
@@ -489,11 +595,12 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
     };
 
     // Phase 1: stage the group's input window [lo_0 - S, t_end) as float in
-    // buffer B (free until level 1 is written).
+    // buffer B (free until level 1 is written; its elements are at least as
+    // wide as a float).
     const int l0      = range(0);
     const int x_lo    = lo(0) - s_halo;
     const int x_width = t_end - x_lo;
-    float* x          = buf_b;
+    float* x          = reinterpret_cast<float*>(buf_b);
     blk.for_each_row(nch, x_width, [&](int c) {
         const int64_t row = row_base + ch0 + c;
         float* xr         = x + (c * x_width);
@@ -524,35 +631,33 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
     {
         const int w0  = width(0);
         const int lo0 = lo(0);
-        float* dst    = buf_a;
+        TT* dst       = buf_a;
         blk.for_each_row(nch, w0, [&](int c) {
             const int ch    = ch0 + c;
             const int coff  = a.coord_offset0[ch];
             const int ndt   = a.ndt0[ch];
             const int dt_lo = a.dt_grid0[coff];
             const int dt_hi = a.dt_grid0[coff + ndt - 1];
-            float* dr       = dst + ((coff - row0(0)) * w0);
+            TT* dr          = dst + ((coff - row0(0)) * w0);
             const float* xc = x + (c * x_width) - x_lo;
             return [=](int j) {
                 const int t = lo0 + j;
                 if (!fdmt_in_range<Mode>(t, l0)) {
                     for (int k = 0; k < ndt; ++k) {
-                        dr[(k * w0) + j] = 0.0F;
+                        dr[(k * w0) + j] = TT{0};
                     }
                     return;
                 }
                 const auto get = [&](int tt) { return xc[tt]; };
-                const auto put = [&](int i_dt, float v) {
-                    dr[(i_dt * w0) + j] = v;
+                const auto put = [&](int i_dt, auto v) {
+                    dr[(i_dt * w0) + j] = static_cast<TT>(v);
                 };
                 if constexpr (HasChanDM) {
                     const int* bx = a.box0 + (kFDMTBoxInts * coff);
                     const int* od = a.order0 + coff;
                     if constexpr (kFDMTPackedInput<Input>) {
-                        fdmt_init_column_lag<UseBoxSmearing, uint32_t>(
-                            ndt, bx, od, t, get, put, [&](int s, uint32_t sum) {
-                                return a.box.of_packed(s, sum, kIntUnits);
-                            });
+                        fdmt_init_packed_column_lag<UseBoxSmearing, TOut>(
+                            a.box, ndt, bx, od, t, get, put);
                     } else {
                         fdmt_init_column_lag<UseBoxSmearing, float>(
                             ndt, bx, od, t, get, put, [&](int s, float sum) {
@@ -564,10 +669,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
                     return;
                 }
                 if constexpr (kFDMTPackedInput<Input>) {
-                    fdmt_init_column<UseBoxSmearing, uint32_t>(
-                        dt_lo, dt_hi, t, get, put, [&](int s, uint32_t sum) {
-                            return a.box.of_packed(s, sum, kIntUnits);
-                        });
+                    fdmt_init_packed_column<UseBoxSmearing, TOut>(
+                        a.box, dt_lo, dt_hi, t, get, put);
                 } else {
                     fdmt_init_column<UseBoxSmearing, float>(
                         dt_lo, dt_hi, t, get, put, [&](int s, float sum) {
@@ -581,8 +684,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
 
     // Phase 3: merge levels 1..F-1 in shared memory, ping-ponging A/B.
     for (int l = 1; l < fuse; ++l) {
-        const float* in  = buf(l - 1);
-        float* dst       = buf(l);
+        const TT* in     = buf(l - 1);
+        TT* dst          = buf(l);
         const int w_in   = width(l - 1);
         const int lo_in  = lo(l - 1);
         const int w_out  = width(l);
@@ -590,12 +693,12 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
         const int n_l    = range(l);
         const int* cl    = a.coords + (kCI * (a.coords_offset[l] + row0(l)));
         blk.for_each_row(nrows(l), w_out, [&](int r) {
-            const FDMTFusedMergeRow<Mode> m(in, w_in, lo_in, cl + (kCI * r),
-                                            thist_in, hist_scale);
-            float* dr = dst + (r * w_out);
+            const FDMTFusedMergeRow<Mode, TT> m(in, w_in, lo_in, cl + (kCI * r),
+                                                thist_in, hist_scale);
+            TT* dr = dst + (r * w_out);
             return [=](int j) {
                 const int t = lo_out + j;
-                dr[j]       = fdmt_in_range<Mode>(t, n_l) ? m.cell(t) : 0.0F;
+                dr[j]       = fdmt_in_range<Mode>(t, n_l) ? m.cell(t) : TT{0};
             };
         });
         if constexpr (Mode == FDMTMode::kValid) {
@@ -608,7 +711,7 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
 
     // Phase 4: level F straight to its state buffer.
     {
-        const float* in    = buf(fuse - 1);
+        const TT* in       = buf(fuse - 1);
         const int w_in     = width(fuse - 1);
         const int lo_in    = lo(fuse - 1);
         const int n_f      = range(fuse);
@@ -617,8 +720,8 @@ DMT_HD void fdmt_fused_tile(const Block& blk,
         const int first    = row0(fuse);
         const int* cl      = a.coords + (kCI * (a.coords_offset[fuse] + first));
         blk.for_each_row(nrows(fuse), tn, [&](int r) {
-            const FDMTFusedMergeRow<Mode> m(in, w_in, lo_in, cl + (kCI * r),
-                                            thist_in, hist_scale);
+            const FDMTFusedMergeRow<Mode, TT> m(in, w_in, lo_in, cl + (kCI * r),
+                                                thist_in, hist_scale);
             TOut* orow = out + (static_cast<int64_t>(first + r) * stride_f);
             return [=](int j) {
                 const int t = t0 + j;

@@ -307,17 +307,7 @@ public:
                       const detail::CohFDMTEngineConfig& cfg)
         : m_plan(plan),
           m_device_id(cfg.exec.device),
-          m_nthreads(std::max(1, cfg.exec.nthreads)),
-          m_fdmt_plan(plan.get_f_min(),
-                      plan.get_f_max(),
-                      plan.get_nchans(),
-                      plan.get_fdmt_nsamps(),
-                      plan.get_tsamp(),
-                      static_cast<IndexType>(plan.get_fine_dt_max()),
-                      -static_cast<IndexType>(plan.get_fine_dt_max()),
-                      plan.get_config().dt_step,
-                      "valid"),
-          m_host(cfg.exec.device, cfg.exec.nthreads) {
+          m_host(cfg.exec.device) {
         gpu_utils::set_device(m_device_id);
         {
             // Deferred: every device buffer, table upload and cuFFT work
@@ -329,9 +319,9 @@ public:
                                plan.get_noverlap(), m_device_id);
             if (cfg.defer_allocation) {
                 m_fdmt_planned =
-                    FDMT::estimate_memory(m_fdmt_plan, true, fdmt_exec()).usage;
+                    FDMT::estimate_memory(fdmt_plan(), true, fdmt_exec()).usage;
             } else {
-                m_fdmt.emplace(m_fdmt_plan, true, fdmt_exec());
+                m_fdmt.emplace(fdmt_plan(), true, fdmt_exec());
             }
             initialise(cfg);
         }
@@ -344,16 +334,17 @@ public:
         gpu_utils::set_device(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
-        gpu_utils::check_free_memory("CohFDMT (cuda)", planned.total(), before,
+        gpu_utils::check_free_memory("CohFDMT (" DMT_GPU_NAME ")",
+                                     planned.total(), before,
                                      gpu_utils::kAdviceBlocks);
         try {
             m_deferred.materialize();
-            m_fdmt.emplace(m_fdmt_plan, true, fdmt_exec());
+            m_fdmt.emplace(fdmt_plan(), true, fdmt_exec());
         } catch (const std::logic_error&) {
             throw; // a plan check, not an allocation
         } catch (const std::exception& e) {
             // A failing fine FDMT contributes its cause, not its message.
-            throw gpu_utils::allocation_failure("CohFDMT (cuda)",
+            throw gpu_utils::allocation_failure("CohFDMT (" DMT_GPU_NAME ")",
                                                 planned.total(), before, e,
                                                 gpu_utils::kAdviceBlocks);
         }
@@ -361,25 +352,29 @@ public:
         if (got.spectrum != planned.spectrum ||
             got.waterfall != planned.waterfall || got.fdmt != planned.fdmt ||
             got.workspace != planned.workspace) {
-            throw std::logic_error(
-                "CohFDMT (cuda): allocated memory differs from the plan");
+            throw std::logic_error("CohFDMT (" DMT_GPU_NAME
+                                   "): allocated memory differs from the plan");
         }
         configure_fused_launch();
         create_streams();
     }
 
     ~CohFDMTCudaEngine() override {
-        gpu_utils::set_device(m_device_id);
+        (void)cudaSetDevice(m_device_id);
+        try {
+            m_fence.wait();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
         if (m_copy_stream != nullptr) {
-            cudaStreamSynchronize(m_copy_stream);
+            (void)cudaStreamSynchronize(m_copy_stream);
         }
         for (auto* e : m_chunk_ready) {
             if (e != nullptr) {
-                cudaEventDestroy(e);
+                (void)cudaEventDestroy(e);
             }
         }
         if (m_copy_stream != nullptr) {
-            cudaStreamDestroy(m_copy_stream);
+            (void)cudaStreamDestroy(m_copy_stream);
         }
     }
     CohFDMTCudaEngine(const CohFDMTCudaEngine&)            = delete;
@@ -454,15 +449,14 @@ public:
         }
 
         const SizeType output_bytes = m_plan.get_dmt_size() * sizeof(float);
-        return {
-            .spectrum  = m_spec.capacity() * sizeof(ComplexTypeGPU),
-            .waterfall = m_waterfall.capacity() * sizeof(float),
-            .fdmt = fdmt_mem.total() + (m_fdmt_out.capacity() * sizeof(float)),
-            .workspace = workspace + input,
-            .output    = output_bytes,
-            .pinned    = m_host.pinned_bytes(),
-            .host_pinned =
-                detail::host_staging_pinned_bytes(output_bytes, m_nthreads)};
+        return {.spectrum  = m_spec.capacity() * sizeof(ComplexTypeGPU),
+                .waterfall = m_waterfall.capacity() * sizeof(float),
+                .fdmt =
+                    fdmt_mem.total() + (m_fdmt_out.capacity() * sizeof(float)),
+                .workspace   = workspace + input,
+                .output      = output_bytes,
+                .pinned      = m_host.pinned_bytes(),
+                .host_pinned = detail::host_staging_pinned_bytes(output_bytes)};
     }
 
 protected:
@@ -479,14 +473,17 @@ private:
 
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
     int m_device_id;
-    int m_nthreads;
     // Pending device buffers of a deferred construction (declared before
     // them: a pending buffer leaves the list when it is destroyed).
     gpu_utils::PendingList m_deferred;
     std::optional<utils::BasebandUnpackerCUDA> m_unpacker;
-    plans::FDMTPlan m_fdmt_plan;            // the fine FDMT's
     std::optional<algorithms::FDMT> m_fdmt; // built by allocate() if deferred
     FDMTMemoryUsage m_fdmt_planned{};       // its estimate until then
+
+    // The fine FDMT's plan, shared by all coarse trials.
+    [[nodiscard]] const plans::FDMTPlan& fdmt_plan() const noexcept {
+        return m_plan.get_fdmt_plan();
+    }
 
     [[nodiscard]] Exec fdmt_exec() const noexcept {
         return Exec{.backend  = detail::kGPUBackend,
@@ -532,10 +529,11 @@ private:
 
     void check_output(SizeType size) const {
         if (size < m_plan.get_dmt_size()) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT (gpu): dmt buffer too small. Expected at least {} "
-                "(get_dmt_size()), got {}",
-                m_plan.get_dmt_size(), size));
+            throw std::invalid_argument(
+                fmt::format("CohFDMT (" DMT_GPU_NAME
+                            "): dmt buffer too small. Expected at least {} "
+                            "(get_dmt_size()), got {}",
+                            m_plan.get_dmt_size(), size));
         }
     }
 
@@ -573,9 +571,12 @@ private:
                     utils::BasebandAxis::kFreq;
 
         m_spec.reserve(m_unpacker->output_size());
-        m_power.reserve(nsub * nfft * n_p * 2);
+        if (m_plan.get_config().normalize) {
+            m_power.reserve(nsub * nfft * n_p * 2);
+        }
         m_waterfall.reserve(nchans * m_plan.get_fdmt_nsamps());
-        m_fdmt_out.reserve(m_fdmt_plan.get_buffer_size());
+        // The fine FDMT keeps its own levels: only its root output here.
+        m_fdmt_out.reserve(fdmt_plan().get_dmt_size());
         m_chirp.reserve(nchans * mbin);
 
         const auto ph = cfdmt::make_chirp_phases(m_plan);
@@ -654,7 +655,7 @@ private:
         }
         if (!fits) {
             throw std::invalid_argument(fmt::format(
-                "CohFDMT (gpu): the fused coherent kernel needs a "
+                "CohFDMT (" DMT_GPU_NAME "): the fused coherent kernel needs a "
                 "power-of-two channel FFT of 16-4096 bins fitting in the "
                 "device's shared memory ({} bytes per block); mbin={}",
                 limit, mbin));
@@ -961,7 +962,7 @@ private:
             m_fdmt->execute(
                 DeviceSpan<const float>(m_waterfall.data(), nchans * nf),
                 DeviceSpan<float>(m_fdmt_out.data(),
-                                  m_fdmt_plan.get_buffer_size()),
+                                  fdmt_plan().get_dmt_size()),
                 Stream{stream});
             crop_kernel<<<grid_for(nfine * nout), kBlock, 0, stream>>>(
                 m_fdmt_out.data(), m_offsets.data(), nfine, nf, nout,

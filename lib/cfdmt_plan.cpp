@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "dmt/baseband_layout.hpp"
 #include "dmt/dm_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
+#include "dmt/logging.hpp"
 
 namespace dmt::plans {
 
@@ -93,7 +95,28 @@ double disp_delay(double dm, double f_lo, double f_hi) {
     return kDispConst * dm * ((1.0 / (f_lo * f_lo)) - (1.0 / (f_hi * f_hi)));
 }
 
-SizeType ceil_to(SizeType v, SizeType m) { return ((v + m - 1) / m) * m; }
+// a + b, rejecting a sum SizeType cannot hold.
+SizeType checked_add(SizeType a, SizeType b, std::string_view what) {
+    if (b > std::numeric_limits<SizeType>::max() - a) {
+        throw std::invalid_argument(fmt::format(
+            "CohFDMT: {} ({} + {}) overflows the index type", what, a, b));
+    }
+    return a + b;
+}
+
+// a * b, rejecting a product SizeType cannot hold.
+SizeType checked_mul(SizeType a, SizeType b, std::string_view what) {
+    if (a != 0 && b > std::numeric_limits<SizeType>::max() / a) {
+        throw std::invalid_argument(fmt::format(
+            "CohFDMT: {} ({} x {}) overflows the index type", what, a, b));
+    }
+    return a * b;
+}
+
+SizeType ceil_to(SizeType v, SizeType m) {
+    const SizeType rem = v % m;
+    return rem == 0 ? v : checked_add(v, m - rem, "aligned size");
+}
 
 // Autocorrelation sum A(tau) of the per-channel weights of an FDMT row: a
 // box of s samples (box smearing) convolved with the boxcar of w samples.
@@ -291,11 +314,12 @@ public:
     }
 
     CohFDMTMemoryUsage memory_estimate() const noexcept {
-        const SizeType spectrum =
-            SizeType{2} * m_nfft * m_cfg.nsub * m_nbin * sizeof(ComplexType);
+        const SizeType spectrum  = spectrum_bytes(m_nfft);
         const SizeType waterfall = m_nchans * fdmt_nsamps() * sizeof(float);
+        // One working level and the root output of the fine FDMT.
         const SizeType fdmt =
-            (2 * fdmt_plan().get_buffer_size() * sizeof(float)) +
+            ((fdmt_plan().get_buffer_size() + fdmt_plan().get_dmt_size()) *
+             sizeof(float)) +
             (m_nchans * m_fine_dt_max * sizeof(float));
         const SizeType workspace =
             (m_nchans * m_mbin * 2 * sizeof(unsigned long long)) +
@@ -345,6 +369,14 @@ public:
             100.0 * static_cast<double>(m_block_nsamps - stride_nsamps()) /
                 static_cast<double>(m_block_nsamps),
             m_nout, m_max_delay);
+        if (low_useful_fraction()) {
+            out +=
+                fmt::format("Note: only {:.1f}% of the block is valid output; "
+                            "block_nsamps={} gives 80% (spectrum {:.1f} MiB)\n",
+                            100.0 * static_cast<double>(stride_nsamps()) /
+                                static_cast<double>(m_block_nsamps),
+                            block_nsamps_80(), mib(spectrum_bytes(m_nfft_80)));
+        }
         out += fmt::format(
             "DM: [{}, {}] pc/cc, {} coarse trials (step {:.6g}, residual "
             "intra-channel smear {:.3f} tsamp), {} fine rows each "
@@ -382,6 +414,7 @@ private:
     SizeType m_max_delay{};
     SizeType m_fine_dt_max{};
     SizeType m_fdmt_margin{};
+    SizeType m_nfft_80{}; // FFT blocks for 80% valid output
     float m_dm_step_coh{};
     float m_intra_smear{};
     std::vector<float> m_dm_grid_coh;
@@ -411,11 +444,21 @@ private:
         }
         const double bw =
             static_cast<double>(c.bw_sub) * static_cast<double>(c.nsub);
-        if (!finite(c.f_center) || c.f_center - (bw / 2.0) <= 0.0) {
+        const double f_min = static_cast<double>(c.f_center) - (bw / 2.0);
+        const double f_max = static_cast<double>(c.f_center) + (bw / 2.0);
+        if (!finite(c.f_center) ||
+            f_min < static_cast<double>(std::numeric_limits<float>::min())) {
             throw std::invalid_argument(fmt::format(
                 "CohFDMT: f_center={} MHz leaves the band below 0 MHz "
                 "(total bandwidth {} MHz)",
                 c.f_center, bw));
+        }
+        if (!finite(f_max) ||
+            f_max > static_cast<double>(std::numeric_limits<float>::max()) ||
+            !utils::is_finite_bits(static_cast<float>(f_max))) {
+            throw std::invalid_argument(fmt::format(
+                "CohFDMT: upper band edge ({} MHz) exceeds float range",
+                f_max));
         }
         if (!finite(c.t_p) || c.t_p <= 0.0F) {
             throw std::invalid_argument("CohFDMT: t_p must be positive");
@@ -438,11 +481,17 @@ private:
                 "CohFDMT: filter_leakage must be in (0, 1)");
         }
         utils::validate_baseband_format(c.format);
-        m_groups = c.subband_groups.empty() ? std::vector<SizeType>{c.nsub}
-                                            : c.subband_groups;
-        if (std::ranges::any_of(m_groups, [](SizeType g) { return g == 0; }) ||
-            std::accumulate(m_groups.begin(), m_groups.end(), SizeType{0}) !=
-                c.nsub) {
+        m_groups     = c.subband_groups.empty() ? std::vector<SizeType>{c.nsub}
+                                                : c.subband_groups;
+        SizeType sum = 0;
+        for (const SizeType g : m_groups) {
+            if (g == 0 || g > c.nsub - sum) {
+                throw std::invalid_argument(
+                    "CohFDMT: subband_groups must be positive and sum to nsub");
+            }
+            sum += g;
+        }
+        if (sum != c.nsub) {
             throw std::invalid_argument(
                 "CohFDMT: subband_groups must be positive and sum to nsub");
         }
@@ -458,9 +507,23 @@ private:
         m_f_max            = static_cast<float>(f_max);
 
         // Channelisation: n_p channels per subband, output sample n_p * tbin.
-        m_tbin   = 1.0 / (static_cast<double>(c.bw_sub) * kHzPerMHz);
-        m_n_p    = nearest_smooth7(static_cast<double>(c.t_p) / m_tbin);
-        m_nchans = c.nsub * m_n_p;
+        m_tbin = 1.0 / (static_cast<double>(c.bw_sub) * kHzPerMHz);
+        const double n_p_exact  = static_cast<double>(c.t_p) / m_tbin;
+        constexpr double kMaxNp = 0x1p52; // exact in double and SizeType
+        if (!(n_p_exact < kMaxNp)) {
+            throw std::invalid_argument(
+                fmt::format("CohFDMT: t_p={} s is {} subband samples, too long",
+                            c.t_p, n_p_exact));
+        }
+        m_n_p    = nearest_smooth7(n_p_exact);
+        m_nchans = checked_mul(c.nsub, m_n_p, "nsub * n_p channels");
+        if (m_nchans < 2) {
+            // The fine FDMT needs two channels or more.
+            throw std::invalid_argument(fmt::format(
+                "CohFDMT: nsub * n_p = {} channel; need at least 2 (more "
+                "subbands, or t_p of 2 or more subband samples, {} s)",
+                m_nchans, 2.0 * m_tbin));
+        }
         const double bw_chan =
             static_cast<double>(c.bw_sub) / static_cast<double>(m_n_p);
         const double tsamp = static_cast<double>(m_n_p) * m_tbin;
@@ -470,17 +533,27 @@ private:
         // Coarse grid: residual intra-channel smearing of the bottom channel
         // at a window edge (half a step from the trial) <= smear_tol * tsamp.
         const double smear_per_dm = disp_delay(1.0, f_min, f_min + bw_chan);
-        const double step_max =
-            2.0 * static_cast<double>(c.smear_tol) * tsamp / smear_per_dm;
         const double range =
             static_cast<double>(c.dm_max) - static_cast<double>(c.dm_min);
+        double ncoh_exact = 1.0;
+        if (range > 0.0 && smear_per_dm > 0.0) {
+            const double step_max =
+                2.0 * static_cast<double>(c.smear_tol) * tsamp / smear_per_dm;
+            if (!(step_max > 0.0) || range / kMaxNp >= step_max) {
+                throw std::invalid_argument(
+                    "CohFDMT: coarse DM trial count overflows the index type");
+            }
+            ncoh_exact = std::ceil((range / step_max) * (1.0 - 1.0E-9));
+        }
+        if (!(ncoh_exact < kMaxNp)) {
+            throw std::invalid_argument(
+                "CohFDMT: coarse DM trial count overflows the index type");
+        }
         const auto ncoh =
-            range > 0.0 ? std::max<SizeType>(
-                              1, static_cast<SizeType>(std::ceil(
-                                     (range / step_max) * (1.0 - 1.0E-9))))
-                        : SizeType{1};
-        const double step = range / static_cast<double>(ncoh);
-        m_dm_step_coh     = static_cast<float>(step);
+            std::max<SizeType>(1, static_cast<SizeType>(ncoh_exact));
+        const SizeType nshifts = checked_mul(ncoh, m_nchans, "ncoh * nchans");
+        const double step      = range / static_cast<double>(ncoh);
+        m_dm_step_coh          = static_cast<float>(step);
         m_intra_smear = static_cast<float>(smear_per_dm * (step / 2.0) / tsamp);
         m_dm_grid_coh.resize(ncoh);
         for (SizeType k = 0; k < ncoh; ++k) {
@@ -492,15 +565,38 @@ private:
         // Fine FDMT: dt in [-Delta, Delta] covers each window's half-width.
         const double dt_exact = disp_delay(step / 2.0, f_min, f_max) / tsamp;
         const auto dt_step    = static_cast<double>(c.dt_step);
-        m_fine_dt_max         = std::max<SizeType>(
-            c.dt_step,
-            static_cast<SizeType>(std::ceil(dt_exact / dt_step)) * c.dt_step);
+        if (!(dt_exact / dt_step < kMaxNp)) {
+            throw std::invalid_argument(
+                "CohFDMT: fine FDMT delay range overflows the index type");
+        }
+        const double dt_steps = std::ceil(dt_exact / dt_step);
+        if (!(dt_steps < kMaxNp)) {
+            throw std::invalid_argument(
+                "CohFDMT: fine FDMT delay range overflows the index type");
+        }
+        m_fine_dt_max = std::max<SizeType>(
+            c.dt_step, checked_mul(static_cast<SizeType>(dt_steps), c.dt_step,
+                                   "fine_dt_max"));
+        if (m_fine_dt_max >
+            static_cast<SizeType>(std::numeric_limits<std::int32_t>::max())) {
+            throw std::invalid_argument(
+                "CohFDMT: fine FDMT delay range exceeds 32-bit FDMT limit");
+        }
 
         // Inter-channel shifts at every coarse trial: each channel centre's
         // lag behind the bottom band edge f_min (f_ref()), the reference the
         // fine FDMT stage uses too.
         const double f_ref = f_min;
-        m_shifts.resize(ncoh * m_nchans);
+        const double max_shift =
+            std::nearbyint(disp_delay(static_cast<double>(m_dm_grid_coh.back()),
+                                      f_ref, f_max) /
+                           tsamp);
+        if (!(max_shift < kMaxNp)) {
+            throw std::invalid_argument(
+                "CohFDMT: inter-channel dispersion shift overflows the index "
+                "type");
+        }
+        m_shifts.resize(nshifts);
         for (SizeType k = 0; k < ncoh; ++k) {
             for (SizeType ch = 0; ch < m_nchans; ++ch) {
                 const double f_c =
@@ -516,8 +612,9 @@ private:
         // output reads (box-smearing lookback of the bottom channel plus tree
         // rounding), so its streaming history never reaches a cropped
         // output: no reset between coarse trials is needed.
-        const double smear_frac = disp_delay(1.0, f_min, f_min + bw_chan) /
-                                  disp_delay(1.0, f_min, f_max);
+        const double total_smear = disp_delay(1.0, f_min, f_max);
+        const double smear_frac =
+            total_smear > 0.0 ? smear_per_dm / total_smear : 0.0;
         m_fdmt_margin = static_cast<SizeType>(std::ceil(
                             static_cast<double>(m_fine_dt_max) * smear_frac)) +
                         4;
@@ -536,20 +633,33 @@ private:
         const double f_bot_centre = f_min + (bw_chan / 2.0);
         const double tau_lo       = disp_delay(
             static_cast<double>(m_dm_grid_coh.back()), f_min, f_bot_centre);
+        const double raw_lo = std::ceil(tau_lo / m_tbin);
+        if (!(raw_lo < kMaxNp)) {
+            throw std::invalid_argument(
+                "CohFDMT: coherent filter overlap overflows the index type");
+        }
         const SizeType ring =
             taper_ringing_length(static_cast<double>(c.filter_leakage));
-        m_noverlap = ceil_to(static_cast<SizeType>(std::ceil(tau_lo / m_tbin)) +
-                                 (ring * m_n_p),
-                             m_n_p);
+        m_noverlap = ceil_to(
+            checked_add(static_cast<SizeType>(raw_lo),
+                        checked_mul(ring, m_n_p, "filter ringing"), "noverlap"),
+            m_n_p);
+        if (m_noverlap > std::numeric_limits<SizeType>::max() / 16) {
+            throw std::invalid_argument(
+                "CohFDMT: coherent filter overlap overflows the index type");
+        }
         const SizeType novc = m_noverlap / m_n_p;
 
         choose_fft_lengths(novc);
         const SizeType lc = m_mbin - (2 * novc);
-        const SizeType l  = lc * m_n_p;
+        const SizeType l  = checked_mul(lc, m_n_p, "FFT block step");
         choose_block(novc, lc, l, lead);
 
         // Fine FDMT over the aligned window [D - Delta - margin,
         // D + nout + Delta).
+        static_cast<void>(checked_mul(
+            checked_mul(m_nchans, fdmt_nsamps(), "waterfall samples"),
+            sizeof(float), "waterfall bytes"));
         m_fdmt_plan.emplace(m_f_min, m_f_max, m_nchans, fdmt_nsamps(), m_tsamp,
                             delta, -delta, c.dt_step, "valid");
         const auto dt_grid = fdmt_plan().get_dt_grid_final();
@@ -562,13 +672,16 @@ private:
                 static_cast<SizeType>(std::max<IndexType>(0, -dt_grid[r]));
         }
         const auto fine_dms = fdmt_plan().get_dm_grid_final();
-        m_dm_grid_final.resize(ncoh * fine_dms.size());
+        m_dm_grid_final.resize(checked_mul(ncoh, fine_dms.size(), "DM rows"));
         for (SizeType k = 0; k < ncoh; ++k) {
             for (SizeType r = 0; r < fine_dms.size(); ++r) {
                 m_dm_grid_final[(k * fine_dms.size()) + r] =
                     m_dm_grid_coh[k] + fine_dms[r];
             }
         }
+        static_cast<void>(checked_mul(
+            checked_mul(m_dm_grid_final.size(), m_nout, "output size"),
+            sizeof(float), "output bytes"));
         m_taper = make_channel_taper(m_mbin);
     }
 
@@ -618,18 +731,28 @@ private:
                     novc, m_noverlap, kMaxAutoMbin));
             }
         }
-        m_nbin = m_n_p * m_mbin;
+        m_nbin = checked_mul(m_n_p, m_mbin, "nbin");
     }
 
     void choose_block(SizeType novc, SizeType lc, SizeType l, SizeType lead) {
-        const auto& c        = m_cfg;
-        const SizeType guard = m_max_delay + lead; // msamp - nout >= guard
+        const auto& c           = m_cfg;
+        constexpr SizeType kPad = 8; // 64-byte FFT row alignment in ComplexType
+        const SizeType raw_spec =
+            checked_mul(checked_mul(c.nsub, m_nbin, "nsub * nbin"),
+                        2 * sizeof(ComplexType), "spectrum slice");
+        const SizeType padded_spec = checked_mul(
+            checked_mul(c.nsub, ceil_to(m_nbin, kPad), "nsub * fstride"),
+            2 * sizeof(ComplexType), "spectrum slice");
+        const SizeType guard = checked_add(
+            m_max_delay, lead, "sweep guard"); // msamp - nout >= guard
+        bool capped = false; // auto block held to the spectrum cap
         if (c.block_nsamps != 0) {
             if (c.block_nsamps <= 2 * m_noverlap ||
                 (c.block_nsamps - (2 * m_noverlap)) / l == 0) {
                 throw std::invalid_argument(fmt::format(
                     "CohFDMT: block_nsamps={} shorter than one FFT block ({})",
-                    c.block_nsamps, l + (2 * m_noverlap)));
+                    c.block_nsamps,
+                    checked_add(l, 2 * m_noverlap, "FFT block")));
             }
             m_nfft = (c.block_nsamps - (2 * m_noverlap)) / l;
         } else {
@@ -640,28 +763,79 @@ private:
             // kAutoSpectrumBytes of spectrum; never below the shortest valid
             // block.
             constexpr SizeType kAutoSpectrumBytes = SizeType{1} << 30U;
-            const SizeType target =
-                ceil_to(std::max({4 * guard, 2 * m_fine_dt_max, 16 * lc}), lc);
-            const SizeType nfft_min = (guard + (2 * lc) - 1) / lc;
-            const SizeType nfft_cap =
-                kAutoSpectrumBytes /
-                (c.nsub * m_nbin * 2 * sizeof(ComplexType));
-            m_nfft = std::max(
-                nfft_min, std::min((target + guard + lc - 1) / lc, nfft_cap));
+            const SizeType target                 = ceil_to(
+                std::max({checked_mul(SizeType{4}, guard, "target samples"),
+                          2 * m_fine_dt_max,
+                          checked_mul(SizeType{16}, lc, "target samples")}),
+                lc);
+            const SizeType two_lc = checked_mul(SizeType{2}, lc, "2 * lc");
+            const SizeType nfft_min =
+                checked_add(guard, two_lc - 1, "nfft_min") / lc;
+            const SizeType nfft_cap = kAutoSpectrumBytes / raw_spec;
+            const SizeType nfft_want =
+                checked_add(checked_add(target, guard, "nfft_want"), lc - 1,
+                            "nfft_want") /
+                lc;
+            capped = nfft_cap < nfft_want;
+            m_nfft = std::max(nfft_min, std::min(nfft_want, nfft_cap));
         }
-        m_msamp = m_nfft * lc;
-        if (m_msamp < guard + lc) {
-            const SizeType need_nfft = (guard + lc + lc - 1) / lc;
+        m_msamp                  = checked_mul(m_nfft, lc, "msamp");
+        const SizeType min_msamp = checked_add(guard, lc, "min msamp");
+        if (m_msamp < min_msamp) {
+            const SizeType two_lc = checked_mul(SizeType{2}, lc, "2 * lc");
+            const SizeType need_nfft =
+                checked_add(guard, two_lc - 1, "need_nfft") / lc;
             throw std::invalid_argument(fmt::format(
                 "CohFDMT: block too short for the dispersion sweep: "
                 "block_nsamps={} gives {} channel samples, need >= {} "
                 "(block_nsamps >= {})",
-                c.block_nsamps, m_msamp, guard + lc,
-                (need_nfft * l) + (2 * m_noverlap)));
+                c.block_nsamps, m_msamp, min_msamp,
+                checked_add(checked_mul(need_nfft, l, "min block"),
+                            2 * m_noverlap, "min block")));
         }
         m_nout         = ((m_msamp - guard) / lc) * lc;
-        m_block_nsamps = (m_nfft * l) + (2 * m_noverlap);
+        m_block_nsamps = checked_add(checked_mul(m_nfft, l, "block stride"),
+                                     2 * m_noverlap, "block_nsamps");
+        // Throws if one block's bytes or spectrum buffer overflow.
+        static_cast<void>(
+            utils::baseband_block_bytes(c.format, m_block_nsamps, c.nsub));
+        static_cast<void>(checked_mul(m_nfft, padded_spec, "spectrum bytes"));
         static_cast<void>(novc);
+
+        // Shortest block whose valid output (stride (nfft - g) l, g =
+        // ceil(guard / lc)) is >= 80% of it (nfft l + 2 noverlap).
+        const SizeType g = (guard + lc - 1) / lc;
+        m_nfft_80        = (5 * g) + (((8 * m_noverlap) + l - 1) / l);
+        if (capped && low_useful_fraction()) {
+            const double spec_gib =
+                (2.0 * static_cast<double>(m_nfft_80) *
+                 static_cast<double>(m_cfg.nsub) * static_cast<double>(m_nbin) *
+                 static_cast<double>(sizeof(ComplexType))) /
+                static_cast<double>(SizeType{1} << 30U);
+            logging::debug(
+                "CohFDMT: the automatic block ({} raw samples) is held to the "
+                "1 GiB spectrum target and only {:.1f}% of it is valid "
+                "output; block_nsamps={} gives 80% ({:.1f} GiB of spectrum)",
+                m_block_nsamps,
+                100.0 * static_cast<double>(stride_nsamps()) /
+                    static_cast<double>(m_block_nsamps),
+                block_nsamps_80(), spec_gib);
+        }
+    }
+
+    // Under half of the block is valid output.
+    [[nodiscard]] bool low_useful_fraction() const noexcept {
+        return 2 * stride_nsamps() < m_block_nsamps;
+    }
+
+    // block_nsamps of m_nfft_80 FFT blocks.
+    [[nodiscard]] SizeType block_nsamps_80() const noexcept {
+        return (m_nfft_80 * (m_mbin - (2 * (m_noverlap / m_n_p))) * m_n_p) +
+               (2 * m_noverlap);
+    }
+
+    [[nodiscard]] SizeType spectrum_bytes(SizeType nfft) const noexcept {
+        return SizeType{2} * nfft * m_cfg.nsub * m_nbin * sizeof(ComplexType);
     }
 };
 

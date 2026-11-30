@@ -110,7 +110,7 @@ struct FDMTMemoryEstimate {
     SizeType host_staging{0};
     /// GPU backends: pinned host bytes the first host-memory execute() or
     /// finalize() adds when the output plane reaches the staging threshold
-    /// (2 * min(max(1, nthreads), 4) * 8 MiB); 0 for smaller outputs,
+    /// (16 MiB); 0 for smaller outputs,
     /// device-memory calls, and the CPU.
     SizeType host_pinned{0};
 };
@@ -118,13 +118,14 @@ struct FDMTMemoryEstimate {
 /**
  * @brief Fast Dispersion Measure Transform (FDMT).
  *
- * Runs on the backend chosen by the last constructor argument (`Exec`):
+ * Runs on the backend chosen by the `Exec` constructor argument:
  * CPU cores with OpenMP, or a GPU. Supports both single-shot transformation
- * and stepped execution for intermediate sub-band inspection. Packed paths,
+ * and stepped execution for intermediate sub-band inspection. Packed paths
+ * (on the GPU direct levels while their integer sums stay below 2^24 units),
  * integer-valued input, explicit fusion depths and the CPU tree are
- * bit-identical for the same plan. Automatic GPU direct levels agree with
- * that tree within float rounding (see fuse_levels) and are not bit-identical
- * across chunks.
+ * bit-identical for the same plan. Automatic GPU direct levels above that
+ * bound or on general float input agree with that tree within float rounding
+ * (see fuse_levels) and are not bit-identical across chunks.
  *
  * In short:
  * - Input: float32 (nbeams, nchans, nsamps), or packed unsigned 1/2/4/8/16-bit
@@ -141,9 +142,9 @@ struct FDMTMemoryEstimate {
  *   allocated on the first host call outside max_memory_bytes (reported in
  *   get_memory_usage().workspace once allocated), and blocks until the
  *   result is on the host. When the output plane reaches the pinned-staging
- *   threshold (2 * min(max(1, nthreads), 4) * 8 MiB), device-to-host copies
- *   pipeline through that many pinned host bytes across up to min(nthreads, 4)
- *   host worker threads (reported in get_memory_usage().pinned and
+ *   threshold (16 MiB), device-to-host copies pipeline through two 8 MiB
+ *   pinned host buffers on the calling thread (reported in
+ *   get_memory_usage().pinned and
  *   estimate_memory().host_pinned). Device memory (`DeviceSpan`) works on
  *   GPU backends only (the CPU backend throws std::invalid_argument) and is
  *   asynchronous on the given Stream.
@@ -185,10 +186,10 @@ public:
      * - "roll": Roll FDMT transform using rotation of the input waterfall.
      * (default: "valid").
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
-     * `Exec::cpu(8)` or `Exec::cuda(0)`. On a GPU, `Exec::cuda(device,
-     * nthreads)` sets the host worker threads that stage a host-memory
-     * result through pinned buffers (see above). It takes the place of the
-     * old `nthreads` / `device_id` argument; an `int` does not convert to it.
+     * `Exec::cpu(8)` or `Exec::cuda(0)`. GPU backends ignore
+     * `exec.nthreads`: compute runs on the device and the host-side work on
+     * one thread. It takes the place of the old `nthreads` / `device_id`
+     * argument; an `int` does not convert to it.
      * @throws std::invalid_argument if `exec.backend` is not in this build
      * (see available_backends()).
      * @param nbeams Number of independent beams to process together
@@ -210,11 +211,11 @@ public:
      * kFDMTAutoFuse (default) picks a depth from the plan alone, with no
      * hardware detection (see get_fuse_levels()):
      * - CPU, mode "valid": each thread walks one group through the chunk in
-     *   time tiles of 512 or 256 samples, with the group's levels in two
+     *   time tiles of 512 samples, with the group's levels in two
      *   per-thread scratch buffers of a tile and its fused merges' tree
-     *   history in cache; the deepest depth (then the longer tile) whose
-     *   mean per-group working set is at most 1.75 MiB, with at least two
-     *   groups per thread. summary() reports the tile.
+     *   history in cache; the deepest depth whose mean per-group working
+     *   set over 256 samples is at most 1.75 MiB, with at least two groups
+     *   per thread. summary() reports the tile.
      * - CPU, modes "full" and "roll": each group runs the whole block level
      *   by level in two per-thread scratch buffers; the deepest depth whose
      *   two buffers fit in max(36 MiB / nthreads, 8 MiB) per thread.
@@ -225,12 +226,13 @@ public:
      *   a tile. An explicit depth is also
      *   clamped to 8 and reduced until a tile fits the device's opt-in shared
      *   memory.
-     * - GPU, mode "valid", float input, when that tile depth stays below 3
-     *   (many delays per channel): levels 0..3 are computed directly from
-     *   per-channel running sums, and the trials are summed directly from
-     *   level 4 when nothing reads the levels in between (see
+     * - GPU, mode "valid", float or packed input, when that tile depth
+     *   stays below 3 (many delays per channel): levels 0..3 are computed
+     *   directly from per-channel running sums, and the trials are summed
+     *   directly from level 4 when nothing reads the levels in between (see
      *   docs/pipeline_guide/performance.md). Output then equals the tree
-     *   within float rounding (exactly for integer-valued input); the
+     *   within float rounding (exactly for integer-valued input, and for
+     *   packed input while its integer sums stay below 2^24 units); the
      *   explicit depths and every other path stay bit-identical.
      * @param int_tree Performance parameter: for packed low-bit input, store
      * tree levels whose exact value bound fits as uint8/uint16 instead of
@@ -241,18 +243,20 @@ public:
      * runs each block in chunks of this many samples, so the tree state is
      * two levels of rows x chunk instead of rows x nsamps -- at high DM tens
      * of GB for a block whose input and output are a few hundred MB.
-     * Packed paths, integer-valued input, explicit fusion depths and the CPU
-     * tree are bit-identical for any chunk (valid mode is overlap-save inside
-     * the tree). Automatic GPU direct levels (float input, valid mode, many
-     * delays per channel) agree within float rounding across chunks and are
-     * not bit-identical. Fractional-delay FDMTFFT has a separate segmentation
-     * and guard error. Candidate lists are threshold-aware: a small numerical
-     * difference can split or join an excursion, and parallel overflow does
+     * Packed paths (on the GPU direct levels while their integer sums stay
+     * below 2^24 units), integer-valued input, explicit fusion depths and
+     * the CPU tree are bit-identical for any chunk (valid mode is
+     * overlap-save inside the tree). Automatic GPU direct levels (valid mode,
+     * many delays per channel) on other input agree within float rounding
+     * across chunks and are not bit-identical. Fractional-delay FDMTFFT has
+     * a separate segmentation and guard error. Candidate lists are
+     * threshold-aware: a small numerical difference can split or join an
+     * excursion, and parallel overflow does
      * not promise the same survivor order. Each chunk costs a little
      * cross-block history traffic (a few per cent at a few thousand samples).
      * 0 (default) = automatic: the
      * longest power of two >= 2048 whose state fits 2 GiB, capped at nsamps
-     * (GPU: the longest power of two >= 256 whose state fits a fixed 96 MiB
+     * (GPU: the longest power of two >= 512 whose state fits a fixed 96 MiB
      * cache target, the L40S's L2, when one does; see get_chunk_nsamps());
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.
@@ -442,7 +446,7 @@ public:
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
 
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
 
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
@@ -796,6 +800,15 @@ public:
      */
     [[nodiscard]] std::vector<float>
     get_effective_sigma_grid(SizeType boxcar_width = 1) const;
+    /// @brief Noise variance of every row of one stepper subband view (merge
+    /// @p level, subband index @p subband), with this engine's box smearing:
+    /// FDMTPlan::get_subband_variance_grid().
+    [[nodiscard]] std::vector<float> get_subband_variance_grid(
+        SizeType level, SizeType subband, SizeType boxcar_width = 1) const;
+    /// @brief sqrt of get_subband_variance_grid(): divide a view's rows by
+    /// it for S/N.
+    [[nodiscard]] std::vector<float> get_subband_sigma_grid(
+        SizeType level, SizeType subband, SizeType boxcar_width = 1) const;
 
     /**
      * @brief Resets the internal history buffer for valid-mode streaming across

@@ -18,11 +18,12 @@ The streaming tree ([streaming and history](streaming_and_history.md))
 keeps, at every merge, the last `delay` samples of its head input, so the
 tree history is the sum of all merge delays (`plan.tree_history_size`). On a
 dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on the
-Levin grids as trials $\times \Delta t_{\max}$: 10.1 GB for the
+Levin grids as trials $\times \Delta t_{\max}$: 9.4 GiB for the
 `parkes_uwl` preset ($\Delta t_{\max} = 253\,891$, 4749 trials), doubled on
-a GPU. The chunk state (two levels of `rows × chunk` floats) is 2.1 GB at
-chunk 1024 and 8.5 GB at 4096. The standard streaming tree therefore does
-not fit a 10 GB budget on `parkes_uwl` at any chunk length.
+a GPU. The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
+chunk 1024 and 8.0 GiB at 4096 (CPU, 8 threads; `FDMT.estimate_memory`).
+The standard streaming tree therefore does not fit a 10 GiB budget on
+`parkes_uwl` at any chunk length.
 
 ## The idea
 
@@ -157,10 +158,9 @@ a slice of its own window $[T - s_{hi}, T + n - s_{lo})$.
   two children are consistent in this sense whenever a DM exists that uses
   both, so its lag fits them.
 
-The subband rows therefore ride on the full band's windows: on
-`parkes_uwl` the mean window spread at every level is within 1% of the
-full-band search's (level 3: 844 against 837 samples), and the state grows
-only by the extra rows. The lag of a row is about the dispersion delay from
+The subband rows therefore ride on the full band's windows: their window
+spreads are close to the full-band search's, and the state grows only by
+the extra rows. The lag of a row is about the dispersion delay from
 its subband down to the bottom of the band: zero for the lowest subbands,
 up to the whole 16 s sweep for the top ones. A subband candidate thus
 arrives at about the time the full-band search would report the same burst,
@@ -177,17 +177,15 @@ depend on the padding it pushes through).
 - **GPU (windowed top):** the skewed direct levels and the subband-batched
   mid levels compute only level $k_{top}$'s $n$ newest samples (local
   windows); each level-$k_{top}$ row carries the rest of its window,
-  $\text{spread}(r)$ samples, over from the previous chunk (88 MB on
-  `parkes_uwl`). Levels $k_{top} + 1 \dots \text{root}$ are merged over
-  their full windows in the state halves, with no history and no target
-  rings (which would need 13 GB at depth 4). The local windows of levels
-  3–6 are still wide (mean spread 753 samples at level 3 against a chunk of
-  1024), so the windowed top runs best at long chunks: 2.8 s per block at
-  chunk 1024, 1.7 s at 2048 and 1.25 s at 4096 on `parkes_uwl` uint8.
+  $\text{spread}(r)$ samples, over from the previous chunk. Levels
+  $k_{top} + 1 \dots \text{root}$ are merged over their full windows in the
+  state halves, with no history and no target rings. The local windows of
+  levels 3–6 are still wide, comparable to a 1024-sample chunk, so the
+  windowed top runs best at long chunks.
   The skewed level-3 kernel stages each slice's channels once for up to 16
-  rows; a slice groups rows whose shifts lie within 1024 samples (256 left
-  about one row per slice on these local windows: 1.27 → 1.17 s per block
-  for uint8, 1.82 → 1.62 s for float32).
+  rows; a slice groups rows whose shifts lie within 1024 samples. Under the
+  default 10 GiB budget, float32 input on `parkes_uwl` runs at chunk 1024
+  and 8-bit input at 4096 (boxcar suite).
 
 Both are tested against the tree path (`tests/cpp/fdmt_skew_cpu_t.cpp`,
 `[skew][boxcar]`): identical candidates and S/N at depths 1, 3 and 5,
@@ -202,54 +200,34 @@ float and packed, CPU and GPU.
   it (its tables are planned, its buffers deferred), with no headroom, and
   the first that fits is allocated.
   Float input takes the tree path when it fits. Packed input (an
-  `FDMTBoxcar` with input bits) and an automatic chunk takes the skewed
-  chunks 4096 and 2048 first, then the tree, then the shorter chunks: on
-  8-bit input the tree path is 2.7-4x slower on the UWL subband plans and
-  ties or is up to 1.35x slower on small ones (EPYC 9334, x real time,
-  tree vs skewed: UWL, tree 2.7-6.6 GiB, 0.18-0.65 vs 0.73-1.73; cryopaf
-  and meerkat 24-47 vs 32-55, skewed 2048 on 4096-sample blocks included).
-  Shorter skewed chunks were not timed against the tree, so blocks of 2048
-  samples or fewer keep the tree. The skewed path takes the first (chunk, leaf level) that fits from
-  a list in measured speed order (`FDMTCpuEngine::skew_candidates`;
-  `parkes_uwl`, 8 threads, s per 2.1 s block):
-
-  | ring | chunk 4096 | chunk 2048 |
-  | :--- | :--- | :--- |
-  | float | $K=1$ 4.96, $K=2$ 6.6, $K=3$ 8.8, $K=4$ 13.3 | $K=1$ 7.4, $K=2$ 9.4, $K=3$ 11.1, $K=4$ 15.3 |
-  | 8-bit | $K=2$ 4.08, $K=3$ 4.38, $K=4$ 4.69, $K=1$ 4.77 | $K=4$ 5.99, $K=2$ 6.28 |
-
-  A float ring prefers $K = 1$ at 4096, then $K = 2$, then $K = 1$ at 2048
+  `FDMTBoxcar` with input bits) and an automatic chunk tries the skewed
+  chunks 4096 and 2048 (shorter than the block) before the tree when no
+  shorter than the 4-byte-state tree's automatic chunk, then the tree, then
+  the shorter skewed chunks. The skewed path takes
+  the first (chunk, leaf level) that fits from a list in speed order
+  (`FDMTCpuEngine::skew_candidates`). A float ring prefers $K = 1$ at 4096, then $K = 2$, then $K = 1$ at 2048
   ahead of $K \ge 3$ at 4096; an 8-bit ring prefers $K = 2$ (its integer
   running sums make the leaves cheap). Chunks of 1024 and below follow.
   An explicit `chunk_nsamps` takes the fastest leaf level that fits it.
   The ring width is known at construction only for an `FDMTBoxcar` with a
   packed configuration (`BoxcarConfig` input bits). A bare `FDMT` is built
   for float input and keeps the float choice ($K = 1$) when it is later fed
-  packed blocks: 4.76 s per block on 8-bit `parkes_uwl` instead of 4.08 s.
+  packed blocks, which is slower on them than $K = 2$.
 - **GPU:** by building engines (deferred: sized, not allocated) and
   measuring them. A subband search (`FDMTBoxcar`, `subband_depth > 0`)
   takes the first that fits of (`detail::gpu_search_list`,
   `lib/dmt/gpu_search_list.hpp`): direct at the plan's 96 MiB cache-target
   chunk when it has one; direct from chunk 4096 down to `max_boxcar / 8` (at
-  least 256); skewed from 4096 down to 256; shorter direct chunks. A simple
-  rule,
-  not an optimum: on the UWL plans measured it takes the fastest
-  configuration that fits at 10 GiB and stays within about 30% of it at any
-  budget (narrow windows where a larger budget first fits a short direct
-  chunk are the worst; L40, UWL depth 4, 8-bit, x real time):
-
-  | plan | direct 256 / 1024 / 4096 | skewed 1024 / 4096 |
-  | :--- | :--- | :--- |
-  | DM 100-1100, `max_boxcar` 4096 | 0.92 / 2.71 / 3.64 (9.9-13.8 GiB) | 1.53 / 2.79 (4.6 / 7.8 GiB) |
-  | DM 0-2000, dmt grid, `max_boxcar` 1562 | 2.68 / 3.06 / 3.44 (10.8-18.1 GiB) | 0.95 / 1.85 (4.3 / 10.1 GiB) |
+  least 256); skewed from 4096 down to 256; shorter direct chunks. This is
+  a simple rule, not an optimum: a budget that just fits a short direct
+  chunk can be slower than a smaller budget on the skewed path.
 
   Each path's memory grows with the chunk (not linearly: a longer chunk can
   move the direct top's level), so the list is walked in runs of one path:
   one engine rejects a run whose shortest chunk does not fit, else a
   bisection finds its longest fitting chunk (one to about five engines in
   all). Full-band searches and plain `FDMT` keep the automatic chunk
-  (96 MiB cache target, else 1024: fastest there) and halve it while over
-  budget.
+  (96 MiB cache target, else 1024) and halve it while over budget.
 - **FDMTBoxcar** gives the FDMT the budget minus its own carry, peak,
   candidate and threshold buffers, and halves an automatic chunk again if
   the measured total is still over.
@@ -267,11 +245,11 @@ boxcars to 100 ms at wtsp 1.5, default budget (10 GiB); working memory is
 | full band, float32 | CPU, 8 threads | 4096 | skewed | 0 | 9.9 GiB |
 | depth 4, uint8 | CPU, 8 threads | 4096 | skewed | 252888 | 6.6 GiB |
 | depth 4, float32 | CPU, 8 threads | 2048 | skewed | 252888 | 9.7 GiB |
-| full band, uint8 | GPU | 1024 | direct | 0 | 2.1 GiB |
-| full band, float32 | GPU | 1024 | direct | 0 | 2.8 GiB |
-| depth 4, uint8 | GPU | 4096 | skewed | 252888 | 9.8 GiB |
-| depth 4, float32 | GPU | 1024 | skewed | 252888 | 9.6 GiB |
-| depth 5, uint8 | GPU | 2048 | skewed | 253132 | 8.5 GiB |
+| full band, uint8 | GPU | 1024 | skewed, direct top | 0 | 2.1 GiB |
+| full band, float32 | GPU | 1024 | skewed, direct top | 0 | 2.8 GiB |
+| depth 4, uint8 | GPU | 4096 | skewed, windowed top | 252888 | 9.8 GiB |
+| depth 4, float32 | GPU | 1024 | skewed, windowed top | 252888 | 9.6 GiB |
+| depth 5, uint8 | GPU | 2048 | skewed, windowed top | 253132 | 8.5 GiB |
 
 The GPU direct path for the depth-4 searches needs more than the default
 budget here: with 64 GiB they take it at chunk 4096 (17.7 GiB uint8,
@@ -283,23 +261,20 @@ depth-4 search's 8.8 GiB.
 ## Throughput
 
 `parkes_uwl`, FDMTBoxcar, steady-state streaming after warm-up (AMD EPYC
-9654 with 8 threads one per CCD; NVIDIA L40S, device-resident), from the
-boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
+9654 with 8 threads one per CCD; NVIDIA RTX 6000 Ada, device-resident), from
+the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
 
 | search | GPU | CPU, 8 threads |
 | :--- | ---: | ---: |
-| full band, uint8 | 0.36 s per block (5.8× real time) | 4.17 s (0.50×) |
-| full band, float32 | 0.36 s (5.8×) | 5.25 s (0.40×) |
-| depth 4, uint8 | 1.17 s (1.80×) | 6.21 s (0.34×) |
-| depth 4, float32 | 2.34 s (0.90×) | 9.89 s (0.21×) |
+| full band, uint8 | 0.31 s per block (6.9× real time) | – |
+| full band, float32 | 0.34 s (6.2×) | – |
+| depth 4, uint8 | 1.02 s (2.06×) | 4.06 s (0.52×) |
+| depth 4, float32 | 2.05 s (1.02×) | 6.42 s (0.33×) |
 
-(The CPU full-band rows are not in the suite; they come from a standalone
-FDMTBoxcar loop over 5 blocks on the same machine and threads. The float32 row
-was 13.5 s before the leaf level was chosen by speed, see the budget
-section above.)
+(The suite does not time the CPU full-band search.)
 
 The GPU searches depth 4 at the native 64 µs faster than real time within
-10 GiB on 8-bit input; float32 input runs just below real time. The CPU
+10 GiB on 8-bit input; float32 input runs at about real time. The CPU
 does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
 [Benchmarks](../benchmarks.md#parkes-uwl-search) page).
 
@@ -320,8 +295,9 @@ does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
   and a shared engine resumes on the fast path at once. On the CPU the raw
   ring is saved at its own width: while only packed 8- or 16-bit blocks
   have arrived, three samples go into one (8-bit) or two (16-bit) exact
-  24-bit integer float words, so an 8-bit `parkes_uwl` checkpoint is
-  1.97 GB instead of 5.88 GB (float layout). `history_state_size()`
+  24-bit integer float words, so the checkpoint of an `FDMT` on the
+  `parkes_uwl` plan (8 threads) is 0.46 GiB after 8-bit blocks instead of
+  1.37 GiB (float layout). `history_state_size()`
   therefore follows the input (compact, then the float size after a float
   block or before any input); `load_history()` accepts either layout and
   rejects altered words. A buffer is accepted

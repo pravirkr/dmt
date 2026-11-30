@@ -18,6 +18,7 @@
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/boxcar.hpp"
 #include "dmt/engines.hpp"
+#include "dmt/fdmt_int_tree.hpp"
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_utils.cuh"
 
@@ -927,7 +928,8 @@ TEST_CASE("FDMTBoxcar GPU host input staged per chunk equals device input",
 
 TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (gpu)",
           "[boxcar][gpu][budget]") {
-    const Exec gpu     = test::gpu_exec();
+    const Exec gpu = test::gpu_exec();
+    const std::string name(to_string(gpu.backend));
     const SizeType big = algorithms::kFDMTDefaultMaxMemory;
     for (const auto& c : estimate_cases(gpu)) {
         INFO(c.name << " beams " << c.beams);
@@ -986,15 +988,16 @@ TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (gpu)",
                        algorithms::kFDMTAutoFuse, 0, SIZE_MAX / 2),
             std::bad_alloc,
             Catch::Matchers::MessageMatches(
-                Catch::Matchers::StartsWith(
-                    "FDMTBoxcar (cuda): this configuration needs") &&
+                Catch::Matchers::StartsWith("FDMTBoxcar (" + name +
+                                            "): this configuration needs") &&
                 Catch::Matchers::ContainsSubstring(
                     "is free on the device (nothing allocated)") &&
                 Catch::Matchers::ContainsSubstring("max_memory_bytes") &&
                 Catch::Matchers::ContainsSubstring(
                     "estimate_minimum_memory()") &&
                 !Catch::Matchers::ContainsSubstring("nsamps") &&
-                !Catch::Matchers::ContainsSubstring("FDMT (cuda): this")));
+                !Catch::Matchers::ContainsSubstring("FDMT (" + name +
+                                                    "): this")));
     }
 }
 
@@ -1283,5 +1286,271 @@ TEST_CASE("GPU subband searches skip paths beyond the 32-bit index range",
         INFO(est.search_path);
         CHECK(est.search_path.find("windowed top") != std::string::npos);
         CHECK(est.search_latency > 0);
+    }
+}
+
+namespace {
+
+// Uniform random `bits`-bit codes: `nblocks` packed blocks of `beams` beams.
+std::vector<std::vector<uint8_t>>
+random_packed_blocks(const plans::FDMTPlan& plan,
+                     SizeType bits,
+                     SizeType beams,
+                     SizeType nblocks) {
+    const SizeType bytes = ((plan.get_nsamps() * bits) + 7) / 8;
+    std::mt19937 random(static_cast<uint32_t>(97 + bits));
+    std::vector<std::vector<uint8_t>> out(
+        nblocks, std::vector<uint8_t>(beams * plan.get_nchans() * bytes));
+    for (auto& block : out) {
+        for (auto& x : block) {
+            x = static_cast<uint8_t>(random());
+        }
+    }
+    return out;
+}
+
+BoxcarConfig packed_search_cfg(SizeType bits) {
+    BoxcarConfig cfg;
+    cfg.input_nbits      = bits;
+    const auto maxval    = static_cast<float>((1U << bits) - 1);
+    cfg.input_mean       = maxval * 0.5F;
+    cfg.noise_sigma      = std::sqrt(maxval * (maxval + 2.0F) / 12.0F);
+    cfg.max_boxcar       = 64;
+    cfg.detect_thresh    = 2.713F;
+    cfg.peak_mode        = PeakFindingMode::kContiguousPeakPerWidth;
+    cfg.max_candidates   = 500000;
+    cfg.max_cands_per_dm = 0;
+    cfg.skip_cold_prefix = false;
+    return cfg;
+}
+
+std::vector<RawCandidate>
+run_packed_blocks(FDMTBoxcar& search,
+                  const std::vector<std::vector<uint8_t>>& blocks) {
+    std::vector<RawCandidate> out;
+    for (const auto& block : blocks) {
+        append(out, search.execute(std::span<const uint8_t>(block)));
+    }
+    append(out, search.flush());
+    return out;
+}
+
+// The fused integer search (explicit depth `fuse`) against fuse_levels = 0
+// on the same stream: integer sums are exact, so every candidate field is
+// bit-identical. reset_history() restarts the fused stream from zero
+// history (FIFOs and ring).
+void check_fused_integer_search(const plans::FDMTPlan& plan,
+                                SizeType bits,
+                                bool smear,
+                                SizeType beams,
+                                SizeType fuse,
+                                SizeType chunk,
+                                SizeType nblocks) {
+    const auto cfg    = packed_search_cfg(bits);
+    const auto blocks = random_packed_blocks(plan, bits, beams, nblocks);
+    const Exec gpu    = test::gpu_exec();
+    FDMTBoxcar unfused(plan, cfg, smear, gpu, beams, 0, chunk);
+    REQUIRE(unfused.get_fuse_levels() == 0);
+    const auto want = run_packed_blocks(unfused, blocks);
+    REQUIRE(want.size() > 20);
+    FDMTBoxcar fused(plan, cfg, smear, gpu, beams, fuse, chunk);
+    INFO(fused.summary());
+    REQUIRE(fused.get_fuse_levels() == fuse);
+    REQUIRE(fused.get_chunk_nsamps() == unfused.get_chunk_nsamps());
+    // The tree path: no direct levels or direct top.
+    REQUIRE(fused.summary().find("Transform:") == std::string::npos);
+    compare_exact(run_packed_blocks(fused, blocks), want);
+    fused.reset_history();
+    compare_exact(run_packed_blocks(fused, blocks), want);
+}
+
+} // namespace
+
+TEST_CASE("Packed FDMTBoxcar GPU fused integer levels equal the unfused tree",
+          "[gpu][boxcar][packed][fused]") {
+    // 64 channels, 6 levels: 1000 = 15 * 64 + 40 ends on a partial chunk;
+    // 1000-sample chunks span several tiles.
+    const plans::FDMTPlan plan(1200.0F, 1500.0F, 64, 1000, 0.001F, 400);
+    for (const SizeType bits : {1, 2, 4, 8, 16}) {
+        for (const bool smear : {true, false}) {
+            for (const SizeType chunk : {SizeType{64}, SizeType{1000}}) {
+                DYNAMIC_SECTION("bits=" << bits << " smear=" << smear
+                                        << " chunk=" << chunk) {
+                    REQUIRE(algorithms::detail::int_search_fits_u32(plan, smear,
+                                                                    bits));
+                    check_fused_integer_search(plan, bits, smear, 2, 3, chunk,
+                                               3);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU fused integer subband search at the cap",
+          "[gpu][boxcar][packed][fused]") {
+    // Subband depth 2: fusion stops below the searched levels.
+    const plans::FDMTPlan plan(1200.0F, 1500.0F, 64, 1000, 0.001F, 400, 0, 1,
+                               "valid", 2);
+    const SizeType cap = std::min({plan.get_niters() - 1,
+                                   plan.get_niters() - plan.get_subband_depth(),
+                                   plan.get_max_fuse_levels()});
+    REQUIRE(cap >= 2);
+    for (const SizeType bits : {2, 8, 16}) {
+        DYNAMIC_SECTION("bits=" << bits) {
+            check_fused_integer_search(plan, bits, true, 2, cap, 128, 3);
+        }
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU fused integer search with uint64 state",
+          "[gpu][boxcar][packed][fused]") {
+    // 16-bit boxes of up to ~130 samples (scale 2^10) summed over 128
+    // channels exceed 2^32: uint64_t state, FIFOs and ring (8-bit input
+    // stays uint32_t). The level-1 merges delay by more than a 64-sample
+    // chunk, so the FIFOs shift history. Six blocks outlast the
+    // 8000-sample delays (cold sums find no candidates).
+    const plans::FDMTPlan plan(700.0F, 1200.0F, 128, 2048, 0.001F, 8000, 7900);
+    SizeType delay1 = 0;
+    for (const auto& c : plan.get_container().coordinates_sum[1]) {
+        delay1 = std::max<SizeType>(delay1, c.delay);
+    }
+    REQUIRE(delay1 > 64);
+    REQUIRE_FALSE(algorithms::detail::int_search_fits_u32(plan, true, 16));
+    REQUIRE(algorithms::detail::int_search_fits_u32(plan, true, 8));
+    for (const SizeType bits : {8, 16}) {
+        DYNAMIC_SECTION("bits=" << bits) {
+            check_fused_integer_search(plan, bits, true, 2, 2, 64, 6);
+        }
+    }
+    SECTION("automatic depth") {
+        const auto cfg    = packed_search_cfg(16);
+        const auto blocks = random_packed_blocks(plan, 16, 1, 6);
+        const Exec gpu    = test::gpu_exec();
+        FDMTBoxcar unfused(plan, cfg, true, gpu, 1, 0, 64);
+        FDMTBoxcar autod(plan, cfg, true, gpu, 1, algorithms::kFDMTAutoFuse,
+                         64);
+        INFO(autod.summary());
+        REQUIRE(autod.get_fuse_levels() > 0);
+        const auto want = run_packed_blocks(unfused, blocks);
+        REQUIRE(want.size() > 20);
+        compare_exact(run_packed_blocks(autod, blocks), want);
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU fused integer search on a chan_dm plan",
+          "[gpu][boxcar][packed][fused]") {
+    // Level-0 boxes from the plan's (lag, s) table.
+    const plans::FDMTPlan plan(1100.0F, 1714.0F, 64, 1000, 455.6e-6F, 300, 0, 1,
+                               "valid", 0, 150.0);
+    for (const SizeType bits : {2, 8}) {
+        DYNAMIC_SECTION("bits=" << bits) {
+            check_fused_integer_search(plan, bits, true, 1, 2, 128, 3);
+        }
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU fused integer search drains a short tail",
+          "[gpu][boxcar][packed][fused]") {
+    // Three blocks, the last one a 437-sample tail with bright padding:
+    // drain(tail) on the fused integer levels equals the unfused stream.
+    const plans::FDMTPlan plan(1200.0F, 1500.0F, 64, 1000, 0.001F, 400);
+    constexpr SizeType kTail = 437;
+    for (const SizeType bits : {2, 8, 16}) {
+        DYNAMIC_SECTION("bits=" << bits) {
+            const auto cfg = packed_search_cfg(bits);
+            auto blocks    = random_packed_blocks(plan, bits, 1, 3);
+            const SizeType row_bytes =
+                bit_pack_utils::packed_row_bytes(plan.get_nsamps(), bits);
+            const SizeType tail_bytes = ((kTail * bits) + 7) / 8;
+            for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+                std::fill(blocks.back().begin() +
+                              static_cast<std::ptrdiff_t>((c * row_bytes) +
+                                                          tail_bytes),
+                          blocks.back().begin() +
+                              static_cast<std::ptrdiff_t>((c + 1) * row_bytes),
+                          uint8_t{0xFF});
+            }
+            const Exec gpu    = test::gpu_exec();
+            const auto stream = [&](SizeType fuse) {
+                FDMTBoxcar search(plan, cfg, true, gpu, 1, fuse, 128);
+                REQUIRE(search.get_fuse_levels() == fuse);
+                std::vector<RawCandidate> out;
+                for (SizeType b = 0; b + 1 < blocks.size(); ++b) {
+                    append(out,
+                           search.execute(std::span<const uint8_t>(blocks[b])));
+                }
+                append(out,
+                       search.drain(std::span<const uint8_t>(blocks.back()),
+                                    kTail));
+                return out;
+            };
+            const auto want = stream(0);
+            REQUIRE(want.size() > 20);
+            compare_exact(stream(3), want);
+        }
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU integer search follows the float path",
+          "[gpu][boxcar][packed][fused]") {
+    // The automatic depth is the float search's: where float fuses (too few
+    // levels for the direct levels) the integer search fuses as deep, and
+    // where float takes the direct levels so does the integer search.
+    const Exec gpu = test::gpu_exec();
+    BoxcarConfig float_cfg;
+    float_cfg.max_boxcar  = 64;
+    const auto packed_cfg = packed_search_cfg(8);
+    SECTION("fused (3 levels)") {
+        const plans::FDMTPlan plan(1200.0F, 1500.0F, 8, 1000, 0.001F, 60);
+        FDMTBoxcar flt(plan, float_cfg, true, gpu);
+        FDMTBoxcar packed(plan, packed_cfg, true, gpu);
+        INFO(flt.summary() << packed.summary());
+        REQUIRE(flt.get_fuse_levels() > 0);
+        CHECK(packed.get_fuse_levels() == flt.get_fuse_levels());
+        CHECK(packed.summary().find("Transform:") == std::string::npos);
+        check_fused_integer_search(plan, 8, true, 1, packed.get_fuse_levels(),
+                                   0, 3);
+    }
+    SECTION("fused (9 levels, no direct levels)") {
+        // Small delays: float fuses at least 3 levels, so neither search
+        // takes the direct levels.
+        const plans::FDMTPlan plan(1200.0F, 1500.0F, 512, 1024, 0.001F, 16);
+        FDMTBoxcar flt(plan, float_cfg, true, gpu);
+        FDMTBoxcar packed(plan, packed_cfg, true, gpu);
+        INFO(flt.summary() << packed.summary());
+        REQUIRE(flt.get_fuse_levels() >= 3);
+        REQUIRE(flt.summary().find("Transform:") == std::string::npos);
+        CHECK(packed.get_fuse_levels() == flt.get_fuse_levels());
+        CHECK(packed.summary().find("Transform:") == std::string::npos);
+        check_fused_integer_search(plan, 8, true, 1, packed.get_fuse_levels(),
+                                   0, 3);
+    }
+    SECTION("direct levels") {
+        const plans::FDMTPlan plan(1200.0F, 1500.0F, 256, 1024, 0.001F, 400);
+        FDMTBoxcar flt(plan, float_cfg, true, gpu);
+        FDMTBoxcar packed(plan, packed_cfg, true, gpu);
+        INFO(flt.summary() << packed.summary());
+        REQUIRE(flt.summary().find("direct levels") != std::string::npos);
+        CHECK(packed.summary().find("direct levels") != std::string::npos);
+    }
+}
+
+TEST_CASE("Packed FDMTBoxcar GPU tree search equals the CPU on long boxes",
+          "[gpu][parity][boxcar][packed]") {
+    // 16-bit codes in level-0 boxes of up to ~60 samples: box sums above
+    // 2^24, which the uint32_t search state keeps exact on both backends.
+    const plans::FDMTPlan plan(1200.0F, 1500.0F, 16, 2048, 0.001F, 1000);
+    const auto cfg    = packed_search_cfg(16);
+    const auto blocks = random_packed_blocks(plan, 16, 1, 4);
+    for (const bool smear : {true, false}) {
+        INFO("smear " << smear);
+        FDMTBoxcar cpu(plan, cfg, smear, Exec::cpu(), 1, 0);
+        const auto want = run_packed_blocks(cpu, blocks);
+        REQUIRE(want.size() > 20);
+        for (const SizeType fuse : {SizeType{0}, algorithms::kFDMTAutoFuse}) {
+            FDMTBoxcar gpu(plan, cfg, smear, test::gpu_exec(), 1, fuse);
+            INFO(gpu.summary());
+            compare_exact(run_packed_blocks(gpu, blocks), want);
+        }
     }
 }

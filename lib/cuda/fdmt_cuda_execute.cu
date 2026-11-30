@@ -83,10 +83,10 @@ kernel_init_fdmt(const Input waterfall,
 
     // Box smearing writes each box's mean (fdmt_box_weights.hpp): the
     // dyadic float mean for float input; for packed input the exact integer
-    // box sum (uint32) rounded by its recipe, as integer units for integer
-    // TOut (int_tree, exact within the type's plan bound) or times 2^-F. The
-    // column helper is shared with the fused kernel, so both agree bit for
-    // bit.
+    // box sum (uint32, or uint64 when round_u64) rounded by its recipe, as
+    // integer units for integer TOut (int_tree, exact within the type's plan
+    // bound) or times 2^-F. The column helper is shared with the fused kernel,
+    // so both agree bit for bit.
     const auto put = [&](int i_dt, auto val) {
         state[buffer_offset + (static_cast<int64_t>(i_dt) * row_stride) +
               isamp] = static_cast<TOut>(val);
@@ -99,17 +99,9 @@ kernel_init_fdmt(const Input waterfall,
         const int ndt   = ndt_grid_sub;
         (void)dt_first;
         (void)dt_last;
-        if constexpr (detail::kFDMTPackedInput<Input> &&
-                      std::is_same_v<TOut, uint64_t>) {
-            detail::fdmt_init_column_lag<UseBoxSmearing, uint64_t>(
-                ndt, bx, od, isamp, get_sample, put, [&](int s, uint64_t sum) {
-                    return detail::box_round_apply<uint64_t>(sum, box.round[s]);
-                });
-        } else if constexpr (detail::kFDMTPackedInput<Input>) {
-            detail::fdmt_init_column_lag<UseBoxSmearing, uint32_t>(
-                ndt, bx, od, isamp, get_sample, put, [&](int s, uint32_t sum) {
-                    return box.of_packed(s, sum, std::is_integral_v<TOut>);
-                });
+        if constexpr (detail::kFDMTPackedInput<Input>) {
+            detail::fdmt_init_packed_column_lag<UseBoxSmearing, TOut>(
+                box, ndt, bx, od, isamp, get_sample, put);
         } else {
             detail::fdmt_init_column_lag<UseBoxSmearing, float>(
                 ndt, bx, od, isamp, get_sample, put,
@@ -117,19 +109,9 @@ kernel_init_fdmt(const Input waterfall,
         }
         return;
     }
-    if constexpr (detail::kFDMTPackedInput<Input> &&
-                  std::is_same_v<TOut, uint64_t>) {
-        detail::fdmt_init_column<UseBoxSmearing, uint64_t>(
-            dt_first, dt_last, isamp, get_sample, put,
-            [&](int s, uint64_t sum) {
-                return detail::box_round_apply<uint64_t>(sum, box.round[s]);
-            });
-    } else if constexpr (detail::kFDMTPackedInput<Input>) {
-        detail::fdmt_init_column<UseBoxSmearing, uint32_t>(
-            dt_first, dt_last, isamp, get_sample, put,
-            [&](int s, uint32_t sum) {
-                return box.of_packed(s, sum, std::is_integral_v<TOut>);
-            });
+    if constexpr (detail::kFDMTPackedInput<Input>) {
+        detail::fdmt_init_packed_column<UseBoxSmearing, TOut>(
+            box, dt_first, dt_last, isamp, get_sample, put);
     } else {
         detail::fdmt_init_column<UseBoxSmearing, float>(
             dt_first, dt_last, isamp, get_sample, put,
@@ -283,22 +265,26 @@ struct DeviceBlock {
  * fdmt_fused_tile.hpp). One block per (time tile, channel group, beam);
  * dynamic shared memory holds the group's intermediate levels. Writes level
  * F, and in valid mode the fused levels' tree history, exactly as the
- * unfused kernels would.
+ * unfused kernels would. The integer search (uint32_t / uint64_t TOut)
+ * keeps its levels and FIFO history as those integers.
  */
 template <FDMTMode Mode,
           bool UseBoxSmearing,
           typename Input,
           typename TOut,
           bool HasChanDM = false>
-__global__ void kernel_fused_levels(const Input waterfall,
-                                    TOut* __restrict__ state_out,
-                                    const detail::FDMTFusedTileArgs args,
-                                    int64_t out_beam_stride,
-                                    const float* __restrict__ hist0,
-                                    const float* __restrict__ thist_in,
-                                    float* __restrict__ thist_out,
-                                    int64_t tree_hist_size) {
-    extern __shared__ float smem[];
+__global__ void kernel_fused_levels(
+    const Input waterfall,
+    TOut* __restrict__ state_out,
+    const detail::FDMTFusedTileArgs args,
+    int64_t out_beam_stride,
+    const float* __restrict__ hist0,
+    const detail::FDMTFusedTileElem<TOut>* __restrict__ thist_in,
+    detail::FDMTFusedTileElem<TOut>* __restrict__ thist_out,
+    int64_t tree_hist_size) {
+    // 16-byte aligned: uint64_t tiles.
+    extern __shared__ __align__(16) unsigned char fused_smem[];
+    auto* smem = reinterpret_cast<detail::FDMTFusedTileElem<TOut>*>(fused_smem);
     const auto i_beam       = static_cast<int64_t>(blockIdx.z);
     const auto hist0_stride = static_cast<int64_t>(args.nsubs) * args.hist_len;
     detail::fdmt_fused_tile<Mode, UseBoxSmearing, DeviceBlock, Input, TOut,
@@ -336,7 +322,7 @@ void copy_rows_to_device(void* dst,
                 static_cast<std::byte*>(dst) + (r0 * dpitch), dpitch,
                 static_cast<const std::byte*>(src) + (r0 * spitch), spitch,
                 width, n, cudaMemcpyHostToDevice, stream),
-            "FDMT (cuda): host search input copy failed");
+            "FDMT (" DMT_GPU_NAME "): host search input copy failed");
     }
 }
 } // namespace
@@ -361,7 +347,8 @@ void FDMTCudaEngine::execute_search(std::span<const float> waterfall,
     check_inputs(waterfall.size(), m_nbeams * m_plan.get_dmt_size());
     if (!m_search_only || m_search_nbits != 32) {
         throw std::logic_error(
-            "FDMT (cuda): host search needs a float search-only engine");
+            "FDMT (" DMT_GPU_NAME
+            "): host search needs a float search-only engine");
     }
     gpu_utils::set_device(m_device_id);
     // Default stream, as the host overloads of FDMTBoxcar.
@@ -517,8 +504,8 @@ void FDMTCudaEngine::execute_search(std::span<const uint8_t> waterfall,
     check_packed_inputs(waterfall.size(), nbits,
                         m_nbeams * m_plan.get_dmt_size());
     if (!m_search_only) {
-        throw std::logic_error(
-            "FDMT (cuda): host search needs a search-only engine");
+        throw std::logic_error("FDMT (" DMT_GPU_NAME
+                               "): host search needs a search-only engine");
     }
     gpu_utils::set_device(m_device_id);
     const Stream queue{};
@@ -570,15 +557,24 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
                                               Stream queue,
                                               cudaStream_t stream) {
     const SizeType root = m_plan.get_niters();
-    const auto tree     = static_cast<int64_t>(m_plan.get_tree_history_size());
     if (m_direct) {
         execute_search_int_direct<TInt>(chunk_at, ring, sink, queue, stream);
         return;
     }
+    // Levels 1..F of the fused kernel keep the FIFO pair (as integers); the
+    // levels above them the ring (m_ring_size per beam from
+    // ring_base_for_level()), as the float search.
+    const SizeType fused = get_fuse_levels();
+    const auto h_stride  = static_cast<int64_t>(m_ring_size);
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         m_active    = std::min(m_chunk, m_plan.get_nsamps() - t0);
         m_chunk_pos = m_next_pos;
         m_next_pos += m_active;
+        // Ping-pong the level-0 history and the FIFOs once per chunk.
+        const int in_half = m_parity ? 1 : 0;
+        m_fifo_in_ptr = thrust::raw_pointer_cast(m_tree_fifo_d[in_half].data());
+        m_fifo_out_ptr =
+            thrust::raw_pointer_cast(m_tree_fifo_d[1 - in_half].data());
         m_level0_hist_in_ptr = thrust::raw_pointer_cast(
             (m_parity ? m_history_b_d : m_history_a_d).data());
         m_level0_hist_out_ptr = thrust::raw_pointer_cast(
@@ -589,16 +585,29 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
         const auto level_ptr = [&](SizeType l) {
             return state + (l % 2) * m_nbeams * m_half_elems;
         };
-        initialise_device<FDMTInputPacked, TInt>(chunk_at(t0, m_active, stream),
-                                                 level_ptr(0), stream);
-        for (SizeType l = 0; l <= root; ++l) {
+        const FDMTInputPacked input = chunk_at(t0, m_active, stream);
+        if (fused > 0) {
+            if (m_use_box_smearing) {
+                launch_fused_typed<FDMTMode::kValid, true, FDMTInputPacked,
+                                   TInt>(input, level_ptr(fused), stream);
+            } else {
+                launch_fused_typed<FDMTMode::kValid, false, FDMTInputPacked,
+                                   TInt>(input, level_ptr(fused), stream);
+            }
+            advance_level0_history(input, stream);
+        } else {
+            initialise_device<FDMTInputPacked, TInt>(input, level_ptr(0),
+                                                     stream);
+        }
+        for (SizeType l = fused; l <= root; ++l) {
             const auto& shape = m_plan.get_container().state_shape[l];
             auto sums         = m_plan_d.coordinates_sum.get_raw_ptrs();
             auto copies       = m_plan_d.coordinates_copy.get_raw_ptrs();
             sums.update_offsets(m_coords_sum_offsets[l]);
             copies.update_offsets(m_coords_copy_offsets[l]);
-            int adv_begin = 0;
-            if (l > 0 && l < root) {
+            const auto h_base = static_cast<int64_t>(ring_base_for_level(l));
+            int adv_begin     = 0;
+            if (l > fused && l < root) {
                 const auto reg_sum =
                     detail::fdmt_regular_sum_coords(m_plan.get_container(), l);
                 const bool fuse_ring =
@@ -607,43 +616,48 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
                         static_cast<int>(m_active), static_cast<int>(reg_sum),
                         static_cast<int>(shape.ncoords_copy),
                         static_cast<int>(m_half_elems),
-                        static_cast<int>(m_half_elems), tree, 0, m_chunk_pos,
-                        1.0F, static_cast<int>(m_active), m_nbeams, true, 0,
-                        stream);
+                        static_cast<int>(m_half_elems), h_stride, h_base,
+                        m_chunk_pos, 1.0F, static_cast<int>(m_active), m_nbeams,
+                        true, 0, stream);
                 if (fuse_ring) {
                     adv_begin = static_cast<int>(reg_sum);
                 }
             }
+            // A fused level's history is the FIFO the chunk's merges read.
+            const bool fifo = l > 0 && l <= fused;
+            const auto* history =
+                fifo ? reinterpret_cast<const TInt*>(m_fifo_in_ptr) : ring;
             detail::FDMTSearchInput in{
                 .row_stride     = m_chunk,
                 .beam_stride    = m_half_elems,
-                .history_stride = m_plan.get_tree_history_size(),
+                .history_stride = fifo ? m_fifo_size : m_ring_size,
+                .history_base   = fifo ? 0 : static_cast<SizeType>(h_base),
                 .nsamps         = m_active,
                 .sample_begin   = m_chunk_pos,
-                .history_ring   = true,
+                .history_ring   = !fifo,
                 .stream         = queue,
             };
             if constexpr (std::is_same_v<TInt, uint32_t>) {
                 in.integer32_state      = level_ptr(l == root ? root - 1 : l);
                 in.integer32_prev_state = l > 0 ? level_ptr(l - 1) : nullptr;
-                in.integer32_history    = ring;
+                in.integer32_history    = history;
             } else {
                 in.integer_state      = level_ptr(l == root ? root - 1 : l);
                 in.integer_prev_state = l > 0 ? level_ptr(l - 1) : nullptr;
-                in.integer_history    = ring;
+                in.integer_history    = history;
             }
             sink.consume(l, in);
             const int adv_count =
                 static_cast<int>(shape.ncoords_sum) - adv_begin;
-            if (l > 0 && adv_count > 0 && shape.dt_max > 0) {
+            if (l > fused && adv_count > 0 && shape.dt_max > 0) {
                 // Ring: only the chunk's newest min(delay, chunk) samples.
                 const auto newest = static_cast<int>(
                     std::min<SizeType>(shape.dt_max, m_active));
                 sums.update_offsets(adv_begin);
-                launch_advance_tree_history(level_ptr(l - 1), sums, ring, ring,
-                                            adv_count, newest,
-                                            static_cast<int>(m_half_elems),
-                                            tree, 0, m_chunk_pos, 1.0F, stream);
+                launch_advance_tree_history(
+                    level_ptr(l - 1), sums, ring, ring, adv_count, newest,
+                    static_cast<int>(m_half_elems), h_stride, h_base,
+                    m_chunk_pos, 1.0F, stream);
             }
             gpu_utils::check_last_gpu_error(
                 "FDMT integer search launch failed");
@@ -936,7 +950,7 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
                    waterfall_h.size()),
                stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              "FDMT (cuda): reset");
+                              "FDMT (" DMT_GPU_NAME "): reset");
     m_host_dmt = dmt_h;
 }
 
@@ -954,19 +968,21 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
                    waterfall_h.size()),
                nbits, stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              "FDMT (cuda): reset");
+                              "FDMT (" DMT_GPU_NAME "): reset");
     m_host_dmt = dmt_h;
 }
 
 void FDMTCudaEngine::check_stepper_block() const {
     if (m_direct && m_direct->skewed) {
         throw std::logic_error(
-            "FDMT (cuda): the stepper is not supported on the skewed-window "
+            "FDMT (" DMT_GPU_NAME
+            "): the stepper is not supported on the skewed-window "
             "path; raise max_memory_bytes or use execute()");
     }
     if (m_chunk < m_plan.get_nsamps()) {
         throw std::logic_error(fmt::format(
-            "FDMT (cuda): the stepper runs whole blocks, but this engine "
+            "FDMT (" DMT_GPU_NAME
+            "): the stepper runs whole blocks, but this engine "
             "executes blocks of {} samples in chunks of {} "
             "(chunk_nsamps); construct with chunk_nsamps >= nsamps to "
             "step through levels.",
@@ -1010,15 +1026,15 @@ void FDMTCudaEngine::check_inputs(SizeType waterfall_size,
     const auto nsamps = m_plan.get_nsamps();
     if (waterfall_size != m_nbeams * nchans * nsamps) {
         throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of waterfall. "
+            fmt::format("FDMT (" DMT_GPU_NAME "): Invalid size of waterfall. "
                         "Expected {}, got {}",
                         m_nbeams * nchans * nsamps, waterfall_size));
     }
     if (dmt_size < m_nbeams * m_plan.get_dmt_size()) {
-        throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of dmt. Expected at "
-                        "least {}, got {}",
-                        m_nbeams * m_plan.get_dmt_size(), dmt_size));
+        throw std::invalid_argument(fmt::format(
+            "FDMT (" DMT_GPU_NAME "): Invalid size of dmt. Expected at "
+            "least {}, got {}",
+            m_nbeams * m_plan.get_dmt_size(), dmt_size));
     }
 }
 
@@ -1027,22 +1043,24 @@ void FDMTCudaEngine::check_packed_inputs(SizeType waterfall_bytes,
                                          SizeType dmt_size) const {
     if (nbits != 1 && nbits != 2 && nbits != 4 && nbits != 8 && nbits != 16) {
         throw std::invalid_argument(fmt::format(
-            "FDMT (cuda): nbits={} must be one of 1, 2, 4, 8, 16", nbits));
+            "FDMT (" DMT_GPU_NAME "): nbits={} must be one of 1, 2, 4, 8, 16",
+            nbits));
     }
     const auto row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
     const auto expected = m_nbeams * m_plan.get_nchans() * row_bytes;
     if (waterfall_bytes != expected) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT (cuda): Invalid size of packed waterfall (nbits={}). "
-            "Expected {} bytes, got {}",
-            nbits, expected, waterfall_bytes));
+        throw std::invalid_argument(
+            fmt::format("FDMT (" DMT_GPU_NAME
+                        "): Invalid size of packed waterfall (nbits={}). "
+                        "Expected {} bytes, got {}",
+                        nbits, expected, waterfall_bytes));
     }
     if (dmt_size < m_nbeams * m_plan.get_dmt_size()) {
-        throw std::invalid_argument(
-            fmt::format("FDMT (cuda): Invalid size of dmt. Expected at "
-                        "least {}, got {}",
-                        m_nbeams * m_plan.get_dmt_size(), dmt_size));
+        throw std::invalid_argument(fmt::format(
+            "FDMT (" DMT_GPU_NAME "): Invalid size of dmt. Expected at "
+            "least {}, got {}",
+            m_nbeams * m_plan.get_dmt_size(), dmt_size));
     }
 }
 
@@ -1085,7 +1103,8 @@ void FDMTCudaEngine::launch_fused_typed(const Input& input,
 }
 
 SizeType FDMTCudaEngine::fused_smem_limit() const {
-    constexpr std::string_view kMsg = "FDMT (cuda): fused shared memory limit";
+    constexpr std::string_view kMsg =
+        "FDMT (" DMT_GPU_NAME "): fused shared memory limit";
     const auto lim_smear = [&](auto mode_tag, auto chandm_tag, auto smear_tag) {
         constexpr FDMTMode Mode  = decltype(mode_tag)::value;
         constexpr bool HasChanDM = decltype(chandm_tag)::value;
@@ -1111,6 +1130,23 @@ SizeType FDMTCudaEngine::fused_smem_limit() const {
                                         uint16_t, HasChanDM>,
                     m_device_id, kMsg),
             });
+        }
+        if constexpr (Mode == FDMTMode::kValid) {
+            // The integer search (valid mode only).
+            if (m_search_nbits != 32) {
+                lim = std::min(
+                    lim, m_search_u32
+                             ? gpu_utils::dynamic_smem_limit(
+                                   kernel_fused_levels<Mode, Smear,
+                                                       detail::FDMTInputPacked,
+                                                       uint32_t, HasChanDM>,
+                                   m_device_id, kMsg)
+                             : gpu_utils::dynamic_smem_limit(
+                                   kernel_fused_levels<Mode, Smear,
+                                                       detail::FDMTInputPacked,
+                                                       uint64_t, HasChanDM>,
+                                   m_device_id, kMsg));
+            }
         }
         return lim;
     };
@@ -1144,7 +1180,8 @@ void FDMTCudaEngine::launch_fused_kernel(const Input& input,
     if (f.smem_bytes > kDefaultSmemBytes - 1024) {
         gpu_utils::raise_dynamic_smem(
             kernel_fused_levels<Mode, Smear, Input, TOut, HasChanDM>,
-            f.smem_bytes, "FDMT (cuda): fused levels shared-memory opt-in");
+            f.smem_bytes,
+            "FDMT (" DMT_GPU_NAME "): fused levels shared-memory opt-in");
     }
     const bool valid = Mode == FDMTMode::kValid;
     // Valid mode: this chunk's samples only.
@@ -1158,12 +1195,16 @@ void FDMTCudaEngine::launch_fused_kernel(const Input& input,
     auto args   = f.args;
     args.box    = box_means_for(input);
     args.active = valid ? static_cast<int>(m_active) : 0;
+    // The FIFO buffers hold the tile's element (integers for the integer
+    // search; see init_device_structures()).
+    using TTile = detail::FDMTFusedTileElem<TOut>;
     kernel_fused_levels<Mode, Smear, Input, TOut, HasChanDM>
         <<<grid_size, block_size, f.smem_bytes, stream>>>(
             input, out, args,
             static_cast<int64_t>(level_beam_stride(f.args.fuse)),
             valid ? m_level0_hist_in_ptr : nullptr,
-            valid ? m_fifo_in_ptr : nullptr, valid ? m_fifo_out_ptr : nullptr,
+            valid ? reinterpret_cast<const TTile*>(m_fifo_in_ptr) : nullptr,
+            valid ? reinterpret_cast<TTile*>(m_fifo_out_ptr) : nullptr,
             static_cast<int64_t>(m_fifo_size));
     gpu_utils::check_last_gpu_error("kernel_fused_levels launch failed");
 }
@@ -1226,7 +1267,8 @@ void FDMTCudaEngine::start(const Input& input,
     // two-blocks-old ping-pong buffer.
     if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
         throw std::logic_error(fmt::format(
-            "FDMT (cuda): the previous block's stepper run stopped at "
+            "FDMT (" DMT_GPU_NAME
+            "): the previous block's stepper run stopped at "
             "level "
             "{} of {}. In mode='valid' every block must be finalized "
             "before the next reset()/execute(), or its cross-block "
@@ -1240,7 +1282,7 @@ void FDMTCudaEngine::start(const Input& input,
     m_host_dmt         = {};
     m_host_level_valid = false;
 
-    const bool direct = fuse && use_direct<Input>(types);
+    const bool direct = fuse && use_direct(input, types);
     m_top_chunk       = fuse && use_top(types);
     if (m_mode == FDMTMode::kValid) {
         // Tree levels after direct chunks lag behind: rebuild their
@@ -1278,6 +1320,11 @@ void FDMTCudaEngine::start(const Input& input,
         launch_direct(input, stream);
         if (!m_direct->skewed) {
             advance_level0_history(input, stream);
+        }
+        if constexpr (detail::kFDMTPackedInput<Input>) {
+            m_direct_nbits = static_cast<SizeType>(input.nbits);
+        } else {
+            m_direct_nbits = 0;
         }
         m_current_level =
             (m_skew_nbatches > 1 && m_top) ? m_top->level : m_direct->levels;
@@ -1335,7 +1382,8 @@ void FDMTCudaEngine::run_windowed_top(cudaStream_t stream, Consume&& consume) {
             consume(l, static_cast<const T*>(out));
         }
     }
-    gpu_utils::check_last_gpu_error("FDMT (cuda): windowed top failed");
+    gpu_utils::check_last_gpu_error("FDMT (" DMT_GPU_NAME
+                                    "): windowed top failed");
     m_top_stale     = false;
     m_current_level = root;
 }
@@ -1374,11 +1422,8 @@ int FDMTCudaEngine::execute_iter_device(SizeType next_level,
     // (a top chunk stores them after its trials read them).
     if (m_top && next_level == m_top->level && !m_top_chunk &&
         m_mode == FDMTMode::kValid) {
-        if (m_levels_d[next_level].type == Elem::kF32) {
-            update_top_rings(stream);
-        } else {
-            m_top_filled = 0; // integer level: the rings must refill
-        }
+        // Integer levels too: the rings hold them as float (their units).
+        update_top_rings(stream);
     }
     return fused_coords;
 }
@@ -1402,8 +1447,8 @@ int FDMTCudaEngine::execute_iter_levels(SizeType next_level,
                     reinterpret_cast<TOut*>(m_levels_d[next_level].base),
                     next_level, stream, regular_only, advance_hist);
             } else {
-                throw std::logic_error(
-                    "FDMT (cuda): invalid narrowing level transition");
+                throw std::logic_error("FDMT (" DMT_GPU_NAME
+                                       "): invalid narrowing level transition");
             }
         });
     });

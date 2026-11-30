@@ -312,8 +312,14 @@ DMT_D inline void prefix_tile(BoxcarShared<T, kBlockThreads>& shared,
         }
     }
     __syncthreads();
-    T running = base + (inclusive - total) +
-                (warp > 0 ? shared.warp_totals[warp - 1] : T{0});
+    // Exclusive scan from the lane below: no later sample (nor the zeros
+    // past a short tail) enters a prefix.
+    T exclusive = shfl_up(inclusive, 1);
+    if (lane == 0) {
+        exclusive = T{0};
+    }
+    T running =
+        base + exclusive + (warp > 0 ? shared.warp_totals[warp - 1] : T{0});
 #pragma unroll
     for (int j = 0; j < kItems; ++j) {
         running += x[j];
@@ -1037,6 +1043,9 @@ public:
     CandidateResultView copy_result(Stream queue) override;
 
     void set_search_stop(uint64_t stop) noexcept override;
+    void set_valid_nsamps(SizeType n_valid) noexcept override;
+    [[nodiscard]] bool has_float_staging() const noexcept override;
+    [[nodiscard]] float* float_staging() noexcept override;
     [[nodiscard]] uint64_t stream_position() const noexcept override;
     [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
@@ -1048,7 +1057,8 @@ public:
     [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
     void reset_history(Stream queue) override;
     void consume(SizeType level, const FDMTSearchInput& input) override;
-    void allocate() override;
+    using FDMTBoxcarEngine::allocate;
+    void allocate(SizeType extra_budgeted) override;
     void allocate_host();
     [[nodiscard]] FDMTBoxcarMemoryUsage memory_usage() const noexcept override;
     [[nodiscard]] SizeType chunk_nsamps() const noexcept override;

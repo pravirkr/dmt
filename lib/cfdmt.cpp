@@ -5,8 +5,11 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
@@ -86,7 +89,8 @@ const plans::CohFDMTPlan& CohFDMT::get_plan() const noexcept {
 }
 Backend CohFDMT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
 int CohFDMT::nthreads() const noexcept {
-    return std::max(1, m_impl->m_cfg.exec.nthreads);
+    return backend() == Backend::kCPU ? std::max(1, m_impl->m_cfg.exec.nthreads)
+                                      : 1;
 }
 int CohFDMT::device() const noexcept {
     return backend() == Backend::kCPU ? -1 : m_impl->m_cfg.exec.device;
@@ -112,6 +116,27 @@ SizeType CohFDMT::get_buffer_size() const noexcept {
 plans::CohFDMTMemoryUsage CohFDMT::get_memory_usage() const noexcept {
     return m_impl->m_engine->memory_usage();
 }
+std::string CohFDMT::summary() const {
+    const auto mem = get_memory_usage();
+    const auto mib = [](SizeType b) {
+        return static_cast<double>(b) / 1048576.0;
+    };
+    return get_plan().summary() +
+           fmt::format(
+               "*** CohFDMT ({}) ***\n{}, block {} raw samples per subband, "
+               "stride {}, {} output samples\n"
+               "Memory: spectrum {:.1f} MiB, waterfall {:.1f} MiB, fine FDMT "
+               "{:.1f} MiB, workspace {:.1f} MiB (total {:.1f} MiB); output "
+               "buffer {:.1f} MiB per execute()\n",
+               to_string(backend()),
+               backend() == Backend::kCPU
+                   ? fmt::format("{} threads", nthreads())
+                   : fmt::format("device {}", device()),
+               get_block_nsamps(), get_stride_nsamps(), get_output_nsamps(),
+               mib(mem.spectrum), mib(mem.waterfall), mib(mem.fdmt),
+               mib(mem.workspace), mib(mem.total()),
+               mib(get_dmt_size() * sizeof(float)));
+}
 
 plans::CohFDMTMemoryUsage CohFDMT::estimate_memory(const CohFDMTConfig& config,
                                                    Exec exec) {
@@ -123,7 +148,7 @@ template <ByteDataType DataType>
 void CohFDMT::execute(std::span<const DataType> data_in,
                       std::span<float> dmt) const {
     const std::span<const uint8_t> group = as_bytes_view(data_in);
-    const std::lock_guard lock(m_impl->m_mutex);
+    const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), dmt);
 }
 template <ByteDataType DataType>
@@ -134,7 +159,7 @@ void CohFDMT::execute(std::span<const std::span<const DataType>> groups,
     for (const auto& g : groups) {
         bytes.push_back(as_bytes_view(g));
     }
-    const std::lock_guard lock(m_impl->m_mutex);
+    const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, dmt);
 }
 template <ByteDataType DataType>
@@ -146,7 +171,7 @@ void CohFDMT::execute(DeviceSpan<const DataType> d_data_in,
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
     const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
-    const std::lock_guard lock(m_impl->m_mutex);
+    const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_dmt, stream);
 }
 template <ByteDataType DataType>
@@ -162,7 +187,7 @@ void CohFDMT::execute(std::span<const DeviceSpan<const DataType>> d_groups,
     }
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
-    const std::lock_guard lock(m_impl->m_mutex);
+    const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_dmt, stream);
 }
 

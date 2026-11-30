@@ -1340,6 +1340,19 @@ def test_subband_sigma_grid() -> None:
     np.testing.assert_allclose(stag, np.sqrt(12.0))
     with pytest.raises(IndexError):
         plan.get_subband_sigma_grid(level, 3)
+    # The engine's grids are the plan's, with its own box smearing.
+    for smear in (True, False):
+        eng = libdmt.FDMT(plan, use_box_smearing=smear)
+        for lvl in range(plan.niters + 1):
+            for band in range(len(plan.container.dt_grids[lvl])):
+                np.testing.assert_array_equal(
+                    eng.get_subband_variance_grid(lvl, band, 2),
+                    plan.get_subband_variance_grid(lvl, band, 2, smear),
+                )
+                np.testing.assert_array_equal(
+                    eng.get_subband_sigma_grid(lvl, band, 2),
+                    plan.get_subband_sigma_grid(lvl, band, 2, smear),
+                )
 
 
 def _usage(u: libdmt.FDMTMemoryUsage) -> tuple:

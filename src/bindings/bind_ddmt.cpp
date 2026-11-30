@@ -3,6 +3,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -56,8 +57,6 @@ py::object ddmt_packed_device(DDMT& ddmt,
             run(in, nsamps, dmt, s);
         });
 }
-
-} // namespace
 
 /// Binds the constructor set shared by DDMT and SDMT.
 template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
@@ -141,6 +140,8 @@ template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
         on ``nsamps``; a GPU backend allocates nothing.
         )doc");
 }
+
+} // namespace
 
 void bind_ddmt(py::module_& mod) {
     py::class_<DDMTMemoryUsage>(mod, "DDMTMemoryUsage", R"doc(
@@ -228,7 +229,8 @@ void bind_ddmt(py::module_& mod) {
         plan : DDMTPlan, optional
             Pre-configured DDMT plan.
         nthreads : int, optional
-            OpenMP threads (CPU) or host-staging worker cap (GPU; default 1).
+            OpenMP threads on the CPU backend (default 1); GPU backends
+            ignore it.
         nbits : int, optional
             Bit precision per sample (32 for float, or 1, 2, 4, 8, 16 for packed integer).
         kill_mask : array_like, optional
@@ -285,6 +287,8 @@ void bind_ddmt(py::module_& mod) {
         .def_property_readonly(
             "memory_usage", &DDMT::get_memory_usage,
             "DDMTMemoryUsage: bytes held now (see estimate_memory).")
+        .def("summary", &DDMT::summary,
+             "Human-readable summary: plan, engine (DDMT or SDMT) and memory.")
         .def(
             "execute",
             [](DDMT& ddmt, const py::array& waterfall_obj,
@@ -309,7 +313,7 @@ void bind_ddmt(py::module_& mod) {
                         "this instance was configured for {}",
                         nbeams, ddmt.get_nbeams()));
                 }
-                if (static_cast<SizeType>(shape[ndim - 2]) != nchans) {
+                if (std::cmp_not_equal(shape[ndim - 2], nchans)) {
                     throw std::invalid_argument(fmt::format(
                         "DDMT.execute: waterfall has {} channels, but "
                         "this instance was configured for {}",
@@ -325,7 +329,7 @@ void bind_ddmt(py::module_& mod) {
                 };
                 const auto expect =
                     checked_mul(checked_mul(nbeams, nchans), nsamps_in);
-                if (static_cast<SizeType>(waterfall.size()) != expect) {
+                if (std::cmp_not_equal(waterfall.size(), expect)) {
                     throw std::invalid_argument(fmt::format(
                         "DDMT.execute: waterfall has {} elements, expected "
                         "nbeams * nchans * nsamps = {}",
@@ -646,9 +650,10 @@ void bind_ddmt(py::module_& mod) {
         Nothing is approximated. Integer output is bit-identical to DDMT;
         float32 output differs only by rounding (order of additions).
         Dense DM grids save the most additions (~7x fewer additions at 4096
-        channels and 2049 trials: ~3.5x faster than DDMT on a CPU, ~2.5x on
-        an NVIDIA L40S); coarse or sparse grids fall back to direct sums
-        per subband (where DDMT's uninterpreted loop has lower overhead).
+        channels and 2049 trials: ~3-3.5x faster than DDMT on a CPU, ~2x on
+        an NVIDIA RTX 6000 Ada); coarse or sparse grids fall back to direct
+        sums per subband (where DDMT's uninterpreted loop has lower
+        overhead).
 
         Same parameters, methods, backends and streaming behaviour as
         :class:`DDMT`. On a GPU, grids that share too little (sparse or

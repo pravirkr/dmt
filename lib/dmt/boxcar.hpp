@@ -472,7 +472,7 @@ public:
     }
     /// FDMTEngine::set_search_keep(): kill-mask rows read as zero by the
     /// transform itself, without a staging copy. False where unsupported.
-    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/ = 0) {
+    virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {
         return false;
     }
     /// FDMTEngine::execute_search_zero(): host search of one all-zero block.
@@ -526,8 +526,11 @@ public:
     virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept   = 0;
     /// Allocates what a construction with
     /// FDMTEngineConfig::defer_allocation planned (the transform's too);
-    /// memory_usage() is unchanged. A no-op once allocated.
-    virtual void allocate() = 0;
+    /// `extra_budgeted` adds companion budgeted bytes (e.g. a packed stager)
+    /// to the pre-allocation device-memory check. memory_usage() is
+    /// unchanged. A no-op once allocated.
+    void allocate() { allocate(0); }
+    virtual void allocate(SizeType extra_budgeted) = 0;
     /// drain() padding: one block of zero input, searched without reading,
     /// staging or allocating an input block (a host call; candidates as
     /// execute() on zeros), where zero_blocks(). Otherwise drain() pushes a
@@ -546,6 +549,16 @@ public:
     /// drain(tail, n_tail): valid samples per channel row of `tail`
     /// (SIZE_MAX: all nsamps).
     virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
+    /// The engine's own float (nbeams, nchans, nsamps) device block (GPU
+    /// FDMT-FFT search: host input is copied there, killed rows zeroed
+    /// there), planned at construction: test has_float_staging() before
+    /// allocate(), read float_staging() after it. A caller may write a block
+    /// there, after the search that last read it, and execute() it: killed
+    /// rows are then zeroed in place. None on the CPU.
+    [[nodiscard]] virtual bool has_float_staging() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual float* float_staging() noexcept { return nullptr; }
     /// Stream samples consumed so far (the next block's first sample).
     [[nodiscard]] virtual uint64_t stream_position() const noexcept = 0;
     /// Input samples a sample waits for before every row has searched it.
@@ -564,7 +577,9 @@ public:
     }
     /// Starts per-block noise: `support` holds each row's support with
     /// every channel active. The ring starts with the constructor entry.
+    // By value: overrides take ownership.
     virtual void enable_block_noise(
+        // NOLINTNEXTLINE(performance-unnecessary-value-param)
         std::shared_ptr<const std::vector<uint64_t>> /*unused*/) {
         throw std::invalid_argument(
             "FDMTBoxcar: per-call kill masks are not supported here");
@@ -573,6 +588,7 @@ public:
     /// call passes its checks. An execute() without one (drain() padding)
     /// repeats the last block's steady tables, with no transition and the
     /// constructor kill runs.
+    // NOLINTNEXTLINE(performance-unnecessary-value-param): overrides move it
     virtual void push_block_noise(BlockNoise /*unused*/) {
         throw std::invalid_argument(
             "FDMTBoxcar: per-call kill masks are not supported here");

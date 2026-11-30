@@ -72,7 +72,8 @@ private:
     std::unique_ptr<FDMTEngine> m_fdmt;
 };
 
-// FDMT-FFT: the root rows of each overlap-save segment, float input only.
+// FDMT-FFT: the root rows of each overlap-save segment, float input only
+// (FDMTFFTBoxcar converts packed blocks first).
 class FDMTFFTDriver final : public BoxcarDriver {
 public:
     explicit FDMTFFTDriver(std::unique_ptr<FDMTFFTEngine> fft)
@@ -87,6 +88,9 @@ public:
     }
     void reset(Stream stream) override { m_fft->reset_search_history(stream); }
     void allocate() override { m_fft->allocate(); }
+    void set_valid_nsamps(SizeType n_valid) noexcept override {
+        m_fft->set_valid_nsamps(n_valid);
+    }
     [[nodiscard]] FDMTMemoryUsage memory() const noexcept override {
         return m_fft->memory_usage();
     }

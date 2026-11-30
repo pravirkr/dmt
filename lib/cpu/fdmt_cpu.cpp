@@ -177,11 +177,11 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
         m_fuse_levels = m_skew->get_fuse_level();
         return;
     }
-    max_fuse_levels = (m_search_nbits == 32) ? max_fuse_levels : 0;
     build_merge_ops();
     const SizeType state_elem = (m_search_nbits == 32 || m_search_u32)
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
+    m_fuse_elem               = state_elem;
     m_planned.state           = 2 * m_nbeams * m_half_elems * state_elem;
     if (m_mode == FDMTMode::kValid) {
         m_planned.history      = m_nbeams * m_plan.get_history_size();
@@ -205,7 +205,19 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
                                                                  : 8;
         }
         if (m_search_nbits != 32) {
-            m_box_round_bytes[m_search_nbits] = 8;
+            // The search's exact level-0 products maxval * L * w(L): the
+            // narrowest lanes that hold the largest.
+            const uint64_t maxval =
+                bit_pack_utils::max_sample_value(m_search_nbits);
+            uint64_t largest = 0;
+            for (SizeType s = 0; s < box_max; ++s) {
+                largest =
+                    std::max<uint64_t>(largest, maxval * (s + 1) * weights[s]);
+            }
+            m_box_round_bytes[m_search_nbits] = (largest <= 0xFF)         ? 1
+                                                : (largest <= 0xFFFF)     ? 2
+                                                : (largest <= 0xFFFFFFFF) ? 4
+                                                                          : 8;
         }
         m_box_weights = {.w_f32 = m_box_w_f32.data(),
                          .round = m_box_round.data(),
@@ -233,6 +245,18 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
     m_fuse_tile = (m_mode == FDMTMode::kValid && m_fuse_levels > 0)
                       ? fuse_tile_for(m_fuse_levels)
                       : 0;
+    if (m_fuse_tile > 0 && m_search_nbits != 32) {
+        // Leading levels below the lowest level the boxcar search reads (the
+        // previous level of its lowest searched subband, or of the root).
+        const auto level_max = detail::int_search_level_max(
+            m_plan, m_use_box_smearing, m_search_nbits);
+        const SizeType searched =
+            niters - (m_search_upper ? m_plan.get_subband_depth() : 0);
+        const SizeType cap = searched > 0 ? searched - 1 : 0;
+        while (m_search_narrow < cap && level_max[m_search_narrow] <= 0xFFFFU) {
+            ++m_search_narrow;
+        }
+    }
     if (m_fuse_tile > 0) {
         m_tile_ring_pos.assign(m_fuse_levels + 1, {});
         for (SizeType l = 1; l <= m_fuse_levels; ++l) {
@@ -309,7 +333,7 @@ SizeType FDMTCpuEngine::fused_scratch_bytes(SizeType fuse,
         const SizeType len = (tile > 0) ? tile : m_row_len[l];
         for (SizeType g = 0; g < ngroups; ++g) {
             const auto [cb, ce] = fused_coord_range(l, g, fuse);
-            max_bytes = std::max(max_bytes, (ce - cb) * len * sizeof(float));
+            max_bytes = std::max(max_bytes, (ce - cb) * len * m_fuse_elem);
         }
     }
     return max_bytes;
@@ -335,21 +359,13 @@ double FDMTCpuEngine::fused_tile_working_set(SizeType fuse,
             }
         }
         total += static_cast<double>((2 * rows * tile) + ring) *
-                 static_cast<double>(sizeof(float));
+                 static_cast<double>(m_fuse_elem);
     }
     return total / static_cast<double>(ngroups);
 }
 
-SizeType FDMTCpuEngine::fuse_tile_for(SizeType fuse) const noexcept {
-    SizeType tile = kFuseTiles.back();
-    for (const SizeType t : kFuseTiles) {
-        if (fused_tile_working_set(fuse, t) <=
-            static_cast<double>(kFuseTileBudget)) {
-            tile = t;
-            break;
-        }
-    }
-    return std::min(tile, m_chunk);
+SizeType FDMTCpuEngine::fuse_tile_for(SizeType /*fuse*/) const noexcept {
+    return std::min(kFuseTile, m_chunk);
 }
 
 SizeType FDMTCpuEngine::auto_fuse_levels() const noexcept {
@@ -359,7 +375,7 @@ SizeType FDMTCpuEngine::auto_fuse_levels() const noexcept {
                            static_cast<SizeType>(std::max(m_nthreads, 1));
         SizeType best    = 0;
         for (SizeType f = 1; f <= m_plan.get_niters(); ++f) {
-            if (fused_tile_working_set(f, kFuseTiles.back()) >
+            if (fused_tile_working_set(f, kFuseDepthTile) >
                 static_cast<double>(kFuseTileBudget)) {
                 break;
             }
@@ -456,14 +472,24 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         candidates.push_back({false, auto_chunk, 0});
         add_skew_explicit(auto_chunk);
     } else {
-        // Automatic chunk under kAuto: packed input takes the long skewed
-        // chunks before the tree; float takes the tree first.
+        // Automatic chunk under kAuto: packed input takes a long skewed
+        // chunk before the tree when it is no shorter than the automatic
+        // chunk of a tree with 4-byte state (a uint64_t search halves its
+        // own chunk, yet its tree is still the faster one); float takes the
+        // tree first. Either way the remaining skewed chunks follow the
+        // tree, longest first.
         const bool skew_first = cfg.search_nbits != 32;
-        constexpr SizeType kMinFirst =
-            detail::fdmt_cpu::FDMTCpuEngine::kSkewFirstMinChunk;
-        if (skew_first && skew_eligible) {
+        const SizeType min_first =
+            std::max(detail::fdmt_cpu::FDMTCpuEngine::kSkewFirstMinChunk,
+                     detail::fdmt_chunk_nsamps(
+                         plan, cfg.mode, cfg.nbeams, cfg.chunk_nsamps,
+                         cfg.search_upper_levels, sizeof(uint32_t)));
+        const auto first = [&](SizeType c) {
+            return skew_first && c >= min_first;
+        };
+        if (skew_eligible) {
             for (const auto& [c, leaf] : skew_list) {
-                if (c >= kMinFirst && c < nsamps) {
+                if (first(c) && c < nsamps) {
                     candidates.push_back({true, c, leaf});
                 }
             }
@@ -471,7 +497,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         candidates.push_back({false, auto_chunk, 0});
         if (skew_eligible) {
             for (const auto& [c, leaf] : skew_list) {
-                if ((!skew_first || c < kMinFirst) && c < nsamps) {
+                if (!first(c) && c < nsamps) {
                     candidates.push_back({true, c, leaf});
                 }
             }

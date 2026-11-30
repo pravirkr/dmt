@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -813,16 +814,25 @@ TEST_CASE("FDMTFFT effective variance and sigma respect kill_mask",
     }
 }
 
+TEST_CASE("FDMTFFT max_memory_bytes shortens the segments (cpu)",
+          "[fdmt_fft][cpu][budget]") {
+    fft_estimate::check_budget(Exec::cpu());
+}
+
+TEST_CASE("FDMTFFT execute_tail ends the stream (cpu)", "[fdmt_fft][cpu]") {
+    fft_estimate::check_tail(Exec::cpu());
+}
+
 TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
           "[fdmt_fft][cpu][budget]") {
     fft_estimate::check_all(Exec::cpu());
     SECTION("nothing is allocated") {
         // 2^24 beams: a history of hundreds of GB, sized, never allocated
-        // (an allocation would throw std::bad_alloc).
+        // (an allocation would throw std::bad_alloc), under no budget.
         const SizeType beams = SizeType{1} << 24;
-        const auto e =
-            FDMTFFT::estimate_memory(1000.0F, 1500.0F, 64, 1024, 0.001F, 80, 0,
-                                     1, true, "valid", Exec::cpu(), beams);
+        const auto e         = FDMTFFT::estimate_memory(
+            1000.0F, 1500.0F, 64, 1024, 0.001F, 80, 0, 1, true, "valid",
+            Exec::cpu(), beams, true, {}, std::numeric_limits<SizeType>::max());
         CHECK(e.usage.history > (SizeType{700} << 30));
     }
     SECTION("no FFT storage, twiddles or phasor tables are built") {

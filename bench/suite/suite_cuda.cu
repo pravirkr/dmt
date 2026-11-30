@@ -2,7 +2,10 @@
 // see suite_common.hpp for the configuration.
 //
 // Benchmarks are device-resident (input and output already on the GPU,
-// timed with CUDA events), the case a GPU pipeline runs in steady state.
+// timed with CUDA events: the median of three calls after a warm-up), the
+// case a GPU pipeline runs in steady state.
+// Host-array calls are part of the API but not benchmarked: moving data to
+// the device is the caller's part of the pipeline.
 
 #include <cstdint>
 #include <new>
@@ -44,7 +47,9 @@ DeviceSpan<const T> dspan_c(const thrust::device_vector<T>& v) {
     return {thrust::raw_pointer_cast(v.data()), v.size()};
 }
 
-// Device memory check: the estimate must fit 90% of the free device memory.
+// Device memory check: the engine's estimate must fit the suite budget
+// (DMT_BENCH_MAX_GB, 10 GiB by default), and the engine with the input and
+// output arrays must fit 90% of the free device memory.
 bool skip_if_over_device_budget(benchmark::State& state,
                                 Algo algo,
                                 const plans::FDMTPlan& plan,
@@ -52,13 +57,20 @@ bool skip_if_over_device_budget(benchmark::State& state,
     std::size_t free_bytes  = 0;
     std::size_t total_bytes = 0;
     BENCH_GPU_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const double need   = estimate_bytes(algo, plan, p, bench_gpu_exec());
-    const double budget = 0.9 * static_cast<double>(free_bytes);
-    if (need > budget) {
-        state.SkipWithError(
-            fmt::format("skipped: needs ~{:.1f} GB of device memory, {:.1f} "
-                        "GB free",
-                        need / 1.0737e9, budget / 1.0737e9));
+    const auto need     = estimate_bytes(algo, plan, p, bench_gpu_exec());
+    const double budget = memory_budget_bytes();
+    const double usable = 0.9 * static_cast<double>(free_bytes);
+    if (need.engine > budget) {
+        state.SkipWithError(fmt::format(
+            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB budget "
+            "(DMT_BENCH_MAX_GB)",
+            need.engine / 1.0737e9, budget / 1.0737e9));
+        return true;
+    }
+    if (need.engine + need.arrays > usable) {
+        state.SkipWithError(fmt::format(
+            "skipped: needs ~{:.1f} GiB of device memory, {:.1f} GiB free",
+            (need.engine + need.arrays) / 1.0737e9, usable / 1.0737e9));
         return true;
     }
     return false;
@@ -72,7 +84,8 @@ void bench_fdmt_cuda(benchmark::State& state, Point p) {
         return;
     }
     FDMT fdmt(kFMin, kFMax, kNchans, p.nsamps, kTsamp, dm_grid(p), true,
-              "valid", bench_gpu_exec());
+              "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse, true, 0,
+              engine_budget());
     thrust::device_vector<float> dmt(plan.get_dmt_size());
     if (p.nbits == 32) {
         const auto host = make_float_input(kNchans * p.nsamps);
@@ -80,28 +93,22 @@ void bench_fdmt_cuda(benchmark::State& state, Point p) {
         fdmt.execute(dspan_c(wf), dspan(dmt));
         BENCH_GPU_TRY(cudaDeviceSynchronize());
         mem.pause();
-        for (auto _ : state) {
-            const GPUEventTimer timer{state};
-            fdmt.execute(dspan_c(wf), dspan(dmt));
-        }
+        gpu_timed_loop(state, [&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
     } else {
         const auto host = make_packed_input(packed_bytes(p.nsamps, p.nbits));
         const thrust::device_vector<uint8_t> wf(host.begin(), host.end());
         fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt));
         BENCH_GPU_TRY(cudaDeviceSynchronize());
         mem.pause();
-        for (auto _ : state) {
-            const GPUEventTimer timer{state};
-            fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt));
-        }
+        gpu_timed_loop(state,
+                       [&] { fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt)); });
     }
     set_counters(state, plan, p, 0);
     mem.report(state);
 }
 
-// FDMT-FFT (fractional delays): device-resident, or (kHost) host arrays in
-// and out; float or packed input.
-template <bool kHost>
+// FDMT-FFT (fractional delays), device-resident; float or packed input
+// (converted to float as it enters the engine).
 void bench_fdmt_fft_cuda(benchmark::State& state, Point p) {
     GpuPeakMemory mem;
     mem.begin();
@@ -111,47 +118,30 @@ void bench_fdmt_fft_cuda(benchmark::State& state, Point p) {
     }
     try {
         FDMTFFT fdmt(kFMin, kFMax, kNchans, p.nsamps, kTsamp, dm_grid(p), true,
-                     "valid", bench_gpu_exec(), 1, true);
+                     "valid", bench_gpu_exec(), 1, true, {}, engine_budget());
         const auto run = [&](const auto& call) {
-            call(); // warm-up (history, plans, staging)
+            call(); // history fill (and plans, staging)
             BENCH_GPU_TRY(cudaDeviceSynchronize());
             mem.pause();
-            for (auto _ : state) {
-                const GPUEventTimer timer{state};
-                call();
-            }
+            gpu_timed_loop(state, call);
         };
-        if constexpr (kHost) {
-            std::vector<float> dmt(plan.get_dmt_size());
-            if (p.nbits == 32) {
-                const auto wf = make_float_input(kNchans * p.nsamps);
-                run([&] { fdmt.execute(wf, dmt); });
-            } else {
-                const auto wf =
-                    make_packed_input(packed_bytes(p.nsamps, p.nbits));
-                run([&] {
-                    fdmt.execute(std::span<const uint8_t>(wf), p.nbits, dmt);
-                });
-            }
+        thrust::device_vector<float> dmt(plan.get_dmt_size());
+        if (p.nbits == 32) {
+            const auto host = make_float_input(kNchans * p.nsamps);
+            const thrust::device_vector<float> wf(host.begin(), host.end());
+            run([&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
         } else {
-            thrust::device_vector<float> dmt(plan.get_dmt_size());
-            if (p.nbits == 32) {
-                const auto host = make_float_input(kNchans * p.nsamps);
-                const thrust::device_vector<float> wf(host.begin(), host.end());
-                run([&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
-            } else {
-                const auto host =
-                    make_packed_input(packed_bytes(p.nsamps, p.nbits));
-                const thrust::device_vector<uint8_t> wf(host.begin(),
-                                                        host.end());
-                run([&] { fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt)); });
-            }
+            const auto host =
+                make_packed_input(packed_bytes(p.nsamps, p.nbits));
+            const thrust::device_vector<uint8_t> wf(host.begin(), host.end());
+            run([&] { fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt)); });
         }
     } catch (const std::bad_alloc&) {
         state.SkipWithError("skipped: out of device memory");
         return;
     }
     set_counters(state, plan, p, 0);
+    set_segment_counter(state, plan, bench_gpu_exec());
     mem.report(state);
 }
 
@@ -178,10 +168,7 @@ void bench_ddmt_cuda(benchmark::State& state, Point p) {
         });
         BENCH_GPU_TRY(cudaDeviceSynchronize());
         mem.pause();
-        for (auto _ : state) {
-            const GPUEventTimer timer{state};
-            ddmt.execute(dspan_c(wf), dspan(dmt));
-        }
+        gpu_timed_loop(state, [&] { ddmt.execute(dspan_c(wf), dspan(dmt)); });
     } else {
         const auto host = make_packed_input(packed_bytes(p.nsamps, p.nbits));
         const thrust::device_vector<uint8_t> wf(host.begin(), host.end());
@@ -192,19 +179,15 @@ void bench_ddmt_cuda(benchmark::State& state, Point p) {
         });
         BENCH_GPU_TRY(cudaDeviceSynchronize());
         mem.pause();
-        for (auto _ : state) {
-            const GPUEventTimer timer{state};
-            ddmt.execute(dspan_c(wf), p.nsamps, dspan(dmt));
-        }
+        gpu_timed_loop(
+            state, [&] { ddmt.execute(dspan_c(wf), p.nsamps, dspan(dmt)); });
     }
     set_counters(state, plan, p, 0);
     mem.report(state);
     set_ddmt_rate(state, plan, p);
 }
 
-// DDMT-FFT (NUFFT): device-resident, or (kHost) host arrays in and out; float
-// or packed input.
-template <bool kHost>
+// DDMT-FFT (NUFFT), device-resident; float or packed input.
 void bench_ddmt_fft_cuda(benchmark::State& state, Point p) {
     GpuPeakMemory mem;
     mem.begin();
@@ -219,43 +202,26 @@ void bench_ddmt_fft_cuda(benchmark::State& state, Point p) {
                     DDMTFFTOptions{.method = DDMTFFTMethod::kNUFFT});
         const auto ndms   = dms.size();
         const auto n_warm = ndms * p.nsamps;
-        // Cold calls fill the history and have fewer outputs.
-        const auto run = [&](const auto& call) {
-            warm_up_stream(eng, p.nsamps, [&](SizeType n) { call(ndms * n); });
-            BENCH_GPU_TRY(cudaDeviceSynchronize());
-            mem.pause();
-            for (auto _ : state) {
-                const GPUEventTimer timer{state};
-                call(n_warm);
-            }
-        };
         const bool packed = p.nbits != 32;
         const auto fin    = make_float_input(packed ? 0 : kNchans * p.nsamps);
         const auto pin =
             make_packed_input(packed ? packed_bytes(p.nsamps, p.nbits) : 0);
-        if constexpr (kHost) {
-            std::vector<float> dmt(n_warm);
-            run([&](SizeType n) {
-                const std::span<float> out(dmt.data(), n);
-                if (packed) {
-                    eng.execute(std::span<const uint8_t>(pin), p.nsamps, out);
-                } else {
-                    eng.execute(fin, out);
-                }
-            });
-        } else {
-            const thrust::device_vector<float> wf(fin.begin(), fin.end());
-            const thrust::device_vector<uint8_t> wp(pin.begin(), pin.end());
-            thrust::device_vector<float> dmt(n_warm);
-            run([&](SizeType n) {
-                const DeviceSpan<float> out(dspan(dmt).data(), n);
-                if (packed) {
-                    eng.execute(dspan_c(wp), p.nsamps, out);
-                } else {
-                    eng.execute(dspan_c(wf), out);
-                }
-            });
-        }
+        const thrust::device_vector<float> wf(fin.begin(), fin.end());
+        const thrust::device_vector<uint8_t> wp(pin.begin(), pin.end());
+        thrust::device_vector<float> dmt(n_warm);
+        const auto call = [&](SizeType n) {
+            const DeviceSpan<float> out(dspan(dmt).data(), n);
+            if (packed) {
+                eng.execute(dspan_c(wp), p.nsamps, out);
+            } else {
+                eng.execute(dspan_c(wf), out);
+            }
+        };
+        // Cold calls fill the history and have fewer outputs.
+        warm_up_stream(eng, p.nsamps, [&](SizeType n) { call(ndms * n); });
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        mem.pause();
+        gpu_timed_loop(state, [&] { call(n_warm); });
     } catch (const std::bad_alloc&) {
         state.SkipWithError("skipped: out of device memory");
         return;
@@ -280,29 +246,21 @@ void register_cuda() {
             ->UseManualTime()
             ->Unit(benchmark::kMillisecond);
     };
-    for (const auto sweep : {Sweep::kNsamps, Sweep::kNdms}) {
+    // Every engine at every point: the reference point once, then the rest
+    // of each sweep.
+    for (const auto sweep :
+         {Sweep::kRef, Sweep::kNsamps, Sweep::kNdms, Sweep::kNbits}) {
         for (const auto& p : sweep_points(sweep)) {
             add(bench_name(Algo::kFDMT, DMT_GPU_NAME, p), bench_fdmt_cuda, p);
             add(bench_name(Algo::kFDMTFFTFrac, DMT_GPU_NAME, p),
-                bench_fdmt_fft_cuda<false>, p);
-            add(bench_name(Algo::kDDMTFFT, DMT_GPU_NAME, p),
-                bench_ddmt_fft_cuda<false>, p);
+                bench_fdmt_fft_cuda, p);
             add(bench_name(Algo::kDDMT, DMT_GPU_NAME, p),
                 bench_ddmt_cuda<DDMT, Algo::kDDMT>, p);
             add(bench_name(Algo::kSDMT, DMT_GPU_NAME, p),
                 bench_ddmt_cuda<SDMT, Algo::kSDMT>, p);
+            add(bench_name(Algo::kDDMTFFT, DMT_GPU_NAME, p),
+                bench_ddmt_fft_cuda, p);
         }
-    }
-    for (const auto& p : sweep_points(Sweep::kNbits)) {
-        add(bench_name(Algo::kFDMT, DMT_GPU_NAME, p), bench_fdmt_cuda, p);
-        add(bench_name(Algo::kDDMT, DMT_GPU_NAME, p),
-            bench_ddmt_cuda<DDMT, Algo::kDDMT>, p);
-        add(bench_name(Algo::kSDMT, DMT_GPU_NAME, p),
-            bench_ddmt_cuda<SDMT, Algo::kSDMT>, p);
-        add(bench_name(Algo::kFDMTFFTFrac, DMT_GPU_NAME, p),
-            bench_fdmt_fft_cuda<false>, p);
-        add(bench_name(Algo::kDDMTFFT, DMT_GPU_NAME, p),
-            bench_ddmt_fft_cuda<false>, p);
     }
 }
 

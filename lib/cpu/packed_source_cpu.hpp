@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 #include "dmt/common/types.hpp"
 
@@ -20,6 +21,9 @@ struct Source {
     SizeType row_bytes{0};
     SizeType nbits{32};
     SizeType nsamps{0};
+    /// Samples from n_valid on read as zero (the padding of a stream's short
+    /// last block).
+    SizeType n_valid{std::numeric_limits<SizeType>::max()};
 };
 
 // Samples [s0, s0 + n) of packed row @p row as float.
@@ -42,6 +46,14 @@ unpack_range(const uint8_t* row, SizeType s0, SizeType n, float* out) {
 
 inline void copy_samples(
     const Source& src, SizeType row, SizeType s0, SizeType n, float* out) {
+    if (s0 + n > src.n_valid) {
+        const SizeType keep = src.n_valid > s0 ? src.n_valid - s0 : 0;
+        std::fill(out + keep, out + n, 0.0F);
+        n = keep;
+        if (n == 0) {
+            return;
+        }
+    }
     if (src.f != nullptr) {
         std::copy_n(src.f + (row * src.nsamps) + s0, n, out);
         return;

@@ -36,13 +36,64 @@ namespace {
 /// Stores src[0 .. n) into a ring of `delay` slots at stream positions
 /// pos .. pos + n (slot = position mod delay), n <= delay: at most two
 /// contiguous copies instead of a remainder per sample.
-template <typename T>
+template <typename T, typename TS>
 void ring_store(
-    T* ring, SizeType delay, uint64_t pos, const T* src, SizeType n) {
+    T* ring, SizeType delay, uint64_t pos, const TS* src, SizeType n) {
     const auto slot   = static_cast<SizeType>(pos % delay);
     const SizeType n1 = std::min(n, delay - slot);
     std::copy_n(src, n1, ring + slot);
     std::copy_n(src + n1, n - n1, ring);
+}
+
+/// out[j] = tail[j] + ring[(slot + j) mod delay] for j < n <= delay: the
+/// integer search's ring reads as two contiguous runs, added in TOut.
+template <typename TIn, typename TR, typename TOut>
+void ring_add(const TIn* __restrict__ tail,
+              const TR* __restrict__ ring,
+              SizeType delay,
+              SizeType slot,
+              TOut* __restrict__ out,
+              SizeType n) noexcept {
+    const SizeType n1 = std::min(n, delay - slot);
+#pragma omp simd
+    for (SizeType j = 0; j < n1; ++j) {
+        out[j] = static_cast<TOut>(static_cast<TOut>(tail[j]) +
+                                   static_cast<TOut>(ring[slot + j]));
+    }
+#pragma omp simd
+    for (SizeType j = n1; j < n; ++j) {
+        out[j] = static_cast<TOut>(static_cast<TOut>(tail[j]) +
+                                   static_cast<TOut>(ring[j - n1]));
+    }
+}
+
+/// ring_add() for n <= delay samples whose head samples head[0 .. n) refill
+/// exactly the slots read (stream times slot .. slot + n): one pass that
+/// reads each slot, stores the head sample and adds.
+template <typename TIn, typename TR, typename TOut>
+void ring_swap_add(const TIn* __restrict__ tail,
+                   const TIn* __restrict__ head,
+                   TR* __restrict__ ring,
+                   SizeType delay,
+                   SizeType slot,
+                   TOut* __restrict__ out,
+                   SizeType n) noexcept {
+    const SizeType n1  = std::min(n, delay - slot);
+    TR* __restrict__ r = ring + slot;
+#pragma omp simd
+    for (SizeType j = 0; j < n1; ++j) {
+        const TR h = r[j];
+        r[j]       = static_cast<TR>(head[j]);
+        out[j]     = static_cast<TOut>(static_cast<TOut>(tail[j]) +
+                                       static_cast<TOut>(h));
+    }
+#pragma omp simd
+    for (SizeType j = n1; j < n; ++j) {
+        const TR h   = ring[j - n1];
+        ring[j - n1] = static_cast<TR>(head[j]);
+        out[j]       = static_cast<TOut>(static_cast<TOut>(tail[j]) +
+                                         static_cast<TOut>(h));
+    }
 }
 
 /**
@@ -995,7 +1046,9 @@ void fdmt_init_lag_pass(const TS* __restrict__ wf_sub,
             fdmt_init_before<Mode, TAcc>(wf_sub, hist_sub, j, hist_len, nsamps);
         acc[i] = first ? v : fdmt_init_add<TAcc>(acc[i], v);
     }
-    if (first) {
+    // The branches differ; clang-tidy compares the two omp simd loops only
+    // by their directive.
+    if (first) { // NOLINT(bugprone-branch-clone)
 #pragma omp simd
         for (SizeType i = nb; i < nsamps; ++i) {
             acc[i] = static_cast<TAcc>(wf_sub[i - k]);
@@ -1397,60 +1450,91 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                                Elem::kF32, // private path uses level_ptr<TInt>
                            .beam_stride = m_half_elems * sizeof(TInt)};
         }
-        const auto& grids = m_plan.get_container().grids[0];
-        for (SizeType b = 0; b < m_nbeams; ++b) {
+        const SizeType fuse = m_fuse_levels;
+        if (fuse > 0) {
+            // Levels 0..fuse in per-thread tiles; their merges advance
+            // their own rings (as the unfused loop below does after the
+            // sink), and the sink reads no level below fuse.
+            initialise_fused_search<TInt>(fuse, history);
+        } else {
+            const auto& grids = m_plan.get_container().grids[0];
+            for (SizeType b = 0; b < m_nbeams; ++b) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
-            for (SizeType c = 0; c < grids.size(); ++c) {
-                init_channel<TInt>(beam_input(b),
-                                   level_ptr<TInt>(0, b) +
-                                       grids[c].coord_offset * m_row_len[0],
-                                   c, b, fdmt_thread_id());
+                for (SizeType c = 0; c < grids.size(); ++c) {
+                    init_channel<TInt>(beam_input(b),
+                                       level_ptr<TInt>(0, b) +
+                                           grids[c].coord_offset * m_row_len[0],
+                                       c, b, fdmt_thread_id());
+                }
             }
         }
-        for (SizeType l = 0; l <= root; ++l) {
-            if (l > 0 && l < root) {
+        // Levels below m_search_narrow are uint16_t (only above fused
+        // tiles; the sink reads none of them), the rest TInt.
+        const SizeType narrow = fuse > 0 ? m_search_narrow : 0;
+        const auto by_level   = [&]<typename F>(SizeType l, F&& f) {
+            if (l < narrow) {
+                f.template operator()<uint16_t, uint16_t>();
+            } else if (l - 1 < narrow) {
+                f.template operator()<uint16_t, TInt>();
+            } else {
+                f.template operator()<TInt, TInt>();
+            }
+        };
+        for (SizeType l = fuse; l <= root; ++l) {
+            if (l > fuse && l < root) {
                 const auto reg_coords =
                     detail::fdmt_regular_coords(m_plan.get_container(), l);
-                for (SizeType b = 0; b < m_nbeams; ++b) {
-                    const auto* in = level_ptr<TInt>(l - 1, b);
-                    auto* out      = level_ptr<TInt>(l, b);
-                    const auto* hist =
-                        history + b * m_plan.get_tree_history_size();
+                by_level(l, [&]<typename TIn, typename TOut>() {
+                    for (SizeType b = 0; b < m_nbeams; ++b) {
+                        const auto* in = level_ptr<TIn>(l - 1, b);
+                        auto* out      = level_ptr<TOut>(l, b);
+                        auto* hist =
+                            history + b * m_plan.get_tree_history_size();
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                    for (SizeType k = 0; k < reg_coords; ++k) {
-                        const auto& op   = m_ops[l][k];
-                        const TInt* tail = in + op.tail;
-                        TInt* dst        = out + op.out;
-                        if (op.head == SIZE_MAX) {
-                            std::copy_n(tail, m_active, dst);
-                            continue;
-                        }
-                        // Samples before the delay read the ring (slot
-                        // = stream position mod delay, wrapping once);
-                        // the rest read the head row.
-                        const SizeType split = std::min(op.delay, m_active);
-                        if (split > 0) {
-                            const TInt* ring = hist + op.hist;
-                            SizeType slot =
-                                static_cast<SizeType>(m_stream_pos % op.delay);
-                            for (SizeType t = 0; t < split; ++t) {
-                                dst[t] = tail[t] + ring[slot];
-                                slot   = slot + 1 == op.delay ? 0 : slot + 1;
+                        for (SizeType k = 0; k < reg_coords; ++k) {
+                            const auto& op  = m_ops[l][k];
+                            const TIn* tail = in + op.tail;
+                            TOut* dst       = out + op.out;
+                            if (op.head == SIZE_MAX) {
+                                std::copy_n(tail, m_active, dst);
+                                continue;
+                            }
+                            // Samples before the delay read the ring (slot
+                            // = stream position mod delay, wrapping once);
+                            // the rest read the head row. The sink reads no
+                            // ring of a regular coordinate, so its ring
+                            // advances here, as the float search's does.
+                            const SizeType split = std::min(op.delay, m_active);
+                            if (split > 0) {
+                                const auto slot = static_cast<SizeType>(
+                                    m_stream_pos % op.delay);
+                                if (split == m_active) {
+                                    ring_swap_add(tail, in + op.head,
+                                                  hist + op.hist, op.delay,
+                                                  slot, dst, split);
+                                } else {
+                                    ring_add(tail, hist + op.hist, op.delay,
+                                             slot, dst, split);
+                                    ring_store(hist + op.hist, op.delay,
+                                               m_stream_pos + m_active - split,
+                                               in + op.head + m_active - split,
+                                               split);
+                                }
+                            }
+                            // Sample t >= split reads head row sample
+                            // t - delay (split == delay here, so the head
+                            // pointer starts at the row). Streamed, like
+                            // the transform's levels (fdmt_stream_merge).
+                            if (split < m_active) {
+                                fdmt_stream_merge<TOut>(
+                                    tail + split, in + op.head, dst + split,
+                                    m_active - split, 1.0F);
+                                // Before the loop's barrier, on this thread.
+                                fdmt_stream_fence();
                             }
                         }
-                        // Sample t >= split reads head row sample
-                        // t - delay (split == delay here, so the head
-                        // pointer starts at the row). Streamed, like
-                        // the transform's levels (fdmt_stream_merge).
-                        if (split < m_active) {
-                            fdmt_stream_merge<TInt>(tail + split, in + op.head,
-                                                    dst + split,
-                                                    m_active - split, 1.0F);
-                            // Before the loop's barrier, on this thread.
-                            fdmt_stream_fence();
-                        }
                     }
-                }
+                });
             }
             const SizeType source = l == root ? root - 1 : l;
             sink.consume(
@@ -1468,24 +1552,32 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                     .integer32_prev_state =
                         l > 0 ? as_u32(level_ptr<TInt>(l - 1, 0)) : nullptr,
                     .integer32_history = as_u32(history)});
-            // Advance only after the sink and the merge have read the
-            // old history. Each coordinate owns a disjoint ring.
-            if (l > 0) {
-                for (SizeType b = 0; b < m_nbeams; ++b) {
-                    const auto* in = level_ptr<TInt>(l - 1, b);
-                    auto* hist = history + b * m_plan.get_tree_history_size();
+            // The rings of the coordinates the sink reads (root and
+            // staggered subbands) advance only after it has read them.
+            // Each coordinate owns a disjoint ring.
+            if (l > fuse) {
+                const SizeType k_begin =
+                    l < root
+                        ? detail::fdmt_regular_coords(m_plan.get_container(), l)
+                        : 0;
+                by_level(l, [&]<typename TIn, typename>() {
+                    for (SizeType b = 0; b < m_nbeams; ++b) {
+                        const auto* in = level_ptr<TIn>(l - 1, b);
+                        auto* hist =
+                            history + b * m_plan.get_tree_history_size();
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                    for (SizeType k = 0; k < m_ops[l].size(); ++k) {
-                        const auto& op = m_ops[l][k];
-                        if (op.head == SIZE_MAX || op.delay == 0) {
-                            continue;
+                        for (SizeType k = k_begin; k < m_ops[l].size(); ++k) {
+                            const auto& op = m_ops[l][k];
+                            if (op.head == SIZE_MAX || op.delay == 0) {
+                                continue;
+                            }
+                            const SizeType keep = std::min(op.delay, m_active);
+                            ring_store(hist + op.hist, op.delay,
+                                       m_stream_pos + m_active - keep,
+                                       in + op.head + m_active - keep, keep);
                         }
-                        const SizeType keep = std::min(op.delay, m_active);
-                        ring_store(hist + op.hist, op.delay,
-                                   m_stream_pos + m_active - keep,
-                                   in + op.head + m_active - keep, keep);
                     }
-                }
+                });
             }
         }
         m_stream_pos += m_active;
@@ -1944,6 +2036,151 @@ void FDMTCpuEngine::initialise_fused_tiled(SizeType fuse) {
                         std::byte* out      = last ? final_out : nxt;
                         fused_tile_dispatch(cur, in_base, out, last, hist_b, l,
                                             cb, ce, ts, n);
+                        std::swap(cur, nxt);
+                        in_base = cb;
+                    }
+                }
+            }
+            fdmt_stream_fence();
+        }
+    }
+}
+
+template <typename TIn, typename TOut, typename TInt>
+void FDMTCpuEngine::fused_merge_tile_search(const TIn* __restrict__ in,
+                                            SizeType in_base,
+                                            TOut* __restrict__ out,
+                                            bool to_level,
+                                            TInt* __restrict__ hist_b,
+                                            SizeType l,
+                                            SizeType c_begin,
+                                            SizeType c_end,
+                                            SizeType ts,
+                                            SizeType n) noexcept {
+    const SizeType tile = m_fuse_tile;
+    const auto& ops     = m_ops[l];
+    SizeType* ring_pos  = m_tile_ring_pos[l].data();
+    for (SizeType k = c_begin; k < c_end; ++k) {
+        const auto& op  = ops[k];
+        const TIn* tail = in + ((op.tail_row - in_base) * tile);
+        TOut* o         = to_level ? out + op.out + ts
+                                   : out + ((op.out_row - c_begin) * tile);
+        if (op.head == SIZE_MAX) {
+            std::copy_n(tail, n, o);
+            continue;
+        }
+        const TIn* head  = in + ((op.head_row - in_base) * tile);
+        const SizeType d = op.delay;
+        // Samples j < split read stream time pos + j - d from the ring (slot
+        // = time mod d, as the unfused search and ring_store use); the rest
+        // read the tile's head row.
+        const SizeType split = std::min(d, n);
+        if (split > 0) {
+            SizeType& rp = ring_pos[k];
+            if (ts == 0) {
+                rp = static_cast<SizeType>(m_stream_pos % d);
+            }
+            TInt* ring = hist_b + op.hist;
+            if (split == n) {
+                ring_swap_add(tail, head, ring, d, rp, o, n);
+            } else {
+                ring_add(tail, ring, d, rp, o, split);
+                // Then keep this tile's last `split` head samples (stream
+                // times pos + n - split ..) for the next tile or block.
+                ring_store(ring, d, m_stream_pos + ts + n - split,
+                           head + n - split, split);
+            }
+            rp += n;
+            if (rp >= d) {
+                rp -= d;
+                if (rp >= d) {
+                    rp %= d;
+                }
+            }
+        }
+        if (split < n) {
+            if (to_level) {
+                fdmt_stream_merge<TOut>(tail + split, head, o + split,
+                                        n - split, 1.0F);
+            } else {
+#pragma omp simd
+                for (SizeType j = split; j < n; ++j) {
+                    o[j] = fdmt_add<TOut>(tail[j], head[j - split]);
+                }
+            }
+        }
+    }
+}
+
+template <typename TInt>
+void FDMTCpuEngine::initialise_fused_search(SizeType fuse, TInt* history) {
+    if (m_fuse_tile == 0) {
+        throw std::logic_error("FDMT integer search: fusion needs time tiles");
+    }
+    const auto& pc              = m_plan.get_container();
+    const SizeType ngroups      = pc.state_shape[fuse].nchans;
+    const auto tree_hist_stride = m_plan.get_tree_history_size();
+    const auto& grids0          = pc.grids[0];
+    const SizeType tile         = m_fuse_tile;
+    const SizeType n_active     = m_active;
+    const SizeType narrow       = m_search_narrow;
+
+    for (SizeType b = 0; b < m_nbeams; ++b) {
+        const FDMTInput input_b = beam_input(b);
+        TInt* hist_b            = history + (b * tree_hist_stride);
+        TInt* final_out         = level_ptr<TInt>(fuse, b);
+#pragma omp parallel num_threads(m_ws.nthreads)
+        {
+            const SizeType tid = fdmt_thread_id();
+#pragma omp for schedule(dynamic) nowait
+            for (SizeType g = 0; g < ngroups; ++g) {
+                const auto channels = detail::fdmt_group_channels(pc, fuse, g);
+                const SizeType c0b  = fused_coord_range(0, g, fuse).first;
+                for (SizeType ts = 0; ts < n_active; ts += tile) {
+                    const SizeType n  = std::min(tile, n_active - ts);
+                    FDMTInput input_t = input_b;
+                    input_t.t0 += ts;
+                    std::byte* cur  = m_ws.fused_a(tid);
+                    std::byte* nxt  = m_ws.fused_b(tid);
+                    const auto init = [&]<typename T0>() {
+                        for (SizeType c = channels.first; c < channels.second;
+                             ++c) {
+                            init_channel<T0>(
+                                input_t,
+                                reinterpret_cast<T0*>(cur) +
+                                    ((grids0[c].coord_offset - c0b) * tile),
+                                c, b, tid, n, tile);
+                        }
+                    };
+                    if (narrow > 0) {
+                        init.template operator()<uint16_t>();
+                    } else {
+                        init.template operator()<TInt>();
+                    }
+                    SizeType in_base = c0b;
+                    for (SizeType l = 1; l <= fuse; ++l) {
+                        // Not a structured binding: Clang cannot capture
+                        // one inside an OpenMP region.
+                        const auto range  = fused_coord_range(l, g, fuse);
+                        const SizeType cb = range.first;
+                        const SizeType ce = range.second;
+                        const bool last   = (l == fuse);
+                        const auto merge  = [&]<typename TIn, typename TOut>() {
+                            fused_merge_tile_search<TIn, TOut, TInt>(
+                                reinterpret_cast<const TIn*>(cur), in_base,
+                                last ? reinterpret_cast<TOut*>(final_out)
+                                     : reinterpret_cast<TOut*>(nxt),
+                                last, hist_b, l, cb, ce, ts, n);
+                        };
+                        // Levels below `narrow` are uint16_t (the sink
+                        // reads none of them).
+                        if (l < narrow) {
+                            merge.template operator()<uint16_t, uint16_t>();
+                        } else if (l - 1 < narrow) {
+                            merge.template operator()<uint16_t, TInt>();
+                        } else {
+                            merge.template operator()<TInt, TInt>();
+                        }
                         std::swap(cur, nxt);
                         in_base = cb;
                     }

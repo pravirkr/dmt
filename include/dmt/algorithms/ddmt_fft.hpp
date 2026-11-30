@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 #include "dmt/common/backend.hpp"
@@ -88,7 +89,7 @@ struct DDMTFFTMemoryEstimate {
     SizeType host_staging{0};
     /// GPU: pinned host bytes such a stream of host-memory execute() or
     /// execute_time_major() calls adds when the warm output reaches the
-    /// staging threshold (2 * min(max(1, nthreads), 4) * 8 MiB; 0 otherwise
+    /// staging threshold (16 MiB; 0 otherwise
     /// and on the CPU).
     SizeType host_pinned{0};
     /// Staging such a stream of execute_time_major() calls adds (packed
@@ -221,12 +222,16 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
     [[nodiscard]] int device() const noexcept;
     /// @brief Memory held now (see DDMTFFTMemoryUsage, estimate_memory()).
     [[nodiscard]] DDMTFFTMemoryUsage get_memory_usage() const noexcept;
+    /// @brief Human-readable summary: the plan (see DDMTPlan::summary()),
+    /// then the engine (backend, threads or device, beams, method, guard,
+    /// delays) and its memory breakdown.
+    [[nodiscard]] std::string summary() const;
     /// @brief Options in effect (method resolved: never kAuto).
     [[nodiscard]] DDMTFFTOptions get_options() const noexcept;
     /// @brief How the channel sum runs: "nufft" (one uniform grid),

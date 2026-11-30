@@ -487,7 +487,6 @@ public:
                       const detail::DDMTFFTEngineConfig& cfg)
         : m_plan(plan),
           m_device_id(cfg.exec.device),
-          m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_nbeams(cfg.nbeams),
           m_opts(cfg.options),
           m_model(plan, cfg.options.guard),
@@ -495,7 +494,7 @@ public:
           m_ndm(m_model.dm.size()),
           m_nact(m_model.active.size()),
           m_ctx(m_model.context()),
-          m_host(cfg.exec.device, cfg.exec.nthreads) {
+          m_host(cfg.exec.device) {
         gpu_utils::set_device(m_device_id);
         // Estimate-only: every buffer is sized, none allocated.
         const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
@@ -598,7 +597,7 @@ public:
         const auto rows = m_nbeams * m_nchans;
         const auto out  = m_nbeams * m_ndm * nsamps * sizeof(float);
         DDMTFFTMemoryEstimate e{.usage = memory_usage()};
-        e.host_pinned = detail::host_staging_pinned_bytes(out, m_nthreads);
+        e.host_pinned = detail::host_staging_pinned_bytes(out);
         if (m_plan.get_nbits() == 32) {
             e.host_staging = (rows * nsamps * sizeof(float)) + out;
         } else {
@@ -748,7 +747,6 @@ protected:
 private:
     const plans::DDMTPlan& m_plan; // owned by the DDMTFFT facade
     int m_device_id;
-    int m_nthreads;
     SizeType m_nbeams;
     DDMTFFTOptions m_opts;
     ddmt_fft::DelayModel m_model;
@@ -852,13 +850,15 @@ private:
         const auto limit = spread_smem_limit();
         if (p->fine_grid() * sizeof(float2) > limit) {
             throw std::runtime_error(fmt::format(
-                "DDMTFFT (gpu): a NUFFT grid of {} cells exceeds the {} B of "
+                "DDMTFFT (" DMT_GPU_NAME
+                "): a NUFFT grid of {} cells exceeds the {} B of "
                 "dynamic shared memory per block the spread kernel can take",
                 p->fine_grid(), limit));
         }
         if (static_cast<SizeType>(p->width()) > kMaxWidth ||
             p->kernel_degree() != p->width() + 2) {
-            throw std::logic_error("DDMTFFT (gpu): unexpected NUFFT kernel");
+            throw std::logic_error("DDMTFFT (" DMT_GPU_NAME
+                                   "): unexpected NUFFT kernel");
         }
         auto run  = std::make_unique<GpuRun>();
         run->run  = r;
@@ -879,7 +879,7 @@ private:
             nufft::Type1Plan::width_for(m_opts.tolerance), [&](auto w) {
                 limit = gpu_utils::dynamic_smem_limit(
                     kernel_nufft_spread<decltype(w)::value>, m_device_id,
-                    "DDMTFFT (gpu): shared memory limit");
+                    "DDMTFFT (" DMT_GPU_NAME "): shared memory limit");
             });
         return limit;
     }
@@ -894,7 +894,7 @@ private:
             gpu_utils::raise_dynamic_smem(
                 kernel_nufft_spread<decltype(w)::value>,
                 m_nf_max * sizeof(float2),
-                "DDMTFFT (gpu): NUFFT shared memory");
+                "DDMTFFT (" DMT_GPU_NAME "): NUFFT shared memory");
         });
         m_spread_smem_set = true;
     }
@@ -920,8 +920,8 @@ private:
             f(std::integral_constant<int, 8>{});
             break;
         default:
-            throw std::logic_error(
-                fmt::format("DDMTFFT (gpu): NUFFT width {} unsupported", w));
+            throw std::logic_error(fmt::format(
+                "DDMTFFT (" DMT_GPU_NAME "): NUFFT width {} unsupported", w));
         }
     }
 
@@ -1170,7 +1170,7 @@ private:
                 "DDMTFFT: zero output");
         }
         update_history(data, n_new, st);
-        gpu_utils::check_last_gpu_error("DDMTFFT (gpu) kernels");
+        gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
     void run_segment(GpuGeometry& g,

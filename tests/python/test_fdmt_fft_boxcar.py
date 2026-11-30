@@ -15,9 +15,9 @@ from dmtlib import (
 )
 
 try:
-    from ._helpers import sorted_candidates
+    from ._helpers import pack_lsb_first, sorted_candidates
 except ImportError:
-    from _helpers import sorted_candidates
+    from _helpers import pack_lsb_first, sorted_candidates
 
 NCHANS = 64
 NSAMPS = 2048
@@ -139,8 +139,10 @@ def test_contract_and_validation() -> None:
     subbands = FDMTPlan(1100, 1500, 8, 256, 0.001, dt_grid=[0, 5, 9], subband_depth=1)
     with pytest.raises(ValueError, match="subband"):
         FDMTFFTBoxcar(subbands, BoxcarConfig(8))
-    with pytest.raises(ValueError, match="packed"):
-        FDMTFFTBoxcar(plan, BoxcarConfig(8, input_nbits=8, input_mean=1))
+    with pytest.raises(ValueError, match="input_nbits"):
+        FDMTFFTBoxcar(plan, BoxcarConfig(8, input_nbits=3, input_mean=1))
+    with pytest.raises(ValueError, match="mean"):
+        FDMTFFTBoxcar(plan, BoxcarConfig(8, input_nbits=8, input_mean=300))
     search = FDMTFFTBoxcar(plan, BoxcarConfig(8), kill_mask=[1, 1, 0, 1, 1, 1, 1, 1])
     as_array = FDMTFFTBoxcar(
         plan, BoxcarConfig(8), kill_mask=np.array([1, 1, 0, 1, 1, 1, 1, 1])
@@ -158,6 +160,106 @@ def test_contract_and_validation() -> None:
     assert "FDMTFFTBoxcar" in repr(search)
     integer = FDMTFFTBoxcar(plan, BoxcarConfig(8), fractional_delays=False)
     assert integer.output_latency == 0
+    assert integer.search_latency == 0
+    assert search.search_latency == search.output_latency > 0
+
+
+@pytest.mark.parametrize("backend", backends())
+@pytest.mark.parametrize("nbits", [8, 4])
+def test_packed_input_is_code_minus_mean(backend: str, nbits: int) -> None:
+    # Packed codes search as the float rows code - input_mean, bit for bit,
+    # through the stream and a short last block whose padding is garbage.
+    plan = FDMTPlan(1100, 1500, 16, 512, 0.001, dt_grid=[0, 6, 15, 31])
+    mean, sigma = (100.0, 8.0) if nbits == 8 else (7.0, 2.0)
+    top = (1 << nbits) - 1
+    rng = np.random.default_rng(23)
+    codes = np.clip(
+        np.round(mean + sigma * rng.standard_normal((4, 16, 512))), 0, top
+    ).astype(np.uint32)
+    codes[1, :, 200:210] = top
+    floats = (codes - np.float32(mean)).astype(np.float32)
+    n_tail = 200
+    codes[3, :, n_tail:] = top
+    floats[3, :, n_tail:] = 500.0
+    fcfg = BoxcarConfig(16, detect_thresh=4.0, noise_sigma=sigma)
+    pcfg = BoxcarConfig(
+        16, detect_thresh=4.0, noise_sigma=sigma, input_nbits=nbits, input_mean=mean
+    )
+    f = FDMTFFTBoxcar(plan, fcfg, backend=backend)
+    p = FDMTFFTBoxcar(plan, pcfg, backend=backend)
+    assert p.memory_usage.staging > f.memory_usage.staging
+    assert f"packed {nbits}-bit input" in p.summary()
+    got, want = [], []
+    for k in range(3):
+        want.append(f.execute(floats[k]).candidates)
+        got.append(p.execute(pack_lsb_first(codes[k], nbits)).candidates)
+    want.append(f.drain(floats[3], n_tail=n_tail).candidates)
+    got.append(p.drain(pack_lsb_first(codes[3], nbits), n_tail=n_tail).candidates)
+    want_all, got_all = sorted_candidates(want), sorted_candidates(got)
+    assert len(want_all) > 4
+    np.testing.assert_array_equal(got_all, want_all)
+    with pytest.raises(ValueError, match="float32"):
+        FDMTFFTBoxcar(plan, pcfg, backend=backend).execute(floats[0])
+    with pytest.raises(ValueError, match="uint8"):
+        FDMTFFTBoxcar(plan, fcfg, backend=backend).execute(
+            pack_lsb_first(codes[0], nbits)
+        )
+
+
+@pytest.mark.parametrize("backend", backends())
+def test_drain_tail_ignores_the_padding(backend: str) -> None:
+    # drain(tail, n_tail): the samples from n_tail on read as zero, whatever
+    # they hold, and the stream ends at the tail's n_tail-th sample.
+    plan = FDMTPlan(1100, 1500, NCHANS, NSAMPS, 0.001, dt_grid=GRID)
+    rng = np.random.default_rng(29)
+    data = rng.standard_normal((2, NCHANS, NSAMPS), dtype=np.float32)
+    n_tail = 777
+    zeros, garbage = data[1].copy(), data[1].copy()
+    zeros[:, n_tail:] = 0.0
+    garbage[:, n_tail:] = 1.0e3
+    cfg = BoxcarConfig(16, detect_thresh=2.5, max_cands_per_dm=0)
+    cfg.max_candidates = 200000
+    found = []
+    for tail in (zeros, garbage):
+        search = FDMTFFTBoxcar(plan, cfg, backend=backend)
+        first = search.execute(data[0])
+        last = search.drain(tail, n_tail=n_tail)
+        assert search.searched_nsamps == NSAMPS + n_tail
+        cands = sorted_candidates([first.candidates, last.candidates])
+        assert (cands["end_sample"] < NSAMPS + n_tail).all()
+        found.append(cands)
+        with pytest.raises(RuntimeError, match="drained"):
+            search.execute(data[0])
+        search.reset_history()
+        with pytest.raises(ValueError, match="n_tail"):
+            search.drain(tail, n_tail=0)
+        with pytest.raises(ValueError, match="n_tail"):
+            search.drain(tail, n_tail=NSAMPS + 1)
+    assert len(found[0]) > 100
+    np.testing.assert_array_equal(found[1], found[0])
+
+
+@pytest.mark.parametrize("backend", backends())
+def test_estimate_minimum_memory(backend: str) -> None:
+    plan = FDMTPlan(1000.0, 1500.0, NCHANS, 4096, 0.001, 80)
+    for cfg in (
+        BoxcarConfig(32),
+        BoxcarConfig(32, input_nbits=2, input_mean=1.5),
+    ):
+        est = FDMTFFTBoxcar.estimate_minimum_memory(plan, cfg, backend=backend)
+        assert est.usage.budgeted <= est.max_memory_bytes
+        assert (
+            est.chunk_nsamps
+            < FDMTFFTBoxcar.estimate_memory(plan, cfg, backend=backend).chunk_nsamps
+        )
+        search = FDMTFFTBoxcar(
+            plan, cfg, backend=backend, max_memory_bytes=est.max_memory_bytes
+        )
+        assert search.chunk_nsamps == est.chunk_nsamps
+        with pytest.raises(ValueError, match="max_memory_bytes"):
+            FDMTFFTBoxcar.estimate_memory(
+                plan, cfg, backend=backend, max_memory_bytes=est.max_memory_bytes - 1
+            )
 
 
 @pytest.mark.parametrize("backend", backends())

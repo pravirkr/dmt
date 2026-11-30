@@ -10,6 +10,7 @@
 #include "dmt/fft.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
+#include "fdmt_fft_boxcar_cases.hpp"
 #include "fdmt_fft_boxcar_estimates.hpp"
 #include "fdmt_fft_boxcar_reference.hpp"
 #include "test_random.hpp"
@@ -175,10 +176,8 @@ TEST_CASE("FDMTFFTBoxcar validates its configuration", "[boxcar][cpu]") {
     subbands.max_boxcar = 8;
     CHECK_THROWS_AS(FDMTFFTBoxcar(subband_plan, subbands),
                     std::invalid_argument);
-    BoxcarConfig packed;
-    packed.max_boxcar  = 8;
-    packed.input_nbits = 8;
-    CHECK_THROWS_AS(FDMTFFTBoxcar(plan, packed), std::invalid_argument);
+    CHECK_THROWS_WITH(FDMTFFTBoxcar(subband_plan, subbands),
+                      Catch::Matchers::ContainsSubstring("subband_depth"));
     BoxcarConfig masks;
     masks.max_boxcar     = 8;
     masks.per_call_masks = true; // FDMTBoxcar only
@@ -375,6 +374,21 @@ TEST_CASE("FDMTFFTBoxcar drain() searches the last latency samples",
         append(again, search.drain());
         compare(again, drained);
     }
+}
+
+TEST_CASE("FDMTFFTBoxcar packed input equals float code - mean",
+          "[boxcar][cpu]") {
+    check_packed(Exec::cpu(2));
+}
+
+TEST_CASE("FDMTFFTBoxcar drain(tail) ends the stream at the tail",
+          "[boxcar][cpu]") {
+    check_drain_tail(Exec::cpu());
+}
+
+TEST_CASE("FDMTFFTBoxcar estimate_minimum_memory is the smallest budget",
+          "[boxcar][cpu][budget]") {
+    check_minimum_memory(Exec::cpu());
 }
 
 TEST_CASE("FDMTFFTBoxcar memory budget shortens the segments",

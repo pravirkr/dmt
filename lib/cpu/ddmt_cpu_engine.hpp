@@ -220,7 +220,7 @@ struct Tiling {
                 continue;
             }
             const auto s = tile_spread(pc, t);
-            if (s <= static_cast<SizeType>(time_tile)) {
+            if (std::cmp_less_equal(s, time_tile)) {
                 tdm    = t;
                 spread = static_cast<int>(s);
                 break;

@@ -18,7 +18,7 @@ def test_fdmt_gpu_matches_cpu(gpu_backend: str) -> None:
     cpu = FDMT(1000.0, 1500.0, 16, 64, 0.001, 8, mode="roll")
     gpu = on(gpu_backend, FDMT, 1000.0, 1500.0, 16, 64, 0.001, 8, mode="roll")
     np.testing.assert_allclose(
-        gpu.execute(waterfall), cpu.execute(waterfall), rtol=2e-3, atol=2e-3
+        gpu.execute(waterfall), cpu.execute(waterfall), rtol=1e-4, atol=1e-4
     )
 
 
@@ -28,7 +28,7 @@ def test_fdmt_fft_gpu_matches_cpu(gpu_backend: str) -> None:
     cpu = FDMTFFT(1000.0, 1500.0, 16, 64, 0.001, 8, mode="roll")
     gpu = on(gpu_backend, FDMTFFT, 1000.0, 1500.0, 16, 64, 0.001, 8, mode="roll")
     np.testing.assert_allclose(
-        gpu.execute(waterfall), cpu.execute(waterfall), rtol=2e-3, atol=2e-3
+        gpu.execute(waterfall), cpu.execute(waterfall), rtol=1e-4, atol=1e-4
     )
 
 
@@ -230,7 +230,7 @@ def test_fdmt_gpu_execute_out_buffer(gpu_backend: str) -> None:
     out = np.empty(2 * gpu.plan.dmt_size, dtype=np.float32)
     got = gpu.execute(waterfall, out=out)
     assert np.shares_memory(got, out)
-    np.testing.assert_allclose(got, cpu.execute(waterfall), rtol=2e-3, atol=2e-3)
+    np.testing.assert_allclose(got, cpu.execute(waterfall), rtol=1e-4, atol=1e-4)
 
 
 def test_fdmt_history_moves_between_cpu_and_gpu(gpu_backend: str) -> None:

@@ -18,7 +18,6 @@
 #include "fdmt_boxcar_reference.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
-#include "test_sized.hpp"
 
 using namespace dmt;
 using algorithms::FDMTBoxcar;
@@ -77,13 +76,14 @@ FDMTBoxcarMemoryEstimate check_minimum(const plans::FDMTPlan& plan,
 /// path starts to be chosen).
 void check_monotone(const plans::FDMTPlan& plan,
                     const BoxcarConfig& cfg,
-                    Exec exec,
-                    bool full) {
+                    Exec exec) {
     const SizeType lo = check_minimum(plan, cfg, exec).max_memory_bytes;
     const SizeType hi =
         estimate(plan, cfg, exec, SizeType{1} << 40).usage.budgeted() * 5 / 4;
     REQUIRE(hi > lo);
-    const SizeType kSteps = full ? 128 : 24;
+    // Estimates only: a fine sweep is cheap and finds every configuration
+    // boundary of these plans (24 steps miss two at depth 1).
+    const SizeType kSteps = 128;
     std::set<SizeType> usages;
     for (SizeType k = 0; k <= kSteps; ++k) {
         const SizeType b = lo + ((hi - lo) * k / kSteps);
@@ -118,22 +118,18 @@ BoxcarConfig small_config() {
     return cfg;
 }
 
-void check_backend(Exec exec, bool full) {
+void check_backend(Exec exec) {
     SECTION("tree-only plan (no smaller path)") {
-        check_monotone(grid_plan(16, 4096, 300, 0), small_config(), exec, full);
+        check_monotone(grid_plan(16, 4096, 300, 0), small_config(), exec);
     }
     SECTION("full band, 512 channels") {
-        check_monotone(grid_plan(512, 4096, 400, 0), small_config(), exec,
-                       full);
+        check_monotone(grid_plan(512, 4096, 400, 0), small_config(), exec);
     }
     SECTION("subband search, depth 1") {
-        check_monotone(grid_plan(256, 4096, 600, 1), small_config(), exec,
-                       full);
+        check_monotone(grid_plan(256, 4096, 600, 1), small_config(), exec);
     }
     SECTION("subband search, depth 2") {
-        const auto plan = full ? grid_plan(1024, 8192, 1500, 2)
-                               : grid_plan(512, 4096, 800, 2);
-        check_monotone(plan, small_config(), exec, full);
+        check_monotone(grid_plan(512, 4096, 800, 2), small_config(), exec);
     }
     SECTION("a plan whose budget search overshoots and narrows (GPU)") {
         check_minimum(grid_plan(2048, 4096, 600, 1), small_config(), exec);
@@ -228,9 +224,9 @@ void check_minimum_equals_default(Exec exec) {
 
 } // namespace
 
-DMT_SIZED_TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
-                    "[boxcar][memory][cpu]") {
-    check_backend(Exec::cpu(), full);
+TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
+          "[boxcar][memory][cpu]") {
+    check_backend(Exec::cpu());
     SECTION("an instance built at the minimum stays within it") {
         const auto plan = grid_plan(256, 4096, 600, 1);
         const auto m    = check_minimum(plan, small_config(), Exec::cpu());
@@ -271,7 +267,7 @@ TEST_CASE("FDMTBoxcar minimum memory on short blocks (CPU)",
 #ifdef DMT_ENABLE_GPU
 TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (GPU)",
           "[boxcar][memory][gpu]") {
-    check_backend(test::gpu_exec(), true);
+    check_backend(test::gpu_exec());
 }
 
 TEST_CASE("FDMTBoxcar candidates at estimate_minimum_memory match default "

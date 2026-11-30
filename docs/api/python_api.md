@@ -72,19 +72,26 @@
 
 Every engine runs on the backend given by its keyword-only `backend=`
 argument (`"cpu"` by default; `"cuda"` or `"hip"` when that backend is in the
-build), with `nthreads` setting OpenMP threads on the CPU (or host-staging
-worker threads on a GPU, default 1) and `device` selecting the GPU ordinal.
+build), with `nthreads` setting OpenMP threads on the CPU (GPU backends
+ignore it) and `device` selecting the GPU ordinal.
 `available_backends()` lists the backends in the installed build; asking for any other raises `ValueError`. NumPy
 inputs and outputs work on every backend: a GPU backend copies the input to
 the device and the result back, and blocks until it is on the host. The
 stepper's `view_*` methods return host views of the current level (a host
 snapshot on a GPU).
 
-On a GPU backend, `execute()` (and DDMT's `execute_time_major()`), the FDMT
-steppers' `reset()`, and `save_history()`/`load_history()` of `FDMT`,
-`FDMTFFT`, `DDMT`, `SDMT`, `DDMTFFT` and `CohFDMT` also take device arrays:
-PyTorch tensors, CuPy arrays, Numba device arrays, or any other `__dlpack__`
-or `__cuda_array_interface__` (CAI) array on the engine's device. They are
+Packed `DDMT` / `SDMT` output is `int32` (`float32` on every other engine),
+and `kill_mask` is positional on the DDMT family but keyword-only on the FDMT
+family; see [quirks and gotchas](../pipeline_guide/quirks_and_gotchas.md).
+
+On a GPU backend, `execute()` (and `DDMT`/`SDMT`'s `execute_time_major()`,
+`FDMT`/`FDMTFFT`'s `execute_tail()`), the FDMT steppers' `reset()`, and
+`save_history()`/`load_history()` of `FDMT`, `FDMTFFT`, `DDMT`, `SDMT`,
+`DDMTFFT` and `CohFDMT` also take device arrays, as do `execute()` and
+`drain(tail, ...)` of `FDMTBoxcar` and `FDMTFFTBoxcar` (reading device input
+in place and returning host candidates): PyTorch tensors, CuPy arrays, Numba
+device arrays, or any other `__dlpack__` or `__cuda_array_interface__` (CAI)
+array on the engine's device. They are
 read and written in place, without copies (the
 [zero-copy GPU arrays tutorial](../tutorials/08_gpu_zero_copy_arrays.ipynb)
 walks through a full GPU pipeline):

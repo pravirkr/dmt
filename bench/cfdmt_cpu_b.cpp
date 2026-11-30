@@ -154,7 +154,7 @@ static void BM_cfdmt_stage_inverse_fft_roofline(benchmark::State& state) {
 
 // {nthreads, t_p [us], dt_step, DM width [pc/cc] from DM 50}
 #define CFDMT_ARGS                                                             \
-    ArgsProduct({{1, 8}, {10}, {16}, {10, 200}})                               \
+    ArgsProduct({{8}, {10}, {16}, {10, 200}})                                  \
         ->Unit(benchmark::kMillisecond)                                        \
         ->UseRealTime()
 

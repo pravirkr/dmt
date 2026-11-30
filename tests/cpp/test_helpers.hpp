@@ -37,7 +37,9 @@ namespace dmt::test {
 /// clang may fold it to another value (-Wnan-infinity-disabled).
 inline void set_float_bits(float& x, std::uint32_t bits) noexcept {
     static_assert(sizeof(x) == sizeof(bits));
-    std::memcpy(&x, &bits, sizeof(x));
+    const volatile std::uint32_t vbits = bits;
+    const std::uint32_t raw            = vbits;
+    std::memcpy(&x, &raw, sizeof(x));
 }
 
 // Default observation parameters reused across FDMT-family tests.

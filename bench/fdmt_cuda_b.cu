@@ -126,13 +126,11 @@ BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed)
     const DeviceSpan<float> dmt_span(thrust::raw_pointer_cast(dmt_d.data()),
                                      dmt_d.size());
     if (nbits == 32) {
-        for (auto _ : state) {
-            GPUEventTimer raii{state};
-            fdmt_cuda.execute(DeviceSpan<const float>(
-                                  thrust::raw_pointer_cast(waterfall_d.data()),
-                                  waterfall_d.size()),
-                              dmt_span);
-        }
+        const DeviceSpan<const float> wf_span(
+            thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
+        fdmt_cuda.execute(wf_span, dmt_span); // history fill, untimed
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        gpu_timed_loop(state, [&] { fdmt_cuda.execute(wf_span, dmt_span); });
         return;
     }
     std::vector<uint8_t> packed_h(
@@ -144,45 +142,10 @@ BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed)
     thrust::device_vector<uint8_t> packed_d(packed_h.begin(), packed_h.end());
     const DeviceSpan<const uint8_t> packed_span(
         thrust::raw_pointer_cast(packed_d.data()), packed_d.size());
-    for (auto _ : state) {
-        GPUEventTimer raii{state};
-        fdmt_cuda.execute(packed_span, nbits, dmt_span);
-    }
-}
-
-// Host round trip (H2D input copy + transform + D2H output). Args: (nsamps,
-// nbits [32 = float]). Packed input moves 32 / nbits times fewer bytes over
-// PCIe; int_tree is on for packed input.
-BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_host_cuda)
-(benchmark::State& state) {
-    const auto nbits = static_cast<SizeType>(state.range(1));
-    FDMT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                   "valid", bench_gpu_exec());
-    std::vector<float> dmt_h(fdmt_cuda.get_plan().get_buffer_size(), 0.0F);
-    std::mt19937 gen(42);
-    if (nbits == 32) {
-        std::vector<float> wf_h(nchans * nsamps);
-        std::uniform_real_distribution<float> dis(0.0F, 1.0F);
-        for (auto& v : wf_h) {
-            v = dis(gen);
-        }
-        for (auto _ : state) {
-            GPUEventTimer raii{state};
-            fdmt_cuda.execute(std::span<const float>(wf_h),
-                              std::span<float>(dmt_h));
-        }
-        return;
-    }
-    std::vector<uint8_t> packed_h(
-        nchans * bit_pack_utils::packed_row_bytes(nsamps, nbits));
-    for (auto& b : packed_h) {
-        b = static_cast<uint8_t>(gen() & 0xFFU);
-    }
-    for (auto _ : state) {
-        GPUEventTimer raii{state};
-        fdmt_cuda.execute(std::span<const uint8_t>(packed_h), nbits,
-                          std::span<float>(dmt_h));
-    }
+    fdmt_cuda.execute(packed_span, nbits, dmt_span); // history fill, untimed
+    BENCH_GPU_TRY(cudaDeviceSynchronize());
+    gpu_timed_loop(state,
+                   [&] { fdmt_cuda.execute(packed_span, nbits, dmt_span); });
 }
 
 constexpr size_t kMinNsamps = 1 << 11;
@@ -206,10 +169,6 @@ BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed) // NOLINT
     ->ArgsProduct({{1 << 14, 1 << 15}, {32}, {0}, {0, 1, 2, 3, 4, 5, -1}})
     ->ArgsProduct({{1 << 14, 1 << 15}, {1}, {1}, {0, 1, 2, 3, 4, 5, -1}})
     ->ArgsProduct({{1 << 14, 1 << 15}, {2, 4, 8, 16}, {0, 1}, {0, -1}})
-    ->UseManualTime();
-
-BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_execute_host_cuda) // NOLINT
-    ->ArgsProduct({{1 << 14, 1 << 15}, {32, 1, 2, 4, 8}})
     ->UseManualTime();
 
 // BENCHMARK_MAIN();

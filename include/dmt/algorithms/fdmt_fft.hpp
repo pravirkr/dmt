@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -69,11 +70,16 @@ namespace dmt::algorithms {
  * Runs on the backend chosen by the `Exec` constructor argument. The output
  * is compact: nbeams * plan.get_dmt_size() floats. Host memory works on every
  * backend (a GPU backend stages input/output device buffers and, when the
- * output plane reaches 2 * min(max(1, nthreads), 4) * 8 MiB, pipelines
- * device-to-host copies through that many pinned host bytes across up to
- * min(nthreads, 4) host worker threads, reported in get_memory_usage().pinned
+ * output plane reaches 16 MiB, pipelines device-to-host copies through two
+ * 8 MiB pinned host buffers on the calling thread, reported in
+ * get_memory_usage().pinned
  * and estimate_memory().host_pinned, and blocks); device memory (`DeviceSpan`)
  * works on GPU backends only, asynchronous on the given Stream.
+ *
+ * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB) bounds what
+ * the constructor allocates, as on FDMT; over it the overlap-save segments are
+ * shortened (see the first constructor). A stream's short last block goes
+ * through execute_tail().
  */
 class FDMTFFT {
 public:
@@ -91,9 +97,8 @@ public:
      * @param use_box_smearing Whether to account for intra-channel smearing
      * (default: true).
      * @param mode Mode: "valid", "full", or "roll" (default: "valid").
-     * @param exec Backend and its resources (default: CPU, 1 thread). On a
-     * GPU, `Exec::cuda(device, nthreads)` sets the host worker threads that
-     * stage a host-memory result through pinned buffers (see above).
+     * @param exec Backend and its resources (default: CPU, 1 thread). GPU
+     * backends ignore `exec.nthreads` (host-side work runs on one thread).
      * @param nbeams Number of batched beams (default: 1).
      * @param fractional_delays True by default, and by the nature of the
      * Fourier-domain tree: every merge shifts its head by a real-valued,
@@ -104,6 +109,20 @@ public:
      * only for equivalence tests against FDMT. See the class notes.
      * @param kill_mask Optional per-channel mask (size nchans, 1 = keep,
      * 0 = kill; empty keeps every channel). Killed channels read as zero.
+     * @param max_memory_bytes Budget for what the constructor allocates
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB).
+     * Over it, execute()'s overlap-save segments are shortened (each try
+     * halves the transform length; estimate_memory().chunk_nsamps reports
+     * the segment) until the instance fits; throws std::invalid_argument,
+     * naming the budget and the memory at the shortest segment, when nothing
+     * fits (mode "roll" transforms the whole block at once and cannot be
+     * shortened). Under the budget the segments are those chosen for speed,
+     * so the output does not depend on it. Shorter segments change the
+     * output as FDMTFFTBoxcar's do: by float rounding with integer delays,
+     * and with fractional delays by the interpolation kernel's tail beyond
+     * the guard. Not budgeted (allocated on first use, as before): the
+     * stepper's level-by-level state (reset()), the time-major unpack
+     * buffer, and on a GPU the staging of host-memory calls.
      */
     FDMTFFT(float f_min,
             float f_max,
@@ -118,7 +137,8 @@ public:
             Exec exec                          = {},
             SizeType nbeams                    = 1,
             bool fractional_delays             = true,
-            std::span<const uint8_t> kill_mask = {});
+            std::span<const uint8_t> kill_mask = {},
+            SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
     /// @brief Constructs an FDMTFFT engine with a custom delay trial grid
     /// (see the first constructor for the other parameters).
@@ -133,7 +153,8 @@ public:
             Exec exec                          = {},
             SizeType nbeams                    = 1,
             bool fractional_delays             = true,
-            std::span<const uint8_t> kill_mask = {});
+            std::span<const uint8_t> kill_mask = {},
+            SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
     /// @brief Constructs an FDMTFFT engine with a custom DM trial grid in
     /// pc/cm^3 (see the first constructor for the other parameters).
@@ -148,7 +169,8 @@ public:
             Exec exec                          = {},
             SizeType nbeams                    = 1,
             bool fractional_delays             = true,
-            std::span<const uint8_t> kill_mask = {});
+            std::span<const uint8_t> kill_mask = {},
+            SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs an FDMTFFT engine from a prepared plan, e.g. one
@@ -156,15 +178,16 @@ public:
      * staggered subbands the stepper then exposes. The mode is the plan's.
      *
      * @param plan The plan, copied into the instance.
-     * @param use_box_smearing, exec, nbeams, fractional_delays, kill_mask
-     * See the first constructor.
+     * @param use_box_smearing, exec, nbeams, fractional_delays, kill_mask,
+     * max_memory_bytes See the first constructor.
      */
     explicit FDMTFFT(plans::FDMTPlan plan,
                      bool use_box_smearing              = true,
                      Exec exec                          = {},
                      SizeType nbeams                    = 1,
                      bool fractional_delays             = true,
-                     std::span<const uint8_t> kill_mask = {});
+                     std::span<const uint8_t> kill_mask = {},
+                     SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
 
     /**
      * @brief Memory an instance built with these arguments would allocate,
@@ -175,7 +198,8 @@ public:
      * makes its cuFFT plans (for their exact work-area sizes) but allocates
      * neither the work areas nor any buffer; the CUDA context is not
      * counted (nor in get_memory_usage()). One overload per constructor,
-     * with the same arguments.
+     * with the same arguments; throws as the constructor would when nothing
+     * fits max_memory_bytes.
      */
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(float f_min,
@@ -191,7 +215,8 @@ public:
                     Exec exec                          = {},
                     SizeType nbeams                    = 1,
                     bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {});
+                    std::span<const uint8_t> kill_mask = {},
+                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(float f_min,
                     float f_max,
@@ -204,7 +229,8 @@ public:
                     Exec exec                          = {},
                     SizeType nbeams                    = 1,
                     bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {});
+                    std::span<const uint8_t> kill_mask = {},
+                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(float f_min,
                     float f_max,
@@ -217,14 +243,16 @@ public:
                     Exec exec                          = {},
                     SizeType nbeams                    = 1,
                     bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {});
+                    std::span<const uint8_t> kill_mask = {},
+                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(const plans::FDMTPlan& plan,
                     bool use_box_smearing              = true,
                     Exec exec                          = {},
                     SizeType nbeams                    = 1,
                     bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {});
+                    std::span<const uint8_t> kill_mask = {},
+                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
     ~FDMTFFT();
     FDMTFFT(FDMTFFT&&) noexcept;
@@ -241,7 +269,7 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
     [[nodiscard]] Backend backend() const noexcept;
-    /// @brief OpenMP threads (CPU) or host-staging worker cap (GPU).
+    /// @brief OpenMP threads on the CPU; 1 on a GPU backend.
     [[nodiscard]] int nthreads() const noexcept;
     /// @brief Device ordinal used (GPU backend); -1 on the CPU backend.
     [[nodiscard]] int device() const noexcept;
@@ -264,6 +292,10 @@ public:
     /// least 80% of every transform is output (each transform also carries
     /// the overlap history); the plan's nsamps in the other modes.
     [[nodiscard]] SizeType get_suggested_nsamps() const noexcept;
+    /// @brief Human-readable summary: the plan (see FDMTPlan::summary()),
+    /// then the engine configuration (backend, mode, threads or device,
+    /// beams, delays, segments, latency) and its memory breakdown.
+    [[nodiscard]] std::string summary() const;
 
     /**
      * @brief Executes the end-to-end FDMT-FFT transform in a single shot.
@@ -305,6 +337,50 @@ public:
     void execute_time_major(std::span<const uint8_t> filterbank_packed,
                             SizeType nbits,
                             std::span<float> dmt);
+
+    /**
+     * @brief The stream's last, short block (mode "valid"): only the first
+     * @p n_tail samples of each channel are data.
+     *
+     * Takes a whole block, laid out as for execute() (float or packed, host
+     * or device memory; the same overloads); its samples from @p n_tail on
+     * are padding and read as zero, whatever they hold. Output sample o is
+     * stream time block_start - get_output_latency() + o, as for execute():
+     * the outputs before stream time block_start + n_tail (o < n_tail +
+     * get_output_latency()) are the stream's, with zero signal after its
+     * last sample (with fractional delays the interpolation reads up to the
+     * guard past an output); later outputs are the padding's. With
+     * fractional delays a tail longer than nsamps - get_output_latency()
+     * leaves its last samples beyond this block's output: pass it, zero
+     * padded, to execute() and end with execute_tail() of a zero block and
+     * n_tail = n_tail + get_output_latency() - nsamps. This ends the
+     * stream: execute(), execute_time_major(), execute_tail(), reset() and
+     * save_history() then throw std::logic_error until reset_history() or
+     * load_history() (the history now holds padding).
+     *
+     * @throws std::invalid_argument outside mode "valid", or unless
+     * 1 <= n_tail <= nsamps; otherwise as execute().
+     */
+    void execute_tail(std::span<const float> waterfall,
+                      SizeType n_tail,
+                      std::span<float> dmt);
+    /// @brief Packed analogue of execute_tail().
+    void execute_tail(std::span<const uint8_t> waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      std::span<float> dmt);
+    /// @brief Device-memory execute_tail() (GPU backends; asynchronous on
+    /// @p stream).
+    void execute_tail(DeviceSpan<const float> d_waterfall,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      Stream stream = {});
+    /// @brief Packed device-memory execute_tail().
+    void execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      Stream stream = {});
 
     /**
      * @brief Initializes stepper engine with input waterfall and output

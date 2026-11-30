@@ -20,7 +20,9 @@
 // Nvcc includes this header: declarations only, no FFT library headers.
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "dmt/common/plans.hpp"
@@ -153,5 +155,23 @@ struct Segments {
                                        SizeType nchans,
                                        SizeType ndms,
                                        SizeType max_len = 0);
+
+/**
+ * @brief Fits an engine into max_memory_bytes by shortening its overlap-save
+ * segments: while `bytes()` exceeds `max_memory`, caps the transform length
+ * (`max_segment`) at half the current one and calls `rebuild()`; `hop()` is
+ * the current segment's output samples. Throws std::invalid_argument, naming
+ * `who`, the memory at the shortest segment tried and the budget, when the
+ * segments cannot be shortened further (mode "roll" has one transform of the
+ * whole block).
+ */
+void fit_segments(const Geometry& geom,
+                  FDMTMode mode,
+                  SizeType max_memory,
+                  std::string_view who,
+                  SizeType& max_segment,
+                  const std::function<void()>& rebuild,
+                  const std::function<SizeType()>& bytes,
+                  const std::function<SizeType()>& hop);
 
 } // namespace dmt::algorithms::fdmt_fft

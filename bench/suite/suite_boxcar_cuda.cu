@@ -34,11 +34,14 @@
 // - fused: FDMTBoxcar, float32 or uint8 input, at subband depth 0 and the
 //   preset's depth;
 // - fft_transform / fft_fused: FDMT-FFT (fractional delays) to the plane,
-//   and FDMTFFTBoxcar searching its segments.
-// Widths follow the 100 ms rule, max_boxcar = floor(0.1 s / tsamp), at two
-// spacings per configuration. Input is Gaussian noise at threshold 6.
+//   and FDMTFFTBoxcar searching its segments (not on parkes_uwl, where
+//   FDMT-FFT needs ~485 GiB).
+// transform and separate are reference rows of the summary table. Widths
+// follow the 100 ms rule, max_boxcar = floor(0.1 s / tsamp), at the preset's
+// spacings (wtsp_sweep()). Input is Gaussian noise at threshold 6.
 // parkes_uwl adds the real-time sweep (BM_fdmt_boxcar_rt, suite_common.hpp):
-// depth 4 at 64, 256, 512 and 1024 us on 2.097 s blocks.
+// depth 4 at 64, 256, 512 and 1024 us on 2.097 s blocks; its 64 us point is
+// the preset-depth fused point, so that one is not registered again here.
 namespace dmt::bench_suite {
 namespace {
 
@@ -171,16 +174,13 @@ void bench_transform(benchmark::State& state) {
     const auto plan = make_plan(ref_point());
     FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(ref_point()),
               true, "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse,
-              true, bench_chunk());
+              true, bench_chunk(), engine_budget());
     const auto wf = make_noise(kNchans * kNsampsRef);
     thrust::device_vector<float> dmt(plan.get_dmt_size());
     fdmt.execute(dspan_c(wf), dspan(dmt));
     BENCH_GPU_TRY(cudaDeviceSynchronize());
     mem.pause();
-    for (auto _ : state) {
-        const GPUEventTimer timer{state};
-        fdmt.execute(dspan_c(wf), dspan(dmt));
-    }
+    gpu_timed_loop(state, [&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
     mem.report(state);
     common_counters(state, plan,
                     fdmt.get_memory_usage().total() +
@@ -195,12 +195,14 @@ void bench_separate(benchmark::State& state,
                     float wtsp,
                     BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                     bool trapezoid               = false) {
+    context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
     const auto plan   = make_plan(ref_point());
     const auto config = make_config(wtsp, false, screen_mode, trapezoid);
     FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(ref_point()),
-              true, "valid", bench_gpu_exec());
+              true, "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse,
+              true, 0, engine_budget());
     const auto planes =
         algorithms::detail::make_boxcar_plans(plan, config, true);
     algorithms::detail::FDMTEngineConfig cfg;
@@ -232,10 +234,7 @@ void bench_separate(benchmark::State& state,
     }
     BENCH_GPU_TRY(cudaDeviceSynchronize());
     mem.pause();
-    for (auto _ : state) {
-        const GPUEventTimer timer{state};
-        run();
-    }
+    gpu_timed_loop(state, run);
     mem.report(state);
     const auto transform = fdmt.get_memory_usage().total();
     const auto score     = scorer->memory_usage().total();
@@ -253,16 +252,13 @@ void bench_fft_transform(benchmark::State& state) {
     const auto plan = make_plan(ref_point());
     algorithms::FDMTFFT fft(kFMin, kFMax, kNchans, kNsampsRef, kTsamp,
                             dm_grid(ref_point()), true, "valid",
-                            bench_gpu_exec());
+                            bench_gpu_exec(), 1, true, {}, engine_budget());
     const auto wf = make_noise(kNchans * kNsampsRef);
     thrust::device_vector<float> dmt(plan.get_dmt_size());
     fft.execute(dspan_c(wf), dspan(dmt));
     BENCH_GPU_TRY(cudaDeviceSynchronize());
     mem.pause();
-    for (auto _ : state) {
-        const GPUEventTimer timer{state};
-        fft.execute(dspan_c(wf), dspan(dmt));
-    }
+    gpu_timed_loop(state, [&] { fft.execute(dspan_c(wf), dspan(dmt)); });
     mem.report(state);
     common_counters(state, plan,
                     fft.get_memory_usage().total() +
@@ -274,12 +270,14 @@ void bench_fft_fused(benchmark::State& state,
                      float wtsp,
                      BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                      bool trapezoid               = false) {
+    context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
     auto plan         = make_plan(ref_point());
     const auto config = make_config(wtsp, false, screen_mode, trapezoid);
     algorithms::FDMTFFTBoxcar search(std::move(plan), config, true,
-                                     bench_gpu_exec());
+                                     bench_gpu_exec(), 1, true,
+                                     engine_budget());
     const auto wf = make_noise(kNchans * kNsampsRef);
     cudaStream_t stream{};
     BENCH_GPU_TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -291,10 +289,7 @@ void bench_fft_fused(benchmark::State& state,
     }
     BENCH_GPU_TRY(cudaStreamSynchronize(stream));
     mem.pause();
-    for (auto _ : state) {
-        const GPUEventTimer timer{state, stream};
-        run();
-    }
+    gpu_timed_loop(state, run, stream);
     mem.report(state);
     const auto emitted = search.copy_result(Stream{stream}).emitted_count;
     BENCH_GPU_TRY(cudaStreamDestroy(stream));
@@ -310,7 +305,7 @@ void bench_fft_fused(benchmark::State& state,
 }
 
 /// A warmed FDMTBoxcar, its device noise input and a stream, built once per
-/// benchmark point (cached_context) instead of once per repetition.
+/// benchmark point (cached_context).
 struct GpuContext {
     std::unique_ptr<FDMTBoxcar> search;
     thrust::device_vector<float> wf;
@@ -348,7 +343,7 @@ std::shared_ptr<GpuContext> gpu_context(const std::string& key,
         try {
             ctx->search = std::make_unique<FDMTBoxcar>(
                 std::move(plan), config, true, bench_gpu_exec(), 1,
-                algorithms::kFDMTAutoFuse, bench_chunk());
+                algorithms::kFDMTAutoFuse, bench_chunk(), engine_budget());
         } catch (const std::exception& e) {
             ctx->error = e.what();
             return ctx;
@@ -388,10 +383,7 @@ void bench_fused(benchmark::State& state,
         return;
     }
     auto& search = *ctx->search;
-    for (auto _ : state) {
-        const GPUEventTimer timer{state, ctx->stream};
-        ctx->run();
-    }
+    gpu_timed_loop(state, [&] { ctx->run(); }, ctx->stream);
     const SizeType emitted =
         search.copy_result(Stream{ctx->stream}).emitted_count;
     const auto mem = search.get_memory_usage();
@@ -444,10 +436,7 @@ void bench_rt(benchmark::State& state,
     auto& search    = *ctx->search;
     const auto& wf  = ctx->wf;
     const auto& wf8 = ctx->wf8;
-    for (auto _ : state) {
-        const GPUEventTimer timer{state, ctx->stream};
-        ctx->run();
-    }
+    gpu_timed_loop(state, [&] { ctx->run(); }, ctx->stream);
     const auto mem    = search.get_memory_usage();
     const auto& rplan = search.get_plan();
     state.counters["realtime_factor"] =
@@ -484,8 +473,8 @@ void bench_rt(benchmark::State& state,
     const auto cfg                              = suite_config().name;
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
-    // A transform that cannot fit the device (FDMT-FFT on UWL needs
-    // 510k-sample segments) is reported as skipped, not aborted.
+    // A configuration that cannot fit the device is reported as skipped, not
+    // aborted.
     const auto reg = [](std::string name, auto fn) {
         benchmark::RegisterBenchmark(name,
                                      [fn](benchmark::State& s) {
@@ -496,22 +485,28 @@ void bench_rt(benchmark::State& state,
                                          }
                                      })
             ->UseManualTime()
-            ->Unit(benchmark::kMillisecond)
-            ->MinWarmUpTime(0.2);
+            ->Unit(benchmark::kMillisecond);
     };
+    // FDMT-FFT on parkes_uwl needs ~485 GiB: those points would always skip.
+    const bool fft = !rt_sweep_enabled();
     reg(fmt::format("BM_fdmt_boxcar_cuda/{}/transform", cfg),
         [](benchmark::State& s) { bench_transform(s); });
-    reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fft_transform", cfg),
-        [](benchmark::State& s) { bench_fft_transform(s); });
+    if (fft) {
+        reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fft_transform", cfg),
+            [](benchmark::State& s) { bench_fft_transform(s); });
+    }
     for (const float wtsp : wtsp_sweep()) {
         for (const bool trap : trapezoids) {
             for (const auto screen : screens) {
                 const auto suffix = boxcar_mode_suffix(screen, trap);
-                reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fft_fused/wtsp:{:g}{}",
-                                cfg, wtsp, suffix),
-                    [wtsp, screen, trap](benchmark::State& s) {
-                        bench_fft_fused(s, wtsp, screen, trap);
-                    });
+                if (fft) {
+                    reg(fmt::format(
+                            "BM_fdmt_boxcar_cuda/{}/fft_fused/wtsp:{:g}{}", cfg,
+                            wtsp, suffix),
+                        [wtsp, screen, trap](benchmark::State& s) {
+                            bench_fft_fused(s, wtsp, screen, trap);
+                        });
+                }
                 reg(fmt::format("BM_fdmt_boxcar_cuda/{}/separate/wtsp:{:g}{}",
                                 cfg, wtsp, suffix),
                     [wtsp, screen, trap](benchmark::State& s) {
@@ -531,8 +526,16 @@ void bench_rt(benchmark::State& state,
             }
         }
         for (const auto sb : depths) {
+            // The real-time sweep's 64 us point (depth 4, wtsp 1.5) is this
+            // point with the default modes: measured once, there.
+            const bool rt_duplicate =
+                rt_sweep_enabled() && sb == kRtSubbandDepth && wtsp == kRtWtsp;
             for (const bool trap : trapezoids) {
                 for (const auto screen : screens) {
+                    if (rt_duplicate && !trap &&
+                        screen == BoxcarScreenMode::kAuto) {
+                        continue;
+                    }
                     const auto suffix = boxcar_mode_suffix(screen, trap);
                     reg(fmt::format(
                             "BM_fdmt_boxcar_cuda/{}/fused/wtsp:{:g}/sb:{}{}",

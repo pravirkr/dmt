@@ -33,7 +33,6 @@ using ddmt_gpu::DDMTAcc;
 using ddmt_gpu::DDMTSegments;
 using ddmt_gpu::TileCfg;
 using ddmt_gpu::TileShape;
-using gpu_host::parallel_rows;
 using gpu_host::PinnedBuffer;
 
 // Default input samples per host-path chunk; bounds pinned/device staging
@@ -130,7 +129,8 @@ using bit_pack_utils::is_packed_width;
 using bit_pack_utils::row_bytes_for;
 
 template <typename F> void dispatch_nbits(SizeType nbits, F&& f) {
-    bit_pack_utils::dispatch_nbits(nbits, std::forward<F>(f), "DDMT (gpu)");
+    bit_pack_utils::dispatch_nbits(nbits, std::forward<F>(f),
+                                   "DDMT (" DMT_GPU_NAME ")");
 }
 
 class DDMTCudaEngine final : public detail::DDMTEngine {
@@ -140,7 +140,6 @@ public:
                    bool shared_sums)
         : m_plan(plan),
           m_device_id(cfg.exec.device),
-          m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_nbeams(cfg.nbeams),
           m_shared_sums(shared_sums),
           m_force_shared_sums(cfg.force_shared_sums),
@@ -202,7 +201,8 @@ public:
         });
         if (const auto h = held(); h.total() + h.pinned != 0) {
             throw std::logic_error(
-                "DDMT (gpu): an estimate-only engine allocated memory");
+                "DDMT (" DMT_GPU_NAME
+                "): an estimate-only engine allocated memory");
         }
         return e;
     }
@@ -368,10 +368,10 @@ public:
                 const auto cnt = n1 - n0;
                 bytes          = rows * cnt * sizeof(float);
                 auto* dst      = reinterpret_cast<float*>(h_dst);
-                parallel_rows(rows, bytes, m_nthreads, [&](SizeType r) {
+                for (SizeType r = 0; r < rows; ++r) {
                     std::memcpy(dst + (r * cnt), &waterfall[(r * nsamps) + n0],
                                 cnt * sizeof(float));
-                });
+                }
                 return cnt * sizeof(float);
             });
     }
@@ -400,11 +400,11 @@ public:
                             bit_pack_utils::packed_row_bytes(n1, NBITS);
                         const auto cnt = b1 - b0;
                         bytes          = rows * cnt;
-                        parallel_rows(rows, bytes, m_nthreads, [&](SizeType r) {
+                        for (SizeType r = 0; r < rows; ++r) {
                             std::memcpy(h_dst + (r * cnt),
                                         &waterfall_packed[(r * row_bytes) + b0],
                                         cnt);
-                        });
+                        }
                         return cnt;
                     });
             }
@@ -430,15 +430,13 @@ public:
                         SizeType& bytes) {
                         const auto cnt = (n1 - n0) * samp_bytes;
                         bytes          = m_nbeams * cnt;
-                        parallel_rows(
-                            m_nbeams, bytes, m_nthreads, [&](SizeType b) {
-                                std::memcpy(
-                                    h_dst + (b * cnt),
-                                    &filterbank_packed[(b * nsamps *
-                                                        samp_bytes) +
-                                                       (n0 * samp_bytes)],
-                                    cnt);
-                            });
+                        for (SizeType b = 0; b < m_nbeams; ++b) {
+                            std::memcpy(
+                                h_dst + (b * cnt),
+                                &filterbank_packed[(b * nsamps * samp_bytes) +
+                                                   (n0 * samp_bytes)],
+                                cnt);
+                        }
                         // Time-major chunk: transposed on the device.
                         return SizeType{0};
                     },
@@ -455,7 +453,6 @@ protected:
 private:
     const plans::DDMTPlan& m_plan; // owned by the DDMT facade
     int m_device_id;
-    int m_nthreads;
     SizeType m_nbeams;
     bool m_shared_sums;       // SDMT: use the shared-sum kernel when it pays
     bool m_force_shared_sums; // SDMT: use shared-sum kernel whenever it fits
@@ -619,10 +616,10 @@ private:
     static void
     check_size(SizeType got, SizeType expected, std::string_view what) {
         if (got != expected) {
-            throw std::invalid_argument(
-                fmt::format("DDMT (gpu): {} buffer size mismatch: expected "
-                            "{}, got {}",
-                            what, expected, got));
+            throw std::invalid_argument(fmt::format(
+                "DDMT (" DMT_GPU_NAME "): {} buffer size mismatch: expected "
+                "{}, got {}",
+                what, expected, got));
         }
     }
     void check_int32_extents(SizeType nsamps, std::string_view what) const {
@@ -630,7 +627,8 @@ private:
             static_cast<SizeType>(std::numeric_limits<int>::max());
         if (nsamps > kMax || m_history_len > kMax - nsamps) {
             throw std::invalid_argument(fmt::format(
-                "{} (gpu): {} history ({}) + samples ({}) exceeds the 32-bit "
+                "{} (" DMT_GPU_NAME
+                "): {} history ({}) + samples ({}) exceeds the 32-bit "
                 "sample index range ({}); split the device call into smaller "
                 "chunks",
                 m_shared_sums ? "SDMT" : "DDMT", what, m_history_len, nsamps,
@@ -1184,12 +1182,10 @@ private:
             const auto* src =
                 reinterpret_cast<const Acc*>(m_h_out[p.buf].data());
             const auto out_rows = m_nbeams * m_ndm;
-            parallel_rows(out_rows, out_rows * p.n_out * sizeof(Acc),
-                          m_nthreads, [&](SizeType r) {
-                              std::memcpy(h_out + (r * n_total) + p.pos,
-                                          src + (r * p.n_out),
-                                          p.n_out * sizeof(Acc));
-                          });
+            for (SizeType r = 0; r < out_rows; ++r) {
+                std::memcpy(h_out + (r * n_total) + p.pos, src + (r * p.n_out),
+                            p.n_out * sizeof(Acc));
+            }
         };
 
         for (SizeType k = 0; k < nchunk; ++k) {

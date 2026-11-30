@@ -58,8 +58,7 @@ fdmt.execute(waterfall, buf);   // every block
 
 In Python, `execute()` (including `FDMTFFT.execute()` and
 `execute_time_major()`) returns a view of the output buffer. Pass `out=` to
-reuse one buffer, about 10% faster for large blocks; without it every call
-allocates a new array.
+reuse one buffer; without it every call allocates a new array.
 
 ```python
 out = np.empty(fdmt.nbeams * fdmt.plan.dmt_size, dtype=np.float32)
@@ -80,6 +79,21 @@ is accepted), but beams are now `dmt_size` apart. `buffer_size` is only the
 largest tree level of one block; real allocations are in `memory_usage` (C++
 `get_memory_usage()`).
 :::
+
+## Two signatures differ between engine families
+
+They stay as they are, since changing them would break existing code:
+
+- **Packed DDMT output is `int32`.** `DDMT` and `SDMT` sum packed input in
+  32-bit integers, so their packed `execute()` (and `execute_time_major()`)
+  writes an `int32` DM-time array; every other engine (`FDMT`, `FDMTFFT`,
+  `DDMTFFT`, `CohFDMT`) writes `float32` for packed input too. Scale or cast
+  before mixing the two.
+- **`kill_mask` sits in different places.** In the DDMT family (`DDMT`,
+  `SDMT`, `DDMTFFT`) it comes before `nbeams` in C++ and is positional in
+  Python; in the FDMT family (`FDMTFFT`, `FDMTBoxcar`, `FDMTFFTBoxcar`) it
+  follows `nbeams` (last in C++) and is keyword-only in Python. Pass it by
+  name in Python to stay clear of the difference.
 
 (stepper-rules)=
 ## Stepper rules

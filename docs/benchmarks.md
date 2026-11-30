@@ -1,7 +1,7 @@
 # Benchmarks
 
 Every engine on one shared node: an AMD EPYC 9654 (8 threads) and an NVIDIA
-L40S. The rankings hold for this machine. FDMT speed follows memory bandwidth,
+RTX 6000 Ada. The rankings hold for this machine. FDMT speed follows memory bandwidth,
 brute-force DDMT is compute-bound, so other hardware can order the engines
 differently.
 
@@ -13,10 +13,12 @@ differently.
 | `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 1941 | 14.9 s |
 | `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 1545 | 16.8 s |
 
-- **Timing.** Steady-state streaming (valid mode, box smearing): the median
-  of 3 `execute()` calls on a 32 768-sample block, after warm-up.
-- **GPU.** Device-resident input and output, timed with CUDA events (no host
-  copies).
+- **Timing.** Steady-state streaming (valid mode, box smearing):
+  `execute()` calls on a 32 768-sample block after the stream's history is
+  filled. GPU: median of 3 after warm-up; CPU: one measurement.
+- **GPU.** Device-resident input and output, timed with CUDA events. Copying
+  data to and from the GPU is part of the caller's pipeline and is not
+  benchmarked.
 - **Grid.** Every engine gets the same piecewise-uniform Levin grid
   (tolerance 1.1); the FDMT engines round it to integer delays and keep every
   trial.
@@ -26,15 +28,21 @@ differently.
 :::{dropdown} Measurement details
 :icon: info
 
-- **CPU placement.** One thread per core complex (`OMP_PROC_BIND=close
-  OMP_PLACES='{8}:8:8'`), so each thread has its own 32 MB L3 slice. The node
-  is shared; those core complexes were idle during every run.
+- **CPU placement.** One thread per core complex (`OMP_PROC_BIND=true
+  OMP_PLACES='{8}:8:8'`), so each thread has its own 32 MiB L3 slice. The node
+  is shared; the runner checks that those core complexes (and the GPU) are
+  idle before each run and records the check with the results.
 - **FFTs.** CPU FFTs are planned with `FFTW_MEASURE` and saved wisdom, as a
   long-running pipeline would. `FDMT-FFT` and `DDMT-FFT` use fractional
   delays (`DDMT-FFT` with the NUFFT over the DM axis).
 - **Memory.** Every point records its peak memory in the same run: peak RSS on
   the CPU, device memory in use on the GPU, from construction through the
   timed blocks.
+- **Memory budget.** Every engine runs with a 10 GiB budget for the memory it
+  owns (`max_memory_bytes`, the library default; the caller's input and
+  output are not counted) and picks its path or chunk to fit it. A point
+  whose engine would exceed it is skipped and listed under the tables, on
+  the CPU and the GPU alike.
 :::
 
 ## Key results
@@ -50,12 +58,14 @@ differently.
 
 - **Every engine keeps up** on both backends at the reference point.
 - **FDMT's lead grows with the channel count.** It is the fastest engine on
-  `meerkat_lband` on both backends and on `cryopaf_lband` on the CPU; on the
-  GPU SDMT matches it there.
+  `meerkat_lband` and `cryopaf_lband` on both backends; on the GPU SDMT comes
+  close on `cryopaf_lband`. Brute-force DDMT takes 20× FDMT's time on the
+  CPU with 4096 channels, 4× with 1152 and 1.2× with 512.
 - **With few channels the engines converge.** On `cryopaf_low` long
   dispersion sweeps make every tree level large and memory-bound, while DDMT
-  and SDMT reuse each input window from cache. All five are within about 2× of
-  each other, and DDMT-FFT is the fastest on both backends.
+  and SDMT reuse each input window from cache. All five are within 2× of
+  each other on the CPU and 3.8× on the GPU, and DDMT-FFT is the fastest on
+  both backends.
 
 :::::{dropdown} Exact numbers (time per block, memory, input widths)
 :icon: table
@@ -178,8 +188,11 @@ differently.
 :::
 ::::
 
-- **FDMT, DDMT and SDMT** are linear in the block length, so their distance
-  to real time stays constant. Choose the block for latency.
+- **FDMT** is linear in the block length on both backends, and so are DDMT
+  and SDMT on the CPU: their distance to real time stays constant, so choose
+  the block for latency. On the GPU, DDMT and SDMT cost more per sample on
+  long blocks with few channels (about 1.5× from 8192 to 65536 samples on
+  `cryopaf_low`).
 - **The Fourier-domain engines** get cheaper per sample with longer blocks,
   which amortise the overlap (the dispersion sweep).
 
@@ -225,10 +238,11 @@ differently.
 ::::
 
 - **CPU.** Packed 1–4-bit input runs the FDMT tree in narrow integer lanes,
-  1.0–1.4× faster than float32 (least on `meerkat_lband`).
-- **GPU.** Only `cryopaf_lband` gains from 1–2-bit input; on the other
-  presets float32 uses the faster direct bottom and top kernels.
-- **16-bit** input is no faster than float32 (slower on the GPU).
+  1.1–1.4× faster than float32 (least on `meerkat_lband`).
+- **GPU.** Packed 1–4-bit input is 1.1–1.2× faster than float32 across all
+  three presets, using the same direct bottom and top kernels.
+- **16-bit** input is no faster than float32 for FDMT (slower on the GPU);
+  on the CPU DDMT and SDMT gain 3–17%.
 - **DDMT** sums packed input two samples per instruction; **SDMT** shares sums
   only for float32 and 16-bit input on the GPU. **The Fourier-domain engines**
   transform complex floats whatever the input, so their curves are flat.
@@ -289,7 +303,7 @@ is compute-bound and reuses its input from cache.
 by `FDMTBoxcar` at subband depth 4 (about 218 000 searched rows) with
 boxcars to 100 ms, within the default 10 GiB memory budget. The sweep repeats
 the search downsampled to 256, 512 and 1024 µs, on 2.1 s blocks. The other
-engines are not run here (FDMT-FFT needs ~50 GB; CPU DDMT takes hours).
+engines are not run here (FDMT-FFT does not fit the budget).
 
 ```{image} ../bench/results/parkes_uwl/plots/light/uwl_realtime.png
 :class: only-light
@@ -300,13 +314,16 @@ engines are not run here (FDMT-FFT needs ~50 GB; CPU DDMT takes hours).
 :alt: Real-time factor of the Parkes UWL depth-4 search against time resolution, GPU and 8 CPU threads, uint8 and float32
 ```
 
-- **The GPU keeps up at the native 64 µs on 8-bit input.** Float32 fits the
-  budget only with short chunks and runs just below real time.
-- **Each halving of the resolution is 3–6× cheaper on the GPU and 2–5× on
-  the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
+- **The GPU keeps up at the native 64 µs on 8-bit input** (2.1× real time).
+  Float32 fits the budget only with short chunks and runs at about real
+  time.
+- **From 256 µs on, each halving of the resolution is 3.8–4.4× cheaper on
+  the GPU and 3.3–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
   channels are smeared far beyond 256 µs anyway, so a real-time system can
   search at 256–512 µs and keep the 64 µs data around triggers.
-- **On the CPU, 64 µs** is for offline processing.
+- **On the CPU, 64 µs** is for offline processing. From 512 µs on, 8-bit
+  input is no faster than float32 on the CPU (1.1× at 512 µs, 1.0× at
+  1024 µs).
 
 :::{dropdown} Exact numbers
 :icon: table
@@ -333,7 +350,8 @@ counts one stride per block (excluding the overlap).
 ```
 
 At L-band a DM range of a few tens of pc cm⁻³ needs a single coherent trial,
-and the time goes to the forward transform shared by all trials. Each extra
+and on the GPU the forward transform shared by all trials is the largest
+stage. Each extra
 coarse trial for a wider range adds its own inverse transforms and one fine
 FDMT.
 
@@ -341,4 +359,5 @@ FDMT.
 
 The suite, runner and plot scripts are in `bench/`; `bench/README.md` gives
 the steps. Raw results are the JSON files under
-`bench/results/<config>/l40s-epyc9654/`.
+`bench/results/<config>/rtx6000ada-epyc9654/`, and the tuning studies the
+guide quotes are under `bench/results/studies/rtx6000ada-epyc9654/`.

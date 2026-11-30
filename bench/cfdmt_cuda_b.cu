@@ -42,26 +42,11 @@ CohFDMTConfig guppi_config(SizeType dm_width) {
             .format   = BasebandFormat{.order = "FTPRI"}};
 }
 
-// Times body() with events on the legacy default stream.
+// Times body() on the legacy default stream: warm-up, then the median of
+// three timed calls (bench_gpu_utils.cuh).
 template <typename Body>
 void run_timed(benchmark::State& state, const Body& body) {
-    body(); // warm-up
-    BENCH_GPU_TRY(cudaDeviceSynchronize());
-    cudaEvent_t start{};
-    cudaEvent_t stop{};
-    BENCH_GPU_TRY(cudaEventCreate(&start));
-    BENCH_GPU_TRY(cudaEventCreate(&stop));
-    for (auto _ : state) {
-        BENCH_GPU_TRY(cudaEventRecord(start));
-        body();
-        BENCH_GPU_TRY(cudaEventRecord(stop));
-        BENCH_GPU_TRY(cudaEventSynchronize(stop));
-        float ms = 0.0F;
-        BENCH_GPU_TRY(cudaEventElapsedTime(&ms, start, stop));
-        state.SetIterationTime(static_cast<double>(ms) / 1000.0);
-    }
-    BENCH_GPU_TRY(cudaEventDestroy(start));
-    BENCH_GPU_TRY(cudaEventDestroy(stop));
+    gpu_timed_loop(state, body);
 }
 
 void set_counters(benchmark::State& state, const plans::CohFDMTPlan& plan) {

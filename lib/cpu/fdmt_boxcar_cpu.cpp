@@ -163,7 +163,7 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     m_allocated = !cfg.defer_allocation;
 }
 
-void FDMTBoxcarCpuEngine::allocate() {
+void FDMTBoxcarCpuEngine::allocate(SizeType /*extra_budgeted*/) {
     if (m_allocated) {
         return;
     }

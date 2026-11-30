@@ -133,7 +133,7 @@ public:
                     for (auto i = p0; i < p1; ++i) {
                         const Op& op   = m_ops[i];
                         const Src* src = m_srcs.data() + op.src;
-                        for (int k = 0; k < op.nsrc; ++k) {
+                        for (int k = 0; std::cmp_less(k, op.nsrc); ++k) {
                             const W* b =
                                 src[k].slot != 0
                                     ? slots.data() + (src[k].ref * wstride)

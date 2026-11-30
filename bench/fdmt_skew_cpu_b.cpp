@@ -155,7 +155,5 @@ BENCHMARK_CAPTURE(bm_skew, float32_t8_c4096_l3, 32, 8, 4096, 3)->UseRealTime();
 BENCHMARK_CAPTURE(bm_skew, float32_t8_c4096_l5, 32, 8, 4096, 5)->UseRealTime();
 BENCHMARK_CAPTURE(bm_skew, packed8_t8_c4096_l4, 8, 8, 4096, 4)->UseRealTime();
 BENCHMARK_CAPTURE(bm_skew, packed8_t8_c1024_l4, 8, 8, 1024, 4)->UseRealTime();
-BENCHMARK_CAPTURE(bm_tree, float32_t1_c4096, 32, 1, 4096)->UseRealTime();
-BENCHMARK_CAPTURE(bm_skew, float32_t1_c4096_l4, 32, 1, 4096, 4)->UseRealTime();
 
 } // namespace dmt

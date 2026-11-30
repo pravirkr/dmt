@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include <dlpack/dlpack.h>
 #include <fmt/format.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -154,13 +155,42 @@ inline std::vector<T> copy_native_1d(const py::handle& src,
     return std::vector<T>(arr.data(), arr.data() + arr.size());
 }
 
+/// Whether `obj.__dlpack_device__()` reports a non-host device.
+inline bool has_non_host_dlpack_device(py::handle obj) {
+    if (py::isinstance<py::array>(obj) ||
+        !py::hasattr(obj, "__dlpack_device__")) {
+        return false;
+    }
+    int type = kDLCPU;
+    try {
+        const auto dev = py::tuple(obj.attr("__dlpack_device__")());
+        if (dev.empty()) {
+            return false;
+        }
+        type = dev[0].cast<int>();
+    } catch (const py::error_already_set&) {
+        return false;
+    } catch (const py::cast_error&) {
+        return false;
+    }
+    return type != kDLCPU && type != kDLCUDAHost && type != kDLROCMHost;
+}
+
 /// Per-channel kill mask from None (no mask), or a 1-D bool or integer array
 /// or sequence of any integer dtype. Nonzero keeps the channel (stored as 1)
 /// and 0 drops it; the value is tested before any narrowing, so 256 or -1
-/// cannot wrap to 0. Floats are rejected rather than truncated.
+/// cannot wrap to 0. Floats are rejected rather than truncated. The mask is
+/// read on the host, so device arrays are rejected (some, like Numba's, would
+/// otherwise copy themselves to the host silently).
 inline std::vector<uint8_t> extract_kill_mask(const py::object& obj) {
     if (obj.is_none()) {
         return {};
+    }
+    if (py::hasattr(obj, "__cuda_array_interface__") ||
+        has_non_host_dlpack_device(obj)) {
+        throw py::type_error(
+            "kill_mask must be a host array (NumPy or a sequence), got a "
+            "device array");
     }
     const auto arr = py::array::ensure(obj);
     if (!arr) {
@@ -397,10 +427,13 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises
-// ValueError (std::invalid_argument).
+// ValueError (std::invalid_argument). GPU backends ignore nthreads, so one
+// call works for every backend.
 inline Exec make_exec(std::string_view backend, int nthreads, int device) {
     const auto b = parse_backend(backend);
-    return {.backend = b, .nthreads = nthreads, .device = device};
+    return {.backend  = b,
+            .nthreads = b == Backend::kCPU ? nthreads : 1,
+            .device   = device};
 }
 
 // The stepper's dmt buffer: the caller's (validated in place), or a new

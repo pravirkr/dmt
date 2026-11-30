@@ -370,8 +370,7 @@ def test_drain_searches_the_skewed_tail() -> None:
                 search.execute(blocks[0])
             search.reset_history()
             assert search.searched_nsamps == 0
-    # An explicit chunk keeps the tree path when it fits (packed input
-    # otherwise takes the skewed path first).
+    # An explicit chunk keeps the tree path when it fits.
     tree = FDMTBoxcar(plan, cfg, nthreads=1, chunk_nsamps=nsamps)
     assert tree.search_latency == 0
     expected = run(tree, blocks)

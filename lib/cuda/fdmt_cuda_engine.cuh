@@ -151,7 +151,13 @@ public:
     // host-memory execute() overloads.
     void init_device_structures(SizeType fuse_levels);
 
-    ~FDMTCudaEngine() override                       = default;
+    ~FDMTCudaEngine() override {
+        (void)cudaSetDevice(m_device_id);
+        try {
+            m_device_work.wait();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+    }
     FDMTCudaEngine(const FDMTCudaEngine&)            = delete;
     FDMTCudaEngine& operator=(const FDMTCudaEngine&) = delete;
     FDMTCudaEngine(FDMTCudaEngine&&)                 = delete;
@@ -316,7 +322,8 @@ public:
     SizeType num_subbands() const override {
         if (!m_is_initialized) {
             throw std::logic_error(
-                "FDMT (cuda): Stepper is not initialized. Call reset() first.");
+                "FDMT (" DMT_GPU_NAME
+                "): Stepper is not initialized. Call reset() first.");
         }
         return m_plan.get_container().grids[m_current_level].size();
     }
@@ -438,6 +445,8 @@ private:
     //   (head sample of stream time u at u mod delay): each chunk writes
     //   only its newest samples, and no history is shifted or doubled.
     // The level-0 input history and the FIFOs flip on m_parity per chunk.
+    // The packed search's FIFOs hold its uint32_t / uint64_t state
+    // (top_words() floats per element); its ring is m_integer(32)_ring.
     std::array<gpu_utils::PlannedVector<float>, 2> m_tree_fifo_d;
     gpu_utils::PlannedVector<float> m_tree_ring_d;
     SizeType m_fifo_levels{0};
@@ -471,15 +480,16 @@ private:
     SizeType m_search_max_fuse{SIZE_MAX};
     SizeType m_search_nbits{32};
     bool m_search_u32{false};
-    // The constructor's fuse_levels (the packed search runs no tile fusion,
-    // but takes the direct levels when this is automatic).
+    // The constructor's fuse_levels (the packed search takes the direct
+    // levels when this is automatic, under the float search's rule).
     SizeType m_requested_fuse{kFDMTAutoFuse};
     /// 32-bit words per direct-top ring / trial element: 2 for the packed
     /// search's uint64_t state, else 1 (float or uint32_t).
     [[nodiscard]] SizeType top_words() const noexcept {
         return (m_search_nbits != 32 && !m_search_u32) ? 2 : 1;
     }
-    // Packed search: exact integer tree history, a ring at every level.
+    // Packed search: exact integer tree history, a ring at every level
+    // above the fused levels (whose FIFOs are m_tree_fifo_d, as integers).
     gpu_utils::PlannedVector<uint64_t> m_integer_ring;
     gpu_utils::PlannedVector<uint32_t> m_integer32_ring;
 
@@ -543,6 +553,13 @@ private:
     };
     std::unique_ptr<DirectLevelsD> m_direct;
     bool m_direct_eligible{false};
+    // Packed transform input of nbits takes the unskewed direct levels:
+    // level K's rounded integer sums fit uint32_t (configure_direct(); the
+    // uint32_t running sums may wrap, only their differences are read).
+    std::array<bool, 17> m_direct_packed{};
+    // Input of the latest direct chunk (0: float, else packed nbits): its
+    // box means rebuild the levels' histories.
+    SizeType m_direct_nbits{0};
     const float* m_direct_win_in{nullptr};
     float* m_direct_win_out{nullptr};
     // Real input samples in the window (a load_history() empties it).
@@ -826,7 +843,8 @@ private:
     [[nodiscard]] const float* current_level_f32() const {
         if (m_levels_d[m_current_level].type != Elem::kF32) {
             throw std::logic_error(fmt::format(
-                "FDMT (cuda): level {} is stored as an integer type "
+                "FDMT (" DMT_GPU_NAME
+                "): level {} is stored as an integer type "
                 "(int_tree); construct with int_tree=false to inspect "
                 "intermediate levels.",
                 m_current_level));
@@ -852,11 +870,16 @@ private:
      * the plan's merge levels and kMaxFusedLevels, and reduced until a tile
      * fits the device's (opt-in) shared memory; kFDMTAutoFuse follows the rule
      * at auto_smem_bytes(). Leaves m_fused empty when no depth qualifies.
+     * `elem_bytes`: shared-memory element (8 for the uint64_t integer
+     * search).
      */
     void configure_fusion(const plans::FDMTPlanContainer& pc,
-                          SizeType requested);
+                          SizeType requested,
+                          SizeType elem_bytes = sizeof(float));
 
-    void adopt_fused_plan(const detail::FDMTFusedTilePlan& plan, int tile);
+    void adopt_fused_plan(const detail::FDMTFusedTilePlan& plan,
+                          int tile,
+                          SizeType elem_bytes);
     /// Points m_fused->args at the fused tables and box weights (again
     /// after a deferred allocation).
     void bind_fused_pointers();
@@ -901,14 +924,27 @@ private:
     /// (replacing the tile fusion), if its shared-memory window fits.
     void configure_direct(SizeType requested);
 
-    /// Whether this chunk computes the direct levels: configured, float
-    /// levels, and an input window covering every row's reach.
+    /// Whether this chunk computes the direct levels: configured, an input
+    /// window covering every row's reach, and float level K -- or, packed
+    /// input to the unskewed levels, any int_tree type of level K when
+    /// its integer sums fit uint32_t (m_direct_packed).
     template <typename Input>
-    [[nodiscard]] bool use_direct(const std::vector<Elem>& types) const {
-        return m_direct && types[m_direct->levels] == Elem::kF32 &&
-               (m_direct->skewed ||
-                (std::is_same_v<Input, FDMTInputF32> &&
-                 m_direct_filled >= static_cast<SizeType>(m_direct->window)));
+    [[nodiscard]] bool use_direct(const Input& input,
+                                  const std::vector<Elem>& types) const {
+        if (!m_direct) {
+            return false;
+        }
+        if (m_direct->skewed) {
+            return types[m_direct->levels] == Elem::kF32;
+        }
+        if (m_direct_filled < static_cast<SizeType>(m_direct->window)) {
+            return false;
+        }
+        if constexpr (detail::kFDMTPackedInput<Input>) {
+            return m_direct_packed[static_cast<SizeType>(input.nbits)];
+        } else {
+            return types[m_direct->levels] == Elem::kF32;
+        }
     }
 
     template <typename T, typename PtrFn>
@@ -989,10 +1025,12 @@ private:
     void configure_top(plans::FDMTPlanContainer& relaid);
 
     /// Whether this chunk's trials come from the direct top: configured,
-    /// float level k, and rings covering every trial's reach.
+    /// rings covering every trial's reach, and level k float or (packed
+    /// input on int_tree levels, not with target rings) an integer type:
+    /// the rings hold it as float in its units.
     [[nodiscard]] bool use_top(const std::vector<Elem>& types) const {
         return m_top && m_mode == FDMTMode::kValid &&
-               types[m_top->level] == Elem::kF32 &&
+               (types[m_top->level] == Elem::kF32 || !m_top->target_ring) &&
                (m_top->skewed ||
                 m_top_filled >= static_cast<SizeType>(m_top->max_ring));
     }
@@ -1004,13 +1042,13 @@ private:
                  int out_row_stride,
                  cudaStream_t stream);
 
-    template <typename T>
-    void launch_top_ring_update(const T* level_state,
+    template <typename T, typename TState = T>
+    void launch_top_ring_update(const TState* level_state,
                                 int64_t level_stride,
                                 cudaStream_t stream);
 
-    template <typename T>
-    void run_top_impl(const T* level_state,
+    template <typename T, typename TState = T>
+    void run_top_impl(const TState* level_state,
                       int64_t level_stride,
                       T* out,
                       int64_t out_beam_stride,

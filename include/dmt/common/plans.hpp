@@ -89,7 +89,7 @@ struct FDMTCoordGrid {
     bool staggered{false};          ///< Overlap subband, not merged further
     /// Rows (indices into dt_grid) the subband search scores, ascending;
     /// empty: all of them (see FDMTPlan's subband_max_snr_loss).
-    std::vector<uint32_t> search_rows{};
+    std::vector<uint32_t> search_rows;
 };
 
 /**
