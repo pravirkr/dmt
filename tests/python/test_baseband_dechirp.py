@@ -305,6 +305,8 @@ def test_errors() -> None:
     dc = dmtlib.BasebandDechirp(cfg, nthreads=1)
     with pytest.raises(ValueError, match="Expected"):
         dc.execute(np.zeros(dc.input_size() - 4, dtype=np.uint8))
+    with pytest.raises(ValueError, match="Expected"):
+        dc.execute(np.zeros(dc.input_size() + 4, dtype=np.uint8))
     with pytest.raises(TypeError, match="stream"):
         dc.execute(np.zeros(dc.input_size(), dtype=np.uint8), stream=0)
     with pytest.raises(ValueError, match="complex64"):

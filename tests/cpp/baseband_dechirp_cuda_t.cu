@@ -203,4 +203,92 @@ TEST_CASE("BasebandDechirp GPU device spans, streams and host staging",
                     std::invalid_argument);
 }
 
+TEST_CASE("BasebandDechirp GPU rejects input longer than the block",
+          "[baseband_dechirp][gpu]") {
+    constexpr float kFCenter   = 800.0F;
+    constexpr float kBwSub     = 2.9296875F;
+    constexpr SizeType kNsub   = 6;
+    constexpr float kDmRef     = 20.0F;
+    constexpr SizeType kExtra  = 4096;
+    const SizeType block_samps = BasebandDechirp::required_block_nsamps(
+        kFCenter, kBwSub, kNsub, kDmRef, 6000);
+    const auto v = utils::simulate_baseband(kFCenter, kBwSub, kNsub,
+                                            block_samps, {}, 7.0F, 53, 1);
+
+    for (const auto& groups :
+         {std::vector<SizeType>{}, std::vector<SizeType>{2, 4}}) {
+        CAPTURE(groups.size());
+        const BasebandDechirpConfig cfg{
+            .f_center     = kFCenter,
+            .bw_sub       = kBwSub,
+            .nsub         = kNsub,
+            .dm_ref       = kDmRef,
+            .block_nsamps = block_samps,
+            .format =
+                BasebandFormat{.descending = true, .lower_sideband = true},
+            .subband_groups = groups};
+
+        std::vector<std::vector<uint8_t>> exact;
+        if (groups.empty()) {
+            exact.push_back(
+                utils::pack_baseband(v, kNsub, block_samps, cfg.format, 1.0F));
+        } else {
+            SizeType off = 0;
+            for (const SizeType cnt : groups) {
+                exact.push_back(utils::pack_baseband(
+                    v, kNsub, block_samps, cfg.format, 1.0F, off, cnt));
+                off += cnt;
+            }
+        }
+
+        const BasebandDechirp cpu(cfg, Exec::cpu(1));
+        const BasebandDechirp gpu(cfg, test::gpu_exec());
+        const Device dev{.backend = test::gpu_exec().backend,
+                         .id      = gpu.device()};
+        std::vector<ComplexType> out(gpu.get_output_size());
+        thrust::device_vector<ComplexType> d_out(gpu.get_output_size());
+        const DeviceSpan<ComplexType> d_out_span{
+            thrust::raw_pointer_cast(d_out.data()), d_out.size(), dev};
+
+        // Pad one group at a time: host and device calls both refuse it.
+        for (SizeType g = 0; g < exact.size(); ++g) {
+            CAPTURE(g);
+            REQUIRE(exact[g].size() == gpu.get_input_size(g));
+            auto bufs = exact;
+            bufs[g].resize(exact[g].size() + kExtra, uint8_t{0x5A});
+            std::vector<std::span<const uint8_t>> spans;
+            std::vector<thrust::device_vector<uint8_t>> d_bufs;
+            std::vector<DeviceSpan<const uint8_t>> d_spans;
+            d_bufs.reserve(bufs.size());
+            for (const auto& b : bufs) {
+                spans.emplace_back(b);
+                const auto& d = d_bufs.emplace_back(b.begin(), b.end());
+                d_spans.push_back(DeviceSpan<const uint8_t>{
+                    thrust::raw_pointer_cast(d.data()), d.size(), dev});
+            }
+            CHECK_THROWS_AS(gpu.execute<uint8_t>(spans, out),
+                            std::invalid_argument);
+            CHECK_THROWS_AS(gpu.execute<uint8_t>(d_spans, d_out_span),
+                            std::invalid_argument);
+            if (groups.empty()) {
+                CHECK_THROWS_AS(gpu.execute<uint8_t>(
+                                    std::span<const uint8_t>(bufs[0]), out),
+                                std::invalid_argument);
+                CHECK_THROWS_AS(gpu.execute<uint8_t>(d_spans[0], d_out_span),
+                                std::invalid_argument);
+            }
+        }
+
+        // The refused calls leave the engine usable.
+        std::vector<std::span<const uint8_t>> exact_spans;
+        for (const auto& b : exact) {
+            exact_spans.emplace_back(b);
+        }
+        std::vector<ComplexType> cpu_out(cpu.get_output_size());
+        cpu.execute<uint8_t>(exact_spans, cpu_out);
+        gpu.execute<uint8_t>(exact_spans, out);
+        require_close(out, cpu_out, 1.0E-5);
+    }
+}
+
 } // namespace dmt

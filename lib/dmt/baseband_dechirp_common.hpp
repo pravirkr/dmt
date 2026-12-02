@@ -306,11 +306,11 @@ inline void validate_dechirp_groups(const BasebandDechirpGeometry& geom,
                         geom.groups.size(), groups.size()));
     }
     for (SizeType g = 0; g < groups.size(); ++g) {
-        if (groups[g].size() < geom.input_bytes[g]) {
+        if (groups[g].size() != geom.input_bytes[g]) {
             throw std::invalid_argument(fmt::format(
-                "BasebandDechirp: group {} buffer too small. Expected at least "
-                "{} bytes (get_input_size({})), got {}",
-                g, geom.input_bytes[g], g, groups[g].size()));
+                "BasebandDechirp: input group {} has {} bytes. Expected {} "
+                "(get_input_size({}))",
+                g, groups[g].size(), geom.input_bytes[g], g));
         }
     }
 }

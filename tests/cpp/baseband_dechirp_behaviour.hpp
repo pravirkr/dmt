@@ -522,6 +522,9 @@ inline void run_shared_behaviour(Exec exec) {
         std::vector<uint8_t> short_in(dc.get_input_size() - 1);
         CHECK_THROWS_AS(dc.execute<uint8_t>(short_in, out),
                         std::invalid_argument);
+        std::vector<uint8_t> long_in(dc.get_input_size() + 1);
+        CHECK_THROWS_AS(dc.execute<uint8_t>(long_in, out),
+                        std::invalid_argument);
 
         std::vector<uint8_t> good_in(dc.get_input_size(), 0);
         std::vector<ComplexType> short_out(dc.get_output_size() - 1);
