@@ -379,6 +379,62 @@ inline void check_notch(const Exec& exec) {
     CHECK(snr_notch >= snr_clean * (1.0 - q) * 0.995);
 }
 
+// 6b. Notch under descending subbands and lower sideband: the same sky with
+// the same notch ranges in MHz (one on a tone, one across a subband edge)
+// gives the default format's output and statistics bit for bit.
+inline void check_notch_sideband_and_order(const Exec& exec) {
+    const auto cfg = noise_config();
+    const CohFDMT ref_search(cfg, exec);
+    const auto& plan    = ref_search.get_plan();
+    const auto n        = plan.get_block_nsamps();
+    const auto nbin     = plan.get_nbin();
+    const SizeType isub = 5;
+    const SizeType k    = nbin / 8;
+    const double bw     = cfg.bw_sub;
+    const double f_tone =
+        plan.get_f_min() + ((static_cast<double>(isub) + 0.5) * bw) +
+        (static_cast<double>(k) * bw / static_cast<double>(nbin));
+    const double f_edge = plan.get_f_min() + (2.0 * bw);
+    const double half   = 0.04 * bw / 4.0;
+    const std::array<FreqRange, 2> notch{
+        {{f_tone - half, f_tone + half}, {f_edge - half, f_edge + half}}};
+    const CohFDMTMask mask{.channel = {}, .notch = notch};
+
+    auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub, n, {},
+                                      16.0F, 31, 1);
+    for (SizeType p = 0; p < 2; ++p) {
+        auto* x = v.data() + (((p * cfg.nsub) + isub) * n);
+        for (SizeType t = 0; t < n; ++t) {
+            const double ph = 2.0 * std::numbers::pi *
+                              static_cast<double>((k * t) % nbin) /
+                              static_cast<double>(nbin);
+            x[t] += ComplexType(static_cast<float>(30.0 * std::cos(ph)),
+                                static_cast<float>(30.0 * std::sin(ph)));
+        }
+    }
+    const auto want      = run_masked(ref_search, v, 1.0F, mask);
+    const auto want_st   = ref_search.get_block_stats();
+    const auto want_none = run_masked(ref_search, v, 1.0F);
+
+    for (const auto& [descending, lsb] :
+         {std::pair{true, false}, std::pair{false, true},
+          std::pair{true, true}}) {
+        CAPTURE(descending, lsb);
+        auto mcfg                  = cfg;
+        mcfg.format.descending     = descending;
+        mcfg.format.lower_sideband = lsb;
+        const CohFDMT search(mcfg, exec);
+        const auto got = run_masked(search, v, 1.0F, mask);
+        const auto st  = search.get_block_stats();
+        CHECK(count_differences(got, want) == 0);
+        CHECK(st.live == want_st.live);
+        CHECK(st.channel_power == want_st.channel_power);
+        // The notch has an effect in this format too.
+        CHECK(count_differences(run_masked(search, v, 1.0F), want_none) == 0);
+        CHECK(count_differences(want_none, want) > 0);
+    }
+}
+
 // Raw-sample statistics equal a direct count of the packed bytes (8-bit:
 // exact), with clipping.
 inline void check_block_stats_counts(const Exec& exec) {

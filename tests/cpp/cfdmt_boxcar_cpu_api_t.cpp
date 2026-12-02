@@ -35,6 +35,11 @@ TEST_CASE("CohFDMTBoxcar execute_tail ends a stream",
     check_tail(Exec::cpu());
 }
 
+TEST_CASE("CohFDMTBoxcar execute_tail with skewed input",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_tail_skewed(Exec::cpu());
+}
+
 TEST_CASE("CohFDMTBoxcar refuses unsupported settings",
           "[cfdmt][cpu][cfdmt_boxcar]") {
     check_refusals(Exec::cpu());

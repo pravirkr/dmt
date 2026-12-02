@@ -114,6 +114,28 @@ TEST_CASE("BasebandFilterbank GPU matches CPU across formats and regimes",
         }
     }
 
+    SECTION("subband chunks with a remainder") {
+        // n_v = 4096 -> max_frames 1024; 300 frames -> chunks of
+        // 1024 / 300 = 3 subbands, so nsub 4 runs 3 + 1 (groups {1, 3}).
+        constexpr SizeType kNsub   = 4;
+        constexpr SizeType kNv     = 4096;
+        constexpr SizeType kNsamps = kNv + (299 * (kNv / 2));
+        const auto v = utils::simulate_baseband(1400.0F, 4.0F, kNsub, kNsamps,
+                                                {}, 6.0F, 59, 1);
+        for (const bool per_pol : {false, true}) {
+            const BasebandFilterbankConfig cfg{.f_center     = 1400.0F,
+                                               .bw_sub       = 4.0F,
+                                               .nsub         = kNsub,
+                                               .block_nsamps = kNsamps,
+                                               .n_v          = kNv,
+                                               .tscrunch     = 1,
+                                               .per_pol      = per_pol,
+                                               .format       = BasebandFormat{},
+                                               .subband_groups = {1, 3}};
+            check_gpu_matches_cpu(cfg, v, 1.0E-5);
+        }
+    }
+
     SECTION("row-chunking and frame-chunking regimes (>64 MiB scratch cap)") {
         // n_v = 4096 -> max_frames = 64 MiB / (2 * 4096 * 8) = 1024 frames.
         // block_nsamps = 4096 + 1199 * 2048 = 2,459,648 -> 1200 frames (>1024).

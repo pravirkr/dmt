@@ -238,14 +238,15 @@ inline std::pair<double, double> phase_ramp_recovery(const Exec& exec) {
     return {sum / 32.0, worst};
 }
 
-// The fractional-delay ramp: recovery is no lower on average than without
-// it (without: mean 0.6502, worst 0.5290; with it 0.7181, 0.5944) and the
-// worst case loses at most 2%.
+// The fractional-delay ramp raises recovery (CPU and GPU without it: mean
+// 0.6502, worst 0.5290; with it: 0.7181, 0.5944). Each bound sits halfway
+// between, so a missing ramp fails, as does a ramp of the wrong sign
+// (0.5129, 0.4067).
 inline void check_phase_ramp(const Exec& exec) {
     const auto [mean, worst] = phase_ramp_recovery(exec);
     CAPTURE(mean, worst);
-    CHECK(mean >= 0.6502);
-    CHECK(worst >= 0.98 * 0.5290);
+    CHECK(mean >= 0.684);
+    CHECK(worst >= 0.562);
 }
 
 // One block of noise (sigma 5 counts after scaling) with a pulse at output
@@ -402,6 +403,44 @@ inline void check_tail_skewed(const Exec& exec) {
     CHECK_THROWS_AS(search.execute_tail<uint8_t>(
                         std::span<const uint8_t>(bytes), n + max_off + 1, tail),
                     std::invalid_argument);
+
+    // A short tail: subband s is searched as zeros from n_valid - off[s] on
+    // (the input bytes past it are ignored), and the leading outputs match
+    // the block with the stream continuing.
+    const auto n_valid = max_off + (n / 2) + 37;
+    REQUIRE(n_valid < n);
+    const auto nsub = plan.get_nsub();
+    auto padded_v   = v;
+    for (SizeType p = 0; p < 2; ++p) {
+        for (SizeType s = 0; s < nsub; ++s) {
+            const auto from = std::min(n, n_valid - off[s]);
+            auto* x         = padded_v.data() + (((p * nsub) + s) * n);
+            std::fill(x + from, x + n, ComplexType{});
+        }
+    }
+    const auto padded = pack_block(plan, padded_v, scale_for(v));
+    std::vector<float> zeroed(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const uint8_t>(padded), zeroed);
+    const auto n_out = search.execute_tail<uint8_t>(
+        std::span<const uint8_t>(bytes), n_valid, tail);
+    CAPTURE(n, max_off, n_valid, n_out);
+    CHECK(n_out == nout - (((n + max_off - n_valid) + n_p - 1) / n_p));
+    CHECK(tail == zeroed);
+    REQUIRE(n_out > 0);
+    double worst = 0.0;
+    double peak  = 0.0;
+    for (SizeType r = 0; r < plan.get_ndm(); ++r) {
+        for (SizeType j = 0; j < nout; ++j) {
+            const auto i = (r * nout) + j;
+            peak = std::max(peak, std::abs(static_cast<double>(want[i])));
+            if (j < n_out) {
+                worst = std::max(
+                    worst, std::abs(static_cast<double>(tail[i]) - want[i]));
+            }
+        }
+    }
+    CAPTURE(worst / peak);
+    CHECK(worst <= 2.0E-3 * peak);
 }
 
 // Complex float input (BasebandFormat::nbits = 32): int8 samples converted

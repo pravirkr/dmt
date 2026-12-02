@@ -115,6 +115,11 @@ TEST_CASE("CohFDMTBoxcar execute_tail ends a stream (gpu)",
     test::cfdmt_boxcar::check_tail(Exec::cuda());
 }
 
+TEST_CASE("CohFDMTBoxcar execute_tail with skewed input (gpu)",
+          "[cfdmt][gpu][cfdmt_boxcar]") {
+    test::cfdmt_boxcar::check_tail_skewed(Exec::cuda());
+}
+
 TEST_CASE("CohFDMTBoxcar refuses unsupported settings (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
     test::cfdmt_boxcar::check_refusals(Exec::cuda());

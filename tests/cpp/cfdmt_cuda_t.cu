@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_approx.hpp>
@@ -21,6 +22,7 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/utils/simulate.hpp"
 
+#include "dmt/cfdmt_common.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_planned_vector.cuh"
@@ -423,6 +425,14 @@ TEST_CASE("CohFDMT (gpu) fused and cuFFT coherent stages agree",
     require_close(fused, cpu, 1.0E-4);
     require_close(cufft, cpu, 1.0E-4);
     require_close(fused, cufft, 1.0E-5);
+    // The front end runs subbands in chunks of 24 MiB / (2 nfft nbin 8 B)
+    // (lib/cuda/cfdmt_cuda.cu, kFrontEndChunkBytes): this plan must leave a
+    // partial last chunk.
+    const SizeType per = std::clamp<SizeType>(
+        (SizeType{24} << 20U) / (2 * plan.get_nfft() * plan.get_nbin() * 8), 1,
+        plan.get_nsub());
+    CAPTURE(per, plan.get_nsub());
+    REQUIRE(plan.get_nsub() % per != 0);
     SECTION("cuFFT path in channel chunks") {
         // A work buffer of a few channels forces several chunks per trial.
         const auto nwin =
@@ -434,7 +444,10 @@ TEST_CASE("CohFDMT (gpu) fused and cuFFT coherent stages agree",
         const SizeType per_chan = nwin * 2 * plan.get_mbin() * 8;
         const auto chunked = run_engine(cfg, in, CohFDMTCoherentPath::kCuFFT,
                                         (5 * per_chan) + 7);
+        // Chunks of 5 channels leave a partial last chunk.
+        REQUIRE(plan.get_nchans() % 5 != 0);
         CHECK(chunked == cufft);
+        require_close(chunked, cpu, 1.0E-4);
     }
 }
 
@@ -844,9 +857,94 @@ TEST_CASE("CohFDMT (gpu) notch removes a tone and keeps the noise model",
     test::cfdmt::check_notch(test::gpu_exec());
 }
 
+TEST_CASE("CohFDMT (gpu) notch is the same under lower sideband and "
+          "descending order",
+          "[cfdmt][gpu][mask]") {
+    test::cfdmt::check_notch_sideband_and_order(test::gpu_exec());
+}
+
 TEST_CASE("CohFDMT (gpu) block statistics count the raw samples",
           "[cfdmt][gpu][mask]") {
     test::cfdmt::check_block_stats_counts(test::gpu_exec());
+}
+
+// GPU twin of "CohFDMT engine steps equal execute": prepare() of host or
+// device groups, then trial_device(k) in any order, gives execute()'s rows
+// bit for bit.
+TEST_CASE("CohFDMT (gpu) engine steps equal execute", "[cfdmt][gpu][step]") {
+    auto cfg         = small_config();
+    cfg.skewed_input = true;
+    const auto p     = plans::detail::CohFDMTPlanAccess::make(cfg, 63);
+    const auto exec  = test::gpu_exec();
+    auto engine      = algorithms::detail::make_cfdmt_gpu(
+        p, CohFDMTEngineConfig{.exec = exec});
+    const auto total = p.get_block_nsamps() + 4096;
+    const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                            total, {}, 8.0F, 5, 1);
+    const auto bytes =
+        utils::pack_baseband(v, p.get_nsub(), total, p.get_format(), 1.0F, 0, 0,
+                             0, p.get_block_nsamps());
+    const std::span<const uint8_t> group(bytes);
+
+    CHECK_THROWS_AS(static_cast<void>(engine->trial_device(0, Stream{})),
+                    std::logic_error);
+    std::vector<float> dense(p.get_dmt_size());
+    engine->execute(std::span(&group, 1), dense, CohFDMTMask{}, {});
+    CHECK_THROWS_AS(static_cast<void>(engine->trial(0)), std::invalid_argument);
+
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    const thrust::device_vector<uint8_t> d_bytes(bytes.begin(), bytes.end());
+    const Device dev{.backend = exec.backend, .id = exec.device};
+    const DeviceSpan<const uint8_t> d_group{
+        thrust::raw_pointer_cast(d_bytes.data()), d_bytes.size(), dev};
+
+    const auto nfine = p.get_ndm_fine();
+    const auto nout  = p.get_output_nsamps();
+    const auto nf    = p.get_fdmt_nsamps();
+    const auto& offs = p.get_row_offsets();
+    std::vector<float> rows(nfine * nf);
+    // As CohFDMTBoxcar runs it: stepwise, without the dense output buffer.
+    auto step_engine = algorithms::detail::make_cfdmt_gpu(
+        p, CohFDMTEngineConfig{.exec = exec, .stepwise = true});
+    REQUIRE(step_engine->search_row_offsets() != nullptr);
+    for (const auto& [eng, device_input] :
+         {std::pair{engine.get(), false}, std::pair{engine.get(), true},
+          std::pair{step_engine.get(), false},
+          std::pair{step_engine.get(), true}}) {
+        CAPTURE(eng == step_engine.get(), device_input);
+        if (device_input) {
+            eng->prepare(std::span(&d_group, 1), CohFDMTMask{}, {}, Stream{s});
+        } else {
+            eng->prepare(std::span(&group, 1), CohFDMTMask{}, {});
+        }
+        bool equal = true;
+        for (SizeType k = p.get_ndm_coh(); k-- > 0;) {
+            const auto d_rows = eng->trial_device(k, Stream{s});
+            REQUIRE(d_rows.size() == nfine * nf);
+            REQUIRE(cudaMemcpyAsync(rows.data(), d_rows.data(),
+                                    rows.size() * sizeof(float),
+                                    cudaMemcpyDeviceToHost, s) == cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+            for (SizeType r = 0; r < nfine; ++r) {
+                equal =
+                    equal &&
+                    std::equal(rows.begin() + static_cast<std::ptrdiff_t>(
+                                                  (r * nf) + offs[r]),
+                               rows.begin() + static_cast<std::ptrdiff_t>(
+                                                  (r * nf) + offs[r] + nout),
+                               dense.begin() + static_cast<std::ptrdiff_t>(
+                                                   ((k * nfine) + r) * nout));
+            }
+        }
+        CHECK(equal);
+    }
+    CHECK_THROWS_AS(
+        static_cast<void>(engine->trial_device(p.get_ndm_coh(), Stream{s})),
+        std::out_of_range);
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    cudaStreamDestroy(s);
 }
 
 } // namespace dmt

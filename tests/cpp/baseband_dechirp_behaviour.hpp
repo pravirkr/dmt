@@ -342,85 +342,106 @@ inline void run_shared_behaviour(Exec exec) {
             (0.5 * static_cast<double>(kNsub) * static_cast<double>(kBwSub));
 
         const BasebandFormat fmt{.order = "FTPRI", .nbits = 32};
-        // Short stage-1 blocks (1 FFT block each): tile two consecutive blocks.
-        const BasebandDechirpConfig cfg_short{.f_center = kFCenter,
-                                              .bw_sub   = kBwSub,
-                                              .nsub     = kNsub,
-                                              .dm_ref   = kDmRef,
-                                              .format   = fmt};
-        const algorithms::BasebandDechirp dc_short(cfg_short, exec);
-        const SizeType step = dc_short.get_output_nsamps();
-        REQUIRE(dc_short.get_stride_nsamps() == step);
-
-        // One long block covering the exact same 2 * step valid samples.
-        const BasebandDechirpConfig cfg_long{
-            .f_center     = kFCenter,
-            .bw_sub       = kBwSub,
-            .nsub         = kNsub,
-            .dm_ref       = kDmRef,
-            .block_nsamps = dc_short.get_block_nsamps() + step,
-            .format       = fmt};
-        const algorithms::BasebandDechirp dc_long(cfg_long, exec);
-        REQUIRE(dc_long.get_output_nsamps() == 2 * step);
-
-        const auto& offs       = dc_short.get_subband_read_offsets();
-        const SizeType max_off = *std::ranges::max_element(offs);
-        const SizeType total   = max_off + dc_long.get_block_nsamps() + 1024;
-
-        // Place a dispersed impulse right on the boundary between block 0 and
-        // block 1 (dechirped output sample == step).
-        const double t_boundary = dc_short.get_output_time_offset() +
-                                  (static_cast<double>(step) * tbin);
-        const utils::BasebandPulse pulse{
-            .dm        = kDmRef,
-            .t_arrival = t_boundary - (kDispConst * kDmRef / (f_min * f_min)),
-            .fluence   = 1.0E6,
-            .width     = 0.0};
-        const auto voltages = utils::simulate_baseband(
-            kFCenter, kBwSub, kNsub, total, std::span(&pulse, 1), 0.5F, 13, 1);
-
-        auto run_block = [&](const algorithms::BasebandDechirp& eng,
-                             SizeType start) {
-            const auto g = pack_skewed_groups(
-                voltages, kNsub, total, start, eng.get_block_nsamps(),
-                eng.get_subband_read_offsets(), fmt, {});
-            std::vector<ComplexType> in(g[0].size() / sizeof(ComplexType));
-            std::memcpy(in.data(), g[0].data(), g[0].size());
-            std::vector<ComplexType> out(eng.get_output_size());
-            eng.execute<ComplexType>(in, out);
-            return out;
-        };
-
-        const auto out_b0   = run_block(dc_short, 0);
-        const auto out_b1   = run_block(dc_short, step);
-        const auto out_long = run_block(dc_long, 0);
-
-        // Stitch b0 + b1 per subband and compare to out_long.
-        std::vector<ComplexType> stitched(out_long.size());
-        for (SizeType s = 0; s < kNsub; ++s) {
-            std::copy_n(out_b0.data() + (s * step * 2), step * 2,
-                        stitched.data() + (s * 2 * step * 2));
-            std::copy_n(out_b1.data() + (s * step * 2), step * 2,
-                        stitched.data() + (((s * 2 * step) + step) * 2));
-        }
-        require_close(stitched, out_long, 1.0E-5, 1.0E-4);
-
-        // Also check the boundary impulse itself is sharply localised at
-        // sample `step` in every subband!
-        for (SizeType s = 0; s < kNsub; ++s) {
-            float max_p      = -1.0F;
-            SizeType best_t  = 0;
-            const auto* base = stitched.data() + (s * 2 * step * 2);
-            for (SizeType t = 0; t < 2 * step; ++t) {
-                const float p =
-                    std::norm(base[2 * t]) + std::norm(base[(2 * t) + 1]);
-                if (p > max_p) {
-                    max_p  = p;
-                    best_t = t;
-                }
+        // Short blocks of one FFT block tile exactly, with the automatic nbin
+        // and with an explicit non-power-of-two nbin (3/4 of it).
+        const algorithms::BasebandDechirp probe(
+            BasebandDechirpConfig{.f_center = kFCenter,
+                                  .bw_sub   = kBwSub,
+                                  .nsub     = kNsub,
+                                  .dm_ref   = kDmRef,
+                                  .format   = fmt},
+            exec);
+        const SizeType nbin_x = (3 * probe.get_nbin()) / 4;
+        REQUIRE(nbin_x > 2 * probe.get_noverlap());
+        for (const SizeType nbin : {SizeType{0}, nbin_x}) {
+            CAPTURE(nbin);
+            // Short stage-1 blocks: tile two consecutive blocks.
+            const BasebandDechirpConfig cfg_short{.f_center = kFCenter,
+                                                  .bw_sub   = kBwSub,
+                                                  .nsub     = kNsub,
+                                                  .dm_ref   = kDmRef,
+                                                  .nbin     = nbin,
+                                                  .format   = fmt};
+            const algorithms::BasebandDechirp dc_short(cfg_short, exec);
+            if (nbin != 0) {
+                REQUIRE(dc_short.get_nbin() == nbin_x);
             }
-            CHECK(best_t >= step - 1);
-            CHECK(best_t <= step + 1);
+            const SizeType step = dc_short.get_output_nsamps();
+            REQUIRE(dc_short.get_stride_nsamps() == step);
+
+            // One long block covering the exact same 2 * step valid samples.
+            const BasebandDechirpConfig cfg_long{
+                .f_center     = kFCenter,
+                .bw_sub       = kBwSub,
+                .nsub         = kNsub,
+                .dm_ref       = kDmRef,
+                .block_nsamps = dc_short.get_block_nsamps() + step,
+                .nbin         = nbin,
+                .format       = fmt};
+            const algorithms::BasebandDechirp dc_long(cfg_long, exec);
+            REQUIRE(dc_long.get_output_nsamps() == 2 * step);
+
+            const auto& offs       = dc_short.get_subband_read_offsets();
+            const SizeType max_off = *std::ranges::max_element(offs);
+            const SizeType total = max_off + dc_long.get_block_nsamps() + 1024;
+
+            // Place a dispersed impulse right on the boundary between block 0
+            // and block 1 (dechirped output sample == step).
+            const double t_boundary = dc_short.get_output_time_offset() +
+                                      (static_cast<double>(step) * tbin);
+            const utils::BasebandPulse pulse{
+                .dm = kDmRef,
+                .t_arrival =
+                    t_boundary - (kDispConst * kDmRef / (f_min * f_min)),
+                .fluence = 1.0E6,
+                .width   = 0.0};
+            const auto voltages =
+                utils::simulate_baseband(kFCenter, kBwSub, kNsub, total,
+                                         std::span(&pulse, 1), 0.5F, 13, 1);
+
+            auto run_block = [&](const algorithms::BasebandDechirp& eng,
+                                 SizeType start) {
+                const auto g = pack_skewed_groups(
+                    voltages, kNsub, total, start, eng.get_block_nsamps(),
+                    eng.get_subband_read_offsets(), fmt, {});
+                std::vector<ComplexType> in(g[0].size() / sizeof(ComplexType));
+                std::memcpy(in.data(), g[0].data(), g[0].size());
+                std::vector<ComplexType> out(eng.get_output_size());
+                eng.execute<ComplexType>(in, out);
+                return out;
+            };
+
+            const auto out_b0   = run_block(dc_short, 0);
+            const auto out_b1   = run_block(dc_short, step);
+            const auto out_long = run_block(dc_long, 0);
+
+            // Stitch b0 + b1 per subband and compare to out_long.
+            std::vector<ComplexType> stitched(out_long.size());
+            for (SizeType s = 0; s < kNsub; ++s) {
+                std::copy_n(out_b0.data() + (s * step * 2), step * 2,
+                            stitched.data() + (s * 2 * step * 2));
+                std::copy_n(out_b1.data() + (s * step * 2), step * 2,
+                            stitched.data() + (((s * 2 * step) + step) * 2));
+            }
+            require_close(stitched, out_long, 1.0E-5, 1.0E-4);
+
+            // Also check the boundary impulse itself is sharply localised at
+            // sample `step` in every subband!
+            for (SizeType s = 0; s < kNsub; ++s) {
+                float max_p      = -1.0F;
+                SizeType best_t  = 0;
+                const auto* base = stitched.data() + (s * 2 * step * 2);
+                for (SizeType t = 0; t < 2 * step; ++t) {
+                    const float p =
+                        std::norm(base[2 * t]) + std::norm(base[(2 * t) + 1]);
+                    if (p > max_p) {
+                        max_p  = p;
+                        best_t = t;
+                    }
+                }
+                CHECK(best_t >= step - 1);
+                CHECK(best_t <= step + 1);
+            }
         }
     }
 

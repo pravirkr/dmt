@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -592,6 +593,89 @@ TEST_CASE("CohFDMTPlan keeps the variance grids it computed", "[cfdmt][cpu]") {
           plan.get_effective_variance_grid(1));
 }
 
+TEST_CASE("CohFDMTPlan masked variance grid equals a direct sum",
+          "[cfdmt][cpu]") {
+    const CohFDMTPlan plan(small_config());
+    const auto& fplan   = plan.get_fdmt_plan();
+    const auto nchans   = plan.get_nchans();
+    const auto nfine    = fplan.get_dmt_ndms();
+    const auto smearing = fplan.get_smearing_grid_final();
+
+    // Direct sum over live channels of wt(s)^2 sum_{j,k} h_j h_k r[|j - k|],
+    // h = box of s samples (box smearing) convolved with the boxcar of w.
+    const auto direct = [&](SizeType w, const std::vector<uint8_t>& live) {
+        SizeType s_max = 1;
+        for (const float sm : smearing) {
+            s_max = std::max(s_max, static_cast<SizeType>(std::lround(sm)) + 1);
+        }
+        const auto r = plan.get_lag_correlation(s_max + w);
+        std::vector<double> wt(s_max + 1, 0.0);
+        for (SizeType len = 1; len <= s_max; ++len) {
+            wt[len] = test::box_mean_weight(fplan, len);
+        }
+        std::vector<double> fine(nfine, 0.0);
+        for (SizeType i = 0; i < nfine; ++i) {
+            for (SizeType c = 0; c < nchans; ++c) {
+                if (!live.empty() && live[c] == 0) {
+                    continue;
+                }
+                const auto s = static_cast<SizeType>(
+                                   std::lround(smearing[(i * nchans) + c])) +
+                               1;
+                std::vector<double> h(s + w - 1, 0.0);
+                for (SizeType a = 0; a < s; ++a) {
+                    for (SizeType b = 0; b < w; ++b) {
+                        h[a + b] += 1.0;
+                    }
+                }
+                double v = 0.0;
+                for (SizeType j = 0; j < h.size(); ++j) {
+                    for (SizeType k = 0; k < h.size(); ++k) {
+                        v += h[j] * h[k] * r[j > k ? j - k : k - j];
+                    }
+                }
+                fine[i] += wt[s] * wt[s] * v;
+            }
+        }
+        return fine;
+    };
+
+    std::vector<uint8_t> random(nchans);
+    std::mt19937 gen(20261202);
+    std::bernoulli_distribution keep(0.7);
+    for (auto& m : random) {
+        m = keep(gen) ? 1 : 0;
+    }
+    std::vector<uint8_t> alternating(nchans);
+    for (SizeType c = 0; c < nchans; ++c) {
+        alternating[c] = static_cast<uint8_t>(c % 2);
+    }
+    std::vector<uint8_t> single(nchans, 0);
+    single[nchans / 3]                              = 1;
+    const std::array<std::vector<uint8_t>, 4> masks = {
+        std::vector<uint8_t>{}, random, alternating, single};
+
+    for (const SizeType w : {SizeType{1}, SizeType{4}, SizeType{16}}) {
+        CAPTURE(w);
+        // A, B, C, D, then A and B again: cached and recomputed grids.
+        for (const SizeType m : {0, 1, 2, 3, 0, 1}) {
+            CAPTURE(m);
+            const auto want = direct(w, masks[m]);
+            const auto got  = plan.get_effective_variance_grid(w, masks[m]);
+            REQUIRE(got.size() == plan.get_ndm());
+            double worst = 0.0;
+            for (SizeType i = 0; i < got.size(); ++i) {
+                const double ref = want[i % nfine];
+                worst = std::max(worst,
+                                 std::abs(static_cast<double>(got[i]) - ref) /
+                                     std::max(ref, 1.0E-30));
+            }
+            CAPTURE(worst);
+            CHECK(worst <= 1.0E-6);
+        }
+    }
+}
+
 TEST_CASE(
     "CohFDMT noise with a quarter of the channels killed matches the live grid",
     "[cfdmt][cpu][mask]") {
@@ -619,6 +703,11 @@ TEST_CASE("CohFDMT correlated polarisations keep unit variance",
 TEST_CASE("CohFDMT notch removes a tone and keeps the noise model",
           "[cfdmt][cpu][mask]") {
     check_notch(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT notch is the same under lower sideband and descending order",
+          "[cfdmt][cpu][mask]") {
+    check_notch_sideband_and_order(Exec::cpu());
 }
 
 TEST_CASE("CohFDMT block statistics count the raw samples",

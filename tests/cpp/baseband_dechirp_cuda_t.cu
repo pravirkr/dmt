@@ -108,6 +108,38 @@ TEST_CASE("BasebandDechirp GPU matches CPU across formats and chunking",
     }
 }
 
+// Subband batches with a remainder: nbin 2^20 gives batches of
+// 64 MiB / (2 nbin 8 B) = 4 subbands, so nsub 5 runs 4 + 1, over two FFT
+// blocks; with groups {2, 3} the last batch starts inside the second group.
+TEST_CASE("BasebandDechirp GPU matches CPU with a partial subband batch",
+          "[baseband_dechirp][gpu]") {
+    constexpr SizeType kNbin  = SizeType{1} << 20U;
+    constexpr SizeType kNsub  = 5;
+    constexpr SizeType kBlock = 2 * kNbin;
+    const auto v =
+        utils::simulate_baseband(1400.0F, 4.0F, kNsub, kBlock, {}, 6.0F, 71, 1);
+    for (const auto& fmt :
+         {BasebandFormat{.order = "FTPRI", .nbits = 8, .is_signed = true},
+          BasebandFormat{.order     = "PRITF",
+                         .nbits     = 4,
+                         .is_signed = true,
+                         .msb_first = false}}) {
+        CAPTURE(fmt.nbits);
+        const BasebandDechirpConfig cfg{.f_center       = 1400.0F,
+                                        .bw_sub         = 4.0F,
+                                        .nsub           = kNsub,
+                                        .dm_ref         = 1.0F,
+                                        .block_nsamps   = kBlock,
+                                        .nbin           = kNbin,
+                                        .format         = fmt,
+                                        .subband_groups = {2, 3}};
+        const BasebandDechirp probe(cfg, Exec::cpu(1));
+        REQUIRE(probe.get_nbin() == kNbin);
+        REQUIRE(probe.get_nfft() >= 2);
+        check_gpu_matches_cpu(cfg, v, 1.0E-5);
+    }
+}
+
 TEST_CASE("BasebandDechirp GPU device spans, streams and host staging",
           "[baseband_dechirp][gpu]") {
     constexpr float kFCenter   = 800.0F;

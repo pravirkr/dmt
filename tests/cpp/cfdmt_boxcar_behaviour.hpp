@@ -389,6 +389,100 @@ inline void check_tail(const Exec& exec) {
         (void)search.execute<uint8_t>(std::span<const uint8_t>(first)));
 }
 
+// Block b of a skewed search (FTPRI, one group): subband s read from
+// b * stride + get_subband_read_offsets()[s].
+inline std::vector<uint8_t>
+skewed_block_bytes(const CohFDMTBoxcar& s,
+                   const std::vector<ComplexType>& v,
+                   SizeType total,
+                   SizeType b) {
+    const auto& plan = s.get_plan();
+    REQUIRE(plan.get_format().order == "FTPRI");
+    REQUIRE_FALSE(plan.get_format().descending);
+    const auto& off = plan.get_subband_read_offsets();
+    std::vector<uint8_t> out;
+    for (SizeType sub = 0; sub < plan.get_nsub(); ++sub) {
+        const auto one = utils::pack_baseband(
+            v, plan.get_nsub(), total, plan.get_format(), 1.0F, sub, 1,
+            (b * s.get_stride_nsamps()) + off[sub], s.get_block_nsamps());
+        out.insert(out.end(), one.begin(), one.end());
+    }
+    return out;
+}
+
+// Candidates sorted by (dm_idx, peak_sample, filter_idx): parallel output
+// order is unspecified.
+inline std::vector<RawCandidate> sorted(std::span<const RawCandidate> in) {
+    std::vector<RawCandidate> c(in.begin(), in.end());
+    std::ranges::sort(c, {}, [](const RawCandidate& x) {
+        return std::tuple(x.dm_idx, x.peak_sample, x.filter_idx);
+    });
+    return c;
+}
+
+inline bool same_candidates(std::span<const RawCandidate> a,
+                            std::span<const RawCandidate> b) {
+    return std::ranges::equal(
+        sorted(a), sorted(b), [](const auto& x, const auto& y) {
+            return x.dm_idx == y.dm_idx && x.peak_sample == y.peak_sample &&
+                   x.filter_idx == y.filter_idx && x.snr == y.snr;
+        });
+}
+
+// execute_tail() with skewed input: a whole tail (block + the largest read
+// offset) is execute(); a short one searches the outputs its data cover;
+// past the limit is refused.
+inline void check_tail_skewed(const Exec& exec) {
+    auto cfg               = small_search_config();
+    cfg.cfdmt.skewed_input = true;
+    CohFDMTBoxcar ref(cfg, exec);
+    CohFDMTBoxcar search(cfg, exec);
+    const auto& plan       = search.get_plan();
+    const auto& off        = plan.get_subband_read_offsets();
+    const SizeType max_off = *std::ranges::max_element(off);
+    REQUIRE(max_off > 0);
+    const SizeType n_p   = plan.get_n_p();
+    const SizeType lead  = search.get_lead_in_nsamps();
+    const SizeType core  = plan.get_stride_nsamps() / n_p;
+    const SizeType block = search.get_block_nsamps();
+    const SizeType nout  = plan.get_output_nsamps();
+    const SizeType total = block + max_off + search.get_stride_nsamps();
+    const SizeType j     = core + lead + (core / 4);
+    const auto v         = stream_of(plan, cfg.cfdmt, total, {j}, {1});
+    const auto b0        = skewed_block_bytes(search, v, total, 0);
+    const auto b1        = skewed_block_bytes(search, v, total, 1);
+    const std::span<const uint8_t> in0(b0);
+    const std::span<const uint8_t> in1(b1);
+
+    static_cast<void>(ref.execute<uint8_t>(in0));
+    const auto want = ref.execute<uint8_t>(in1);
+    REQUIRE_FALSE(want.candidates.empty());
+
+    static_cast<void>(search.execute<uint8_t>(in0));
+    CHECK_THROWS_AS(search.execute_tail<uint8_t>(in1, block + max_off + 1),
+                    std::invalid_argument);
+    const auto whole = search.execute_tail<uint8_t>(in1, block + max_off);
+    CHECK(whole.input_sample_begin == want.input_sample_begin);
+    CHECK(whole.input_nsamps == want.input_nsamps);
+    CHECK(same_candidates(whole.candidates, want.candidates));
+
+    // A short tail: its data cover nout - ceil(missing / n_p) outputs, of
+    // which those past the lead-in are searched.
+    search.reset_history();
+    static_cast<void>(search.execute<uint8_t>(in0));
+    const SizeType n_valid = max_off + (block / 2);
+    const auto tail        = search.execute_tail<uint8_t>(in1, n_valid);
+    const SizeType covered =
+        nout - (((block + max_off - n_valid) + n_p - 1) / n_p);
+    CAPTURE(block, max_off, n_valid, nout, lead, core, covered);
+    CHECK(tail.input_sample_begin == want.input_sample_begin);
+    CHECK(tail.input_nsamps == (covered > lead ? covered - lead : 0));
+    for (const auto& c : tail.candidates) {
+        CHECK(c.peak_sample >= tail.input_sample_begin);
+        CHECK(c.peak_sample < tail.input_sample_begin + tail.input_nsamps);
+    }
+}
+
 // Unsupported settings are refused at construction.
 inline void check_refusals(const Exec& exec) {
     const auto ok = small_search_config();
