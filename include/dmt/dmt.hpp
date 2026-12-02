@@ -43,6 +43,7 @@
 #include "utils/simulate.hpp"      // IWYU pragma: export
 
 // Include headers for each algorithm
+#include "algorithms/baseband_dechirp.hpp"    // IWYU pragma: export
 #include "algorithms/baseband_filterbank.hpp" // IWYU pragma: export
 #include "algorithms/cfdmt.hpp"               // IWYU pragma: export
 #include "algorithms/cfdmt_boxcar.hpp"        // IWYU pragma: export

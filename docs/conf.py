@@ -498,6 +498,18 @@ Compute Engines (``dmt::algorithms``)
    :project: dmt
    :members:
 
+.. doxygenclass:: dmt::algorithms::BasebandDechirp
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::BasebandDechirpConfig
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::BasebandDechirpMemoryUsage
+   :project: dmt
+   :members:
+
 .. doxygenclass:: dmt::algorithms::BasebandFilterbank
    :project: dmt
    :members:

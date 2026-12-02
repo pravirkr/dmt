@@ -873,6 +873,171 @@ class TestBasebandFilterbank:
             dmtlib.BasebandFilterbank(cfg).execute(xp.asarray(data))
 
 
+class TestBasebandDechirp:
+    def test_execute_matches_host(self, cuda: str, xp: Lib) -> None:
+        cfg = dmtlib.BasebandDechirpConfig(400.0, 1.0, 4, 5.0)
+        dc = dmtlib.BasebandDechirp(cfg, backend=cuda)
+        rng = np.random.default_rng(14)
+        data = rng.integers(0, 256, dc.input_size(), dtype=np.uint8)
+
+        want = dc.execute(data)
+        got = dc.execute(xp.asarray(data))
+        assert xp.is_array(got)
+        assert tuple(got.shape) == (4, dc.output_nsamps, 2)
+        np.testing.assert_allclose(
+            xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+        # out= reuse and caller stream.
+        out = xp.empty(dc.output_size, np.complex64)
+        got2 = dc.execute(xp.asarray(data), out=out, stream=xp.stream())
+        xp.synchronize()
+        np.testing.assert_allclose(
+            xp.get(got2), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+    def test_device_chain_into_cohfdmt_and_boxcar(self, cuda: str, xp: Lib) -> None:
+        f_center, bw_sub, nsub, t_p = 400.0, 1.0, 8, 4.0e-6
+        dm_ref, delta_dm = 20.0, 1.0
+        box_cfg = dmtlib.CohFDMTBoxcarConfig(
+            dmtlib.CohFDMTConfig(
+                f_center,
+                bw_sub,
+                nsub,
+                t_p,
+                0.0,
+                delta_dm,
+                format=dmtlib.BasebandDechirp.output_format(),
+            ),
+            dmtlib.BoxcarConfig(64, detect_thresh=7.0),
+        )
+        box = dmtlib.CohFDMTBoxcar(box_cfg, backend=cuda)
+        coh_cfg = dmtlib.CohFDMTConfig(
+            f_center,
+            bw_sub,
+            nsub,
+            t_p,
+            0.0,
+            delta_dm,
+            block_nsamps=box.block_nsamps,
+            format=dmtlib.BasebandDechirp.output_format(),
+        )
+        coh = dmtlib.CohFDMT(coh_cfg, backend=cuda)
+        req_in = dmtlib.BasebandDechirp.required_block_nsamps(
+            f_center, bw_sub, nsub, dm_ref, box.block_nsamps
+        )
+        dc_cfg = dmtlib.BasebandDechirpConfig(
+            f_center, bw_sub, nsub, dm_ref, block_nsamps=req_in
+        )
+        dc = dmtlib.BasebandDechirp(dc_cfg, backend=cuda)
+        offsets = dc.subband_read_offsets
+        total_nsamps = req_in + int(offsets.max())
+
+        plan = coh.plan
+        dm_true = dm_ref + 0.5 * delta_dm
+        t_fmin = (
+            dc.output_time_offset
+            + plan.output_time_offset
+            + 0.5 * plan.output_nsamps * plan.tsamp
+        )
+        t_inf = t_fmin - dm_true / 2.41e-4 / (plan.f_min**2)
+        v = dmtlib.simulate_baseband(
+            f_center,
+            bw_sub,
+            nsub,
+            total_nsamps,
+            [(dm_true, t_inf, 1.5e4, 0.0)],
+            noise_sigma=16.0,
+            seed=41,
+            nthreads=1,
+        )
+        v_skew = np.empty((2, nsub, req_in), dtype=np.complex64)
+        for s in range(nsub):
+            off = int(offsets[s])
+            v_skew[:, s, :] = v[:, s, off : off + req_in]
+        raw = dmtlib.pack_baseband(v_skew, dc_cfg.format, 1.0)
+
+        # Host reference two-stage.
+        h_dechirped = dc.execute(raw)
+        h_dmt = coh.execute(h_dechirped)
+        h_res = box.execute(h_dechirped)
+
+        # Pure device-to-device chain on a caller stream:
+        # raw -> BasebandDechirp -> CohFDMT & CohFDMTBoxcar.
+        stream = xp.stream()
+        with xp.use(stream):
+            d_raw = xp.asarray(raw)
+        d_dechirped = dc.execute(d_raw, stream=stream)
+        assert xp.is_array(d_dechirped)
+        d_dmt = coh.execute(d_dechirped, stream=stream)
+        box.reset_history()
+        d_res = box.execute(d_dechirped, stream=stream)
+        xp.synchronize()
+
+        np.testing.assert_allclose(
+            xp.get(d_dmt), h_dmt, rtol=0, atol=1e-5 * np.abs(h_dmt).max()
+        )
+        assert h_res.candidates.size > 0
+        order = ["dm_idx", "peak_sample", "filter_idx"]
+        np.testing.assert_array_equal(
+            np.sort(d_res.candidates, order=order),
+            np.sort(h_res.candidates, order=order),
+        )
+
+    def test_groups_and_complex64(self, cuda: str, xp: Lib) -> None:
+        cfg_grp = dmtlib.BasebandDechirpConfig(
+            400.0,
+            1.0,
+            6,
+            5.0,
+            format=dmtlib.BasebandFormat(descending=True, lower_sideband=True),
+            subband_groups=[2, 4],
+        )
+        dc_grp = dmtlib.BasebandDechirp(cfg_grp, backend=cuda)
+        rng = np.random.default_rng(29)
+        groups = [
+            rng.integers(0, 256, dc_grp.input_size(g), dtype=np.uint8) for g in (0, 1)
+        ]
+        want = dc_grp.execute(groups)
+        got = dc_grp.execute([xp.asarray(g) for g in groups])
+        assert tuple(got.shape) == (6, dc_grp.output_nsamps, 2)
+        np.testing.assert_allclose(
+            xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+        cfg_c = dmtlib.BasebandDechirpConfig(
+            400.0, 1.0, 4, 5.0, format=dmtlib.BasebandFormat(nbits=32)
+        )
+        dc_c = dmtlib.BasebandDechirp(cfg_c, backend=cuda)
+        data = (
+            rng.normal(0.0, 5.0, size=dc_c.input_size() // 4)
+            .astype(np.float32)
+            .view(np.complex64)
+        )
+        want_c = dc_c.execute(data)
+        got_c = dc_c.execute(xp.asarray(data))
+        np.testing.assert_allclose(
+            xp.get(got_c), want_c, rtol=0, atol=1e-5 * np.abs(want_c).max()
+        )
+
+    def test_errors(self, cuda: str, xp: Lib) -> None:
+        cfg = dmtlib.BasebandDechirpConfig(400.0, 1.0, 4, 5.0)
+        dc = dmtlib.BasebandDechirp(cfg, backend=cuda)
+        data = np.zeros(dc.input_size(), dtype=np.uint8)
+        with pytest.raises(TypeError, match="stream"):
+            dc.execute(data, stream=0)
+        with pytest.raises(TypeError, match="uint8 or int8"):
+            dc.execute(xp.empty(dc.input_size() // 2, np.int16))
+        with pytest.raises(TypeError, match="complex64"):
+            dc.execute(xp.asarray(data), out=xp.empty(dc.output_size, np.float32))
+        with pytest.raises(TypeError, match="device array"):
+            dc.execute([xp.asarray(data), data])
+        with pytest.raises(TypeError, match="not mixed"):
+            dc.execute([data, xp.asarray(data)])
+        with pytest.raises(ValueError, match="cpu backend"):
+            dmtlib.BasebandDechirp(cfg).execute(xp.asarray(data))
+
+
 class TestCohFDMTBoxcar:
     @staticmethod
     def _config(**kw: object) -> dmtlib.CohFDMTBoxcarConfig:

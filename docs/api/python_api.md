@@ -31,6 +31,19 @@
    :members:
    :undoc-members:
 
+.. autoclass:: dmtlib.BasebandDechirp
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: dmtlib.BasebandDechirpConfig
+   :members:
+   :undoc-members:
+
+.. autoclass:: dmtlib.BasebandDechirpMemoryUsage
+   :members:
+   :undoc-members:
+
 .. autoclass:: dmtlib.BasebandFilterbank
    :members:
    :undoc-members:
@@ -100,7 +113,7 @@ family; see [quirks and gotchas](../pipeline_guide/quirks_and_gotchas.md).
 On a GPU backend, `execute()` (and `DDMT`/`SDMT`'s `execute_time_major()`,
 `FDMT`/`FDMTFFT`'s `execute_tail()`), the FDMT steppers' `reset()`, and
 `save_history()`/`load_history()` of `FDMT`, `FDMTFFT`, `DDMT`, `SDMT`,
-`DDMTFFT`, `CohFDMT` and `BasebandFilterbank` also take device arrays, as do `execute()` and
+`DDMTFFT`, `CohFDMT`, `BasebandDechirp` and `BasebandFilterbank` also take device arrays, as do `execute()` and
 `drain(tail, ...)` of `FDMTBoxcar` and `FDMTFFTBoxcar` (reading device input
 in place and returning host candidates): PyTorch tensors, CuPy arrays, Numba
 device arrays, or any other `__dlpack__` or `__cuda_array_interface__` (CAI)
@@ -120,7 +133,7 @@ dmt = fdmt.execute(waterfall, out=out, stream=cp.cuda.Stream())
 ```
 
 - **Dtypes.** Device arrays must be C-contiguous and have the exact dtype:
-  float32, packed uint8 with `nbits`, or uint8/int8 (or complex64 for `nbits=32`) baseband for `CohFDMT` and `BasebandFilterbank`.
+  float32, packed uint8 with `nbits`, or uint8/int8 (or complex64 for `nbits=32`) baseband for `CohFDMT`, `BasebandDechirp` and `BasebandFilterbank`.
   Anything else raises `TypeError`; nothing is converted.
 - **Output.** Without `out=`, the result is a new array from the input's own
   library (PyTorch, CuPy or Numba), allocated on the call's stream from that

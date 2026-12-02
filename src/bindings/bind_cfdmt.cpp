@@ -24,6 +24,7 @@
 #include "pybind_utils.hpp"
 
 namespace dmt {
+using algorithms::BasebandDechirp;
 using algorithms::BasebandFilterbank;
 using algorithms::CohFDMT;
 using algorithms::CohFDMTBoxcar;
@@ -491,6 +492,74 @@ py::object fb_execute(const BasebandFilterbank& fb,
                                   buf.data(), buf);
     }
     return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.data(), buf);
+}
+
+py::object dc_execute(const BasebandDechirp& dc,
+                      const py::object& data,
+                      const py::object& out,
+                      const py::object& stream) {
+    constexpr const char* kName = "BasebandDechirp.execute";
+    const auto items            = group_items(data);
+    const auto nsub             = dc.get_nsub();
+    const auto nout             = dc.get_output_nsamps();
+
+    if (!items.empty()) {
+        if (const auto device = gpu_device_of(items.front())) {
+            const DeviceCall call = device_call(
+                kName, dc.backend(), dc.device(),
+                DeviceArray{.obj = items.front(), .device = *device}, stream);
+            const DeviceGroups g = consume_groups(call, items, kName);
+            auto result          = device_output<std::complex<float>>(
+                call, items.front(), out, {nsub, nout, SizeType{2}});
+            const auto run = [&]<typename T>() {
+                std::vector<DeviceSpan<const T>> groups;
+                groups.reserve(g.tensors.size());
+                for (const auto& t : g.tensors) {
+                    groups.push_back(call.span<const T>(t));
+                }
+                const py::gil_scoped_release release;
+                dc.execute(std::span<const DeviceSpan<const T>>(groups),
+                           call.span<ComplexType>(result.tensor),
+                           call.native_stream());
+            };
+            if (g.complex) {
+                run.template operator()<std::complex<float>>();
+            } else {
+                run.template operator()<uint8_t>();
+            }
+            return std::move(result.array);
+        }
+    }
+
+    const auto arrays = host_groups(items, stream, kName);
+    if (!out.is_none() && !py::isinstance<py::array>(out)) {
+        throw py::type_error(
+            fmt::format("{}: out must be a NumPy array for host data", kName));
+    }
+    auto buf = shaped_output<std::complex<float>>(
+        {static_cast<py::ssize_t>(nsub), static_cast<py::ssize_t>(nout),
+         py::ssize_t{2}},
+        kName,
+        out.is_none() ? std::nullopt
+                      : std::optional<py::array>(out.cast<py::array>()));
+    const std::span<ComplexType> dst(buf.mutable_data(),
+                                     static_cast<SizeType>(buf.size()));
+    const auto run = [&]<typename T>() {
+        std::vector<std::span<const T>> groups;
+        groups.reserve(arrays.size());
+        for (const auto& a : arrays) {
+            groups.push_back(host_view<T>(a, kName));
+        }
+        const py::gil_scoped_release release;
+        dc.execute(std::span<const std::span<const T>>(groups), dst);
+    };
+    const bool complex = !arrays.empty() && host_complex(arrays.front());
+    if (complex) {
+        run.template operator()<std::complex<float>>();
+    } else {
+        run.template operator()<uint8_t>();
+    }
+    return buf;
 }
 
 } // namespace
@@ -1382,6 +1451,233 @@ void bind_cfdmt(py::module_& mod) {
                                &BasebandFilterbank::get_memory_usage)
         .def("summary", &BasebandFilterbank::summary)
         .def("__repr__", &BasebandFilterbank::summary);
+
+    py::class_<BasebandDechirpConfig>(mod, "BasebandDechirpConfig", R"doc(
+        Parameters of a :class:`BasebandDechirp` coherent pre-dechirp stage.
+
+        Parameters
+        ----------
+        f_center : float
+            Centre of the whole band (all subbands) in MHz.
+        bw_sub : float
+            Subband bandwidth in MHz; the raw sampling interval is 1 / bw_sub.
+        nsub : int
+            Number of subbands (all groups together, > 0).
+        dm_ref : float
+            Reference dispersion measure to remove coherently in pc cm^-3
+            (>= 0).
+        block_nsamps : int, optional
+            Raw samples per subband per :meth:`BasebandDechirp.execute` call
+            (0 = automatic, one FFT block of ``nbin`` samples).
+        nbin : int, optional
+            Overlap-save FFT length per subband (0 = automatic power of two >=
+            max(1024, 4 * noverlap)).
+        format : BasebandFormat, optional
+            Input layout and encoding (default GUPPI FTPRI int8).
+        subband_groups : list of int, optional
+            Subbands per input group (input order; must sum to ``nsub``).
+            Empty (default) = one group.
+        )doc")
+        .def(py::init([](float f_center, float bw_sub, SizeType nsub,
+                         float dm_ref, SizeType block_nsamps, SizeType nbin,
+                         const BasebandFormat& format,
+                         std::vector<SizeType> subband_groups) {
+                 return BasebandDechirpConfig{.f_center     = f_center,
+                                              .bw_sub       = bw_sub,
+                                              .nsub         = nsub,
+                                              .dm_ref       = dm_ref,
+                                              .block_nsamps = block_nsamps,
+                                              .nbin         = nbin,
+                                              .format       = format,
+                                              .subband_groups =
+                                                  std::move(subband_groups)};
+             }),
+             "f_center"_a, "bw_sub"_a, "nsub"_a, "dm_ref"_a, py::kw_only(),
+             "block_nsamps"_a = 0, "nbin"_a = 0, "format"_a = BasebandFormat{},
+             "subband_groups"_a = std::vector<SizeType>{})
+        .def_readwrite("f_center", &BasebandDechirpConfig::f_center)
+        .def_readwrite("bw_sub", &BasebandDechirpConfig::bw_sub)
+        .def_readwrite("nsub", &BasebandDechirpConfig::nsub)
+        .def_readwrite("dm_ref", &BasebandDechirpConfig::dm_ref)
+        .def_readwrite("block_nsamps", &BasebandDechirpConfig::block_nsamps)
+        .def_readwrite("nbin", &BasebandDechirpConfig::nbin)
+        .def_readwrite("format", &BasebandDechirpConfig::format)
+        .def_readwrite("subband_groups", &BasebandDechirpConfig::subband_groups)
+        .def("__repr__", [](const BasebandDechirpConfig& c) {
+            return fmt::format(
+                "BasebandDechirpConfig(f_center={}, bw_sub={}, nsub={}, "
+                "dm_ref={}, block_nsamps={}, nbin={})",
+                c.f_center, c.bw_sub, c.nsub, c.dm_ref, c.block_nsamps, c.nbin);
+        });
+
+    py::class_<BasebandDechirpMemoryUsage>(mod, "BasebandDechirpMemoryUsage",
+                                           R"doc(
+        Memory of a :class:`BasebandDechirp`, in bytes
+        (:attr:`BasebandDechirp.memory_usage`,
+        :meth:`BasebandDechirp.estimate_memory`).
+        )doc")
+        .def_readonly("workspace", &BasebandDechirpMemoryUsage::workspace,
+                      "Scratch buffers, tables and FFT work areas (GPU: also "
+                      "the device copies of host input and output once "
+                      "allocated by the first host-memory call).")
+        .def_readonly("output", &BasebandDechirpMemoryUsage::output,
+                      "Caller-provided output bytes per execute() (not part of "
+                      "total).")
+        .def_readonly("pinned", &BasebandDechirpMemoryUsage::pinned,
+                      "GPU: pinned host bytes currently held for host-memory "
+                      "calls (not in total).")
+        .def_readonly("host_pinned", &BasebandDechirpMemoryUsage::host_pinned,
+                      "GPU: pinned host bytes a host-memory call allocates "
+                      "when output reaches the staging threshold (not in "
+                      "total; 0 on CPU).")
+        .def_readonly("host_staging", &BasebandDechirpMemoryUsage::host_staging,
+                      "GPU: device bytes the first host-memory call allocates "
+                      "for input and output copies (not in total; 0 once "
+                      "allocated, and on CPU).")
+        .def_property_readonly("total", &BasebandDechirpMemoryUsage::total,
+                               "Total allocated where the instance runs.")
+        .def("__repr__", [](const BasebandDechirpMemoryUsage& m) {
+            return fmt::format(
+                "BasebandDechirpMemoryUsage(total={}, workspace={}, output={}, "
+                "pinned={}, host_pinned={}, host_staging={})",
+                m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
+                m.host_staging);
+        });
+
+    py::class_<BasebandDechirp>(mod, "BasebandDechirp", R"doc(
+        Coherent per-subband pre-dechirp stage at a fixed reference DM.
+
+        Unpacks raw dual-polarisation subband baseband blocks (undoing
+        ``format.descending`` and ``format.lower_sideband``), removes intra-
+        subband dispersion at ``dm_ref`` about each subband centre via
+        all-pass overlap-save convolution (folding each subband's fractional-
+        sample alignment remainder into the phase ramp), and writes contiguous
+        ``complex64`` voltages in ascending-frequency upper-sideband ``FTPRI``
+        order of shape ``(nsub, output_nsamps, 2)``.
+
+        Passing the output directly into :class:`CohFDMT` or
+        :class:`CohFDMTBoxcar` configured with ``dm_min=0``,
+        ``dm_max=delta_dm``, and ``format=BasebandDechirp.output_format()``
+        searches ``[dm_ref, dm_ref + delta_dm]`` while keeping the downstream
+        channel FFT short at fine time resolutions.
+
+        Parameters
+        ----------
+        config : BasebandDechirpConfig
+            Pre-dechirp settings.
+        nthreads : int, optional
+            OpenMP threads on the CPU backend (default 1); GPU backends ignore
+            it.
+        backend : {'cpu', 'cuda', 'hip'}, optional
+            Keyword-only. Where to run (default ``'cpu'``).
+        device : int, optional
+            Keyword-only. Device ordinal on a GPU backend (default 0).
+        )doc")
+        .def(py::init([](const BasebandDechirpConfig& config, int nthreads,
+                         std::string_view backend, int device) {
+                 const auto exec = make_exec(backend, nthreads, device);
+                 const py::gil_scoped_release release;
+                 return BasebandDechirp(config, exec);
+             }),
+             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+             "device"_a = 0)
+        .def_static(
+            "estimate_memory",
+            [](const BasebandDechirpConfig& config, int nthreads,
+               std::string_view backend, int device) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const py::gil_scoped_release release;
+                return BasebandDechirp::estimate_memory(config, exec);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0,
+            "Memory a ``BasebandDechirp`` built with the same arguments "
+            "would allocate at construction, computed without allocating it: "
+            "equal to its :attr:`memory_usage`.")
+        .def_static("output_format", &BasebandDechirp::get_output_format,
+                    "Output ``BasebandFormat`` (FTPRI, 32-bit complex64, "
+                    "ascending frequency, upper sideband) to pass to a "
+                    "downstream ``CohFDMT`` or ``CohFDMTBoxcar``.")
+        .def_static("required_block_nsamps",
+                    &BasebandDechirp::required_block_nsamps, "f_center"_a,
+                    "bw_sub"_a, "nsub"_a, "dm_ref"_a, "output_nsamps"_a,
+                    "Input ``block_nsamps`` needed to produce exactly "
+                    "``output_nsamps`` valid complex samples per subband.")
+        .def("execute", &dc_execute, "data"_a, py::kw_only(),
+             "out"_a = py::none(), "stream"_a = py::none(),
+             R"doc(
+             Dechirp one baseband block.
+
+             Parameters
+             ----------
+             data : array or list of array
+                 C-contiguous uint8/int8 block of ``input_size()`` bytes (any
+                 shape), or one array per subband group (complex64 for
+                 ``format.nbits == 32``). NumPy arrays work on every backend;
+                 on a GPU backend device arrays (PyTorch, CuPy, Numba or any
+                 ``__dlpack__`` / ``__cuda_array_interface__`` array on this
+                 instance's device; all groups alike) are read in place.
+             out : array, optional
+                 Keyword-only complex64 buffer of at least ``output_size``
+                 elements to reuse (else one is allocated): a NumPy array for
+                 host data, a writeable C-contiguous device array for device
+                 data.
+             stream : int or stream, optional
+                 Keyword-only, device data only: CUDA/HIP stream handle or
+                 framework stream object (default: current stream of the
+                 input's library).
+
+             Returns
+             -------
+             array
+                 Complex64 array of shape ``(nsub, output_nsamps, 2)`` in
+                 ascending sky frequency and upper sideband (``FTPRI`` order).
+                 For device data, a device array of the data's (or ``out``'s)
+                 library, returned asynchronously on ``stream``.
+             )doc")
+        .def_property_readonly(
+            "config", [](const BasebandDechirp& dc) { return dc.get_config(); })
+        .def_property_readonly("backend",
+                               [](const BasebandDechirp& dc) {
+                                   return std::string(to_string(dc.backend()));
+                               })
+        .def_property_readonly("nthreads", &BasebandDechirp::nthreads)
+        .def_property_readonly("device", &BasebandDechirp::device)
+        .def_property_readonly("f_min", &BasebandDechirp::get_f_min)
+        .def_property_readonly("f_max", &BasebandDechirp::get_f_max)
+        .def_property_readonly("bw", &BasebandDechirp::get_bw)
+        .def_property_readonly("dm_ref", &BasebandDechirp::get_dm_ref)
+        .def_property_readonly("tbin", &BasebandDechirp::get_tbin)
+        .def_property_readonly("output_time_offset",
+                               &BasebandDechirp::get_output_time_offset)
+        .def_property_readonly("nsub", &BasebandDechirp::get_nsub)
+        .def_property_readonly("subband_groups",
+                               &BasebandDechirp::get_subband_groups)
+        .def_property_readonly("nbin", &BasebandDechirp::get_nbin)
+        .def_property_readonly("noverlap", &BasebandDechirp::get_noverlap)
+        .def_property_readonly("step_nsamps", &BasebandDechirp::get_step_nsamps)
+        .def_property_readonly("nfft", &BasebandDechirp::get_nfft)
+        .def_property_readonly("block_nsamps",
+                               &BasebandDechirp::get_block_nsamps)
+        .def_property_readonly("output_nsamps",
+                               &BasebandDechirp::get_output_nsamps)
+        .def_property_readonly("stride_nsamps",
+                               &BasebandDechirp::get_stride_nsamps)
+        .def_property_readonly("output_size", &BasebandDechirp::get_output_size)
+        .def("input_size", &BasebandDechirp::get_input_size, "igroup"_a = 0,
+             "Bytes of subband group ``igroup`` per block.")
+        .def_property_readonly(
+            "subband_read_offsets",
+            [](const BasebandDechirp& dc) {
+                return as_pyarray_ref(dc.get_subband_read_offsets());
+            },
+            "Per-subband read offset in raw samples (input order, 0 for the "
+            "highest-frequency subband) aligning every subband at ``dm_ref`` "
+            "to ``f_min``.")
+        .def_property_readonly("memory_usage",
+                               &BasebandDechirp::get_memory_usage)
+        .def("summary", &BasebandDechirp::summary)
+        .def("__repr__", &BasebandDechirp::summary);
 
     mod.def(
         "simulate_baseband",

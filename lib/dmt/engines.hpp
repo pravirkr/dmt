@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dmt/algorithms/baseband_dechirp.hpp"
 #include "dmt/algorithms/baseband_filterbank.hpp"
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
@@ -764,5 +765,51 @@ make_baseband_filterbank_cpu(const BasebandFilterbankGeometry& geom,
 std::unique_ptr<BasebandFilterbankEngine>
 make_baseband_filterbank_gpu(const BasebandFilterbankGeometry& geom,
                              const BasebandFilterbankEngineConfig& cfg);
+
+// ---------------------------------------------------------------------------
+// BasebandDechirp
+// ---------------------------------------------------------------------------
+
+struct BasebandDechirpGeometry;
+
+struct BasebandDechirpEngineConfig {
+    Exec exec{};
+    bool defer_allocation{false};
+};
+
+class BasebandDechirpEngine {
+public:
+    BasebandDechirpEngine()                                        = default;
+    virtual ~BasebandDechirpEngine()                               = default;
+    BasebandDechirpEngine(const BasebandDechirpEngine&)            = delete;
+    BasebandDechirpEngine& operator=(const BasebandDechirpEngine&) = delete;
+    BasebandDechirpEngine(BasebandDechirpEngine&&)                 = delete;
+    BasebandDechirpEngine& operator=(BasebandDechirpEngine&&)      = delete;
+
+    // Host memory: every backend.
+    virtual void execute(std::span<const std::span<const uint8_t>> groups,
+                         std::span<ComplexType> out) = 0;
+
+    // Device memory: GPU backends.
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
+                         DeviceSpan<ComplexType> out,
+                         Stream stream);
+
+    [[nodiscard]] virtual BasebandDechirpMemoryUsage
+    memory_usage() const noexcept = 0;
+
+    /// Allocates what a deferred construction sized (no-op otherwise).
+    virtual void allocate() = 0;
+
+protected:
+    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+};
+
+std::unique_ptr<BasebandDechirpEngine>
+make_baseband_dechirp_cpu(const BasebandDechirpGeometry& geom,
+                          const BasebandDechirpEngineConfig& cfg);
+std::unique_ptr<BasebandDechirpEngine>
+make_baseband_dechirp_gpu(const BasebandDechirpGeometry& geom,
+                          const BasebandDechirpEngineConfig& cfg);
 
 } // namespace dmt::algorithms::detail

@@ -276,4 +276,11 @@ void BasebandFilterbankEngine::execute(
     throw_no_device_memory("BasebandFilterbank::execute", backend());
 }
 
+void BasebandDechirpEngine::execute(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    DeviceSpan<ComplexType> /*out*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("BasebandDechirp::execute", backend());
+}
+
 } // namespace dmt::algorithms::detail
