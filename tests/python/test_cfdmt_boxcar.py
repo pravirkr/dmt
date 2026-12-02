@@ -22,9 +22,7 @@ def search_config(**kw: object) -> CohFDMTBoxcarConfig:
     return CohFDMTBoxcarConfig(cfdmt, BoxcarConfig(64, detect_thresh=7.0))
 
 
-def stream(
-    plan: CohFDMTPlan, total: int, js: list[int], ks: list[int]
-) -> np.ndarray:
+def stream(plan: CohFDMTPlan, total: int, js: list[int], ks: list[int]) -> np.ndarray:
     """Raw voltages with impulses at stream output samples js of coarse trials ks."""
     pulses = []
     for j, k in zip(js, ks, strict=True):
