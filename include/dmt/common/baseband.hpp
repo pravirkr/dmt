@@ -7,6 +7,9 @@
  */
 
 #include <array>
+#include <complex>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -52,7 +55,10 @@ namespace dmt {
 struct BasebandFormat {
     /// Axis order, outermost first: a permutation of "P", "RI", "T", "F".
     std::string order{"FTPRI"};
-    /// Bits per real element: 2, 4 or 8.
+    /// Bits per real element: 2, 4 or 8 (integer codes), or 32 (float32;
+    /// RI innermost, each (re, im) pair one std::complex<float>, as
+    /// CohFDMT::execute() takes it; is_signed, msb_first and levels_2bit
+    /// do not apply).
     SizeType nbits{8};
     /// 4/8-bit: two's complement (true) or offset binary (false; the value
     /// is code - 2^(nbits-1), e.g. uint8 - 128). Ignored for 2-bit.
@@ -118,12 +124,77 @@ struct CohFDMTConfig {
     /// Normalise every channel to zero mean and unit variance before the
     /// FDMT (then get_effective_variance_grid() is the output variance).
     bool normalize{true};
+    /// Read every subband from its own offset
+    /// (CohFDMTPlan::get_subband_read_offsets()): the offsets remove the
+    /// dispersion delay at dm_min, so the block covers the sweep of
+    /// dm_max - dm_min instead of dm_max. The caller fills each subband of
+    /// a group's buffer from its own read position.
+    bool skewed_input{false};
+    /// Smallest share of the automatic block that is valid output
+    /// (get_stride_nsamps() / get_block_nsamps()), in [0, 1). The automatic
+    /// block is raised to reach it (within max_memory_bytes); 0 turns the
+    /// floor off. An explicit block_nsamps is never changed.
+    float min_useful_fraction{0.25F};
+    /// Memory budget in bytes for the automatic block and the engine
+    /// (CohFDMT::estimate_memory()); 0 = no limit.
+    SizeType max_memory_bytes{0};
     /// Input layout and encoding.
     BasebandFormat format{};
     /// Subbands per input group (e.g. one group per GUPPI node file), in
     /// the input's subband order (ascending frequency, or descending with
     /// format.descending); must sum to nsub. Empty = one group.
     std::vector<SizeType> subband_groups;
+};
+
+/// @brief A sky-frequency range [f_lo, f_hi] in MHz.
+struct FreqRange {
+    double f_lo{};
+    double f_hi{};
+};
+
+/// Most notch intervals one CohFDMTMask may make (see CohFDMTMask::notch).
+inline constexpr SizeType kCohFDMTMaxNotchIntervals = 4096;
+
+/**
+ * @brief Per-call mask of a CohFDMT block. Empty spans mean no mask. Both
+ * are read before execute() returns (device calls stay asynchronous).
+ */
+struct CohFDMTMask {
+    /// Fine channels (nchans entries, low frequency first; 0 = killed),
+    /// ANDed with the constructor's kill_mask.
+    std::span<const uint8_t> channel;
+    /// Sky-frequency ranges to remove: every bin of the long forward
+    /// spectrum that overlaps a range is zeroed before the channel
+    /// statistics, so a notched channel stays live with fewer bins. The
+    /// ranges, merged and split at subband edges, may make at most
+    /// kCohFDMTMaxNotchIntervals intervals.
+    std::span<const FreqRange> notch;
+};
+
+/**
+ * @brief Statistics of the last block a CohFDMT searched
+ * (CohFDMT::get_block_stats()).
+ *
+ * Subband quantities are per subband in ascending frequency and per
+ * polarisation, (nsub, 2), over the block_nsamps raw samples of each
+ * subband as recorded (before a lower-sideband conjugation).
+ */
+struct CohFDMTBlockStats {
+    /// (nchans, 2): mean power of each polarisation after the channel
+    /// filter and the notch, low frequency first. Empty unless normalize.
+    std::vector<float> channel_power;
+    /// (nchans): 1 if the channel was searched: kept by both masks and,
+    /// with normalize, not dead (zero power in both polarisations).
+    std::vector<uint8_t> live;
+    /// Number of live channels.
+    SizeType nlive{};
+    /// (nsub, 2): real elements (re and im each count) at the lowest or
+    /// highest level of the encoding.
+    std::vector<uint64_t> clip_count;
+    /// (nsub, 2): mean complex voltage.
+    std::vector<std::complex<float>> dc_mean;
+    /// (nsub, 2): mean |voltage|^2.
+    std::vector<float> power;
 };
 
 } // namespace dmt

@@ -235,6 +235,8 @@ FDMTFFTEngine::view_subband_device(SizeType /*subband_idx*/) const {
 void CohFDMTEngine::execute(
     std::span<const DeviceSpan<const uint8_t>> /*groups*/,
     DeviceSpan<float> /*dmt*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/,
     Stream /*stream*/) {
     throw_no_device_memory("CohFDMT::execute", backend());
 }

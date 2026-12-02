@@ -547,6 +547,14 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("output_nsamps", &CohFDMTPlan::get_output_nsamps)
         .def_property_readonly("output_time_offset",
                                &CohFDMTPlan::get_output_time_offset)
+        .def_property_readonly(
+            "subband_read_offsets",
+            [](const CohFDMTPlan& p) {
+                return as_pyarray_ref(p.get_subband_read_offsets());
+            },
+            "Raw samples by which each subband's read position follows the "
+            "block start, in input order (0 for the earliest-read subband; "
+            "all 0 without ``skewed_input``).")
         .def("input_size", &CohFDMTPlan::get_input_size, "igroup"_a = 0,
              "Bytes of subband group ``igroup`` per block.")
         .def_property_readonly("dm_grid_coh",
@@ -587,6 +595,11 @@ void bind_plans(py::module_& mod) {
             "block and steps back at the next one (piecewise monotonic): "
             "sort, or search per block, where one increasing DM axis is "
             "needed.")
+        .def("get_dm", &CohFDMTPlan::get_dm, "idm_coh"_a, "idm_fine"_a,
+             "DM of output row (``idm_coh``, ``idm_fine``) in double "
+             "precision: ``dm_grid_final[idm_coh * ndm_fine + idm_fine]`` "
+             "without its float32 rounding. Raises ``IndexError`` for a row "
+             "outside the grid.")
         .def_property_readonly("ndm", &CohFDMTPlan::get_ndm)
         .def_property_readonly("max_delay", &CohFDMTPlan::get_max_delay)
         .def_property_readonly("intra_channel_smear",
@@ -608,20 +621,25 @@ void bind_plans(py::module_& mod) {
             "trial.")
         .def(
             "get_effective_variance_grid",
-            [](const CohFDMTPlan& plan, SizeType boxcar_width) {
-                return as_pyarray(
-                    plan.get_effective_variance_grid(boxcar_width));
+            [](const CohFDMTPlan& plan, SizeType boxcar_width,
+               const py::object& live) {
+                return as_pyarray(plan.get_effective_variance_grid(
+                    boxcar_width, extract_kill_mask(live)));
             },
-            "boxcar_width"_a = 1,
+            "boxcar_width"_a = 1, "live"_a = py::none(),
             "Output noise variance of every row after a boxcar of "
             "``boxcar_width`` samples (Gaussian noise, normalize=True), "
-            "including the channel filter's lag correlation.")
+            "including the channel filter's lag correlation, summed over "
+            "the ``live`` channels (None: all; e.g. "
+            "``CohFDMT.block_stats()['live']``).")
         .def(
             "get_effective_sigma_grid",
-            [](const CohFDMTPlan& plan, SizeType boxcar_width) {
-                return as_pyarray(plan.get_effective_sigma_grid(boxcar_width));
+            [](const CohFDMTPlan& plan, SizeType boxcar_width,
+               const py::object& live) {
+                return as_pyarray(plan.get_effective_sigma_grid(
+                    boxcar_width, extract_kill_mask(live)));
             },
-            "boxcar_width"_a = 1,
+            "boxcar_width"_a = 1, "live"_a = py::none(),
             "Square root of :meth:`get_effective_variance_grid`.")
         .def(
             "get_cumulative_count_grid",

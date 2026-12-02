@@ -98,7 +98,7 @@ TEST_CASE("BasebandUnpackerCPU round-trips every order and bit width",
     const auto bytes = utils::pack_baseband(v, nsub, kNsamps, format, 1.0F);
     const std::vector<SizeType> groups{nsub};
     const BasebandUnpackerCPU unpacker(format, groups, kNbin, kNfft, kNoverlap,
-                                       2);
+                                       1);
     REQUIRE(unpacker.block_nsamps() == kNsamps);
     REQUIRE(bytes.size() == unpacker.input_size(0));
     std::vector<ComplexType> out(unpacker.output_size());

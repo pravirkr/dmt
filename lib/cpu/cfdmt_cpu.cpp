@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -49,7 +50,8 @@ public:
                 2,
                 m_fstride,
                 m_fstride),
-          m_mstride(utils::fft_row_stride<ComplexType>(plan.get_mbin())) {
+          m_mstride(utils::fft_row_stride<ComplexType>(plan.get_mbin())),
+          m_kill(cfg.kill_mask) {
         // Deferred: the working buffers and the fine FDMT wait for
         // allocate(); the tables (chirp phases, taper) are built.
         m_deferred.defer(cfg.defer_allocation);
@@ -72,12 +74,17 @@ public:
         for (SizeType b = 0; b < mbin; ++b) {
             m_taper[b] = taper[b] * scale;
         }
-        m_mean.assign(nchans, 0.0F);
-        m_inv_sigma.assign(nchans, 1.0F);
+        m_w0.assign(nchans, 1.0F);
+        m_w1.assign(nchans, 1.0F);
+        m_off.assign(nchans, 0.0F);
+        m_live = cfdmt::combine_masks(nchans, m_kill, {});
+        m_raw_stats.resize(plan.get_nsub() * plan.get_nfft());
         if (plan.get_config().normalize) {
-            m_deferred.assign(
-                m_power, plan.get_nsub() * plan.get_nfft() * plan.get_n_p() * 2,
-                0.0F);
+            m_deferred.assign(m_power,
+                              plan.get_nsub() * plan.get_nfft() *
+                                  plan.get_n_p() * kPowerSlots,
+                              0.0F);
+            m_chpow.assign(nchans * 2, 0.0F);
         }
         m_deferred.resize(m_waterfall, nchans * plan.get_fdmt_nsamps());
         // The fine FDMT keeps its own levels: only its root output here.
@@ -112,14 +119,17 @@ public:
     }
 
     void execute(std::span<const std::span<const uint8_t>> groups,
-                 std::span<float> dmt) override {
+                 std::span<float> dmt,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid) override {
         if (dmt.size() < m_plan.get_dmt_size()) {
             throw std::invalid_argument(fmt::format(
                 "CohFDMT: dmt buffer too small. Expected at least {} "
                 "(get_dmt_size()), got {}",
                 m_plan.get_dmt_size(), dmt.size()));
         }
-        front_end(groups);
+        m_valid.assign(valid.begin(), valid.end());
+        front_end(groups, mask, valid);
         const auto ndm_coh = m_plan.get_ndm_coh();
         for (SizeType k = 0; k < ndm_coh; ++k) {
             // No reset_history(): the FDMT window's lead-in keeps its
@@ -140,13 +150,35 @@ public:
         return {.spectrum  = d.size(m_spec) * sizeof(ComplexType),
                 .waterfall = d.size(m_waterfall) * sizeof(float),
                 .fdmt = fdmt_mem.total() + (d.size(m_fdmt_out) * sizeof(float)),
-                .workspace = ((m_phases.base.size() + m_phases.inc.size()) *
-                              sizeof(uint64_t)) +
-                             (d.size(m_scratch) * sizeof(ComplexType)) +
-                             ((d.size(m_power) + m_mean.size() +
-                               m_inv_sigma.size() + m_taper.size()) *
-                              sizeof(float)),
-                .output    = m_plan.get_dmt_size() * sizeof(float)};
+                .workspace =
+                    ((m_phases.base.size() + m_phases.inc.size() +
+                      m_phases.ramp.size()) *
+                     sizeof(uint64_t)) +
+                    (d.size(m_scratch) * sizeof(ComplexType)) +
+                    ((d.size(m_power) + m_w0.size() + m_w1.size() +
+                      m_off.size() + m_chpow.size() + m_taper.size()) *
+                     sizeof(float)) +
+                    m_live.size() + m_kill.size() +
+                    (m_raw_stats.size() * sizeof(utils::BasebandRawStats)),
+                .output = m_plan.get_dmt_size() * sizeof(float)};
+    }
+
+    [[nodiscard]] CohFDMTBlockStats block_stats() override {
+        const auto nsub = m_plan.get_nsub();
+        const auto nfft = m_plan.get_nfft();
+        std::vector<utils::BasebandRawStats> sub(nsub);
+        for (SizeType s = 0; s < nsub; ++s) {
+            for (SizeType j = 0; j < nfft; ++j) {
+                const auto& t = m_raw_stats[(s * nfft) + j];
+                for (SizeType p = 0; p < 2; ++p) {
+                    sub[s].clips[p] += t.clips[p];
+                    sub[s].sum_re[p] += t.sum_re[p];
+                    sub[s].sum_im[p] += t.sum_im[p];
+                    sub[s].power[p] += t.power[p];
+                }
+            }
+        }
+        return cfdmt::make_block_stats(m_plan, sub, m_chpow, m_live, m_valid);
     }
 
 protected:
@@ -156,8 +188,12 @@ protected:
 
 private:
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
+    // The last call's raw samples per subband that are data (empty: all).
+    std::vector<SizeType> m_valid;
     int m_nthreads;
     static constexpr SizeType kChunk = 8;
+    // Power partials per (sub, ifft, chan): |X0|^2, |X1|^2, X0 conj(X1).
+    static constexpr SizeType kPowerSlots = 4;
 
     utils::BasebandUnpackerCPU m_unpacker;
     SizeType m_fstride;       // spectrum row pitch (>= nbin, aligned)
@@ -169,12 +205,20 @@ private:
     std::vector<utils::FFTWRowPlan> m_inv; // [n - 1]: 2 * n inverse rows
 
     utils::FFTVector<ComplexType> m_spec; // (sub, ifft, pol, m_fstride)
-    std::vector<float> m_power;           // (sub, ifft, chan, pol) partials
+    std::vector<float> m_power; // (sub, ifft, chan, kPowerSlots) partials
     cfdmt::ChirpPhases m_phases;
-    std::vector<float> m_taper; // channel response / nbin
-    std::vector<float> m_mean;
-    std::vector<float> m_inv_sigma;
-    std::vector<float> m_waterfall; // (nchans, fdmt_nsamps)
+    std::vector<float> m_taper;  // channel response / nbin
+    std::vector<uint8_t> m_kill; // constructor mask (empty: keep all)
+    // Per channel of the last block: out = w0 |y0|^2 + w1 |y1|^2 - off
+    // (cfdmt::channel_norm), whether it is searched, and (normalize) the
+    // mean power of each polarisation.
+    std::vector<float> m_w0;
+    std::vector<float> m_w1;
+    std::vector<float> m_off;
+    std::vector<uint8_t> m_live;
+    std::vector<float> m_chpow;
+    std::vector<utils::BasebandRawStats> m_raw_stats; // (sub, ifft)
+    std::vector<float> m_waterfall;                   // (nchans, fdmt_nsamps)
     std::vector<float> m_fdmt_out;
     utils::FFTVector<ComplexType> m_scratch;
     /// Working buffers a deferred construction sized for allocate().
@@ -201,16 +245,20 @@ private:
     }
 
     // Fused front end, one task per (subband, FFT block): unpack both
-    // polarisations, forward transform them in place while they are in
-    // cache and (if normalising) accumulate each channel's filtered power.
+    // polarisations (summing the raw statistics), forward transform them in
+    // place while they are in cache, zero the notched bins and (if
+    // normalising) accumulate each channel's filtered powers.
     //
     // Per channel the mean power of each polarisation after the channel
-    // filter is E|y_p|^2 = sum_b |c_b|^2 |X_p(b)|^2 (Parseval; independent of
-    // the chirp phase, so shared by all coarse trials). Detected I = |y_0|^2
-    // + |y_1|^2 of complex Gaussian noise has mean m0 + m1 and variance
-    // m0^2 + m1^2.
-    void front_end(std::span<const std::span<const uint8_t>> groups) {
+    // filter is m_p = E|y_p|^2 = sum_b |c_b|^2 |X_p(b)|^2 and their cross
+    // power c = sum_b |c_b|^2 X_0(b) conj(X_1(b)) (Parseval; independent of
+    // the chirp phase, so shared by all coarse trials); cfdmt::channel_norm
+    // turns them into the channel's weights.
+    void front_end(std::span<const std::span<const uint8_t>> groups,
+                   const CohFDMTMask& mask,
+                   std::span<const SizeType> valid) {
         m_unpacker.validate(groups);
+        const auto nchans  = m_plan.get_nchans();
         const auto n_p     = m_plan.get_n_p();
         const auto nsub    = m_plan.get_nsub();
         const auto nfft    = m_plan.get_nfft();
@@ -218,62 +266,116 @@ private:
         const auto mbin    = m_plan.get_mbin();
         const auto fstride = m_fstride;
         const bool norm    = m_plan.get_config().normalize;
+        const auto keep    = cfdmt::combine_masks(nchans, m_kill, mask.channel);
+        const auto notch   = cfdmt::make_notch_intervals(m_plan, mask.notch);
+        // Notch intervals of subband s: [first[s], first[s + 1]).
+        std::vector<SizeType> first(nsub + 1, notch.size());
+        for (SizeType i = notch.size(); i-- > 0;) {
+            first[notch[i].isub] = i;
+        }
+        for (SizeType s = nsub; s-- > 0;) {
+            first[s] = std::min(first[s], first[s + 1]);
+        }
         ComplexType* spec  = m_spec.data();
         const float* taper = m_taper.data();
         float* power       = m_power.data();
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
         for (SizeType task = 0; task < nsub * nfft; ++task) {
-            ComplexType* row0 = spec + (task * 2 * fstride);
-            ComplexType* row1 = row0 + fstride;
-            m_unpacker.unpack_block(groups, task / nfft, task % nfft, row0,
-                                    row1);
+            ComplexType* row0   = spec + (task * 2 * fstride);
+            ComplexType* row1   = row0 + fstride;
+            const SizeType isub = task / nfft;
+            m_raw_stats[task]   = {};
+            m_unpacker.unpack_block(
+                groups, isub, task % nfft, row0, row1, &m_raw_stats[task],
+                valid.empty() ? std::numeric_limits<SizeType>::max()
+                              : valid[isub]);
             m_fwd.c2c(row0);
+            for (SizeType i = first[isub]; i < first[isub + 1]; ++i) {
+                std::fill(row0 + notch[i].lo, row0 + notch[i].hi,
+                          ComplexType{});
+                std::fill(row1 + notch[i].lo, row1 + notch[i].hi,
+                          ComplexType{});
+            }
             if (!norm) {
                 continue;
             }
+            const auto* x0 = reinterpret_cast<const float*>(row0);
+            const auto* x1 = reinterpret_cast<const float*>(row1);
             for (SizeType ichan = 0; ichan < n_p; ++ichan) {
-                const SizeType off  = bin_offset(ichan);
-                const SizeType head = std::min(mbin, nbin - off);
-                for (SizeType p = 0; p < 2; ++p) {
-                    const auto* x =
-                        reinterpret_cast<const float*>(p == 0 ? row0 : row1);
-                    float acc = 0.0F;
-#pragma omp simd reduction(+ : acc)
-                    for (SizeType b = 0; b < head; ++b) {
-                        const float re = x[2 * (off + b)];
-                        const float im = x[(2 * (off + b)) + 1];
-                        acc += taper[b] * taper[b] * ((re * re) + (im * im));
+                const SizeType off     = bin_offset(ichan);
+                const SizeType head    = std::min(mbin, nbin - off);
+                float acc[kPowerSlots] = {};
+                // Bins [0, head) from off, the rest from the row start.
+                const auto sum = [&](SizeType b0, SizeType b1, SizeType at) {
+                    // Zero-based unit-stride walk (an index of the form
+                    // at + b - b0 makes GCC fall back to gathers).
+                    const float* __restrict__ a = x0 + (2 * at);
+                    const float* __restrict__ y = x1 + (2 * at);
+                    const float* __restrict__ w = taper + b0;
+                    const SizeType len          = b1 - b0;
+                    float p0                    = 0.0F;
+                    float p1                    = 0.0F;
+                    float cr                    = 0.0F;
+                    float ci                    = 0.0F;
+#pragma omp simd reduction(+ : p0, p1, cr, ci)
+                    for (SizeType i = 0; i < len; ++i) {
+                        const float w2 = w[i] * w[i];
+                        const float ar = a[2 * i];
+                        const float ai = a[(2 * i) + 1];
+                        const float br = y[2 * i];
+                        const float bi = y[(2 * i) + 1];
+                        p0 += w2 * ((ar * ar) + (ai * ai));
+                        p1 += w2 * ((br * br) + (bi * bi));
+                        cr += w2 * ((ar * br) + (ai * bi));
+                        ci += w2 * ((ai * br) - (ar * bi));
                     }
-#pragma omp simd reduction(+ : acc)
-                    for (SizeType b = head; b < mbin; ++b) {
-                        const float re = x[2 * (b - head)];
-                        const float im = x[(2 * (b - head)) + 1];
-                        acc += taper[b] * taper[b] * ((re * re) + (im * im));
-                    }
-                    power[(((task * n_p) + ichan) * 2) + p] = acc;
-                }
+                    acc[0] += p0;
+                    acc[1] += p1;
+                    acc[2] += cr;
+                    acc[3] += ci;
+                };
+                sum(0, head, off);
+                sum(head, mbin, 0);
+                std::copy_n(acc, kPowerSlots,
+                            power + (((task * n_p) + ichan) * kPowerSlots));
             }
         }
         if (!norm) {
+            m_live = keep;
             return;
         }
-        const auto nchans = m_plan.get_nchans();
+        // FFT blocks' worth of data per subband (nfft for a whole block).
+        std::vector<double> nblocks(nsub, static_cast<double>(nfft));
+        if (!valid.empty()) {
+            const auto step = m_plan.get_nbin() - (2 * m_plan.get_noverlap());
+            for (SizeType s = 0; s < nsub; ++s) {
+                nblocks[s] =
+                    cfdmt::valid_fft_blocks(valid[s], nfft, step, nbin);
+            }
+        }
         for (SizeType c = 0; c < nchans; ++c) {
-            const SizeType isub  = c / n_p;
-            const SizeType ichan = c % n_p;
-            double m[2]          = {0.0, 0.0};
+            const SizeType isub   = c / n_p;
+            const SizeType ichan  = c % n_p;
+            double m[kPowerSlots] = {};
             for (SizeType j = 0; j < nfft; ++j) {
                 const float* pw =
-                    power + (((((isub * nfft) + j) * n_p) + ichan) * 2);
-                m[0] += static_cast<double>(pw[0]);
-                m[1] += static_cast<double>(pw[1]);
+                    power +
+                    (((((isub * nfft) + j) * n_p) + ichan) * kPowerSlots);
+                for (SizeType q = 0; q < kPowerSlots; ++q) {
+                    m[q] += static_cast<double>(pw[q]);
+                }
             }
-            m[0] /= static_cast<double>(nfft);
-            m[1] /= static_cast<double>(nfft);
-            const double sigma = std::sqrt((m[0] * m[0]) + (m[1] * m[1]));
-            m_mean[c]          = static_cast<float>(m[0] + m[1]);
-            m_inv_sigma[c] =
-                sigma > 0.0 ? static_cast<float>(1.0 / sigma) : 0.0F;
+            for (auto& v : m) {
+                v = nblocks[isub] > 0.0 ? v / nblocks[isub] : 0.0;
+            }
+            const auto cn =
+                cfdmt::channel_norm(m[0], m[1], m[2], m[3], keep[c] != 0);
+            m_w0[c]            = cn.w0;
+            m_w1[c]            = cn.w1;
+            m_off[c]           = cn.off;
+            m_live[c]          = cn.live ? 1 : 0;
+            m_chpow[2 * c]     = static_cast<float>(m[0]);
+            m_chpow[2 * c + 1] = static_cast<float>(m[1]);
         }
     }
 
@@ -312,7 +414,7 @@ private:
             const IndexType s    = shifts[c];
             const IndexType m_lo = std::max<IndexType>(0, a - s);
             const IndexType m_hi = std::min<IndexType>(msamp, a + nf - s);
-            if (m_lo >= m_hi) {
+            if (m_lo >= m_hi || m_live[c] == 0) {
                 std::fill_n(row, nf, 0.0F);
                 continue;
             }
@@ -323,21 +425,24 @@ private:
             // Chirp of trial k for this channel.
             const uint64_t* base = m_phases.base.data() + (c * mbin);
             const uint64_t* inc  = m_phases.inc.data() + (c * mbin);
+            const uint64_t ramp  = m_phases.ramp[(kk * nchans) + c];
             const float* taper   = m_taper.data();
 #pragma omp simd
             for (SizeType b = 0; b < mbin; ++b) {
                 float sn = 0.0F;
                 float cs = 0.0F;
-                simd::sincos_turns(cfdmt::turn_of(base[b] + (kk * inc[b])), sn,
-                                   cs);
+                simd::sincos_turns(cfdmt::turn_of(cfdmt::chirp_turns(
+                                       base[b], inc[b], ramp, kk, b, mbin)),
+                                   sn, cs);
                 chirp[b] = {taper[b] * cs, taper[b] * sn};
             }
 
             const SizeType isub = c / n_p;
             const SizeType off  = bin_offset(c % n_p);
             const SizeType head = std::min(mbin, nbin - off); // before wrap
-            const float mean    = m_mean[c];
-            const float inv_sig = m_inv_sigma[c];
+            const float w0      = m_w0[c];
+            const float w1      = m_w1[c];
+            const float wo      = m_off[c];
             const auto j_first  = static_cast<SizeType>(m_lo) / lc;
             const auto j_last   = static_cast<SizeType>(m_hi - 1) / lc;
             for (SizeType j0 = j_first; j0 <= j_last; j0 += m_chunk) {
@@ -368,32 +473,39 @@ private:
                            reinterpret_cast<const float*>(
                                rows + (((2 * q) + 1) * ms) + first),
                            row + (beg + s - a),
-                           static_cast<SizeType>(end - beg), norm, mean,
-                           inv_sig);
+                           static_cast<SizeType>(end - beg), norm, w0, w1, wo);
                 }
             }
         }
     }
 
-    // dst[i] = (|y0[i]|^2 + |y1[i]|^2 - mean) * inv_sig, i < n (interleaved
-    // complex y).
+    // dst[i] = w0 |y0[i]|^2 + w1 |y1[i]|^2 - off (normalised), else
+    // |y0[i]|^2 + |y1[i]|^2; i < n (interleaved complex y).
     static void detect(const float* __restrict__ y0,
                        const float* __restrict__ y1,
                        float* __restrict__ dst,
                        SizeType n,
                        bool norm,
-                       float mean,
-                       float inv_sig) noexcept {
+                       float w0,
+                       float w1,
+                       float off) noexcept {
         if (!norm) {
-            mean    = 0.0F;
-            inv_sig = 1.0F;
+#pragma omp simd
+            for (SizeType i = 0; i < n; ++i) {
+                dst[i] = (y0[2 * i] * y0[2 * i]) +
+                         (y0[(2 * i) + 1] * y0[(2 * i) + 1]) +
+                         (y1[2 * i] * y1[2 * i]) +
+                         (y1[(2 * i) + 1] * y1[(2 * i) + 1]);
+            }
+            return;
         }
 #pragma omp simd
         for (SizeType i = 0; i < n; ++i) {
-            const float v =
-                (y0[2 * i] * y0[2 * i]) + (y0[(2 * i) + 1] * y0[(2 * i) + 1]) +
+            const float a =
+                (y0[2 * i] * y0[2 * i]) + (y0[(2 * i) + 1] * y0[(2 * i) + 1]);
+            const float b =
                 (y1[2 * i] * y1[2 * i]) + (y1[(2 * i) + 1] * y1[(2 * i) + 1]);
-            dst[i] = (v - mean) * inv_sig;
+            dst[i] = ((a * w0) + (b * w1)) - off;
         }
     }
 

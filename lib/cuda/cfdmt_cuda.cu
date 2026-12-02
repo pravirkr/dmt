@@ -75,9 +75,12 @@ constexpr SizeType kFrontEndChunkBytes = SizeType{24} << 20;
 // arguments only, never on the device's free memory).
 constexpr SizeType kWorkBytes = SizeType{1} << 30;
 
-// Per (subband, FFT block, channel) cell in [cell0, cell0 + gridDim.x):
-// filtered power of each polarisation, sum_b |c_b|^2 |X_p(b)|^2 (see the
-// CPU engine's front_end()).
+// Power partials per (subband, FFT block, channel) cell: |X0|^2, |X1|^2,
+// X0 conj(X1) (re, im), each weighted by the channel response squared.
+constexpr unsigned kPowerSlots = 4;
+
+// Per cell in [cell0, cell0 + gridDim.x): the filtered powers and cross
+// power of the polarisations (see the CPU engine's front_end()).
 __global__ void channel_power_kernel(const float2* __restrict__ spec,
                                      const float* __restrict__ taper,
                                      uint64_t cell0,
@@ -85,66 +88,102 @@ __global__ void channel_power_kernel(const float2* __restrict__ spec,
                                      uint64_t nbin,
                                      uint64_t mbin,
                                      float* __restrict__ power) {
-    __shared__ float red[2][kBlock];
-    const uint64_t cell  = cell0 + blockIdx.x; // (s * nfft + j) * n_p + ichan
-    const uint64_t ichan = cell % n_p;
-    const uint64_t task  = cell / n_p;
-    const float2* row0   = spec + (task * 2 * nbin);
-    const float2* row1   = row0 + nbin;
-    const uint64_t off   = ((ichan * mbin) + (nbin / 2)) % nbin;
-    float acc0           = 0.0F;
-    float acc1           = 0.0F;
+    __shared__ float red[kPowerSlots][kBlock / 32];
+    const uint64_t cell    = cell0 + blockIdx.x; // (s * nfft + j) * n_p + ichan
+    const uint64_t ichan   = cell % n_p;
+    const uint64_t task    = cell / n_p;
+    const float2* row0     = spec + (task * 2 * nbin);
+    const float2* row1     = row0 + nbin;
+    const uint64_t off     = ((ichan * mbin) + (nbin / 2)) % nbin;
+    float acc[kPowerSlots] = {};
     for (uint64_t b = threadIdx.x; b < mbin; b += blockDim.x) {
         uint64_t idx   = off + b;
         idx            = idx >= nbin ? idx - nbin : idx;
         const float w2 = taper[b] * taper[b];
         const float2 x = row0[idx];
         const float2 y = row1[idx];
-        acc0 += w2 * ((x.x * x.x) + (x.y * x.y));
-        acc1 += w2 * ((y.x * y.x) + (y.y * y.y));
+        acc[0] += w2 * ((x.x * x.x) + (x.y * x.y));
+        acc[1] += w2 * ((y.x * y.x) + (y.y * y.y));
+        acc[2] += w2 * ((x.x * y.x) + (x.y * y.y));
+        acc[3] += w2 * ((x.y * y.x) - (x.x * y.y));
     }
-    red[0][threadIdx.x] = acc0;
-    red[1][threadIdx.x] = acc1;
+    // Warp butterfly, then one barrier for the warps' partials.
+    const unsigned lane = threadIdx.x % 32U;
+    const float v       = fourier_gpu::warp_sum_slots(acc);
+    if (lane % (32U / kPowerSlots) == 0) {
+        red[lane / (32U / kPowerSlots)][threadIdx.x / 32U] = v;
+    }
     __syncthreads();
-    for (unsigned s = blockDim.x / 2; s > 0; s /= 2) {
-        if (threadIdx.x < s) {
-            red[0][threadIdx.x] += red[0][threadIdx.x + s];
-            red[1][threadIdx.x] += red[1][threadIdx.x + s];
+    if (threadIdx.x < kPowerSlots) {
+        float t = 0.0F;
+        for (unsigned w = 0; w < blockDim.x / 32U; ++w) {
+            t += red[threadIdx.x][w];
         }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        power[(cell * 2) + 0] = red[0][0];
-        power[(cell * 2) + 1] = red[1][0];
+        power[(cell * kPowerSlots) + threadIdx.x] = t;
     }
 }
 
-// Per channel: mean m0 + m1 and 1 / sqrt(m0^2 + m1^2) of detected noise.
+// Per channel (one warp each): the weights of cfdmt::channel_norm from the
+// block-averaged powers, whether it is live, and its mean power per
+// polarisation.
 __global__ void channel_stats_kernel(const float* __restrict__ power,
+                                     const uint8_t* __restrict__ keep,
+                                     const double* __restrict__ nblocks,
                                      uint64_t nchans,
                                      uint64_t n_p,
                                      uint64_t nfft,
-                                     float* __restrict__ mean,
-                                     float* __restrict__ inv_sigma) {
+                                     float4* __restrict__ weights,
+                                     uint8_t* __restrict__ live,
+                                     float* __restrict__ chpow) {
     const uint64_t c =
-        (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+        ((static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x) / 32U;
     if (c >= nchans) {
         return;
     }
-    const uint64_t isub  = c / n_p;
-    const uint64_t ichan = c % n_p;
-    double m0            = 0.0;
-    double m1            = 0.0;
-    for (uint64_t j = 0; j < nfft; ++j) {
-        const float* pw = power + (((((isub * nfft) + j) * n_p) + ichan) * 2);
-        m0 += static_cast<double>(pw[0]);
-        m1 += static_cast<double>(pw[1]);
+    const unsigned lane   = threadIdx.x % 32U;
+    const uint64_t isub   = c / n_p;
+    const uint64_t ichan  = c % n_p;
+    const auto* pw        = reinterpret_cast<const float4*>(power);
+    double m[kPowerSlots] = {};
+    for (uint64_t j = lane; j < nfft; j += 32U) {
+        const float4 p = pw[(((isub * nfft) + j) * n_p) + ichan];
+        m[0] += static_cast<double>(p.x);
+        m[1] += static_cast<double>(p.y);
+        m[2] += static_cast<double>(p.z);
+        m[3] += static_cast<double>(p.w);
     }
-    m0 /= static_cast<double>(nfft);
-    m1 /= static_cast<double>(nfft);
-    const double sigma = sqrt((m0 * m0) + (m1 * m1));
-    mean[c]            = static_cast<float>(m0 + m1);
-    inv_sigma[c]       = sigma > 0.0 ? static_cast<float>(1.0 / sigma) : 0.0F;
+    const double nb = nblocks[isub]; // nfft for a whole block
+    for (auto& v : m) {
+        for (unsigned o = 16; o > 0; o /= 2) {
+            v += gpu_compat::shfl_xor(v, o);
+        }
+        v = nb > 0.0 ? v / nb : 0.0;
+    }
+    if (lane != 0) {
+        return;
+    }
+    const auto cn = cfdmt::channel_norm(m[0], m[1], m[2], m[3], keep[c] != 0);
+    weights[c]    = {cn.w0, cn.w1, cn.off, 0.0F};
+    live[c]       = cn.live ? 1 : 0;
+    chpow[2 * c]  = static_cast<float>(m[0]);
+    chpow[(2 * c) + 1] = static_cast<float>(m[1]);
+}
+
+// Zero the notched bins: thread block (x, y) clears interval x of
+// [ilo, ...) in FFT blocks y, y + gridDim.y, ... of its subband (both pols).
+__global__ void notch_kernel(const cfdmt::NotchInterval* __restrict__ notch,
+                             uint64_t ilo,
+                             uint64_t nfft,
+                             uint64_t nbin,
+                             float2* __restrict__ spec) {
+    const cfdmt::NotchInterval iv = notch[ilo + blockIdx.x];
+    for (uint64_t j = blockIdx.y; j < nfft; j += gridDim.y) {
+        float2* row0 = spec + (((iv.isub * nfft) + j) * 2 * nbin);
+        for (uint64_t b = iv.lo + threadIdx.x; b < iv.hi; b += blockDim.x) {
+            row0[b]        = {0.0F, 0.0F};
+            row0[nbin + b] = {0.0F, 0.0F};
+        }
+    }
 }
 
 // Channel c's window of channel samples [m_lo, m_hi) and first FFT block.
@@ -222,8 +261,8 @@ __global__ void gather_chirp_kernel(const float2* __restrict__ spec,
 // (and normalised) intensity at aligned time a + u.
 __global__ void detect_kernel(const float2* __restrict__ work,
                               const int64_t* __restrict__ shifts,
-                              const float* __restrict__ mean,
-                              const float* __restrict__ inv_sigma,
+                              const float4* __restrict__ weights,
+                              const uint8_t* __restrict__ live,
                               bool norm,
                               uint64_t c0,
                               uint64_t nchans,
@@ -245,16 +284,20 @@ __global__ void detect_kernel(const float2* __restrict__ work,
     const auto w    = channel_window(a, nf, msamp, shifts[c], lc);
     const int64_t m = a + static_cast<int64_t>(u) - shifts[c];
     float v         = 0.0F;
-    if (m >= w.m_lo && m < w.m_hi) {
+    if (m >= w.m_lo && m < w.m_hi && live[c] != 0) {
         const int64_t j = m / lc;
         const auto q    = static_cast<uint64_t>(j - w.j_first);
         const auto i    = static_cast<uint64_t>(m - (j * lc)) + novc;
         const float2* y = work + (((cc * nwin) + q) * 2 * mbin) + i;
         const float2 y0 = y[0];
         const float2 y1 = y[mbin];
-        v = (y0.x * y0.x) + (y0.y * y0.y) + (y1.x * y1.x) + (y1.y * y1.y);
         if (norm) {
-            v = (v - mean[c]) * inv_sigma[c];
+            const float4 wt = weights[c];
+            const float p0  = (y0.x * y0.x) + (y0.y * y0.y);
+            const float p1  = (y1.x * y1.x) + (y1.y * y1.y);
+            v               = ((p0 * wt.x) + (p1 * wt.y)) - wt.z;
+        } else {
+            v = (y0.x * y0.x) + (y0.y * y0.y) + (y1.x * y1.x) + (y1.y * y1.y);
         }
     }
     waterfall[(c * static_cast<uint64_t>(nf)) + u] = v;
@@ -307,6 +350,7 @@ public:
                       const detail::CohFDMTEngineConfig& cfg)
         : m_plan(plan),
           m_device_id(cfg.exec.device),
+          m_kill(cfg.kill_mask),
           m_host(cfg.exec.device) {
         gpu_utils::set_device(m_device_id);
         {
@@ -383,7 +427,9 @@ public:
     CohFDMTCudaEngine& operator=(CohFDMTCudaEngine&&)      = delete;
 
     void execute(std::span<const std::span<const uint8_t>> groups,
-                 std::span<float> dmt) override {
+                 std::span<float> dmt,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid) override {
         gpu_utils::set_device(m_device_id);
         check_output(dmt.size());
         const auto& sizes = m_plan.get_subband_groups();
@@ -400,10 +446,15 @@ public:
                     "CohFDMT: input group {} has {} bytes, expected {}", g,
                     groups[g].size(), m_plan.get_input_size(g)));
             }
+        }
+        allocate_host_staging();
+        for (SizeType g = 0; g < groups.size(); ++g) {
             d_groups.emplace_back(m_raw[g].data(), groups[g].size());
         }
         cudaStream_t stream = m_host.stream();
         m_fence.order(stream);
+        upload_mask(mask, stream);
+        upload_valid(valid, stream);
         run(d_groups, groups, m_out.data(), stream);
         const gpu_host::ChunkedStager::Segment seg{
             dmt.data(), m_out.data(), m_plan.get_dmt_size() * sizeof(float)};
@@ -412,6 +463,8 @@ public:
 
     void execute(std::span<const DeviceSpan<const uint8_t>> groups,
                  DeviceSpan<float> dmt,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid,
                  Stream stream) override {
         gpu_utils::set_device(m_device_id);
         check_output(dmt.size());
@@ -423,6 +476,8 @@ public:
         const cudaStream_t s = to_cuda(stream);
         // Calls on different streams share the engine's buffers.
         m_fence.order(s);
+        upload_mask(mask, s);
+        upload_valid(valid, s);
         run(d_groups, {}, to_cuda(dmt).data(), s);
         m_fence.mark(s);
     }
@@ -433,30 +488,69 @@ public:
             m_fdmt ? m_fdmt->get_memory_usage() : m_fdmt_planned;
         SizeType workspace =
             m_work.bytes() + m_chirp.bytes() + m_twiddle.bytes() +
-            m_base.bytes() + m_inc.bytes() + m_power.bytes() +
-            m_shifts.bytes() + m_offsets.bytes() + m_mean.bytes() +
-            m_inv_sigma.bytes() + m_taper.bytes() + m_unpacker->memory_bytes();
+            m_base.bytes() + m_inc.bytes() + m_ramp.bytes() + m_power.bytes() +
+            m_shifts.bytes() + m_offsets.bytes() + m_weights.bytes() +
+            m_keep.bytes() + m_live.bytes() + m_chpow.bytes() +
+            m_notch.bytes() + m_taper.bytes() + m_unpacker->memory_bytes();
         for (const auto& f : m_fwd) {
             workspace += f->workspace_bytes();
         }
         if (m_inv) {
             workspace += m_inv->workspace_bytes();
         }
-        // Host entry point: device copies of the input and the result.
+        // Host entry point: device copies of the input and the result,
+        // once the first host call has allocated them.
         SizeType input = m_out.bytes();
         for (const auto& r : m_raw) {
             input += r.bytes();
         }
+        workspace += m_nblocks.bytes();
 
         const SizeType output_bytes = m_plan.get_dmt_size() * sizeof(float);
         return {.spectrum  = m_spec.capacity() * sizeof(ComplexTypeGPU),
                 .waterfall = m_waterfall.capacity() * sizeof(float),
                 .fdmt =
                     fdmt_mem.total() + (m_fdmt_out.capacity() * sizeof(float)),
-                .workspace   = workspace + input,
-                .output      = output_bytes,
-                .pinned      = m_host.pinned_bytes(),
-                .host_pinned = detail::host_staging_pinned_bytes(output_bytes)};
+                .workspace    = workspace + input,
+                .output       = output_bytes,
+                .pinned       = m_host.pinned_bytes(),
+                .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
+                .host_staging = input == 0 ? host_staging_bytes() : 0};
+    }
+
+    [[nodiscard]] CohFDMTBlockStats block_stats() override {
+        gpu_utils::set_device(m_device_id);
+        // Host calls return synchronised; device calls marked the fence.
+        m_fence.wait();
+        const auto nchans = m_plan.get_nchans();
+        const auto nsub   = m_plan.get_nsub();
+        const bool norm   = m_plan.get_config().normalize;
+        std::vector<uint8_t> live(nchans);
+        std::vector<float> chpow(norm ? nchans * 2 : 0);
+        std::vector<double> raw(nsub * 8);
+        const auto get = [](void* dst, const void* src, SizeType bytes) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost),
+                "CohFDMT: statistics download failed");
+        };
+        get(live.data(), norm ? m_live.data() : m_keep.data(), nchans);
+        if (norm) {
+            get(chpow.data(), m_chpow.data(), chpow.size() * sizeof(float));
+        }
+        // Default stream: the fence has drained the engine's streams.
+        get(raw.data(), m_unpacker->stats(nullptr),
+            raw.size() * sizeof(double));
+        std::vector<utils::BasebandRawStats> sub(nsub);
+        for (SizeType i = 0; i < nsub; ++i) {
+            const double* r = raw.data() + (i * 8);
+            for (SizeType p = 0; p < 2; ++p) {
+                sub[i].clips[p]  = static_cast<uint64_t>(r[p]);
+                sub[i].sum_re[p] = r[2 + p];
+                sub[i].sum_im[p] = r[4 + p];
+                sub[i].power[p]  = r[6 + p];
+            }
+        }
+        return cfdmt::make_block_stats(m_plan, sub, chpow, live, m_valid_h);
     }
 
 protected:
@@ -509,18 +603,33 @@ private:
     DevBuf<ComplexTypeGPU> m_work;    // cuFFT path: (chan, block, pol, mbin)
     DevBuf<ComplexTypeGPU> m_chirp;   // (nchans, mbin) of the current trial
     DevBuf<ComplexTypeGPU> m_twiddle; // fused path: (mbin / 2)
-    DevBuf<float> m_power;
-    DevBuf<float> m_mean;
-    DevBuf<float> m_inv_sigma;
+    DevBuf<float> m_power;            // (sub, ifft, chan, kPowerSlots)
+    DevBuf<float4> m_weights;         // (nchans): cfdmt::channel_norm
+    DevBuf<uint8_t> m_keep;           // (nchans): the call's masks ANDed
+    DevBuf<uint8_t> m_live;           // (nchans): kept and not dead (normalize)
+    DevBuf<float> m_chpow;            // (nchans, 2): mean power per pol
+    DevBuf<cfdmt::NotchInterval> m_notch; // the call's notch intervals
     DevBuf<float> m_taper;
     DevBuf<unsigned long long> m_base;
     DevBuf<unsigned long long> m_inc;
-    DevBuf<int64_t> m_shifts; // (ndm_coh, nchans)
+    DevBuf<unsigned long long> m_ramp; // (ndm_coh, nchans)
+    DevBuf<int64_t> m_shifts;          // (ndm_coh, nchans)
     DevBuf<uint64_t> m_offsets;
     DevBuf<float> m_waterfall;
     DevBuf<float> m_fdmt_out;
     DevBuf<float> m_out;                // host entry point only
     std::vector<DevBuf<uint8_t>> m_raw; // host entry point only
+    // Per subband (ascending): raw samples that are data (empty: all) and
+    // the FFT blocks' worth of data the channel powers average over.
+    std::vector<SizeType> m_valid_h;
+    std::vector<double> m_nblocks_h;
+    DevBuf<double> m_nblocks;
+    std::vector<uint8_t> m_kill; // constructor mask (empty: keep all)
+    // This call's masks on the host (their uploads read them before the
+    // calls return) and each front-end chunk's notch intervals.
+    std::vector<uint8_t> m_keep_h;
+    std::vector<cfdmt::NotchInterval> m_notch_h;
+    std::vector<std::pair<SizeType, SizeType>> m_chunk_notch;
 
     gpu_host::ChunkedStager m_host; // compute stream + result download
     cudaStream_t m_copy_stream{nullptr};
@@ -572,8 +681,13 @@ private:
 
         m_spec.reserve(m_unpacker->output_size());
         if (m_plan.get_config().normalize) {
-            m_power.reserve(nsub * nfft * n_p * 2);
+            m_power.reserve(nsub * nfft * n_p * kPowerSlots);
+            m_weights.reserve(nchans);
+            m_live.reserve(nchans);
+            m_chpow.reserve(nchans * 2);
         }
+        m_keep.reserve(nchans);
+        m_notch.reserve(kCohFDMTMaxNotchIntervals);
         m_waterfall.reserve(nchans * m_plan.get_fdmt_nsamps());
         // The fine FDMT keeps its own levels: only its root output here.
         m_fdmt_out.reserve(fdmt_plan().get_dmt_size());
@@ -582,8 +696,10 @@ private:
         const auto ph = cfdmt::make_chirp_phases(m_plan);
         std::vector<unsigned long long> base(ph.base.begin(), ph.base.end());
         std::vector<unsigned long long> inc(ph.inc.begin(), ph.inc.end());
+        std::vector<unsigned long long> ramp(ph.ramp.begin(), ph.ramp.end());
         m_base.upload(base);
         m_inc.upload(inc);
+        m_ramp.upload(ramp);
         const auto& taper = m_plan.get_channel_taper();
         std::vector<float> scaled(mbin);
         for (SizeType b = 0; b < mbin; ++b) {
@@ -599,21 +715,22 @@ private:
         m_shifts.upload(shifts);
         const auto& offs = m_plan.get_row_offsets();
         m_offsets.upload(std::vector<uint64_t>(offs.begin(), offs.end()));
-        // Without normalisation the stats are identity.
-        m_mean.upload(std::vector<float>(nchans, 0.0F));
-        m_inv_sigma.upload(std::vector<float>(nchans, 1.0F));
+        m_keep_h = cfdmt::combine_masks(nchans, m_kill, {});
+        m_keep.upload(m_keep_h);
+        m_chunk_notch.assign(m_chunks.size(), {0, 0});
 
         const bool fused = choose_fused(cfg.coherent_path);
         if (!fused) {
             init_cufft_path(cfg.work_bytes);
         }
 
-        // Host entry point: device copies of the input and the result.
+        // Host entry point: device copies of the input and the result,
+        // allocated by the first host call (allocate_host_staging()).
         m_raw.resize(m_plan.get_subband_groups().size());
-        for (SizeType g = 0; g < m_raw.size(); ++g) {
-            m_raw[g].reserve(m_plan.get_input_size(g));
+        if (m_plan.get_config().normalize) {
+            m_nblocks_h.assign(nsub, static_cast<double>(nfft));
+            m_nblocks.upload(m_nblocks_h);
         }
-        m_out.reserve(m_plan.get_dmt_size());
         if (!cfg.defer_allocation) {
             configure_fused_launch();
             create_streams();
@@ -795,7 +912,102 @@ private:
         }
     }
 
-    // Unpack -> forward FFT -> channel powers of chunk ic.
+    // Live channels of this block: the statistics' flags with normalize,
+    // else the masks.
+    [[nodiscard]] const uint8_t* live_flags() const noexcept {
+        return m_plan.get_config().normalize ? m_live.data() : m_keep.data();
+    }
+
+    // The call's valid samples per subband (execute_tail(); empty: the
+    // whole block) for the unpack, and the FFT blocks' worth of data the
+    // channel powers average over, to the device on @p stream when it
+    // differs from the last upload (pageable: staged before it returns).
+    void upload_valid(std::span<const SizeType> valid, cudaStream_t stream) {
+        m_valid_h.assign(valid.begin(), valid.end());
+        if (!m_plan.get_config().normalize) {
+            return;
+        }
+        const auto nsub = m_plan.get_nsub();
+        const auto nfft = m_plan.get_nfft();
+        const auto nbin = m_plan.get_nbin();
+        std::vector<double> nb(nsub, static_cast<double>(nfft));
+        for (SizeType s = 0; s < valid.size(); ++s) {
+            nb[s] = cfdmt::valid_fft_blocks(
+                valid[s], nfft, nbin - (2 * m_plan.get_noverlap()), nbin);
+        }
+        if (nb == m_nblocks_h) {
+            return;
+        }
+        m_nblocks_h = std::move(nb);
+        gpu_utils::check_gpu_call(
+            cudaMemcpyAsync(m_nblocks.data(), m_nblocks_h.data(),
+                            m_nblocks_h.size() * sizeof(double),
+                            cudaMemcpyHostToDevice, stream),
+            "CohFDMT: valid-sample upload failed");
+    }
+
+    // Device bytes of a host call's input and result copies.
+    [[nodiscard]] SizeType host_staging_bytes() const {
+        SizeType bytes = m_plan.get_dmt_size() * sizeof(float);
+        for (SizeType g = 0; g < m_raw.size(); ++g) {
+            bytes += m_plan.get_input_size(g);
+        }
+        return bytes;
+    }
+
+    // The first host call allocates the device copies of its input and
+    // result (outside max_memory_bytes); device calls never need them.
+    void allocate_host_staging() {
+        if (m_out.capacity() != 0) {
+            return;
+        }
+        for (SizeType g = 0; g < m_raw.size(); ++g) {
+            m_raw[g].reserve(m_plan.get_input_size(g));
+        }
+        m_out.reserve(m_plan.get_dmt_size());
+    }
+
+    // The call's channel masks ANDed, and its notch intervals per front-end
+    // chunk, to the device on @p stream, each only when it differs from the
+    // last upload (an unmasked call copies nothing; pageable copies are
+    // staged before they return).
+    void upload_mask(const CohFDMTMask& mask, cudaStream_t stream) {
+        auto keep =
+            cfdmt::combine_masks(m_plan.get_nchans(), m_kill, mask.channel);
+        if (keep != m_keep_h) {
+            m_keep_h = std::move(keep);
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(m_keep.data(), m_keep_h.data(), m_keep_h.size(),
+                                cudaMemcpyHostToDevice, stream),
+                "CohFDMT: mask upload failed");
+        }
+        auto notch = cfdmt::make_notch_intervals(m_plan, mask.notch);
+        if (notch == m_notch_h) {
+            return;
+        }
+        m_notch_h = std::move(notch);
+        if (!m_notch_h.empty()) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(m_notch.data(), m_notch_h.data(),
+                                m_notch_h.size() * sizeof(cfdmt::NotchInterval),
+                                cudaMemcpyHostToDevice, stream),
+                "CohFDMT: notch upload failed");
+        }
+        m_chunk_notch.assign(m_chunks.size(), {0, 0});
+        for (SizeType ic = 0; ic < m_chunks.size(); ++ic) {
+            const auto by_sub = [](const cfdmt::NotchInterval& iv, SizeType s) {
+                return iv.isub < s;
+            };
+            const auto lo = std::lower_bound(m_notch_h.begin(), m_notch_h.end(),
+                                             m_chunks[ic].sub_begin, by_sub);
+            const auto hi = std::lower_bound(m_notch_h.begin(), m_notch_h.end(),
+                                             m_chunks[ic].sub_end, by_sub);
+            m_chunk_notch[ic] = {static_cast<SizeType>(lo - m_notch_h.begin()),
+                                 static_cast<SizeType>(hi - m_notch_h.begin())};
+        }
+    }
+
+    // Unpack -> forward FFT -> notch -> channel powers of chunk ic.
     void front_chunk(SizeType ic, cudaStream_t stream) {
         const auto n_p  = m_plan.get_n_p();
         const auto nfft = m_plan.get_nfft();
@@ -808,6 +1020,15 @@ private:
         ch.fwd->execute(spec.subspan(ch.sub_begin * rows,
                                      (ch.sub_end - ch.sub_begin) * rows),
                         stream);
+        const auto [ilo, ihi] = m_chunk_notch[ic];
+        if (ihi > ilo) {
+            const dim3 grid(static_cast<unsigned>(ihi - ilo),
+                            static_cast<unsigned>(std::min<SizeType>(
+                                nfft, fourier_gpu::kMaxGridY)));
+            notch_kernel<<<grid, kBlock, 0, stream>>>(
+                m_notch.data(), ilo, nfft, nbin,
+                reinterpret_cast<float2*>(m_spec.data()));
+        }
         if (m_plan.get_config().normalize) {
             const auto ncells = (ch.sub_end - ch.sub_begin) * nfft * n_p;
             channel_power_kernel<<<static_cast<unsigned>(ncells), kBlock, 0,
@@ -825,7 +1046,7 @@ private:
     void front_end(std::span<const cuda::std::span<const uint8_t>> d_groups,
                    std::span<const std::span<const uint8_t>> h_groups,
                    cudaStream_t stream) {
-        m_unpacker->prepare(d_groups, stream);
+        m_unpacker->prepare(d_groups, stream, m_valid_h);
         if (h_groups.empty()) {
             for (SizeType ic = 0; ic < m_chunks.size(); ++ic) {
                 front_chunk(ic, stream);
@@ -867,10 +1088,11 @@ private:
             }
         }
         if (m_plan.get_config().normalize) {
-            channel_stats_kernel<<<grid_for(m_plan.get_nchans()), kBlock, 0,
-                                   stream>>>(
-                m_power.data(), m_plan.get_nchans(), m_plan.get_n_p(),
-                m_plan.get_nfft(), m_mean.data(), m_inv_sigma.data());
+            channel_stats_kernel<<<grid_for(m_plan.get_nchans() * 32U), kBlock,
+                                   0, stream>>>(
+                m_power.data(), m_keep.data(), m_nblocks.data(),
+                m_plan.get_nchans(), m_plan.get_n_p(), m_plan.get_nfft(),
+                m_weights.data(), m_live.data(), m_chpow.data());
         }
         gpu_utils::check_last_gpu_error("CohFDMT: front end");
     }
@@ -881,8 +1103,8 @@ private:
         args.chirp     = reinterpret_cast<const float2*>(m_chirp.data());
         args.twiddle   = reinterpret_cast<const float2*>(m_twiddle.data());
         args.shifts    = m_shifts.data() + (k * m_plan.get_nchans());
-        args.mean      = m_mean.data();
-        args.inv_sigma = m_inv_sigma.data();
+        args.weights   = m_weights.data();
+        args.live      = live_flags();
         args.waterfall = m_waterfall.data();
         args.nchans    = m_plan.get_nchans();
         args.n_p       = m_plan.get_n_p();
@@ -928,9 +1150,8 @@ private:
                                       kBlock),
                 static_cast<unsigned>(std::min(m_chunk, nchans - c0)));
             detect_kernel<<<g_detect, kBlock, 0, stream>>>(
-                work, shifts, m_mean.data(), m_inv_sigma.data(), norm, c0,
-                nchans, mbin, m_nwin, novc, a, nf, msamp, l,
-                m_waterfall.data());
+                work, shifts, m_weights.data(), live_flags(), norm, c0, nchans,
+                mbin, m_nwin, novc, a, nf, msamp, l, m_waterfall.data());
         }
     }
 
@@ -948,7 +1169,7 @@ private:
         for (SizeType k = 0; k < m_plan.get_ndm_coh(); ++k) {
             cfdmt_gpu::
                 chirp_kernel<<<grid_for(nchans * mbin), kBlock, 0, stream>>>(
-                    m_base.data(), m_inc.data(), m_taper.data(),
+                    m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
                     static_cast<unsigned long long>(k), nchans, mbin,
                     reinterpret_cast<float2*>(m_chirp.data()));
             if (m_fused != nullptr) {

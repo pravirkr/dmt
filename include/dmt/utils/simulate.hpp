@@ -104,7 +104,8 @@ simulate_baseband(float f_center,
  * sub_count) and samples [@p t_begin, @p t_begin + @p t_count).
  *
  * Each component v becomes round(v * scale) clipped to the format's range
- * (2-bit: the nearest of format.levels_2bit to v * scale). The voltages are
+ * (2-bit: the nearest of format.levels_2bit to v * scale; nbits 32: the
+ * float32 v * scale, unrounded). The voltages are
  * upper sideband in ascending frequency (as simulate_baseband() makes
  * them); format.lower_sideband packs their conjugates, and with
  * format.descending the subband range counts in the format's order, from

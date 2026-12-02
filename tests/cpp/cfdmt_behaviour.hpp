@@ -13,6 +13,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -116,7 +117,7 @@ inline std::vector<ComplexType> pulse_stream(const CohFDMTPlan& plan,
                                      .fluence = 1.0E6};
     return utils::simulate_baseband(plan.get_f_center(), plan.get_bw_sub(),
                                     plan.get_nsub(), nsamps_total,
-                                    std::span(&pulse, 1), 0.0F, 42, 4);
+                                    std::span(&pulse, 1), 0.0F, 42, 1);
 }
 
 inline SizeType nearest_row(const CohFDMTPlan& plan, double dm) {
@@ -201,6 +202,275 @@ inline void check_impulse_recovery(const Exec& exec) {
     }
 }
 
+// Peak-sample share of the detected energy (as check_impulse_recovery) for
+// impulses at 8 arrival phases between output samples and 4 DMs spread over
+// three coarse windows: {mean, worst}.
+inline std::pair<double, double> phase_ramp_recovery(const Exec& exec) {
+    auto cfg      = small_config();
+    cfg.normalize = false;
+    const CohFDMT search(cfg, exec);
+    const auto& plan  = search.get_plan();
+    const auto nout   = plan.get_output_nsamps();
+    const auto n      = plan.get_block_nsamps();
+    const auto& coh   = plan.get_dm_grid_coh();
+    const double half = plan.get_dm_step_coh() / 2.0;
+    const auto mid    = std::floor(static_cast<double>(nout) / 2.0);
+    const std::array<double, 4> dms{
+        coh[1] - (0.6 * half), coh[2] - (0.2 * half), coh[2] + (0.2 * half),
+        coh[3] + (0.6 * half)};
+    double sum   = 0.0;
+    double worst = 1.0E30;
+    for (const double dm : dms) {
+        for (SizeType p = 0; p < 8; ++p) {
+            const double j0 = mid + (static_cast<double>(p) / 8.0);
+            CAPTURE(dm, j0);
+            const auto v      = pulse_stream(plan, n, dm, j0);
+            const float sc    = scale_for(v);
+            const auto dmt    = run(search, v, n, 0, sc);
+            const auto peak   = find_peak(dmt, nout);
+            const double e    = detected_energy(plan, v, sc) *
+                                row_box_gain(plan, nearest_row(plan, dm));
+            const double frac = static_cast<double>(peak.value) / e;
+            sum += frac;
+            worst = std::min(worst, frac);
+        }
+    }
+    return {sum / 32.0, worst};
+}
+
+// The fractional-delay ramp: recovery is no lower on average than without
+// it (da41cfd: mean 0.6502, worst 0.5290; with it 0.7181, 0.5944) and the
+// worst case loses at most 2%.
+inline void check_phase_ramp(const Exec& exec) {
+    const auto [mean, worst] = phase_ramp_recovery(exec);
+    CAPTURE(mean, worst);
+    CHECK(mean >= 0.6502);
+    CHECK(worst >= 0.98 * 0.5290);
+}
+
+// One block of noise (sigma 5 counts after scaling) with a pulse at output
+// sample nout / 4 (with `pulse`, else the pulse only sets the noise level);
+// `zero_from` zeroes every sample from there on.
+inline std::vector<ComplexType>
+tail_stream(const CohFDMTPlan& plan, SizeType zero_from, bool pulse = true) {
+    const auto n    = plan.get_block_nsamps();
+    const auto nsub = plan.get_nsub();
+    auto v          = pulse_stream(
+        plan, n, plan.get_dm_grid_coh()[2],
+        std::floor(static_cast<double>(plan.get_output_nsamps()) / 4.0));
+    const float sigma = 0.05F * (100.0F / scale_for(v));
+    const auto noise  = utils::simulate_baseband(
+        plan.get_f_center(), plan.get_bw_sub(), nsub, n, {}, sigma, 7, 1);
+    for (SizeType i = 0; i < v.size(); ++i) {
+        v[i] = pulse ? v[i] + noise[i] : noise[i];
+    }
+    for (SizeType ps = 0; ps < 2 * nsub; ++ps) {
+        std::fill(v.begin() + static_cast<std::ptrdiff_t>((ps * n) + zero_from),
+                  v.begin() + static_cast<std::ptrdiff_t>((ps + 1) * n),
+                  ComplexType{});
+    }
+    return v;
+}
+
+inline std::vector<uint8_t> pack_block(const CohFDMTPlan& plan,
+                                       const std::vector<ComplexType>& v,
+                                       float scale) {
+    const auto n = plan.get_block_nsamps();
+    return utils::pack_baseband(v, plan.get_nsub(), n, plan.get_format(), scale,
+                                0, 0, 0, n);
+}
+
+// execute_tail(): the last, short block of a stream is searched as if
+// zero-padded, its leading outputs match the block with the stream
+// continuing, and n_valid is range-checked.
+inline void check_tail(const Exec& exec) {
+    auto cfg      = small_config();
+    cfg.normalize = false;
+    const CohFDMT search(cfg, exec);
+    const auto& plan   = search.get_plan();
+    const auto n       = plan.get_block_nsamps();
+    const auto nout    = plan.get_output_nsamps();
+    const auto ndm     = plan.get_ndm();
+    const auto n_valid = (n / 2) + 37;
+    const auto full_v  = tail_stream(plan, n);
+    const float sc     = scale_for(full_v);
+    const auto full    = pack_block(plan, full_v, sc);
+    const auto padded  = pack_block(plan, tail_stream(plan, n_valid), sc);
+    std::vector<float> tail(search.get_dmt_size());
+    std::vector<float> want(search.get_dmt_size());
+    std::vector<float> cont(search.get_dmt_size());
+    const auto n_out = search.execute_tail<uint8_t>(
+        std::span<const uint8_t>(full), n_valid, tail);
+    search.execute<uint8_t>(std::span<const uint8_t>(padded), want);
+    search.execute<uint8_t>(std::span<const uint8_t>(full), cont);
+    CAPTURE(n, nout, n_valid, n_out);
+    // Past n_valid the input bytes are ignored and searched as zeros.
+    CHECK(tail == want);
+    // The leading n_out outputs do not depend on the missing samples (up to
+    // the coherent filter's leakage); the output after them does.
+    REQUIRE(n_out > 0);
+    REQUIRE(n_out < nout);
+    double worst = 0.0;
+    double next  = 0.0;
+    double peak  = 0.0;
+    for (SizeType r = 0; r < ndm; ++r) {
+        for (SizeType j = 0; j <= n_out; ++j) {
+            const auto i   = (r * nout) + j;
+            const double d = std::abs(static_cast<double>(tail[i]) - cont[i]);
+            if (j < n_out) {
+                worst = std::max(worst, d);
+            } else {
+                next = std::max(next, d);
+            }
+            peak = std::max(peak, std::abs(static_cast<double>(cont[i])));
+        }
+    }
+    CAPTURE(worst / peak, next / peak);
+    CHECK(worst <= 2.0E-3 * peak);
+    // A whole block is an ordinary execute().
+    CHECK(search.execute_tail<uint8_t>(std::span<const uint8_t>(full), n,
+                                       tail) == nout);
+    CHECK(tail == cont);
+    CHECK_THROWS_AS(
+        search.execute_tail<uint8_t>(std::span<const uint8_t>(full), 0, tail),
+        std::invalid_argument);
+    CHECK_THROWS_AS(search.execute_tail<uint8_t>(std::span<const uint8_t>(full),
+                                                 n + 1, tail),
+                    std::invalid_argument);
+}
+
+// execute_tail() with normalize: the channel powers and raw statistics
+// cover the data only, so they match the whole block's.
+inline void check_tail_statistics(const Exec& exec) {
+    const auto cfg = small_config();
+    const CohFDMT search(cfg, exec);
+    const auto& plan   = search.get_plan();
+    const auto n       = plan.get_block_nsamps();
+    const auto n_valid = (n / 2) + 37;
+    const auto v       = tail_stream(plan, n, false);
+    const auto bytes   = pack_block(plan, v, scale_for(tail_stream(plan, n)));
+    std::vector<float> out(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const uint8_t>(bytes), out);
+    const auto whole = search.get_block_stats();
+    search.execute_tail<uint8_t>(std::span<const uint8_t>(bytes), n_valid, out);
+    const auto tail = search.get_block_stats();
+    REQUIRE(tail.nlive == whole.nlive);
+    double worst_ch = 0.0;
+    for (SizeType i = 0; i < whole.channel_power.size(); ++i) {
+        worst_ch = std::max(
+            worst_ch,
+            std::abs((tail.channel_power[i] / whole.channel_power[i]) - 1.0));
+    }
+    double worst_raw = 0.0;
+    for (SizeType i = 0; i < whole.power.size(); ++i) {
+        worst_raw = std::max(worst_raw,
+                             std::abs((tail.power[i] / whole.power[i]) - 1.0));
+    }
+    CAPTURE(worst_ch, worst_raw);
+    CHECK(worst_ch < 0.1);
+    CHECK(worst_raw < 0.05);
+    for (SizeType i = 0; i < whole.clip_count.size(); ++i) {
+        CHECK(tail.clip_count[i] <= whole.clip_count[i]);
+    }
+}
+
+// execute_tail() with skewed input: subband s holds n_valid - offset_s
+// samples, so a whole block takes block_nsamps plus the largest offset.
+inline void check_tail_skewed(const Exec& exec) {
+    auto cfg         = small_config();
+    cfg.skewed_input = true;
+    cfg.normalize    = false;
+    const CohFDMT search(cfg, exec);
+    const auto& plan   = search.get_plan();
+    const auto n       = plan.get_block_nsamps();
+    const auto nout    = plan.get_output_nsamps();
+    const auto& off    = plan.get_subband_read_offsets();
+    const auto max_off = *std::ranges::max_element(off);
+    REQUIRE(max_off > 0);
+    const auto v     = tail_stream(plan, n);
+    const auto bytes = pack_block(plan, v, scale_for(v));
+    std::vector<float> want(search.get_dmt_size());
+    std::vector<float> tail(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const uint8_t>(bytes), want);
+    CHECK(search.execute_tail<uint8_t>(std::span<const uint8_t>(bytes),
+                                       n + max_off, tail) == nout);
+    CHECK(tail == want);
+    const auto n_p = plan.get_n_p();
+    CHECK(search.execute_tail<uint8_t>(std::span<const uint8_t>(bytes), n,
+                                       tail) ==
+          nout - std::min(nout, (max_off + n_p - 1) / n_p));
+    CHECK_THROWS_AS(search.execute_tail<uint8_t>(
+                        std::span<const uint8_t>(bytes), n + max_off + 1, tail),
+                    std::invalid_argument);
+}
+
+// Complex float input (BasebandFormat::nbits = 32): int8 samples converted
+// to std::complex<float> give the int8 search's output, in several
+// layouts; the input type must match nbits, and RI must be innermost.
+inline void check_complex_float_input(const Exec& exec) {
+    struct Layout {
+        const char* order;
+        bool descending;
+        bool lower_sideband;
+    };
+    for (const auto& lay :
+         {Layout{"FTPRI", false, false}, Layout{"TFPRI", true, true},
+          Layout{"PTFRI", false, true}}) {
+        CAPTURE(lay.order, lay.descending, lay.lower_sideband);
+        auto cfg                  = small_config();
+        cfg.format.order          = lay.order;
+        cfg.format.descending     = lay.descending;
+        cfg.format.lower_sideband = lay.lower_sideband;
+        auto fcfg                 = cfg;
+        fcfg.format.nbits         = 32;
+        const CohFDMT bytes_search(cfg, exec);
+        const CohFDMT float_search(fcfg, exec);
+        const auto& plan = bytes_search.get_plan();
+        const auto v     = tail_stream(plan, plan.get_block_nsamps());
+        const auto bytes = pack_block(plan, v, scale_for(v));
+        // Same element order: element 2i is re, 2i + 1 im (RI innermost).
+        std::vector<std::complex<float>> cf(bytes.size() / 2);
+        for (SizeType i = 0; i < cf.size(); ++i) {
+            cf[i] = {
+                static_cast<float>(static_cast<int8_t>(bytes[2 * i])),
+                static_cast<float>(static_cast<int8_t>(bytes[(2 * i) + 1]))};
+        }
+        REQUIRE(float_search.get_input_size() ==
+                cf.size() * sizeof(std::complex<float>));
+        std::vector<float> want(bytes_search.get_dmt_size());
+        std::vector<float> got(float_search.get_dmt_size());
+        bytes_search.execute<uint8_t>(std::span<const uint8_t>(bytes), want);
+        float_search.execute<std::complex<float>>(
+            std::span<const std::complex<float>>(cf), got);
+        double worst = 0.0;
+        double peak  = 0.0;
+        for (SizeType i = 0; i < want.size(); ++i) {
+            worst = std::max(worst, std::abs(static_cast<double>(got[i]) -
+                                             static_cast<double>(want[i])));
+            peak  = std::max(peak, std::abs(static_cast<double>(want[i])));
+        }
+        CAPTURE(worst / peak);
+        CHECK(worst <= 1.0E-6 * peak);
+        // execute_tail() takes it too.
+        const auto n_valid = (plan.get_block_nsamps() / 2) + 37;
+        CHECK(float_search.execute_tail<std::complex<float>>(
+                  std::span<const std::complex<float>>(cf), n_valid, got) ==
+              bytes_search.execute_tail<uint8_t>(
+                  std::span<const uint8_t>(bytes), n_valid, want));
+        // The input type must match nbits.
+        CHECK_THROWS_AS(
+            float_search.execute<uint8_t>(std::span<const uint8_t>(bytes), got),
+            std::invalid_argument);
+        CHECK_THROWS_AS(bytes_search.execute<std::complex<float>>(
+                            std::span<const std::complex<float>>(cf), want),
+                        std::invalid_argument);
+    }
+    auto bad         = small_config();
+    bad.format.order = "FTRIP";
+    bad.format.nbits = 32;
+    CHECK_THROWS_AS(CohFDMTPlan(bad), std::invalid_argument);
+}
+
 // CohFDMT impulse response does not depend on position in the block.
 inline void check_position_independence(const Exec& exec) {
     auto cfg      = small_config();
@@ -256,7 +526,7 @@ inline void check_skipback_tiling(const Exec& exec) {
                                      .fluence = 1e5};
     const auto v =
         utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub, total,
-                                 std::span(&pulse, 1), 8.0F, 3, 4);
+                                 std::span(&pulse, 1), 8.0F, 3, 1);
     const auto whole = run(big, v, total, 0, 1.0F);
     const auto ndm   = ps.get_ndm();
     std::vector<float> tiled(ndm * nb * nout);
@@ -307,7 +577,7 @@ inline void check_noise_statistics(const Exec& exec) {
     const auto nout  = plan.get_output_nsamps();
     const auto n     = plan.get_block_nsamps();
     const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
-                                            n, {}, 16.0F, 7, 4);
+                                            n, {}, 16.0F, 7, 1);
     const auto dmt = run(search, v, n, 0, 1.0F);
     const auto ndm = plan.get_ndm();
     for (const SizeType w : {SizeType{1}, SizeType{16}}) {
@@ -359,7 +629,7 @@ inline void check_layout_independence(const Exec& exec) {
     const double dm = plan.get_dm_grid_coh()[1];
     const auto v    = pulse_stream(plan, n, dm, 100.0);
     auto noisy = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub, n,
-                                          {}, 5.0F, 9, 4);
+                                          {}, 5.0F, 9, 1);
     const float sc = scale_for(v) * 0.5F;
     for (SizeType i = 0; i < v.size(); ++i) {
         noisy[i] += v[i] * sc;
@@ -464,7 +734,7 @@ inline void check_sideband_and_order(const Exec& exec) {
     const double dm = plan.get_dm_grid_coh()[1];
     const auto v    = pulse_stream(plan, n, dm, 100.0);
     auto sky = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, nsub, n, {},
-                                        5.0F, 9, 4);
+                                        5.0F, 9, 1);
     const float sc = scale_for(v) * 0.5F;
     for (SizeType i = 0; i < v.size(); ++i) {
         sky[i] += v[i] * sc;
@@ -586,7 +856,7 @@ inline void check_filter_leakage(const Exec& exec) {
         .fluence   = 1.0E5};
     const auto v =
         utils::simulate_baseband(tight.f_center, tight.bw_sub, tight.nsub,
-                                 total, std::span(&pulse, 1), 8.0F, 11, 4);
+                                 total, std::span(&pulse, 1), 8.0F, 11, 1);
     const CohFDMT st(tight, exec);
     const CohFDMT sl(loose, exec);
     const auto ot = run(st, v, total, 0, 1.0F);
@@ -624,7 +894,7 @@ inline void check_recovers(const CohFDMT& search,
         // Noise in quantised counts, added before the scale.
         const auto w =
             utils::simulate_baseband(plan.get_f_center(), plan.get_bw_sub(),
-                                     plan.get_nsub(), n, {}, noise / sc, 5, 4);
+                                     plan.get_nsub(), n, {}, noise / sc, 5, 1);
         for (SizeType i = 0; i < v.size(); ++i) {
             v[i] += w[i];
         }
@@ -720,6 +990,236 @@ inline void check_smear_tol(const Exec& exec) {
         const double dm = coh[coh.size() / 2] + (0.4 * plan.get_dm_step_coh());
         check_recovers(search, dm, 120.0, 0.0F, 100.0F);
     }
+}
+
+// --- Skewed input (CohFDMTConfig::skewed_input) ---
+
+// Skewed search with one subband per group: input group i holds subband i
+// (input order) read from p + get_subband_read_offsets()[i].
+inline std::vector<float> run_skewed(const CohFDMT& search,
+                                     const std::vector<ComplexType>& v,
+                                     SizeType nsamps_total,
+                                     SizeType p,
+                                     float scale) {
+    const auto& plan = search.get_plan();
+    const auto& off  = plan.get_subband_read_offsets();
+    const auto nsub  = plan.get_nsub();
+    REQUIRE(plan.get_subband_groups() == std::vector<SizeType>(nsub, 1));
+    std::vector<std::vector<uint8_t>> bytes;
+    bytes.reserve(nsub);
+    for (SizeType i = 0; i < nsub; ++i) {
+        bytes.push_back(utils::pack_baseband(
+            v, nsub, nsamps_total, plan.get_format(), scale, i, 1, p + off[i],
+            plan.get_block_nsamps()));
+    }
+    const std::vector<std::span<const uint8_t>> groups(bytes.begin(),
+                                                       bytes.end());
+    std::vector<float> dmt(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const std::span<const uint8_t>>(groups),
+                            dmt);
+    return dmt;
+}
+
+// Bound on max |skewed - unskewed| / max |unskewed| at equal arrival times.
+// The offsets move every subband's FFT block grid by a different amount, so
+// the channel filter's truncation at the FFT block edges (filter_leakage)
+// differs between the two runs: measured 4.9e-5 here on CPU and GPU, while
+// the same unskewed engine on a grid shifted by 37 samples gives 2.0e-5.
+inline constexpr double kSkewTol = 1.0E-4;
+
+// Skewed and unskewed searches give the same output at the same arrival
+// times: noise plus a pulse, unnormalised, every row and sample of the
+// skewed block against one long unskewed block. With dm_min = 0 the
+// offsets are 0 and the two are bit for bit equal.
+inline void check_skewed_equivalence(const Exec& exec,
+                                     SizeType dt_step,
+                                     bool descending,
+                                     float dm_min) {
+    CAPTURE(dt_step, descending, dm_min);
+    auto cfg              = small_config();
+    cfg.dm_min            = dm_min;
+    cfg.dm_max            = dm_min + 1.0F;
+    cfg.normalize         = false;
+    cfg.dt_step           = dt_step;
+    cfg.format.descending = descending;
+    cfg.subband_groups    = std::vector<SizeType>(cfg.nsub, 1);
+    auto skew_cfg         = cfg;
+    skew_cfg.skewed_input = true;
+    const CohFDMT skewed(skew_cfg, exec);
+    const auto& ps = skewed.get_plan();
+    const CohFDMTPlan pu0(cfg);
+    REQUIRE(ps.get_ndm_coh() > 1);
+    REQUIRE(ps.get_dm_grid_final() == pu0.get_dm_grid_final());
+    const auto n_p  = ps.get_n_p();
+    const auto& off = ps.get_subband_read_offsets();
+    // Earliest-read subband: the top of the band.
+    CHECK(off[descending ? 0 : cfg.nsub - 1] == 0);
+    for (SizeType i = 0; i < cfg.nsub; ++i) {
+        CHECK(off[i] % n_p == 0);
+        if (dm_min == 0.0F) {
+            CHECK(off[i] == 0);
+        }
+    }
+
+    // Skewed block read at p; its output sample 0 is unskewed sample joff.
+    const auto diff = std::llround(
+        (ps.get_output_time_offset() - pu0.get_output_time_offset()) /
+        ps.get_tbin());
+    REQUIRE(diff % static_cast<long long>(n_p) == 0);
+    const auto p    = static_cast<SizeType>(std::max(0LL, -diff));
+    const auto joff = static_cast<SizeType>((static_cast<long long>(p) + diff) /
+                                            static_cast<long long>(n_p));
+    const auto nout = ps.get_output_nsamps();
+    const auto nb =
+        (joff + nout + pu0.get_output_nsamps() - 1) / pu0.get_output_nsamps();
+    auto big_cfg           = cfg;
+    big_cfg.subband_groups = {}; // one input buffer (grouping is invisible)
+    big_cfg.block_nsamps =
+        pu0.get_block_nsamps() + ((nb - 1) * pu0.get_stride_nsamps());
+    const CohFDMT unskewed(big_cfg, exec);
+    const auto& pu = unskewed.get_plan();
+    REQUIRE(pu.get_output_nsamps() >= joff + nout);
+    const auto max_off = *std::ranges::max_element(off);
+    const auto total =
+        std::max(pu.get_block_nsamps(), p + max_off + ps.get_block_nsamps());
+
+    const SizeType mid = nout / 2;
+    const double dm    = ps.get_dm_grid_coh()[1];
+    const double t_ref =
+        (static_cast<double>(p) * ps.get_tbin()) + ps.get_output_time_offset() +
+        (static_cast<double>(mid) * static_cast<double>(ps.get_tsamp()));
+    const utils::BasebandPulse pulse{.dm = dm,
+                                     .t_arrival =
+                                         t_ref - disp(dm, ps.get_f_ref()),
+                                     .fluence = 1e5};
+    const auto v =
+        utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub, total,
+                                 std::span(&pulse, 1), 8.0F, 3, 1);
+    const auto got  = run_skewed(skewed, v, total, p, 1.0F);
+    const auto want = run(unskewed, v, total, 0, 1.0F);
+    const auto ndm  = ps.get_ndm();
+    const auto nu   = pu.get_output_nsamps();
+    double worst    = 0.0;
+    double peak     = 0.0;
+    bool equal      = true;
+    for (SizeType r = 0; r < ndm; ++r) {
+        for (SizeType j = 0; j < nout; ++j) {
+            const float a = got[(r * nout) + j];
+            const float b = want[(r * nu) + joff + j];
+            equal         = equal && a == b;
+            worst = std::max(worst, std::abs(static_cast<double>(a - b)));
+            peak  = std::max(peak, std::abs(static_cast<double>(b)));
+        }
+    }
+    INFO("joff " << joff << " p " << p
+                 << " max |skewed - unskewed| / max = " << worst / peak);
+    if (dm_min == 0.0F) {
+        CHECK(equal);
+    } else {
+        CHECK(worst <= kSkewTol * peak);
+    }
+    // The pulse: its DM row, at the middle of the skewed block.
+    const auto pk = find_peak(got, nout);
+    CAPTURE(pk.row, pk.t);
+    CHECK(std::abs(static_cast<double>(pk.row) -
+                   static_cast<double>(nearest_row(ps, dm))) <= 1.0);
+    CHECK(std::abs(static_cast<double>(pk.t) - static_cast<double>(mid)) <=
+          1.0);
+}
+
+// High DM with skewed reads: 12 subbands of 2.9296875 MHz at 700 MHz, DM
+// 500-505, n_p = 8. The unskewed block would hold the 0.43 s band sweep;
+// skewed, the block covers the sweep of 5 pc/cc and the impulse is found at
+// its DM and time.
+inline void check_skewed_high_dm(const Exec& exec) {
+    const CohFDMTConfig cfg{.f_center       = 700.0F,
+                            .bw_sub         = 2.9296875F,
+                            .nsub           = 12,
+                            .t_p            = 8.0F / 2.9296875E6F,
+                            .dm_min         = 500.0F,
+                            .dm_max         = 505.0F,
+                            .skewed_input   = true,
+                            .format         = BasebandFormat{.order = "FTPRI"},
+                            .subband_groups = std::vector<SizeType>(12, 1)};
+    const CohFDMT search(cfg, exec);
+    const auto& plan = search.get_plan();
+    REQUIRE(plan.get_n_p() == 8);
+    const auto& off  = plan.get_subband_read_offsets();
+    const auto total = *std::ranges::max_element(off) + plan.get_block_nsamps();
+    const auto nout  = plan.get_output_nsamps();
+    CHECK(static_cast<double>(plan.get_stride_nsamps()) >=
+          0.25 * static_cast<double>(plan.get_block_nsamps()));
+    for (const double dm : {502.3, 500.05, 504.9}) {
+        const double j0 = std::floor(static_cast<double>(nout) / 3.0) + 0.25;
+        CAPTURE(dm, j0);
+        const auto v           = pulse_stream(plan, total, dm, j0);
+        const float sc         = scale_for(v);
+        const auto dmt         = run_skewed(search, v, total, 0, sc);
+        const auto pk          = find_peak(dmt, nout);
+        const auto& dms        = plan.get_dm_grid_final();
+        const double fine_step = std::abs(dms[1] - dms[0]);
+        CAPTURE(pk.row, pk.t, dms[pk.row], fine_step);
+        CHECK(std::abs(dms[pk.row] - dm) <= 1.5 * fine_step);
+        CHECK(std::abs(static_cast<double>(pk.t) - j0) <= 1.0);
+    }
+}
+
+// The automatic block meets min_useful_fraction, and max_memory_bytes
+// bounds it: the plan shortens the block to fit, throws naming the bytes
+// the floor needs when it cannot, and the engine throws when its own
+// memory exceeds the budget.
+inline void check_useful_floor_and_budget(const Exec& exec) {
+    auto cfg = small_config();
+    const CohFDMTPlan free_plan(cfg);
+    CHECK(static_cast<double>(free_plan.get_stride_nsamps()) >=
+          0.25 * static_cast<double>(free_plan.get_block_nsamps()));
+
+    // A budget between the shortest block and the automatic one: the plan
+    // shortens the block, and the engine fits.
+    auto tight             = cfg;
+    tight.max_memory_bytes = (free_plan.get_memory_estimate().total() / 10) * 7;
+    tight.min_useful_fraction = 0.0F;
+    const CohFDMTPlan short_plan(tight);
+    CHECK(short_plan.get_block_nsamps() < free_plan.get_block_nsamps());
+    CHECK(short_plan.get_memory_estimate().total() <= tight.max_memory_bytes);
+
+    // The floor cannot be met within a budget below its block: throws with
+    // the bytes it needs.
+    auto floor_cfg                = cfg;
+    floor_cfg.min_useful_fraction = 0.9F;
+    const CohFDMTPlan floor_plan(floor_cfg);
+    CHECK(static_cast<double>(floor_plan.get_stride_nsamps()) >=
+          0.9 * static_cast<double>(floor_plan.get_block_nsamps()));
+    floor_cfg.max_memory_bytes = free_plan.get_memory_estimate().total();
+    try {
+        const CohFDMTPlan p(floor_cfg);
+        FAIL("expected std::invalid_argument");
+    } catch (const std::invalid_argument& e) {
+        const std::string msg = e.what();
+        CAPTURE(msg);
+        CHECK(msg.find("min_useful_fraction") != std::string::npos);
+        CHECK(msg.find("GiB") != std::string::npos);
+        CHECK(msg.find("block_nsamps=" +
+                       std::to_string(floor_plan.get_block_nsamps())) !=
+              std::string::npos);
+    }
+    // An explicit block keeps its length under the floor.
+    auto fixed             = floor_cfg;
+    fixed.max_memory_bytes = 0;
+    fixed.block_nsamps     = free_plan.get_block_nsamps();
+    CHECK(CohFDMTPlan(fixed).get_block_nsamps() == fixed.block_nsamps);
+
+    // The engine's own memory over the budget: the constructor and the
+    // estimate throw.
+    const auto usage      = CohFDMT::estimate_memory(cfg, exec);
+    auto over             = cfg;
+    over.block_nsamps     = free_plan.get_block_nsamps();
+    over.max_memory_bytes = usage.total() - 1;
+    CHECK_THROWS_AS(CohFDMT(over, exec), std::invalid_argument);
+    CHECK_THROWS_AS(CohFDMT::estimate_memory(over, exec),
+                    std::invalid_argument);
+    over.max_memory_bytes = usage.total();
+    CHECK(CohFDMT::estimate_memory(over, exec).total() == usage.total());
 }
 
 } // namespace dmt::test::cfdmt

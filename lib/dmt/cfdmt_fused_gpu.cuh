@@ -51,13 +51,13 @@ __host__ __device__ constexpr uint64_t fused_smem_bytes(int log2n) {
 }
 
 struct FusedArgs {
-    const float2* spec;     // (sub, ifft, pol, nbin) forward spectrum
-    const float2* chirp;    // (nchans, mbin): taper / nbin x exp(i phase)
-    const float2* twiddle;  // (mbin / 2): exp(+2 pi i k / mbin)
-    const int64_t* shifts;  // (nchans) delay of this trial (tsamp)
-    const float* mean;      // (nchans)
-    const float* inv_sigma; // (nchans)
-    float* waterfall;       // (nchans, nf)
+    const float2* spec;    // (sub, ifft, pol, nbin) forward spectrum
+    const float2* chirp;   // (nchans, mbin): taper / nbin x exp(i phase)
+    const float2* twiddle; // (mbin / 2): exp(+2 pi i k / mbin)
+    const int64_t* shifts; // (nchans) delay of this trial (tsamp)
+    const float4* weights; // (nchans): w0, w1, off (cfdmt::channel_norm)
+    const uint8_t* live;   // (nchans): 0 = the channel's row is zero
+    float* waterfall;      // (nchans, nf)
     uint64_t nchans;
     uint64_t n_p;
     uint64_t nfft;
@@ -116,7 +116,10 @@ __global__ void __launch_bounds__(kFusedThreads)
     const int64_t s    = p.shifts[c];
     const int64_t lo   = p.a - s; // channel sample at aligned window start
     const int64_t m_lo = lo > 0 ? lo : 0;
-    const int64_t m_hi = (lo + p.nf) < p.msamp ? (lo + p.nf) : p.msamp;
+    // A dead channel's window is empty: its row is all zero.
+    const int64_t m_hi = p.live[c] == 0          ? m_lo
+                         : (lo + p.nf) < p.msamp ? (lo + p.nf)
+                                                 : p.msamp;
     float* row         = p.waterfall + (c * static_cast<uint64_t>(p.nf));
 
     if (g == 0) {
@@ -142,13 +145,12 @@ __global__ void __launch_bounds__(kFusedThreads)
         return;
     }
 
-    const uint64_t isub   = c / p.n_p;
-    const uint64_t ichan  = c % p.n_p;
-    const uint64_t off    = ((ichan * kN) + (p.nbin / 2)) % p.nbin;
-    const float2* chirp   = p.chirp + (c * kN);
-    const float mean      = p.norm ? p.mean[c] : 0.0F;
-    const float inv_sigma = p.norm ? p.inv_sigma[c] : 1.0F;
-    const auto lc         = static_cast<uint32_t>(p.lc);
+    const uint64_t isub  = c / p.n_p;
+    const uint64_t ichan = c % p.n_p;
+    const uint64_t off   = ((ichan * kN) + (p.nbin / 2)) % p.nbin;
+    const float2* chirp  = p.chirp + (c * kN);
+    const float4 wt = p.norm ? p.weights[c] : float4{0.0F, 0.0F, 0.0F, 0.0F};
+    const auto lc   = static_cast<uint32_t>(p.lc);
 
     for (int64_t q0 = q_begin; q0 < q_end; q0 += kB) {
         const auto nb = static_cast<uint32_t>(
@@ -239,9 +241,14 @@ __global__ void __launch_bounds__(kFusedThreads)
                 fused_pad(__brev(i) >> (32U - static_cast<uint32_t>(Log2N)));
             const float2 y0 = s0[(qb * kS) + slot];
             const float2 y1 = s1[(qb * kS) + slot];
-            const float v =
-                (y0.x * y0.x) + (y0.y * y0.y) + (y1.x * y1.x) + (y1.y * y1.y);
-            row[m - lo] = (v - mean) * inv_sigma;
+            const float p0  = (y0.x * y0.x) + (y0.y * y0.y);
+            const float v   = p0 + (y1.x * y1.x) + (y1.y * y1.y);
+            if (p.norm) {
+                const float p1 = (y1.x * y1.x) + (y1.y * y1.y);
+                row[m - lo]    = ((p0 * wt.x) + (p1 * wt.y)) - wt.z;
+            } else {
+                row[m - lo] = v;
+            }
         }
         __syncthreads();
     }
@@ -249,24 +256,30 @@ __global__ void __launch_bounds__(kFusedThreads)
 
 namespace {
 
-/// chirp[c, b] = taper[b] * exp(i 2 pi frac(base[c, b] + k inc[c, b])):
-/// the trial's exact fixed-point phases (lib/dmt/cfdmt_common.hpp).
+/// chirp[c, b] = taper[b] * exp(i 2 pi frac(base[c, b] + k inc[c, b] +
+/// (b - mbin / 2) ramp[k, c])): the trial's exact fixed-point phases
+/// (lib/dmt/cfdmt_common.hpp).
 __global__ void chirp_kernel(const unsigned long long* __restrict__ base,
                              const unsigned long long* __restrict__ inc,
+                             const unsigned long long* __restrict__ ramp,
                              const float* __restrict__ taper,
                              unsigned long long k,
                              uint64_t nchans,
                              uint64_t mbin,
                              float2* __restrict__ chirp) {
-    const uint64_t total = nchans * mbin;
+    const uint64_t total             = nchans * mbin;
+    const unsigned long long* ramp_k = ramp + (k * nchans);
     for (uint64_t idx =
              (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
          idx < total; idx += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
-        const unsigned long long ph = base[idx] + (k * inc[idx]);
-        float sn                    = 0.0F;
-        float cs                    = 0.0F;
-        sincospif(2.0F * cfdmt::turn_of(static_cast<uint64_t>(ph)), &sn, &cs);
-        const float w = taper[idx % mbin];
+        const uint64_t c = idx / mbin;
+        const uint64_t b = idx - (c * mbin);
+        const uint64_t ph =
+            cfdmt::chirp_turns(base[idx], inc[idx], ramp_k[c], k, b, mbin);
+        float sn = 0.0F;
+        float cs = 0.0F;
+        sincospif(2.0F * cfdmt::turn_of(ph), &sn, &cs);
+        const float w = taper[b];
         chirp[idx]    = {w * cs, w * sn};
     }
 }

@@ -644,9 +644,9 @@ struct CohFDMTMemoryUsage {
     SizeType waterfall{0};   ///< One coarse trial's aligned waterfall
     SizeType fdmt{0};        ///< Fine FDMT engine and its output buffer
     SizeType workspace{0};   ///< Tables and scratch (CPU: per thread); on a GPU
-                             ///< also the cuFFT work areas and the device
-                             ///< copies of a host-memory call's input and
-                             ///< result
+                             ///< also the cuFFT work areas and, once the
+                             ///< first host-memory call has allocated them,
+                             ///< the device copies of its input and result
     SizeType output{0};      ///< Caller-provided result per execute() (not
                              ///< owned by the engine)
     SizeType pinned{0};      ///< GPU: pinned host buffers currently held for
@@ -655,9 +655,13 @@ struct CohFDMTMemoryUsage {
     SizeType host_pinned{0}; ///< GPU: pinned host bytes a host-memory execute()
                              ///< allocates when output reaches the staging
                              ///< threshold (not in total(); 0 on CPU)
+    SizeType host_staging{0}; ///< GPU: device bytes the first host-memory
+                              ///< execute() allocates for its input and
+                              ///< result, outside max_memory_bytes (not in
+                              ///< total(); 0 once allocated, and on CPU)
 
-    /// Total allocated where the instance runs (excludes `output`, `pinned`
-    /// and `host_pinned`).
+    /// Total allocated where the instance runs (excludes `output`, `pinned`,
+    /// `host_pinned` and `host_staging`).
     [[nodiscard]] constexpr SizeType total() const noexcept {
         return spectrum + waterfall + fdmt + workspace;
     }
@@ -692,6 +696,14 @@ struct CohFDMTMemoryUsage {
  * sample s0 is the arrival time at get_f_ref() (f_min, the bottom band
  * edge) t = (s0 * tbin) + get_output_time_offset() + j * tsamp, for every
  * DM row.
+ *
+ * **Skewed input** (CohFDMTConfig::skewed_input). Subband s of a block is
+ * read from raw sample s0 + get_subband_read_offsets()[s] instead of s0,
+ * which removes the dispersion delay at dm_min between the subbands: the
+ * block then covers the sweep of dm_max - dm_min. s0 is the read position
+ * of the earliest-read subband (offset 0, the top of the band); the stride
+ * and the time formula above are unchanged. Any subband_groups work: the
+ * caller fills each subband of a group's span from its own offset.
  */
 class CohFDMTPlan {
 public:
@@ -774,6 +786,12 @@ public:
     /// @brief Seconds from the block's first raw sample to output sample 0
     /// (arrival time at get_f_ref())
     [[nodiscard]] double get_output_time_offset() const noexcept;
+    /// @brief Raw samples by which each subband's read position follows the
+    /// block start, in the input's subband order: multiples of n_p, 0 for
+    /// the earliest-read subband; all 0 without skewed_input. The caller
+    /// fills each subband of a group's span from its own offset
+    [[nodiscard]] const std::vector<SizeType>&
+    get_subband_read_offsets() const noexcept;
     /// @brief Input bytes of group @p igroup per execute() block
     [[nodiscard]] SizeType get_input_size(SizeType igroup = 0) const;
 
@@ -795,6 +813,13 @@ public:
     /// increases within a block and steps back at the next one (piecewise
     /// monotonic, rectangular by design).
     [[nodiscard]] const std::vector<float>& get_dm_grid_final() const noexcept;
+    /**
+     * @brief DM of output row (@p idm_coh, @p idm_fine) in double precision:
+     * the coarse trial plus the fine row's offset, get_dm_grid_final()[
+     * idm_coh * get_ndm_fine() + idm_fine] without its float rounding.
+     * @throws std::out_of_range for a row outside the grid.
+     */
+    [[nodiscard]] double get_dm(SizeType idm_coh, SizeType idm_fine) const;
     /// @brief Total output rows (ndm_coh * ndm_fine)
     [[nodiscard]] SizeType get_ndm() const noexcept;
     /// @brief Largest total channel delay over all rows, samples
@@ -805,7 +830,8 @@ public:
     /// (may be negative: samples before the block are zero)
     [[nodiscard]] IndexType get_fdmt_window_start() const noexcept;
     /// @brief Inter-channel shifts (samples, per channel) at coarse trial
-    /// @p idm_coh
+    /// @p idm_coh, from each subband's own read position (with skewed input,
+    /// the delay already removed by the read offset is not included)
     [[nodiscard]] std::span<const IndexType>
     get_channel_shifts(SizeType idm_coh) const;
     /// @brief Start of each fine row's output in the FDMT output row
@@ -840,13 +866,19 @@ public:
      * variance samples, weighted by its box-mean weight (see
      * FDMTPlan::get_box_fraction_bits()), whose lag correlation
      * (get_lag_correlation()) comes from the channel taper; all are included
-     * exactly.
+     * exactly. Only live channels are summed: @p live is empty (all) or
+     * nchans entries (0 = killed or dead, e.g. CohFDMTBlockStats::live).
+     * The plan keeps the grids it has computed: every width's all-live grid
+     * and its last masked one, so a repeated mask costs a copy.
+     * @throws std::invalid_argument for a zero width or a bad @p live size.
      */
     [[nodiscard]] std::vector<float>
-    get_effective_variance_grid(SizeType boxcar_width = 1) const;
+    get_effective_variance_grid(SizeType boxcar_width         = 1,
+                                std::span<const uint8_t> live = {}) const;
     /// @brief sqrt of get_effective_variance_grid()
     [[nodiscard]] std::vector<float>
-    get_effective_sigma_grid(SizeType boxcar_width = 1) const;
+    get_effective_sigma_grid(SizeType boxcar_width         = 1,
+                             std::span<const uint8_t> live = {}) const;
     /// @brief DC gain of every row: the output for a unit constant input,
     /// i.e. sum over channels of box-mean weight x box length (about nchans;
     /// see FDMTPlan::get_box_fraction_bits())

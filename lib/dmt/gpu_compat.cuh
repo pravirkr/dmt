@@ -235,5 +235,18 @@ template <typename T> __device__ __forceinline__ T shfl(T value, int src) {
     return __shfl_sync(0xFFFFFFFFU, value, src);
 #endif
 }
+
+/// Value of lane (lane ^ mask) of this logical warp (mask < 32; not for
+/// 8-byte integers).
+template <typename T>
+__device__ __forceinline__ T shfl_xor(T value, unsigned mask) {
+    static_assert(!(sizeof(T) == 8 && std::is_integral_v<T>),
+                  "shfl_xor: 8-byte integers are not supported");
+#if defined(DMT_ENABLE_HIP)
+    return __shfl_xor(value, static_cast<int>(mask), kLogicalWarp);
+#else
+    return __shfl_xor_sync(0xFFFFFFFFU, value, mask);
+#endif
+}
 #endif // __CUDACC__ || __HIPCC__
 } // namespace dmt::gpu_compat

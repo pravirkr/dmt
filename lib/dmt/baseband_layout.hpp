@@ -66,10 +66,19 @@ parse_baseband_order(std::string_view order) {
 }
 
 inline void validate_baseband_format(const BasebandFormat& format) {
-    static_cast<void>(parse_baseband_order(format.order));
-    if (format.nbits != 2 && format.nbits != 4 && format.nbits != 8) {
+    const auto axes = parse_baseband_order(format.order);
+    if (format.nbits != 2 && format.nbits != 4 && format.nbits != 8 &&
+        format.nbits != 32) {
+        throw std::invalid_argument(
+            fmt::format("BasebandFormat: nbits={} unsupported (2, 4, 8 or 32)",
+                        format.nbits));
+    }
+    if (format.nbits == 32 && axes[3] != BasebandAxis::kRI) {
+        // Each (re, im) pair is one std::complex<float>.
         throw std::invalid_argument(fmt::format(
-            "BasebandFormat: nbits={} unsupported (2, 4 or 8)", format.nbits));
+            "BasebandFormat: nbits=32 (complex float) needs RI innermost, "
+            "got order '{}' (e.g. 'FTPRI', 'TFPRI')",
+            format.order));
     }
     if (format.nbits == 2) {
         for (const float level : format.levels_2bit) {
@@ -139,6 +148,9 @@ struct BasebandDecodeTable {
 make_decode_table(const BasebandFormat& format) {
     validate_baseband_format(format);
     BasebandDecodeTable table;
+    if (format.nbits == 32) {
+        return table; // float32 elements: no codes to decode
+    }
     table.per_byte       = 8 / format.nbits;
     const unsigned nbits = static_cast<unsigned>(format.nbits);
     const unsigned mask  = (1U << nbits) - 1U;

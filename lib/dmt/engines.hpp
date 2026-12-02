@@ -21,6 +21,7 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
+#include "dmt/common/baseband.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -627,10 +628,15 @@ struct CohFDMTEngineConfig {
     /// Size every working buffer (and the fine FDMT) without allocating;
     /// allocate() allocates them (CohFDMT::estimate_memory()).
     bool defer_allocation{false};
+    /// Constructor kill mask: empty or nchans entries (0 = killed).
+    std::vector<uint8_t> kill_mask;
 };
 
 // Stateless: one self-contained block per execute(), one input span per
-// subband group (raw bytes, decoded per the plan's BasebandFormat).
+// subband group (raw bytes, decoded per the plan's BasebandFormat). `valid`
+// is empty (the whole block is data) or holds, per subband in ascending
+// frequency, the raw samples of its block that are data (execute_tail());
+// the rest is searched as zeros and left out of the block statistics.
 class CohFDMTEngine {
 public:
     CohFDMTEngine()                                = default;
@@ -642,12 +648,19 @@ public:
 
     // Host memory: every backend.
     virtual void execute(std::span<const std::span<const uint8_t>> groups,
-                         std::span<float> dmt) = 0;
+                         std::span<float> dmt,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid) = 0;
 
     // Device memory: GPU backends.
     virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
                          DeviceSpan<float> dmt,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid,
                          Stream stream);
+
+    // Statistics of the last block (waits for its device work).
+    [[nodiscard]] virtual CohFDMTBlockStats block_stats() = 0;
 
     [[nodiscard]] virtual plans::CohFDMTMemoryUsage
     memory_usage() const noexcept = 0;

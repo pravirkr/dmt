@@ -40,8 +40,18 @@ public:
     [[nodiscard]] SizeType block_nsamps() const noexcept;
     [[nodiscard]] SizeType input_size(SizeType igroup) const;
     [[nodiscard]] SizeType output_size() const noexcept;
-    /// Device bytes of the decode tables (planned while deferred).
+    /// Device bytes of the decode tables and statistics (planned while
+    /// deferred).
     [[nodiscard]] SizeType memory_bytes() const noexcept;
+    /**
+     * @brief Device statistics of the last unpacked block, (nsub, 8) doubles
+     * in ascending frequency: clips, sum re, sum im, sum |x|^2, each (pol 0,
+     * pol 1), over each raw sample once, as recorded (before a lower-
+     * sideband conjugation; see BasebandRawStats). unpack() keeps per-warp
+     * partials of its subbands; this sums them on @p stream (ready when the
+     * stream is).
+     */
+    [[nodiscard]] const double* stats(cudaStream_t stream);
 
     /**
      * @param groups One device span per subband group, input_size(g) bytes.
@@ -56,10 +66,13 @@ public:
      * @brief execute() in two steps, so the unpack can follow a chunked
      * upload: prepare() validates @p groups and enqueues their descriptors
      * on @p stream; unpack() then decodes subbands [sub_begin, sub_end) of
-     * the prepared groups into their rows of @p out.
+     * the prepared groups into their rows of @p out. @p valid is empty or
+     * holds, per subband in ascending frequency, the raw samples that are
+     * data: later ones are unpacked as zero and left out of stats().
      */
     void prepare(std::span<const cuda::std::span<const uint8_t>> groups,
-                 cudaStream_t stream = nullptr);
+                 cudaStream_t stream             = nullptr,
+                 std::span<const SizeType> valid = {});
     void unpack(cuda::std::span<ComplexTypeGPU> out,
                 SizeType sub_begin,
                 SizeType sub_end,

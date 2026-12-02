@@ -3,6 +3,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <functional>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 
 #include "cfdmt_behaviour.hpp"
 #include "cfdmt_estimate_cases.hpp"
+#include "cfdmt_mask_behaviour.hpp"
 
 namespace dmt {
 
@@ -295,6 +297,22 @@ TEST_CASE("CohFDMT recovers an injected dispersed impulse", "[cfdmt][cpu]") {
     check_impulse_recovery(Exec::cpu());
 }
 
+TEST_CASE("CohFDMT fractional-delay ramp keeps sub-sample impulses",
+          "[cfdmt][cpu]") {
+    check_phase_ramp(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT execute_tail searches a zero-padded last block",
+          "[cfdmt][cpu]") {
+    check_tail(Exec::cpu());
+    check_tail_statistics(Exec::cpu());
+    check_tail_skewed(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT complex float input equals int8 input", "[cfdmt][cpu]") {
+    check_complex_float_input(Exec::cpu());
+}
+
 TEST_CASE("CohFDMT impulse response does not depend on position in the block",
           "[cfdmt][cpu]") {
     check_position_independence(Exec::cpu());
@@ -341,6 +359,194 @@ TEST_CASE("CohFDMT 2-bit input recovers the pulse", "[cfdmt][cpu]") {
 }
 TEST_CASE("CohFDMT smear_tol sets the coarse grid", "[cfdmt][cpu]") {
     check_smear_tol(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT skewed input matches unskewed input", "[cfdmt][cpu]") {
+    for (const float dm_min : {0.0F, 10.0F}) {
+        check_skewed_equivalence(Exec::cpu(), 1, false, dm_min);
+    }
+    check_skewed_equivalence(Exec::cpu(), 2, true, 10.0F);
+}
+
+TEST_CASE("CohFDMT skewed input recovers a pulse at DM 500", "[cfdmt][cpu]") {
+    check_skewed_high_dm(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT useful-fraction floor and memory budget", "[cfdmt][cpu]") {
+    check_useful_floor_and_budget(Exec::cpu());
+}
+
+TEST_CASE("CohFDMTPlan skewed 820 MHz search fits in 1.1 GiB of spectrum",
+          "[cfdmt][cpu]") {
+    // The GBT 820 MHz live band: 96 subbands at 801.46 MHz, DM 500-520.
+    for (const float n_p : {64.0F, 32.0F}) {
+        CAPTURE(n_p);
+        const CohFDMTConfig cfg{.f_center     = 801.46484375F,
+                                .bw_sub       = 2.9296875F,
+                                .nsub         = 96,
+                                .t_p          = n_p / 2.9296875E6F,
+                                .dm_min       = 500.0F,
+                                .dm_max       = 520.0F,
+                                .skewed_input = true,
+                                .format = BasebandFormat{.order = "FTPRI"}};
+        const CohFDMTPlan plan(cfg);
+        CHECK(plan.get_n_p() == static_cast<SizeType>(n_p));
+        CHECK(plan.get_memory_estimate().spectrum <=
+              static_cast<SizeType>(1.1 * static_cast<double>(1ULL << 30U)));
+        CHECK(static_cast<double>(plan.get_stride_nsamps()) >=
+              0.25 * static_cast<double>(plan.get_block_nsamps()));
+        const auto& off = plan.get_subband_read_offsets();
+        REQUIRE(off.size() == 96);
+        CHECK(off.back() == 0);
+        CHECK(std::ranges::is_sorted(off, std::ranges::greater{}));
+    }
+}
+
+TEST_CASE("CohFDMTPlan prefers mbin 4096 only when the block stays useful",
+          "[cfdmt][cpu]") {
+    // The GBT 820 MHz live band, skewed, DM (520 - dDM)-520.
+    const auto config = [](float n_p, float ddm, SizeType budget) {
+        return CohFDMTConfig{.f_center         = 801.46484375F,
+                             .bw_sub           = 2.9296875F,
+                             .nsub             = 96,
+                             .t_p              = n_p / 2.9296875E6F,
+                             .dm_min           = 520.0F - ddm,
+                             .dm_max           = 520.0F,
+                             .skewed_input     = true,
+                             .max_memory_bytes = budget,
+                             .format = BasebandFormat{.order = "FTPRI"}};
+    };
+    const auto useful = [](const CohFDMTPlan& plan) {
+        return static_cast<double>(plan.get_stride_nsamps()) /
+               static_cast<double>(plan.get_block_nsamps());
+    };
+    SECTION("n_p 16 and 12 at dDM 5 take the fused length") {
+        for (const float n_p : {16.0F, 12.0F}) {
+            CAPTURE(n_p);
+            const CohFDMTPlan plan(config(n_p, 5.0F, 0));
+            CHECK(plan.get_mbin() == 4096);
+            CHECK(useful(plan) >= 0.25);
+        }
+    }
+    SECTION("every ladder plan clears the floor") {
+        for (const float ddm : {20.0F, 5.0F, 2.0F}) {
+            for (const float n_p :
+                 {64.0F, 32.0F, 28.0F, 24.0F, 16.0F, 12.0F, 8.0F, 6.0F}) {
+                CAPTURE(ddm, n_p);
+                const CohFDMTPlan plan(config(n_p, ddm, 0));
+                CHECK(useful(plan) >= 0.25);
+            }
+        }
+    }
+    SECTION("a budget the 4096 block misses keeps the longer FFT") {
+        // n_p 8, dDM 20: the 4096 plan reaches the floor only with a longer
+        // block, which needs more memory than the 8192 plan. Between the
+        // two the preference yields to the plan without it.
+        const CohFDMTPlan fused(config(8.0F, 20.0F, 0));
+        REQUIRE(fused.get_mbin() == 4096);
+        auto long_cfg = config(8.0F, 20.0F, 0);
+        long_cfg.nbin = 8 * 8192;
+        const CohFDMTPlan longer(long_cfg);
+        const SizeType need_fused = fused.get_memory_estimate().total();
+        const SizeType need_long  = longer.get_memory_estimate().total();
+        REQUIRE(need_long < need_fused);
+        const SizeType budget = (need_long + need_fused) / 2;
+        const CohFDMTPlan plan(config(8.0F, 20.0F, budget));
+        CHECK(plan.get_mbin() == 8192);
+        CHECK(plan.get_block_nsamps() == longer.get_block_nsamps());
+        CHECK(useful(plan) >= 0.25);
+        CHECK(plan.get_memory_estimate().total() <= budget);
+    }
+}
+
+TEST_CASE("CohFDMTPlan get_dm resolves adjacent rows at DM 520",
+          "[cfdmt][cpu]") {
+    // 100 x 4 MHz at 700-1100 MHz, n_p 1: fine rows 1e-5 pc/cc apart, below
+    // float resolution at DM 520 (6e-5).
+    const CohFDMTConfig cfg{.f_center     = 900.0F,
+                            .bw_sub       = 4.0F,
+                            .nsub         = 100,
+                            .t_p          = 0.25E-6F,
+                            .dm_min       = 519.99F,
+                            .dm_max       = 520.0F,
+                            .skewed_input = true,
+                            .format       = BasebandFormat{.order = "FTPRI"}};
+    const CohFDMTPlan plan(cfg);
+    REQUIRE(plan.get_n_p() == 1);
+    const auto nfine    = plan.get_ndm_fine();
+    const auto& grid    = plan.get_dm_grid_final();
+    SizeType float_ties = 0;
+    for (SizeType k = 0; k < plan.get_ndm_coh(); ++k) {
+        for (SizeType r = 0; r < nfine; ++r) {
+            const double dm = plan.get_dm(k, r);
+            CHECK(std::abs(dm - grid[(k * nfine) + r]) <= 1.0E-4);
+            if (r + 1 < nfine) {
+                CHECK(plan.get_dm(k, r + 1) > dm);
+                float_ties +=
+                    grid[(k * nfine) + r + 1] <= grid[(k * nfine) + r] ? 1 : 0;
+            }
+        }
+    }
+    CHECK(float_ties > 0); // the float grid alone cannot tell them apart
+    CHECK_THROWS_AS(plan.get_dm(plan.get_ndm_coh(), 0), std::out_of_range);
+    CHECK_THROWS_AS(plan.get_dm(0, nfine), std::out_of_range);
+}
+
+TEST_CASE("CohFDMTPlan keeps the variance grids it computed", "[cfdmt][cpu]") {
+    const CohFDMTPlan plan(small_config());
+    const auto nchans = plan.get_nchans();
+    std::vector<uint8_t> all(nchans, 1);
+    std::vector<uint8_t> half(nchans, 1);
+    std::fill_n(half.begin(), nchans / 2, 0);
+    std::vector<uint8_t> half7 = half; // nonzero = live, as for live masks
+    std::ranges::replace(half7, uint8_t{1}, uint8_t{7});
+    const auto g1 = plan.get_effective_variance_grid(4);
+    CHECK(plan.get_effective_variance_grid(4) == g1);
+    CHECK(plan.get_effective_variance_grid(4, all) == g1);
+    const auto gh = plan.get_effective_variance_grid(4, half);
+    CHECK(gh != g1);
+    CHECK(plan.get_effective_variance_grid(4, half7) == gh);
+    CHECK(plan.get_effective_variance_grid(4) == g1);
+    // A copy computes the same grids from an empty cache.
+    // NOLINTNEXTLINE(performance-unnecessary-copy-initialization)
+    const CohFDMTPlan copy(plan);
+    CHECK(copy.get_effective_variance_grid(4, half) == gh);
+    CHECK(copy.get_effective_variance_grid(1) ==
+          plan.get_effective_variance_grid(1));
+}
+
+TEST_CASE(
+    "CohFDMT noise with a quarter of the channels killed matches the live grid",
+    "[cfdmt][cpu][mask]") {
+    check_kill_quarter(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT equalises unequal polarisations", "[cfdmt][cpu][mask]") {
+    check_pol_equalisation(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT dead channels and an all-zero block", "[cfdmt][cpu][mask]") {
+    check_dead_channels(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT per-call mask equals the constructor mask",
+          "[cfdmt][cpu][mask]") {
+    check_call_mask_matches_ctor(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT correlated polarisations keep unit variance",
+          "[cfdmt][cpu][mask]") {
+    check_correlated_pols(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT notch removes a tone and keeps the noise model",
+          "[cfdmt][cpu][mask]") {
+    check_notch(Exec::cpu());
+}
+
+TEST_CASE("CohFDMT block statistics count the raw samples",
+          "[cfdmt][cpu][mask]") {
+    check_block_stats_counts(Exec::cpu());
 }
 
 TEST_CASE("CohFDMT estimate_memory equals the constructed instance (cpu)",

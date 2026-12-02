@@ -29,6 +29,34 @@ namespace dmt::fourier_gpu {
 inline constexpr int kBlock         = 256;
 inline constexpr unsigned kMaxGridY = 65535;
 
+/// Butterfly sum of N per-lane values (N a power of two, 2..32) across a
+/// logical warp in N - 1 + log2(32 / N) shuffles instead of N log2(32):
+/// each xor step over lane bits 4, 3, ... halves the values a lane holds,
+/// the remaining lane bits finish the sum. Returns the warp total of value
+/// lane / (32 / N); the lanes with lane % (32 / N) == 0 hold all N. a is
+/// clobbered.
+template <unsigned N>
+__device__ __forceinline__ float warp_sum_slots(float (&a)[N]) {
+    static_assert(N >= 2 && N <= 32 && (N & (N - 1)) == 0);
+    const unsigned lane = threadIdx.x % 32U;
+#pragma unroll
+    for (unsigned n = N, o = 16; n > 1; n /= 2, o /= 2) {
+        const bool upper = (lane & o) != 0;
+#pragma unroll
+        for (unsigned k = 0; k < n / 2; ++k) {
+            const float keep = upper ? a[k + (n / 2)] : a[k];
+            const float send = upper ? a[k] : a[k + (n / 2)];
+            a[k]             = keep + gpu_compat::shfl_xor(send, o);
+        }
+    }
+    float t = a[0];
+#pragma unroll
+    for (unsigned o = 16 / N; o > 0; o /= 2) {
+        t += gpu_compat::shfl_xor(t, o);
+    }
+    return t;
+}
+
 /// Grow-only raw device buffer: no default-stream work (unlike
 /// thrust::device_vector), contents undefined after a growth.
 ///

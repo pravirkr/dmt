@@ -1,13 +1,16 @@
 #include <algorithm>
 #include <array>
+#include <complex>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <fmt/format.h>
+#include <pybind11/complex.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -29,71 +32,156 @@ namespace {
 
 using ByteArray = py::array_t<uint8_t, py::array::c_style>;
 
-// A C-contiguous 1-byte array (uint8 or int8, any shape) viewed as bytes.
-std::span<const uint8_t> byte_view(const py::array& arr) {
-    if (arr.itemsize() != 1 ||
-        (arr.dtype().kind() != 'u' && arr.dtype().kind() != 'i')) {
-        throw py::type_error(
-            "CohFDMT.execute: baseband blocks must be uint8 or int8 arrays "
-            "(the config's BasebandFormat decides the decoding)");
+// Baseband samples as given: bytes (uint8 or int8, decoded per the
+// config's BasebandFormat) or complex64 (BasebandFormat nbits = 32).
+bool host_complex(const py::array& arr) {
+    return arr.dtype().kind() == 'c' && arr.itemsize() == 8;
+}
+
+// A C-contiguous host block of element type T (uint8_t: any 1-byte integer
+// array; std::complex<float>: complex64), any shape.
+template <typename T>
+std::span<const T> host_view(const py::array& arr, const char* name) {
+    const bool ok = std::is_same_v<T, uint8_t>
+                        ? arr.itemsize() == 1 && (arr.dtype().kind() == 'u' ||
+                                                  arr.dtype().kind() == 'i')
+                        : host_complex(arr);
+    if (!ok) {
+        throw py::type_error(fmt::format(
+            "{}: baseband blocks must be uint8 or int8 arrays (the config's "
+            "BasebandFormat decides the decoding), or complex64 for nbits = "
+            "32, all groups alike",
+            name));
     }
     if ((arr.flags() & py::array::c_style) == 0) {
         throw py::value_error(
-            "CohFDMT.execute: baseband blocks must be C-contiguous");
+            fmt::format("{}: baseband blocks must be C-contiguous", name));
     }
-    return {static_cast<const uint8_t*>(arr.data()),
+    return {static_cast<const T*>(arr.data()),
             static_cast<SizeType>(arr.size())};
 }
 
-// Device-memory execute(): every group a C-contiguous 1-byte device array on
-// the instance's device; the result is a device array of the first group's
-// library (or a view of `out`).
-py::object coh_execute_device(const CohFDMT& coh,
-                              const std::vector<py::object>& items,
-                              const Device& device,
-                              const py::object& out,
-                              const py::object& stream) {
+// A per-call mask's host storage: the channel mask and the notch ranges
+// ((n, 2) MHz, or a sequence of (f_lo, f_hi) pairs).
+struct PyMask {
+    std::vector<uint8_t> channel;
+    std::vector<FreqRange> notch;
+    [[nodiscard]] CohFDMTMask view() const { return {channel, notch}; }
+};
+
+PyMask extract_mask(const py::object& mask, const py::object& notch) {
+    PyMask m;
+    m.channel = extract_kill_mask(mask);
+    if (notch.is_none()) {
+        return m;
+    }
+    const auto arr =
+        py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(
+            notch);
+    if (!arr || (arr.size() != 0 && (arr.ndim() != 2 || arr.shape(1) != 2))) {
+        throw py::type_error("CohFDMT.execute: notch must be an (n, 2) array "
+                             "or a sequence of (f_lo, f_hi) pairs in MHz");
+    }
+    const auto n = arr.size() == 0 ? 0 : static_cast<SizeType>(arr.shape(0));
+    m.notch.resize(n);
+    for (SizeType i = 0; i < n; ++i) {
+        m.notch[i] = {arr.at(i, 0), arr.at(i, 1)};
+    }
+    return m;
+}
+
+// One call: execute(), or execute_tail() when n_valid is set. Returns the
+// valid output samples per row (output_nsamps for execute()).
+struct CohCall {
+    const char* name = nullptr;
+    std::optional<SizeType> n_valid;
+    const PyMask& mask;
+};
+
+template <typename Groups, typename Out>
+SizeType coh_run(const CohFDMT& coh,
+                 const CohCall& c,
+                 const Groups& groups,
+                 Out out,
+                 Stream stream) {
+    constexpr bool kDevice = std::is_same_v<Out, DeviceSpan<float>>;
+    const py::gil_scoped_release release;
+    if (c.n_valid) {
+        if constexpr (kDevice) {
+            return coh.execute_tail(groups, *c.n_valid, out, c.mask.view(),
+                                    stream);
+        } else {
+            return coh.execute_tail(groups, *c.n_valid, out, c.mask.view());
+        }
+    }
+    if constexpr (kDevice) {
+        coh.execute(groups, out, c.mask.view(), stream);
+    } else {
+        coh.execute(groups, out, c.mask.view());
+    }
+    return coh.get_plan().get_output_nsamps();
+}
+
+// Device-memory call: every group a C-contiguous device array on the
+// instance's device, all 1-byte integers or all complex64; the result is a
+// device array of the first group's library (or a view of `out`).
+std::pair<py::object, SizeType>
+coh_execute_device(const CohFDMT& coh,
+                   const std::vector<py::object>& items,
+                   const Device& device,
+                   const py::object& out,
+                   const py::object& stream,
+                   const CohCall& c) {
     const DeviceCall call = device_call(
-        "CohFDMT.execute", coh.backend(), coh.device(),
+        c.name, coh.backend(), coh.device(),
         DeviceArray{.obj = items.front(), .device = device}, stream);
     std::vector<DeviceTensor> tensors;
-    std::vector<DeviceSpan<const uint8_t>> groups;
     tensors.reserve(items.size());
-    groups.reserve(items.size());
+    bool complex = false;
     for (const auto& item : items) {
-        auto t           = call.consume(item, "every baseband block");
-        const auto dtype = t.tensor().dtype;
-        if ((dtype.code != kDLUInt && dtype.code != kDLInt) ||
-            dtype.bits != 8 || dtype.lanes != 1) {
+        auto t             = call.consume(item, "every baseband block");
+        const auto dtype   = t.tensor().dtype;
+        const bool is_byte = (dtype.code == kDLUInt || dtype.code == kDLInt) &&
+                             dtype.bits == 8 && dtype.lanes == 1;
+        const bool is_complex =
+            dtype.code == kDLComplex && dtype.bits == 64 && dtype.lanes == 1;
+        if ((!is_byte && !is_complex) ||
+            (!tensors.empty() && complex != is_complex)) {
             throw py::type_error(fmt::format(
-                "CohFDMT.execute: baseband blocks must be uint8 or int8 "
-                "arrays (the config's BasebandFormat decides the decoding), "
-                "got {}",
-                dl_dtype_name(dtype)));
+                "{}: baseband blocks must be uint8 or int8 arrays (the "
+                "config's BasebandFormat decides the decoding), or complex64 "
+                "for nbits = 32, all groups alike; got {}",
+                c.name, dl_dtype_name(dtype)));
         }
+        complex = is_complex;
         if (!t.is_c_contiguous()) {
-            throw py::type_error(
-                "CohFDMT.execute: baseband blocks must be C-contiguous");
+            throw py::type_error(fmt::format(
+                "{}: baseband blocks must be C-contiguous", c.name));
         }
-        groups.push_back(call.span<const uint8_t>(t));
         tensors.push_back(std::move(t));
     }
     const auto& plan = coh.get_plan();
     auto result      = device_output<float>(
         call, items.front(), out, {plan.get_ndm(), plan.get_output_nsamps()});
-    {
-        const py::gil_scoped_release release;
-        coh.execute<uint8_t>(std::span<const DeviceSpan<const uint8_t>>(groups),
-                             call.span<float>(result.tensor),
-                             call.native_stream());
-    }
-    return std::move(result.array);
+    const auto run = [&]<typename T>() {
+        std::vector<DeviceSpan<const T>> groups;
+        groups.reserve(tensors.size());
+        for (const auto& t : tensors) {
+            groups.push_back(call.span<const T>(t));
+        }
+        return coh_run(coh, c, std::span<const DeviceSpan<const T>>(groups),
+                       call.span<float>(result.tensor), call.native_stream());
+    };
+    const SizeType n = complex ? run.template operator()<std::complex<float>>()
+                               : run.template operator()<uint8_t>();
+    return {std::move(result.array), n};
 }
 
-py::object coh_execute(const CohFDMT& coh,
-                       const py::object& data,
-                       const py::object& out,
-                       const py::object& stream) {
+std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
+                                                const py::object& data,
+                                                const py::object& out,
+                                                const py::object& stream,
+                                                const CohCall& c) {
     std::vector<py::object> items;
     if (py::isinstance<py::list>(data) || py::isinstance<py::tuple>(data)) {
         for (const auto& item : data) {
@@ -104,54 +192,107 @@ py::object coh_execute(const CohFDMT& coh,
     }
     if (!items.empty()) {
         if (const auto device = gpu_device_of(items.front())) {
-            return coh_execute_device(coh, items, *device, out, stream);
+            return coh_execute_device(coh, items, *device, out, stream, c);
         }
     }
     if (!stream.is_none()) {
-        throw py::type_error("CohFDMT.execute: stream applies to device "
-                             "arrays only, got host data");
+        throw py::type_error(fmt::format(
+            "{}: stream applies to device arrays only, got host data", c.name));
     }
     // Keep every group alive (and contiguous) for the call.
     std::vector<py::array> arrays;
     arrays.reserve(items.size());
     for (const auto& item : items) {
         arrays.push_back(py::array::ensure(item));
-    }
-    std::vector<std::span<const uint8_t>> groups;
-    groups.reserve(arrays.size());
-    for (const auto& a : arrays) {
-        if (!a) {
-            throw py::type_error("CohFDMT.execute: expected a NumPy array or "
-                                 "a list of arrays (one per subband group)");
+        if (!arrays.back()) {
+            throw py::type_error(
+                fmt::format("{}: expected a NumPy array or a list of arrays "
+                            "(one per subband group)",
+                            c.name));
         }
-        groups.push_back(byte_view(a));
     }
     if (!out.is_none() && !py::isinstance<py::array>(out)) {
-        throw py::type_error("CohFDMT.execute: out must be a NumPy array for "
-                             "host data");
+        throw py::type_error(
+            fmt::format("{}: out must be a NumPy array for host data", c.name));
     }
     auto buf = float_output_buffer(
         coh.get_dmt_size(), "CohFDMT", "dmt_size",
         out.is_none() ? std::nullopt
                       : std::optional<py::array>(out.cast<py::array>()));
-    {
-        const py::gil_scoped_release release;
-        coh.execute<uint8_t>(std::span<const std::span<const uint8_t>>(groups),
-                             std::span<float>(buf.mutable_data(), buf.size()));
-    }
+    const std::span<float> dmt(buf.mutable_data(), buf.size());
+    const auto run = [&]<typename T>() {
+        std::vector<std::span<const T>> groups;
+        groups.reserve(arrays.size());
+        for (const auto& a : arrays) {
+            groups.push_back(host_view<T>(a, c.name));
+        }
+        return coh_run(coh, c, std::span<const std::span<const T>>(groups), dmt,
+                       Stream{});
+    };
+    const bool complex = !arrays.empty() && host_complex(arrays.front());
+    const SizeType n = complex ? run.template operator()<std::complex<float>>()
+                               : run.template operator()<uint8_t>();
     const auto& plan = coh.get_plan();
     const auto ndm   = static_cast<py::ssize_t>(plan.get_ndm());
     const auto nout  = static_cast<py::ssize_t>(plan.get_output_nsamps());
     const auto fsize = static_cast<py::ssize_t>(sizeof(float));
-    return py::array_t<float>({ndm, nout}, {nout * fsize, fsize}, buf.data(),
-                              buf);
+    return {
+        py::array_t<float>({ndm, nout}, {nout * fsize, fsize}, buf.data(), buf),
+        n};
+}
+
+py::object coh_execute(const CohFDMT& coh,
+                       const py::object& data,
+                       const py::object& out,
+                       const py::object& stream,
+                       const py::object& mask_obj,
+                       const py::object& notch_obj) {
+    const PyMask mask = extract_mask(mask_obj, notch_obj);
+    return coh_execute_any(
+               coh, data, out, stream,
+               {.name = "CohFDMT.execute", .n_valid = {}, .mask = mask})
+        .first;
+}
+
+py::tuple coh_execute_tail(const CohFDMT& coh,
+                           const py::object& data,
+                           SizeType n_valid,
+                           const py::object& out,
+                           const py::object& stream,
+                           const py::object& mask_obj,
+                           const py::object& notch_obj) {
+    const PyMask mask = extract_mask(mask_obj, notch_obj);
+    auto [array, n]   = coh_execute_any(
+        coh, data, out, stream,
+        {.name = "CohFDMT.execute_tail", .n_valid = n_valid, .mask = mask});
+    return py::make_tuple(std::move(array), n);
 }
 
 py::dict coh_memory_dict(const plans::CohFDMTMemoryUsage& m) {
     return py::dict("spectrum"_a = m.spectrum, "waterfall"_a = m.waterfall,
                     "fdmt"_a = m.fdmt, "workspace"_a = m.workspace,
                     "output"_a = m.output, "pinned"_a = m.pinned,
-                    "host_pinned"_a = m.host_pinned, "total"_a = m.total());
+                    "host_pinned"_a  = m.host_pinned,
+                    "host_staging"_a = m.host_staging, "total"_a = m.total());
+}
+
+py::dict coh_stats_dict(CohFDMTBlockStats st, SizeType nsub) {
+    const auto nchans = static_cast<py::ssize_t>(st.live.size());
+    const auto ns     = static_cast<py::ssize_t>(nsub);
+    const bool chans  = !st.channel_power.empty();
+    py::array chpow   = as_pyarray(std::move(st.channel_power));
+    if (chans) {
+        chpow = chpow.reshape({nchans, py::ssize_t{2}});
+    }
+    return py::dict(
+        "channel_power"_a = chpow, "live"_a = as_pyarray(std::move(st.live)),
+        "nlive"_a = st.nlive,
+        "clip_count"_a =
+            as_pyarray(std::move(st.clip_count)).reshape({ns, py::ssize_t{2}}),
+        "dc_mean"_a =
+            as_pyarray(std::move(st.dc_mean)).reshape({ns, py::ssize_t{2}}),
+        "power"_a =
+            as_pyarray(std::move(st.power)).reshape({ns, py::ssize_t{2}}));
 }
 
 } // namespace
@@ -293,35 +434,53 @@ void bind_cfdmt(py::module_& mod) {
         subband_groups : list of int, optional
             Subbands per input group (e.g. per GUPPI node file); must sum
             to ``nsub``. Empty (default) = one group.
+        skewed_input : bool, optional
+            Read every subband from its own offset
+            (``CohFDMTPlan.subband_read_offsets``), removing the dispersion
+            delay at ``dm_min``: the block covers the sweep of ``dm_max -
+            dm_min`` (default False).
+        min_useful_fraction : float, optional
+            Smallest share of the automatic block that is valid output
+            (``stride_nsamps / block_nsamps``), in [0, 1) (default 0.25; 0
+            turns it off). An explicit ``block_nsamps`` is never changed.
+        max_memory_bytes : int, optional
+            Memory budget in bytes for the automatic block and the engine;
+            0 (default) = no limit.
         )doc")
-        .def(py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
-                         float dm_min, float dm_max, SizeType block_nsamps,
-                         SizeType nbin, float smear_tol, float filter_leakage,
-                         SizeType dt_step, bool normalize,
-                         const BasebandFormat& format,
-                         std::vector<SizeType> subband_groups) {
-                 return CohFDMTConfig{.f_center       = f_center,
-                                      .bw_sub         = bw_sub,
-                                      .nsub           = nsub,
-                                      .t_p            = t_p,
-                                      .dm_min         = dm_min,
-                                      .dm_max         = dm_max,
-                                      .block_nsamps   = block_nsamps,
-                                      .nbin           = nbin,
-                                      .smear_tol      = smear_tol,
-                                      .filter_leakage = filter_leakage,
-                                      .dt_step        = dt_step,
-                                      .normalize      = normalize,
-                                      .format         = format,
-                                      .subband_groups =
-                                          std::move(subband_groups)};
-             }),
-             "f_center"_a, "bw_sub"_a, "nsub"_a, "t_p"_a, "dm_min"_a,
-             "dm_max"_a, py::kw_only(), "block_nsamps"_a = 0, "nbin"_a = 0,
-             "smear_tol"_a = 1.0F, "filter_leakage"_a = 1.0E-4F,
-             "dt_step"_a = 1, "normalize"_a = true,
-             "format"_a         = BasebandFormat{},
-             "subband_groups"_a = std::vector<SizeType>{})
+        .def(
+            py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
+                        float dm_min, float dm_max, SizeType block_nsamps,
+                        SizeType nbin, float smear_tol, float filter_leakage,
+                        SizeType dt_step, bool normalize,
+                        const BasebandFormat& format,
+                        std::vector<SizeType> subband_groups, bool skewed_input,
+                        float min_useful_fraction, SizeType max_memory_bytes) {
+                return CohFDMTConfig{.f_center            = f_center,
+                                     .bw_sub              = bw_sub,
+                                     .nsub                = nsub,
+                                     .t_p                 = t_p,
+                                     .dm_min              = dm_min,
+                                     .dm_max              = dm_max,
+                                     .block_nsamps        = block_nsamps,
+                                     .nbin                = nbin,
+                                     .smear_tol           = smear_tol,
+                                     .filter_leakage      = filter_leakage,
+                                     .dt_step             = dt_step,
+                                     .normalize           = normalize,
+                                     .skewed_input        = skewed_input,
+                                     .min_useful_fraction = min_useful_fraction,
+                                     .max_memory_bytes    = max_memory_bytes,
+                                     .format              = format,
+                                     .subband_groups =
+                                         std::move(subband_groups)};
+            }),
+            "f_center"_a, "bw_sub"_a, "nsub"_a, "t_p"_a, "dm_min"_a, "dm_max"_a,
+            py::kw_only(), "block_nsamps"_a = 0, "nbin"_a = 0,
+            "smear_tol"_a = 1.0F, "filter_leakage"_a = 1.0E-4F, "dt_step"_a = 1,
+            "normalize"_a = true, "format"_a = BasebandFormat{},
+            "subband_groups"_a = std::vector<SizeType>{},
+            "skewed_input"_a = false, "min_useful_fraction"_a = 0.25F,
+            "max_memory_bytes"_a = 0)
         .def_readwrite("f_center", &CohFDMTConfig::f_center)
         .def_readwrite("bw_sub", &CohFDMTConfig::bw_sub)
         .def_readwrite("nsub", &CohFDMTConfig::nsub)
@@ -335,7 +494,11 @@ void bind_cfdmt(py::module_& mod) {
         .def_readwrite("dt_step", &CohFDMTConfig::dt_step)
         .def_readwrite("normalize", &CohFDMTConfig::normalize)
         .def_readwrite("format", &CohFDMTConfig::format)
-        .def_readwrite("subband_groups", &CohFDMTConfig::subband_groups);
+        .def_readwrite("subband_groups", &CohFDMTConfig::subband_groups)
+        .def_readwrite("skewed_input", &CohFDMTConfig::skewed_input)
+        .def_readwrite("min_useful_fraction",
+                       &CohFDMTConfig::min_useful_fraction)
+        .def_readwrite("max_memory_bytes", &CohFDMTConfig::max_memory_bytes);
 
     py::class_<CohFDMT>(mod, "CohFDMT",
                         R"doc(
@@ -367,13 +530,16 @@ void bind_cfdmt(py::module_& mod) {
         CohFDMTPlan, BasebandFormat, simulate_baseband
         )doc")
         .def(py::init([](const CohFDMTConfig& config, int nthreads,
-                         std::string_view backend, int device) {
+                         std::string_view backend, int device,
+                         const py::object& kill_mask) {
+                 const auto kill = extract_kill_mask(kill_mask);
                  // Pure C++ from here: other Python threads run meanwhile.
                  const py::gil_scoped_release release;
-                 return CohFDMT(config, make_exec(backend, nthreads, device));
+                 return CohFDMT(config, make_exec(backend, nthreads, device),
+                                kill);
              }),
              "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
-             "device"_a = 0)
+             "device"_a = 0, "kill_mask"_a = py::none())
         .def_property_readonly(
             "backend",
             [](const CohFDMT& coh) {
@@ -399,25 +565,55 @@ void bind_cfdmt(py::module_& mod) {
             "caller's result buffer and not part of ``total``).")
         .def("summary", &CohFDMT::summary,
              "Human-readable summary: plan, engine configuration and memory.")
+        .def(
+            "block_stats",
+            [](const CohFDMT& coh) {
+                CohFDMTBlockStats st;
+                {
+                    const py::gil_scoped_release release;
+                    st = coh.get_block_stats();
+                }
+                return coh_stats_dict(std::move(st), coh.get_plan().get_nsub());
+            },
+            R"doc(
+            Statistics of the last block searched (zeros before the first;
+            waits for a device call's work).
+
+            Returns
+            -------
+            dict
+                ``channel_power`` (nchans, 2) float32 mean power of each
+                polarisation after the channel filter and notch (empty unless
+                ``normalize``); ``live`` (nchans,) uint8, 1 if the channel was
+                searched (pass it to ``plan.get_effective_variance_grid``);
+                ``nlive``; and per subband (ascending frequency) and
+                polarisation, over the raw samples as recorded:
+                ``clip_count`` (nsub, 2) uint64 real elements at the
+                encoding's lowest or highest level, ``dc_mean`` (nsub, 2)
+                complex64 and ``power`` (nsub, 2) float32 mean ``|x|^2``.
+            )doc")
         .def_static(
             "estimate_memory",
             [](const CohFDMTConfig& config, int nthreads,
-               std::string_view backend, int device) {
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
+                const auto kill = extract_kill_mask(kill_mask);
                 plans::CohFDMTMemoryUsage usage;
                 {
                     const py::gil_scoped_release release;
-                    usage = CohFDMT::estimate_memory(config, exec);
+                    usage = CohFDMT::estimate_memory(config, exec, kill);
                 }
                 return coh_memory_dict(usage);
             },
             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
-            "device"_a = 0,
+            "device"_a = 0, "kill_mask"_a = py::none(),
             "What ``CohFDMT(config, nthreads, backend=..., device=...)`` "
             "would allocate, computed without allocating it: equal to that "
             "instance's ``memory_usage()``.")
         .def("execute", &coh_execute, "data"_a, py::kw_only(),
              "out"_a = py::none(), "stream"_a = py::none(),
+             "mask"_a = py::none(), "notch"_a = py::none(),
              R"doc(
              Search one baseband block.
 
@@ -425,7 +621,9 @@ void bind_cfdmt(py::module_& mod) {
              ----------
              data : array or list of array
                  C-contiguous uint8/int8 block of ``input_size()`` bytes (any
-                 shape), or one such array per subband group. NumPy arrays
+                 shape), or one such array per subband group. With
+                 ``format.nbits == 32``, complex64 arrays of
+                 ``input_size() // 8`` samples instead. NumPy arrays
                  work on every backend; on a GPU backend device arrays
                  (PyTorch, CuPy, Numba or any other ``__dlpack__`` /
                  ``__cuda_array_interface__`` array on this instance's
@@ -440,6 +638,13 @@ void bind_cfdmt(py::module_& mod) {
                  ``hipStream_t`` handle as an int, or a ``torch.cuda.Stream``
                  / ``cupy.cuda.Stream`` / Numba stream. Default: the current
                  stream of the data's library on its device.
+             mask : array, optional
+                 Keyword-only host channel mask for this block (nchans bool
+                 or integer, low frequency first, 0 = killed), ANDed with the
+                 constructor's ``kill_mask``.
+             notch : array, optional
+                 Keyword-only sky-frequency ranges in MHz to zero in the
+                 long forward spectrum, an (n, 2) array of (f_lo, f_hi).
 
              Returns
              -------
@@ -448,6 +653,36 @@ void bind_cfdmt(py::module_& mod) {
                  DM ``plan.dm_grid_final[i]``. For device data, a device
                  array of the data's (or ``out``'s) library, returned at
                  once while the search runs asynchronously on ``stream``.
+             )doc")
+        .def("execute_tail", &coh_execute_tail, "data"_a, "n_valid"_a,
+             py::kw_only(), "out"_a = py::none(), "stream"_a = py::none(),
+             "mask"_a = py::none(), "notch"_a = py::none(),
+             R"doc(
+             Search the last block of a stream, of which only the first
+             ``n_valid`` raw samples per subband are data.
+
+             ``data`` is a whole block, as for :meth:`execute`, read from the
+             block start; samples from ``n_valid`` on are ignored and
+             searched as zeros. With ``skewed_input`` subband s is read from
+             its own offset, so its first
+             ``n_valid - plan.subband_read_offsets[s]`` samples are data.
+             With ``normalize`` the channel powers and block statistics cover
+             the data only.
+
+             Parameters
+             ----------
+             data, out, stream, mask, notch
+                 As for :meth:`execute`.
+             n_valid : int
+                 1 to ``block_nsamps`` plus the largest subband read offset.
+
+             Returns
+             -------
+             tuple of (array, int)
+                 The full ``(plan.ndm, plan.output_nsamps)`` result as from
+                 :meth:`execute`, and the number of leading output samples
+                 per row that depend on data only (up to the channel
+                 filter's leakage, as between consecutive blocks).
              )doc");
 
     mod.def(

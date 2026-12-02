@@ -649,12 +649,26 @@ TEST_CASE("FDMT 16-bit packed level-0 boxes above 2^32 sum in 64 bits",
                         std::span<float>(want));
             gpu.execute(std::span<const uint8_t>(wf), 16,
                         std::span<float>(got));
-            // At sample kDtMax of the kDtMax trial, both channels sum full
-            // boxes of constant 65535 (~65535 per channel, ~2 * 65535 total).
-            const SizeType stride = cpu.get_plan().get_dmt_nsamps();
-            CHECK_THAT(want[stride + static_cast<SizeType>(kDtMax)] /
-                           static_cast<float>(kNchans),
-                       Catch::Matchers::WithinRel(65535.0F, 1e-2F));
+            // At sample kDtMax of the kDtMax trial, both channels hold full
+            // boxes of constant 65535. Each writes the dyadic box mean
+            // 65535 * L * weights[L - 1] * 2^-B (fdmt_box_weights.hpp), not
+            // 65535: the weight is within 1/8 of 1/L by design.
+            const auto& plan    = cpu.get_plan();
+            const auto weights  = plan.get_box_weights();
+            const auto smearing = plan.get_smearing_grid_final();
+            const double w_unit = std::ldexp(
+                1.0, -static_cast<int>(plan.get_box_fraction_bits()));
+            double expected = 0.0;
+            for (SizeType c = 0; c < kNchans; ++c) {
+                const auto s = static_cast<SizeType>(smearing[kNchans + c]);
+                REQUIRE(s < weights.size());
+                expected += 65535.0 * static_cast<double>(s + 1) *
+                            static_cast<double>(weights[s]) * w_unit;
+            }
+            const SizeType stride = plan.get_dmt_nsamps();
+            CHECK_THAT(static_cast<double>(
+                           want[stride + static_cast<SizeType>(kDtMax)]),
+                       Catch::Matchers::WithinRel(expected, 1e-5));
             REQUIRE_THAT(got, Catch::Matchers::Equals(want));
         }
     }

@@ -738,6 +738,30 @@ class TestCohFDMT:
             xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
         )
 
+    def test_complex64_and_tail(self, cuda: str, xp: Lib) -> None:
+        cfg = dmtlib.CohFDMTConfig(
+            400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, format=dmtlib.BasebandFormat(nbits=32)
+        )
+        coh = CohFDMT(cfg, backend=cuda)
+        rng = np.random.default_rng(14)
+        n = coh.input_size() // 4
+        data = rng.normal(0.0, 8.0, size=n).astype(np.float32).view(np.complex64)
+        want = coh.execute(data)
+        got = coh.execute(xp.asarray(data))
+        np.testing.assert_allclose(
+            xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+        n_valid = coh.block_nsamps // 2
+        want_t, n_host = coh.execute_tail(data, n_valid)
+        got_t, n_dev = coh.execute_tail(xp.asarray(data), n_valid)
+        assert xp.is_array(got_t)
+        assert n_dev == n_host
+        np.testing.assert_allclose(
+            xp.get(got_t), want_t, rtol=0, atol=1e-5 * np.abs(want_t).max()
+        )
+        with pytest.raises(TypeError, match="all groups alike"):
+            coh.execute([xp.asarray(data), xp.asarray(data.view(np.uint8))])
+
     def test_errors(self, cuda: str, xp: Lib) -> None:
         cfg = dmtlib.CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
         coh = CohFDMT(cfg, backend=cuda)
