@@ -239,7 +239,7 @@ inline std::pair<double, double> phase_ramp_recovery(const Exec& exec) {
 }
 
 // The fractional-delay ramp: recovery is no lower on average than without
-// it (da41cfd: mean 0.6502, worst 0.5290; with it 0.7181, 0.5944) and the
+// it (without: mean 0.6502, worst 0.5290; with it 0.7181, 0.5944) and the
 // worst case loses at most 2%.
 inline void check_phase_ramp(const Exec& exec) {
     const auto [mean, worst] = phase_ramp_recovery(exec);

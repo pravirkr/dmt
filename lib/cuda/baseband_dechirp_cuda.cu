@@ -255,9 +255,11 @@ public:
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
         for (SizeType g = 0; g < groups.size(); ++g) {
+            // A group may be longer than the block: only the block's bytes
+            // are staged (m_raw[g] holds exactly input_bytes[g]).
             m_host.to_device(m_raw[g].data(), groups[g].data(),
-                             groups[g].size());
-            d_groups.emplace_back(m_raw[g].data(), groups[g].size());
+                             m_geom.input_bytes[g]);
+            d_groups.emplace_back(m_raw[g].data(), m_geom.input_bytes[g]);
         }
 
         run(d_groups, m_out.data(), stream);

@@ -286,7 +286,10 @@ inline void run_shared_behaviour(Exec exec) {
         constexpr double kAmp      = 12.0;
 
         // Place an impulse well inside the interior so both overlapping Hann
-        // frames cover it (sum of squared periodic Hann weights == constant).
+        // frames cover it. The two squared periodic Hann weights sum to
+        // sin^4 + cos^4, between 1/2 and 1 over a hop; sample 100 is n_v / 8
+        // past a frame start, where the sum equals its mean 3/4 and the
+        // recovered energy equals the impulse's.
         std::vector<ComplexType> v(2 * kNsub * kNsamps,
                                    ComplexType{0.0F, 0.0F});
         v[(1 * kNsamps) + 100] = {static_cast<float>(kAmp), 0.0F};

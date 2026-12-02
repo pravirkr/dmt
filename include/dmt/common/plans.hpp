@@ -922,7 +922,8 @@ private:
     friend struct detail::CohFDMTPlanAccess;
     // Plan whose blocks also return the previous block's last lead_nsamps
     // output samples, with an optional cap on automatic base FFT blocks and
-    // Gate-B mbin preference control (detail::CohFDMTPlanAccess).
+    // a switch for the automatic preference for channel FFTs of at most
+    // 4096 bins (detail::CohFDMTPlanAccess).
     CohFDMTPlan(const CohFDMTConfig& config,
                 SizeType lead_nsamps,
                 SizeType max_base_nfft,

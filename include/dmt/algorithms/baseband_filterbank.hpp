@@ -100,9 +100,11 @@ namespace dmt::algorithms {
  * `1 / sqrt(n_v * sum(w^2))` so that summing detected power across the `n_v`
  * channels of a subband equals the window-weighted mean raw power per sample
  * (independent of `n_v` and `tscrunch`). For a stationary signal of power P
- * per raw sample, the channel sum per output row equals P; for an interior
- * impulse of energy E, summing over time and channels times
- * `tscrunch * hop_nsamps` equals E.
+ * per raw sample, the channel sum per output row equals P. The squared Hann
+ * windows of overlapping frames do not sum to a constant, so for an interior
+ * impulse of energy E the sum over time and channels times
+ * `tscrunch * hop_nsamps` lies between 2E/3 and 4E/3 depending on where the
+ * impulse falls within a hop, and equals E on average over positions.
  *
  * **Output layout.** Row-major float32 in time-major order:
  * - `per_pol = false`: `(get_output_nsamps(), get_nchans())`

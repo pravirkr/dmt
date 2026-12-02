@@ -148,15 +148,16 @@ cuFFT with multi-GiB spectrum buffers.
 On a GPU backend, `BasebandDechirp.execute` returns a device `complex64` array
 that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. For
 coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
-single-stage skewed `CohFDMTBoxcar` is faster; for `n_p = 8` at wide `delta_dm`
-and always for `n_p <= 4`, two-stage is 4.7–5.4× faster and uses 4–10× less
-engine memory.
+single-stage skewed `CohFDMTBoxcar` is faster. Two-stage is 1.4× faster at
+`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.7–5.4× faster and
+uses 3.7–10× less engine memory.
 
 ## Measured GUPPI 820 MHz runtime matrix
 
-Measured via `bench/scripts/run_suite.py --suite cfdmt_boxcar` on the stitched
-GBT 820 MHz GUPPI configuration (96 × 2.93 MHz, 660.84–942.09 MHz, DM 500 + ΔDM,
-`dt_step = 1`, `max_boxcar = 128`, 10 GiB budget):
+Measured via `bench/scripts/run_suite.py --suite cfdmt_boxcar` on synthetic
+noise in the stitched GBT 820 MHz GUPPI configuration (96 × 2.93 MHz,
+660.84–942.09 MHz, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`, 10 GiB
+budget):
 
 :::{dropdown} Full runtime and memory tables
 :icon: table

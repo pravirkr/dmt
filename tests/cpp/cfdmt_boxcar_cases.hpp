@@ -286,7 +286,7 @@ inline void check_later_masked_block(const Exec& exec) {
     check_masked_blocks(exec, {kill}, false);
 }
 
-// Roadmap G2.4 tests 1 and 3: per-call masks of 10% and 25% of the
+// Per-call masks of 10% and 25% of the
 // channels at the low and at the high edge of the band, one search.
 inline void check_per_call_masks(const Exec& exec) {
     const auto nchans =
@@ -374,7 +374,7 @@ inline const RawCandidate& brightest(const std::vector<RawCandidate>& c) {
 
 // CohFDMT block search tiles the stream like one long block.
 inline void check_tiling_exact(const Exec& exec) {
-    // Roadmap tests 1 and 3 (time): three short blocks against one block
+    // Tiling in time: three short blocks against one block
     // three cores long. normalize = false and no noise: every output sample
     // depends on its own input only, so both tilings see the same rows.
     auto cfg         = test::cfdmt::small_config();
@@ -480,7 +480,7 @@ inline void check_tiling_exact(const Exec& exec) {
 
 // CohFDMT block search tiles noisy blocks within 3 percent.
 inline void check_tiling_noisy(const Exec& exec) {
-    // Roadmap test 1 with normalisation: the block statistics differ
+    // Tiling with normalisation: the block statistics differ
     // between the tilings, so compare the brightest S/N of each pulse.
     auto cfg         = test::cfdmt::small_config();
     cfg.block_nsamps = SizeType{1} << 17U;
@@ -519,7 +519,7 @@ inline void check_tiling_noisy(const Exec& exec) {
 
 // CohFDMT block search: ownership leaves one copy of a seam DM.
 inline void check_seam_ownership(const Exec& exec) {
-    // Roadmap test 3 (DM): a pulse on the seam of trials 1 and 2 is found
+    // DM seam: a pulse on the seam of trials 1 and 2 is found
     // by rows of both; along the grid order their DMs overlap, the owned
     // rows' do not.
     auto cfg         = test::cfdmt::small_config();
@@ -592,7 +592,7 @@ inline double gamma_q(double a, double x) {
 
 // CohFDMT block search false alarms follow the Gamma tail.
 inline void check_gamma_false_alarms(const Exec& exec) {
-    // Roadmap test 4: noise only, every window above 6 sigma counted
+    // Noise only, every window above 6 sigma counted
     // (kAllAboveThreshold). A w-sum of detected power is moment-matched by
     // a Gamma of mean sqrt(2) C w and variance V (C the count grid, V the
     // variance grid): shape kappa = 2 C^2 w^2 / V, and a window exceeds
@@ -761,7 +761,7 @@ inline std::vector<double> live_count_grid(const CohFDMTPlan& plan,
     return out;
 }
 
-// Roadmap G2.4 test 2: noise only with a different per-call mask in every
+// Noise only with a different per-call mask in every
 // block. The false alarms at 6 sigma follow the Gamma prediction of each
 // block's live channels within a factor 2 (as the unmasked test), and the
 // rise over the unmasked search on the same noise is the predicted rise
@@ -841,7 +841,7 @@ inline void check_masked_false_alarms(const Exec& exec) {
     CHECK(rise < predicted_rise * 2.0);
 }
 
-// Roadmap G2.4 test 4: 200 blocks whose masks cycle through five sets
+// 200 blocks whose masks cycle through five sets
 // (so the three kept table sets keep changing): the cache stays at three
 // sets and the search's memory does not grow.
 inline void check_mask_memory_flat(const Exec& exec) {
