@@ -235,8 +235,52 @@ FDMTFFTEngine::view_subband_device(SizeType /*subband_idx*/) const {
 void CohFDMTEngine::execute(
     std::span<const DeviceSpan<const uint8_t>> /*groups*/,
     DeviceSpan<float> /*dmt*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/,
     Stream /*stream*/) {
     throw_no_device_memory("CohFDMT::execute", backend());
+}
+void CohFDMTEngine::prepare(
+    std::span<const std::span<const uint8_t>> /*groups*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/) {
+    throw std::invalid_argument(
+        fmt::format("CohFDMT: step-by-step execution is not available on {}",
+                    to_string(backend())));
+}
+std::span<const float> CohFDMTEngine::trial(SizeType /*k*/) {
+    throw std::invalid_argument(
+        fmt::format("CohFDMT: step-by-step execution is not available on {}",
+                    to_string(backend())));
+}
+void CohFDMTEngine::prepare(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("CohFDMT::prepare", backend());
+}
+void CohFDMTEngine::block_live(std::span<uint8_t> /*live*/, Stream /*stream*/) {
+    throw std::invalid_argument(fmt::format(
+        "CohFDMT: block_live() is not available on {}", to_string(backend())));
+}
+DeviceSpan<const float> CohFDMTEngine::trial_device(SizeType /*k*/,
+                                                    Stream /*stream*/) {
+    throw_no_device_memory("CohFDMT::trial_device", backend());
+}
+
+void BasebandFilterbankEngine::execute(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    DeviceSpan<float> /*out*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("BasebandFilterbank::execute", backend());
+}
+
+void BasebandDechirpEngine::execute(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    DeviceSpan<ComplexType> /*out*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("BasebandDechirp::execute", backend());
 }
 
 } // namespace dmt::algorithms::detail

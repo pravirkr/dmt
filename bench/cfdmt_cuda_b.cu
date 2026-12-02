@@ -75,15 +75,17 @@ void BM_cfdmt_cuda_execute(benchmark::State& state) {
         plan,
         {.exec          = bench_gpu_exec(),
          .coherent_path = state.range(0) == 0 ? CohFDMTCoherentPath::kFused
-                                              : CohFDMTCoherentPath::kCuFFT});
+                                              : CohFDMTCoherentPath::kCuFFT,
+         .kill_mask     = {}});
     const thrust::device_vector<uint8_t> d_in(plan.get_input_size(0), 3);
     thrust::device_vector<float> d_out(plan.get_dmt_size());
     const DeviceSpan<const uint8_t> din(thrust::raw_pointer_cast(d_in.data()),
                                         d_in.size());
     const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_out.data()),
                                  d_out.size());
-    run_timed(state,
-              [&] { engine->execute(std::span(&din, 1), dout, Stream{}); });
+    run_timed(state, [&] {
+        engine->execute(std::span(&din, 1), dout, CohFDMTMask{}, {}, Stream{});
+    });
     set_counters(state, plan);
 }
 
@@ -153,8 +155,9 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
                                              ComplexTypeGPU{1.0F, 0.0F});
     const auto sh = plan.get_channel_shifts(0);
     const thrust::device_vector<int64_t> shifts(sh.begin(), sh.end());
-    const thrust::device_vector<float> mean(nchans, 0.0F);
-    const thrust::device_vector<float> inv(nchans, 1.0F);
+    const thrust::device_vector<float4> weights(nchans,
+                                                float4{0.5F, 0.5F, 1.0F, 0.0F});
+    const thrust::device_vector<uint8_t> live(nchans, 1);
     thrust::device_vector<float> wf(nchans * nf);
 
     const auto f2 = [](const thrust::device_vector<ComplexTypeGPU>& v) {
@@ -166,8 +169,8 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
     a.chirp     = f2(chirp);
     a.twiddle   = f2(tw);
     a.shifts    = thrust::raw_pointer_cast(shifts.data());
-    a.mean      = thrust::raw_pointer_cast(mean.data());
-    a.inv_sigma = thrust::raw_pointer_cast(inv.data());
+    a.weights   = thrust::raw_pointer_cast(weights.data());
+    a.live      = thrust::raw_pointer_cast(live.data());
     a.waterfall = thrust::raw_pointer_cast(wf.data());
     a.nchans    = nchans;
     a.n_p       = n_p;

@@ -26,7 +26,7 @@ def pulse_voltages(
         [(dm, t_inf, 1.0e6, 0.0)],
         noise,
         7,
-        4,
+        1,
     )
 
 
@@ -47,6 +47,15 @@ class TestPlan:
         assert plan.dmt_size == plan.ndm * plan.output_nsamps
         assert plan.input_size() == 4 * plan.block_nsamps * plan.nsub
         assert plan.intra_channel_smear <= 1.0
+        assert plan.lead_in_nsamps == 0
+        freqs = plan.channel_frequencies
+        assert freqs.dtype == np.float64
+        assert freqs.shape == (plan.nchans,)
+        np.testing.assert_allclose(
+            freqs,
+            plan.f_min + (np.arange(plan.nchans) + 0.5) * plan.bw_chan,
+            rtol=1e-12,
+        )
 
     def test_coarse_windows_tile_the_range(self) -> None:
         plan = CohFDMTPlan(small_config())
@@ -55,6 +64,19 @@ class TestPlan:
         assert coh[0] - step / 2 == pytest.approx(10.0)
         assert coh[-1] + step / 2 == pytest.approx(11.0)
         np.testing.assert_allclose(np.diff(coh), step, rtol=1e-4)
+
+    def test_get_dm_in_double(self) -> None:
+        plan = CohFDMTPlan(small_config())
+        grid = plan.dm_grid_final
+        for k in (0, plan.ndm_coh // 2, plan.ndm_coh - 1):
+            for r in (0, plan.ndm_fine // 2, plan.ndm_fine - 1):
+                dm = plan.get_dm(k, r)
+                assert isinstance(dm, float)
+                assert dm == pytest.approx(float(grid[k * plan.ndm_fine + r]), rel=1e-6)
+        with pytest.raises(IndexError):
+            plan.get_dm(plan.ndm_coh, 0)
+        with pytest.raises(IndexError):
+            plan.get_dm(0, plan.ndm_fine)
 
     def test_multi_subband_grid_is_coarser_than_single_band_rule(self) -> None:
         # GUPPI node, DM 0-500: the single-band rule with the subband tbin
@@ -100,6 +122,8 @@ class TestPlan:
             {"block_nsamps": 1000},
             {"filter_leakage": 0.0},
             {"filter_leakage": 1.0},
+            {"min_useful_fraction": 1.0},
+            {"min_useful_fraction": -0.1},
         ],
     )
     def test_invalid_configs_raise(self, kw: dict) -> None:
@@ -130,6 +154,35 @@ class TestPlan:
         assert tight.intra_channel_smear <= 0.5
         assert loose.intra_channel_smear <= 2.0
         assert tight.ndm_coh > base.ndm_coh > loose.ndm_coh
+
+
+class TestSkewedInput:
+    def test_read_offsets_remove_the_delay_at_dm_min(self) -> None:
+        cfg = small_config(skewed_input=True, subband_groups=[1] * 16)
+        assert cfg.skewed_input
+        assert cfg.min_useful_fraction == pytest.approx(0.25)
+        assert cfg.max_memory_bytes == 0
+        plan = CohFDMTPlan(cfg)
+        off = plan.subband_read_offsets.astype(np.int64)
+        assert off.shape == (16,)
+        assert off[-1] == 0
+        assert np.all(np.diff(off) <= 0)
+        assert np.all(off % plan.n_p == 0)
+        # The bottom subband follows the top by about the delay at dm_min.
+        delay = K_DISP * 10.0 * (plan.f_min**-2 - (plan.f_max - 1.0) ** -2)
+        assert off[0] * plan.tbin == pytest.approx(delay, abs=2 * plan.tsamp)
+        # The block now covers the sweep of 1 pc/cc instead of 11.
+        assert plan.max_delay < CohFDMTPlan(small_config()).max_delay / 5
+        assert np.all(CohFDMTPlan(small_config()).subband_read_offsets == 0)
+
+    def test_floor_and_budget(self) -> None:
+        plan = CohFDMTPlan(small_config(min_useful_fraction=0.9))
+        assert plan.stride_nsamps >= 0.9 * plan.block_nsamps
+        budget = CohFDMTPlan(small_config()).memory_estimate()["total"]
+        with pytest.raises(ValueError, match=r"min_useful_fraction=0\.9 needs"):
+            CohFDMTPlan(small_config(min_useful_fraction=0.9, max_memory_bytes=budget))
+        with pytest.raises(ValueError, match="max_memory_bytes"):
+            CohFDMT(small_config(block_nsamps=1 << 18, max_memory_bytes=1 << 20))
 
 
 class TestExecute:
@@ -186,6 +239,60 @@ class TestExecute:
         np.testing.assert_allclose(
             np.concatenate(parts, axis=1), whole, atol=1e-5 * np.abs(whole).max()
         )
+
+    def test_complex64_input_equals_int8(self) -> None:
+        cfg8 = small_config()
+        plan = CohFDMTPlan(cfg8)
+        v = pulse_voltages(plan, plan.dm_grid_coh[1], 150.0, noise=0.5)
+        codes = quantise(v, cfg8.format, peak=50.0)
+        # Same element order, RI innermost: one complex64 per (re, im) pair.
+        samples = codes.view(np.int8).astype(np.float32).view(np.complex64)
+        coh32 = CohFDMT(small_config(format=BasebandFormat(nbits=32)), 1)
+        coh8 = CohFDMT(cfg8, 1)
+        assert samples.size * 8 == coh32.input_size()
+        want = coh8.execute(codes)
+        np.testing.assert_allclose(
+            coh32.execute(samples), want, rtol=0, atol=1e-6 * np.abs(want).max()
+        )
+        n_valid = plan.block_nsamps // 2 + 37
+        got_t, n32 = coh32.execute_tail(samples, n_valid)
+        want_t, n8 = coh8.execute_tail(codes, n_valid)
+        assert n32 == n8
+        np.testing.assert_allclose(
+            got_t, want_t, rtol=0, atol=1e-6 * np.abs(want_t).max()
+        )
+        with pytest.raises(ValueError, match="complex"):
+            coh32.execute(codes)
+        with pytest.raises(ValueError, match="byte"):
+            coh8.execute(samples)
+        with pytest.raises(TypeError, match="complex64"):
+            coh32.execute(samples.view(np.float64))
+
+    def test_execute_tail_searches_the_data_only(self) -> None:
+        cfg = small_config(normalize=False)
+        coh = CohFDMT(cfg, 1)
+        plan = coh.plan
+        v = pulse_voltages(plan, plan.dm_grid_coh[1], 150.0, noise=0.5)
+        scale = 50.0 / np.abs(v).max()
+        data = dmtlib.pack_baseband(v, cfg.format, scale)
+        whole, n = coh.execute_tail(data, plan.block_nsamps)
+        assert n == plan.output_nsamps
+        np.testing.assert_array_equal(whole, coh.execute(data))
+        # Samples from n_valid on are searched as zeros.
+        n_valid = plan.block_nsamps // 2 + 37
+        cut = v.copy()
+        cut[..., n_valid:] = 0
+        want = coh.execute(dmtlib.pack_baseband(cut, cfg.format, scale))
+        out = np.empty(coh.dmt_size, dtype=np.float32)
+        got, n = coh.execute_tail(data, n_valid, out=out)
+        assert 0 < n < plan.output_nsamps
+        assert got.shape == (plan.ndm, plan.output_nsamps)
+        assert np.shares_memory(got, out)
+        np.testing.assert_array_equal(got, want)
+        with pytest.raises(ValueError, match="n_valid"):
+            coh.execute_tail(data, 0)
+        with pytest.raises(ValueError, match="n_valid"):
+            coh.execute_tail(data, plan.block_nsamps + 1)
 
     def test_layouts_encodings_and_groups_agree(self) -> None:
         base = small_config()
@@ -300,6 +407,53 @@ class TestExecute:
                 np.zeros(coh.input_size(), dtype=np.uint8),
                 out=np.empty(coh.dmt_size - 1, dtype=np.float32),
             )
+
+
+class TestMasks:
+    def _noise(self, coh: CohFDMT, seed: int = 5) -> np.ndarray:
+        p = coh.plan
+        v = dmtlib.simulate_baseband(
+            p.f_center, p.bw_sub, p.nsub, p.block_nsamps, [], 16.0, seed, 1
+        )
+        return dmtlib.pack_baseband(v, p.format, 1.0)
+
+    def _masks_and_stats(self, backend: str) -> None:
+        cfg = small_config()
+        nchans = CohFDMTPlan(cfg).nchans
+        kill = np.ones(nchans, dtype=np.uint8)
+        kill[::4] = 0
+        ctor = CohFDMT(cfg, 1, backend=backend, kill_mask=kill)
+        plain = CohFDMT(cfg, 1, backend=backend)
+        raw = self._noise(plain)
+        a = ctor.execute(raw)
+        b = plain.execute(raw, mask=kill.astype(bool))
+        np.testing.assert_array_equal(a, b)
+        st = plain.block_stats()
+        np.testing.assert_array_equal(st["live"], kill)
+        assert st["nlive"] == nchans - nchans // 4
+        assert st["channel_power"].shape == (nchans, 2)
+        nsub = plain.plan.nsub
+        assert st["clip_count"].shape == (nsub, 2)
+        assert st["dc_mean"].dtype == np.complex64
+        assert st["power"] == pytest.approx(512.0, rel=0.05)
+        live_grid = plain.plan.get_effective_variance_grid(1, live=st["live"])
+        assert np.all(live_grid < plain.plan.get_effective_variance_grid(1))
+        # A notch keeps the channel live; ranges are (n, 2) MHz.
+        f0 = plain.plan.f_min + 0.3
+        plain.execute(raw, notch=[(f0, f0 + 0.01)])
+        assert plain.block_stats()["nlive"] == nchans
+        with pytest.raises(ValueError, match="mask"):
+            plain.execute(raw, mask=np.ones(nchans - 1, dtype=np.uint8))
+        with pytest.raises(ValueError, match="notch"):
+            plain.execute(raw, notch=[(f0 + 1.0, f0)])
+        with pytest.raises(ValueError, match="kill_mask"):
+            CohFDMT(cfg, 1, backend=backend, kill_mask=kill[:-1])
+
+    def test_masks_and_stats_cpu(self) -> None:
+        self._masks_and_stats("cpu")
+
+    def test_masks_and_stats_gpu(self, gpu_backend: str) -> None:
+        self._masks_and_stats(gpu_backend)
 
 
 def _check_estimate(backend: str) -> None:

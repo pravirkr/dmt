@@ -45,7 +45,7 @@ def _coh_block(cfg: dmtlib.CohFDMTConfig, seed: int) -> np.ndarray:
         [(dm, t_inf, 1.0e6, 0.0)],
         4.0,
         seed,
-        4,
+        1,
     )
     return dmtlib.pack_baseband(v, cfg.format, 1.0)
 

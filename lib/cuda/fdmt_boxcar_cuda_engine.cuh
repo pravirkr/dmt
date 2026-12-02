@@ -1036,6 +1036,10 @@ public:
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
     CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
                                       Stream queue) override;
+    CandidateResultView execute_driven(uint64_t first_sample,
+                                       SizeType n) override;
+    CandidateDeviceResultView
+    execute_driven(uint64_t first_sample, SizeType n, Stream queue) override;
     CandidateResultView flush() override;
     [[nodiscard]] bool zero_blocks() const noexcept override;
     CandidateResultView execute_zero() override;
@@ -1050,6 +1054,7 @@ public:
     [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
     [[nodiscard]] SizeType block_noise_bytes() const noexcept override;
+    [[nodiscard]] SizeType block_noise_host_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
     void push_block_noise(BlockNoise entry) override;
@@ -1320,9 +1325,11 @@ private:
 
     // Common helpers (fdmt_boxcar_cuda.cu).
     /// One block's search (`search()` runs the driver) between the block
-    /// noise commit and the result bookkeeping, on `queue`.
+    /// noise commit and the result bookkeeping, on `queue`; the stream
+    /// position then advances by `n`.
     template <typename Search>
-    CandidateDeviceResultView run_search(Stream queue, const Search& search);
+    CandidateDeviceResultView
+    run_search(Stream queue, SizeType n, const Search& search);
     /// Killed rows read as zero by the transform itself (FDMT drivers, or
     /// a zero block): flags set for this block, true. False: the driver
     /// reads a staging copy with the rows zeroed (masked()).

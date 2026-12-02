@@ -461,6 +461,12 @@ public:
                         Stream /*unused*/) {
         throw std::invalid_argument("boxcar search: packed input unsupported");
     }
+    /// FDMTBoxcarEngine::execute_driven(): the driver produces the block's
+    /// rows itself (no input block) and hands them to `sink`, with
+    /// FDMTSearchInput::sample_begin the block's first stream sample.
+    virtual void search_driven(FDMTSearchSink& /*unused*/, Stream /*unused*/) {
+        throw std::invalid_argument("boxcar search: driven search unsupported");
+    }
     virtual void reset(Stream) = 0;
     /// FDMTEngine::allocate(): the transform's deferred buffers.
     virtual void allocate() = 0;
@@ -539,6 +545,17 @@ public:
     virtual CandidateResultView execute_zero() {
         throw std::logic_error("FDMTBoxcar: no zero-block execute here");
     }
+    /// A block the driver produces itself (BoxcarDriver::search_driven):
+    /// `n` (at most the plan's nsamps) searched samples from stream sample
+    /// `first_sample`, which becomes the stream position (then advanced by
+    /// `n`). No input block and no input kill; noise tables, peaks and
+    /// results as execute(). The device overload's candidates stay on the
+    /// device; the host one returns them on the host.
+    virtual CandidateResultView execute_driven(uint64_t first_sample,
+                                               SizeType n) = 0;
+    virtual CandidateDeviceResultView
+    execute_driven(uint64_t first_sample, SizeType n, Stream) = 0;
+
     virtual SizeType chunk_nsamps() const noexcept       = 0;
     virtual SizeType fuse_levels() const noexcept        = 0;
     [[nodiscard]] virtual FDMTPath path() const noexcept = 0;
@@ -573,6 +590,12 @@ public:
     // block uses the constructor tables and kill runs.
     /// Bytes that enable_block_noise() would add to memory_usage().
     [[nodiscard]] virtual SizeType block_noise_bytes() const noexcept {
+        return 0;
+    }
+    /// Host bytes enable_block_noise() would add to memory_usage().total()
+    /// besides block_noise_bytes() (and to its `host`): a GPU's pinned
+    /// halves of the table slots; 0 on the CPU.
+    [[nodiscard]] virtual SizeType block_noise_host_bytes() const noexcept {
         return 0;
     }
     /// Starts per-block noise: `support` holds each row's support with

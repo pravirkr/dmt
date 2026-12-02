@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstring>
 #include <numbers>
 #include <random>
 #include <stdexcept>
@@ -208,7 +209,31 @@ std::vector<uint8_t> pack_baseband(std::span<const ComplexType> voltages,
     if (sub_count > nsub - sub_begin || t_count > nsamps - t_begin) {
         throw std::invalid_argument("pack_baseband: range out of bounds");
     }
-    const auto st    = baseband_strides(format, t_count, sub_count);
+    const auto st = baseband_strides(format, t_count, sub_count);
+    if (format.nbits == 32) {
+        // float32 elements: v * scale, unquantised.
+        std::vector<uint8_t> out(SizeType{16} * t_count * sub_count);
+        const float im_sign = format.lower_sideband ? -1.0F : 1.0F;
+        for (SizeType p = 0; p < 2; ++p) {
+            for (SizeType s = 0; s < sub_count; ++s) {
+                const SizeType sub = format.descending
+                                         ? nsub - 1 - (sub_begin + s)
+                                         : sub_begin + s;
+                const ComplexType* x =
+                    voltages.data() + (((p * nsub) + sub) * nsamps) + t_begin;
+                for (SizeType t = 0; t < t_count; ++t) {
+                    const SizeType e =
+                        (p * st.pol) + (s * st.freq) + (t * st.time);
+                    const float re = x[t].real() * scale;
+                    const float im = im_sign * x[t].imag() * scale;
+                    std::memcpy(out.data() + (4 * e), &re, sizeof(float));
+                    std::memcpy(out.data() + (4 * (e + st.ri)), &im,
+                                sizeof(float));
+                }
+            }
+        }
+        return out;
+    }
     const auto nbits = static_cast<unsigned>(format.nbits);
     const auto per   = 8U / nbits;
     const auto mask  = (1U << nbits) - 1U;

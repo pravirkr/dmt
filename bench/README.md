@@ -63,7 +63,7 @@ output already on the GPU, timed with events). Host-array calls are part of
 the API but are not benchmarked: copying data to and from the device is the
 caller's part of a pipeline.
 
-`run_suite.py --suite <main|boxcar|cfdmt> --config <preset>` runs one suite
+`run_suite.py --suite <main|boxcar|cfdmt|cfdmt_boxcar> --config <preset>` runs one suite
 and writes Google Benchmark JSON (machine description in its `context`) to
 one directory per preset:
 
@@ -74,6 +74,7 @@ bench/results/
 ├── cryopaf_low/    rtx6000ada-epyc9654/{suite_cpu,suite_cuda,boxcar_cpu,boxcar_cuda}.json  plots/
 ├── parkes_uwl/     rtx6000ada-epyc9654/{boxcar_cpu,boxcar_cuda}.json                       plots/
 ├── cfdmt/          rtx6000ada-epyc9654/{suite_cfdmt_cpu,suite_cfdmt_cuda}.json             plots/
+├── cfdmt_boxcar/   rtx6000ada-epyc9654/{suite_cfdmt_boxcar_cpu,suite_cfdmt_boxcar_cuda}.json plots/
 └── studies/        rtx6000ada-epyc9654/{cpu_*,gpu_*}.json summary.md      (run_studies.py)
 ```
 
@@ -151,6 +152,15 @@ memory estimate (`mem_mib`, a lower bound).
 `bench/suite/suite_cfdmt_common.hpp`), swept over t_p, input bit width, DM
 range width and block length; the reference point is measured once
 (`cfdmt/ref/...`).
+
+**`cfdmt_boxcar`** (`cfdmt_boxcar/...`): GBT 820 MHz stitched GUPPI baseband
+search matrix (96 × 2.93 MHz at 660.84–942.09 MHz, int8 FTPRI descending +
+lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`, `wtsp = 1.5`,
+`detect_thresh = 8.0`; `bench/suite/suite_cfdmt_boxcar_common.hpp`): single-stage
+skewed `CohFDMTBoxcar`, two-stage `BasebandDechirp(500)` + `CohFDMTBoxcar(0, ΔDM)`,
+`BasebandFilterbank` RFI/diagnostic views on a 524,288-sample block, and dense
+`CohFDMT` `dt_step = 1` reference points. Summarised into Markdown tables by
+`bench/scripts/summarize_cfdmt_boxcar.py`.
 
 The Fourier-domain engines are FFT-bound, so the suite plans their FFTs
 with `FFTW_MEASURE` (`--fftw-planner`), keeping the wisdom in

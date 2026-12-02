@@ -56,6 +56,10 @@ public:
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
     CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
                                       Stream stream) override;
+    CandidateResultView execute_driven(uint64_t first_sample,
+                                       SizeType n) override;
+    CandidateDeviceResultView
+    execute_driven(uint64_t first_sample, SizeType n, Stream stream) override;
     CandidateDeviceResultView flush_device(Stream stream) override;
     CandidateResultView copy_result(Stream stream) override;
     CandidateResultView flush() override;
@@ -261,6 +265,9 @@ private:
     /// only (packed input: reads the code input_mean, m_fill_row).
     std::vector<uint8_t> m_killed;
     std::vector<float> m_masked;
+    /// The driver reads rows it keeps itself (no waterfall): per-call
+    /// masks need no staging block.
+    bool m_rows_kept = false;
     std::vector<uint8_t> m_masked_packed;
     std::vector<uint8_t> m_fill_row;
     std::vector<SizeType> m_offsets;

@@ -48,6 +48,7 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     // Deferred: the buffers below are sized, not allocated, until
     // allocate().
     m_deferred.defer(cfg.defer_allocation);
+    m_rows_kept = m_driver->set_search_keep(nullptr, 0.0F);
     if (!m_kill_runs.empty()) {
         m_killed.assign(plan.get_nchans(), 0);
         for (const auto& [c0, c1] : m_kill_runs) {
@@ -237,6 +238,38 @@ FDMTBoxcarCpuEngine::execute(DeviceSpan<const uint8_t> /*unused*/,
     throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
 }
 
+CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
+                                                        SizeType n) {
+    if (n > m_plan.get_nsamps()) {
+        throw std::invalid_argument(
+            "FDMTBoxcar: driven block longer than the plan's nsamps");
+    }
+    if (first_sample > UINT64_MAX - n) {
+        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
+    }
+    const uint64_t position = m_position;
+    m_position              = first_sample;
+    try {
+        m_noise_ring.commit(m_position, m_kill_runs);
+        begin_result(n);
+        m_driver->search_driven(*this, {});
+    } catch (...) {
+        m_noise_ring.undo_commit();
+        m_position = position;
+        throw;
+    }
+    m_noise_ring.finish_commit();
+    m_position += n;
+    update_open_begin();
+    finish_result();
+    return view();
+}
+
+CandidateDeviceResultView FDMTBoxcarCpuEngine::execute_driven(
+    uint64_t /*unused*/, SizeType /*unused*/, Stream /*unused*/) {
+    throw_no_device_memory("FDMTBoxcar::execute_driven", Backend::kCPU);
+}
+
 bool FDMTBoxcarCpuEngine::zero_blocks() const noexcept {
     return m_driver->search_zero_supported();
 }
@@ -306,16 +339,18 @@ uint64_t FDMTBoxcarCpuEngine::open_begin_min() const noexcept {
 }
 
 SizeType FDMTBoxcarCpuEngine::block_noise_bytes() const noexcept {
-    // The staging block (when the constructor mask has none) and the
-    // per-thread screen thresholds of tiles that mix tables.
-    const bool packed      = m_config.input_nbits != 32;
-    const SizeType row     = packed ? bit_pack_utils::packed_row_bytes(
-                                          m_plan.get_nsamps(), m_config.input_nbits)
-                                    : m_plan.get_nsamps() * sizeof(float);
-    const SizeType staging = (packed ? m_deferred.size(m_masked_packed)
-                                     : m_deferred.size(m_masked)) == 0
-                                 ? m_beams * m_plan.get_nchans() * row
-                                 : 0;
+    // The staging block (when the constructor mask has none and the
+    // driver reads a waterfall) and the per-thread screen thresholds of
+    // tiles that mix tables.
+    const bool packed  = m_config.input_nbits != 32;
+    const SizeType row = packed ? bit_pack_utils::packed_row_bytes(
+                                      m_plan.get_nsamps(), m_config.input_nbits)
+                                : m_plan.get_nsamps() * sizeof(float);
+    const SizeType staging =
+        !m_rows_kept && (packed ? m_deferred.size(m_masked_packed)
+                                : m_deferred.size(m_masked)) == 0
+            ? m_beams * m_plan.get_nchans() * row
+            : 0;
     // Packed: the fill row and the per-thread integer screen cutoffs.
     const SizeType fill = packed ? row + (static_cast<SizeType>(m_threads) *
                                           m_filters * sizeof(uint64_t))
@@ -347,7 +382,7 @@ void FDMTBoxcarCpuEngine::enable_block_noise(
         const SizeType row = bit_pack_utils::packed_row_bytes(
             m_plan.get_nsamps(), m_config.input_nbits);
         const SizeType full = m_beams * m_plan.get_nchans() * row;
-        if (m_deferred.size(m_masked_packed) < full) {
+        if (!m_rows_kept && m_deferred.size(m_masked_packed) < full) {
             m_deferred.resize(m_masked_packed, full);
         }
         // Channels a per-call mask kills read the code input_mean (an
@@ -393,7 +428,7 @@ void FDMTBoxcarCpuEngine::enable_block_noise(
     } else {
         const SizeType full =
             m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
-        if (m_deferred.size(m_masked) < full) {
+        if (!m_rows_kept && m_deferred.size(m_masked) < full) {
             m_deferred.resize(m_masked, full);
         }
     }

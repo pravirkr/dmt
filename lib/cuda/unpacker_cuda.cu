@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -22,6 +23,7 @@ struct SubbandDesc {
     uint64_t pol;  // element strides
     uint64_t ri;
     uint64_t time;
+    uint64_t valid; // raw samples of the subband that are data
 };
 
 __device__ __forceinline__ float decode(const uint8_t* data,
@@ -29,6 +31,10 @@ __device__ __forceinline__ float decode(const uint8_t* data,
                                         unsigned nbits,
                                         bool is_signed,
                                         const float* lut) {
+    if (nbits == 32) {
+        // float32 elements: the input is a span of std::complex<float>.
+        return __ldg(reinterpret_cast<const float*>(data) + e);
+    }
     if (nbits == 8) {
         const uint8_t b = data[e];
         return is_signed ? static_cast<float>(static_cast<int8_t>(b))
@@ -39,37 +45,126 @@ __device__ __forceinline__ float decode(const uint8_t* data,
                static_cast<unsigned>(e % per)];
 }
 
-// One thread per (subband, FFT block, sample) of subbands [sub_begin,
-// sub_begin + nsub): both polarisations. im_sign -1 conjugates (lower
-// sideband).
-__global__ void unpack_kernel(const SubbandDesc* __restrict__ desc,
-                              const float* __restrict__ lut,
-                              unsigned nbits,
-                              bool is_signed,
-                              float im_sign,
-                              uint64_t sub_begin,
-                              uint64_t nsub,
-                              uint64_t nfft,
-                              uint64_t nbin,
-                              uint64_t step,
-                              float2* __restrict__ out) {
-    const uint64_t total = nsub * nfft * nbin;
-    for (uint64_t idx =
-             (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-         idx < total; idx += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
-        const uint64_t i    = idx % nbin;
-        const uint64_t row  = (idx / nbin) + (sub_begin * nfft); // s * nfft + j
-        const uint64_t j    = row % nfft;
-        const uint64_t s    = row / nfft;
-        const SubbandDesc d = desc[s];
-        const uint64_t e0   = d.base + (((j * step) + i) * d.time);
-        const uint64_t e1   = e0 + d.pol;
-        float2* dst         = out + (row * 2 * nbin) + i;
-        dst[0] = {decode(d.data, e0, nbits, is_signed, lut),
-                  im_sign * decode(d.data, e0 + d.ri, nbits, is_signed, lut)};
-        dst[nbin] = {decode(d.data, e1, nbits, is_signed, lut),
-                     im_sign *
-                         decode(d.data, e1 + d.ri, nbits, is_signed, lut)};
+// Samples per thread per row: enough thread blocks per row to keep the
+// GPU busy, and float sums of 8-bit data stay exact up to the warp level
+// (32 x 4 x 2 x 128^2 < 2^24).
+constexpr uint64_t kStatsPer = 4;
+
+// Warps per thread block (one statistics partial each per row and tile).
+constexpr uint64_t kWarps = fourier_gpu::kBlock / 32;
+
+// Statistics slots per subband: clips, sum re, sum im, sum |x|^2, each per
+// polarisation.
+constexpr unsigned kStatsSlots = 8;
+
+// Thread block (x tile, y row) decodes samples [x * kStatsPer * kBlock, ...)
+// of FFT block rows (subband, FFT block) y, y + gridDim.y, ... of subbands
+// [sub_begin, sub_begin + nsub): both polarisations. im_sign -1 conjugates
+// (lower sideband). Each warp writes the sums of the row's own samples
+// ([0, step), and all of the last FFT block) in its part of the tile to
+// partials[((row * gridDim.x + x) * kWarps + warp) * 8 + slot]; no atomics
+// or block-wide barriers in the hot loop (stats_kernel adds them up).
+__global__ void __launch_bounds__(fourier_gpu::kBlock)
+    unpack_kernel(const SubbandDesc* __restrict__ desc,
+                  const float* __restrict__ lut,
+                  unsigned nbits,
+                  bool is_signed,
+                  float im_sign,
+                  float level_lo,
+                  float level_hi,
+                  uint64_t sub_begin,
+                  uint64_t nsub,
+                  uint64_t nfft,
+                  uint64_t nbin,
+                  uint64_t step,
+                  float2* __restrict__ out,
+                  float* __restrict__ partials) {
+    const uint64_t nrows = nsub * nfft;
+    const uint64_t tile =
+        static_cast<uint64_t>(blockIdx.x) * kStatsPer * fourier_gpu::kBlock;
+    const unsigned lane = threadIdx.x % 32U;
+    const unsigned warp = threadIdx.x / 32U;
+    for (uint64_t r = blockIdx.y; r < nrows; r += gridDim.y) {
+        const uint64_t row     = r + (sub_begin * nfft); // s * nfft + j
+        const uint64_t j       = row % nfft;
+        const uint64_t s       = row / nfft;
+        const SubbandDesc d    = desc[s];
+        const uint64_t own     = j + 1 == nfft ? nbin : step;
+        float2* dst            = out + (row * 2 * nbin);
+        float acc[kStatsSlots] = {};
+        for (uint64_t k = 0; k < kStatsPer; ++k) {
+            const uint64_t i = tile + (k * fourier_gpu::kBlock) + threadIdx.x;
+            if (i >= nbin) {
+                break;
+            }
+            if ((j * step) + i >= d.valid) {
+                // Past the data (execute_tail()): zero, not counted.
+                dst[i]        = {0.0F, 0.0F};
+                dst[nbin + i] = {0.0F, 0.0F};
+                continue;
+            }
+            const uint64_t e0 = d.base + (((j * step) + i) * d.time);
+            const uint64_t e1 = e0 + d.pol;
+            const float a0    = decode(d.data, e0, nbits, is_signed, lut);
+            const float b0 = decode(d.data, e0 + d.ri, nbits, is_signed, lut);
+            const float a1 = decode(d.data, e1, nbits, is_signed, lut);
+            const float b1 = decode(d.data, e1 + d.ri, nbits, is_signed, lut);
+            dst[i]         = {a0, im_sign * b0};
+            dst[nbin + i]  = {a1, im_sign * b1};
+            if (i < own) {
+                acc[0] +=
+                    static_cast<float>((a0 <= level_lo) + (a0 >= level_hi) +
+                                       (b0 <= level_lo) + (b0 >= level_hi));
+                acc[1] +=
+                    static_cast<float>((a1 <= level_lo) + (a1 >= level_hi) +
+                                       (b1 <= level_lo) + (b1 >= level_hi));
+                acc[2] += a0;
+                acc[3] += a1;
+                acc[4] += b0;
+                acc[5] += b1;
+                acc[6] += (a0 * a0) + (b0 * b0);
+                acc[7] += (a1 * a1) + (b1 * b1);
+            }
+        }
+        const float v = fourier_gpu::warp_sum_slots(acc);
+        if (lane % (32U / kStatsSlots) == 0) {
+            partials[(((((row * gridDim.x) + blockIdx.x) * kWarps) + warp) *
+                      kStatsSlots) +
+                     (lane / (32U / kStatsSlots))] = v;
+        }
+    }
+}
+
+// Thread block s: the (kStatsSlots) statistics of subband s, in double, from
+// its nper = nfft * ntile * kWarps partial groups.
+__global__ void stats_kernel(const float* __restrict__ partials,
+                             uint64_t nper,
+                             double* __restrict__ stats) {
+    __shared__ double red[kStatsSlots][fourier_gpu::kBlock];
+    const float* p          = partials + (blockIdx.x * nper * kStatsSlots);
+    double acc[kStatsSlots] = {};
+    for (uint64_t g = threadIdx.x; g < nper; g += blockDim.x) {
+#pragma unroll
+        for (uint64_t q = 0; q < kStatsSlots; ++q) {
+            acc[q] += static_cast<double>(p[(g * kStatsSlots) + q]);
+        }
+    }
+#pragma unroll
+    for (uint64_t q = 0; q < kStatsSlots; ++q) {
+        red[q][threadIdx.x] = acc[q];
+    }
+    __syncthreads();
+    for (unsigned h = blockDim.x / 2; h > 0; h /= 2) {
+        if (threadIdx.x < h) {
+#pragma unroll
+            for (uint64_t q = 0; q < kStatsSlots; ++q) {
+                red[q][threadIdx.x] += red[q][threadIdx.x + h];
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < kStatsSlots) {
+        stats[(blockIdx.x * kStatsSlots) + threadIdx.x] = red[threadIdx.x][0];
     }
 }
 
@@ -102,7 +197,25 @@ public:
         for (const auto g : m_groups) {
             m_nsub += g;
         }
-        if (m_format.nbits != 8) {
+        {
+            // The encoding's extreme levels (clip counts).
+            const auto table = make_decode_table(m_format);
+            m_level_lo       = table.value[0][0];
+            m_level_hi       = m_level_lo;
+            for (const auto& byte : table.value) {
+                for (SizeType k = 0; k < table.per_byte; ++k) {
+                    m_level_lo = std::min(m_level_lo, byte[k]);
+                    m_level_hi = std::max(m_level_hi, byte[k]);
+                }
+            }
+            if (m_format.nbits == 32) { // float32: no clipping levels
+                m_level_lo = std::numeric_limits<float>::lowest();
+                m_level_hi = std::numeric_limits<float>::max();
+            }
+        }
+        m_stats.reserve(m_nsub * kStatsSlots);
+        m_partials.reserve(m_nsub * m_nfft * ntiles() * kWarps * kStatsSlots);
+        if (m_format.nbits != 8 && m_format.nbits != 32) {
             const auto table = make_decode_table(m_format);
             std::vector<float> lut(256 * 4);
             for (SizeType b = 0; b < 256; ++b) {
@@ -124,18 +237,25 @@ public:
         return m_nsub * m_nfft * 2 * m_nbin;
     }
     SizeType memory_bytes() const noexcept {
-        return m_lut.bytes() + m_desc.bytes();
+        return m_lut.bytes() + m_desc.bytes() + m_stats.bytes() +
+               m_partials.bytes();
     }
 
     void execute(std::span<const cuda::std::span<const uint8_t>> groups,
                  cuda::std::span<ComplexTypeGPU> out,
                  cudaStream_t stream) {
-        prepare(groups, stream);
+        prepare(groups, stream, {});
         unpack(out, 0, m_nsub, stream);
     }
 
     void prepare(std::span<const cuda::std::span<const uint8_t>> groups,
-                 cudaStream_t stream) {
+                 cudaStream_t stream,
+                 std::span<const SizeType> valid) {
+        if (!valid.empty() && valid.size() != m_nsub) {
+            throw std::invalid_argument(fmt::format(
+                "BasebandUnpackerCUDA: {} valid counts, expected {} (nsub)",
+                valid.size(), m_nsub));
+        }
         if (groups.size() != m_groups.size()) {
             throw std::invalid_argument(
                 fmt::format("CohFDMT: expected {} input group(s), got {}",
@@ -158,7 +278,11 @@ public:
                                .base = s * st.freq,
                                .pol  = st.pol,
                                .ri   = st.ri,
-                               .time = st.time};
+                               .time = st.time,
+                               .valid =
+                                   valid.empty()
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : valid[k]};
             }
         }
         gpu_utils::set_device(m_device_id);
@@ -169,6 +293,21 @@ public:
                             m_nsub * sizeof(SubbandDesc),
                             cudaMemcpyHostToDevice, stream),
             "BasebandUnpackerCUDA: descriptor upload failed");
+    }
+
+    const double* stats(cudaStream_t stream) {
+        gpu_utils::set_device(m_device_id);
+        stats_kernel<<<static_cast<unsigned>(m_nsub), fourier_gpu::kBlock, 0,
+                       stream>>>(m_partials.data(), m_nfft * ntiles() * kWarps,
+                                 m_stats.data());
+        gpu_utils::check_last_gpu_error("BasebandUnpackerCUDA: stats kernel");
+        return m_stats.data();
+    }
+
+    // Thread blocks (tiles) per FFT block row.
+    [[nodiscard]] SizeType ntiles() const noexcept {
+        const auto per = kStatsPer * fourier_gpu::kBlock;
+        return (m_nbin + per - 1) / per;
     }
 
     void unpack(cuda::std::span<ComplexTypeGPU> out,
@@ -189,16 +328,16 @@ public:
             return;
         }
         gpu_utils::set_device(m_device_id);
-        const auto nsub       = sub_end - sub_begin;
-        const auto total      = static_cast<int64_t>(nsub * m_nfft * m_nbin);
-        const unsigned blocks = static_cast<unsigned>(std::min<int64_t>(
-            (total + fourier_gpu::kBlock - 1) / fourier_gpu::kBlock,
-            int64_t{1} << 20));
-        unpack_kernel<<<blocks, fourier_gpu::kBlock, 0, stream>>>(
+        const auto nsub = sub_end - sub_begin;
+        const auto rows = nsub * m_nfft;
+        const dim3 grid(static_cast<unsigned>(ntiles()),
+                        static_cast<unsigned>(
+                            std::min<SizeType>(rows, fourier_gpu::kMaxGridY)));
+        unpack_kernel<<<grid, fourier_gpu::kBlock, 0, stream>>>(
             m_desc.data(), m_lut.data(), static_cast<unsigned>(m_format.nbits),
             m_format.is_signed, m_format.lower_sideband ? -1.0F : 1.0F,
-            sub_begin, nsub, m_nfft, m_nbin, m_step,
-            reinterpret_cast<float2*>(out.data()));
+            m_level_lo, m_level_hi, sub_begin, nsub, m_nfft, m_nbin, m_step,
+            reinterpret_cast<float2*>(out.data()), m_partials.data());
         gpu_utils::check_last_gpu_error("BasebandUnpackerCUDA: unpack kernel");
     }
 
@@ -215,6 +354,10 @@ private:
     fourier_gpu::DevBuf<float> m_lut;
     std::vector<SubbandDesc> m_desc_h;
     fourier_gpu::DevBuf<SubbandDesc> m_desc;
+    fourier_gpu::DevBuf<double> m_stats;   // (nsub, kStatsSlots)
+    fourier_gpu::DevBuf<float> m_partials; // (nsub, nfft, tile, warp, slot)
+    float m_level_lo{};
+    float m_level_hi{};
 };
 
 BasebandUnpackerCUDA::BasebandUnpackerCUDA(
@@ -243,6 +386,9 @@ SizeType BasebandUnpackerCUDA::output_size() const noexcept {
 SizeType BasebandUnpackerCUDA::memory_bytes() const noexcept {
     return m_impl->memory_bytes();
 }
+const double* BasebandUnpackerCUDA::stats(cudaStream_t stream) {
+    return m_impl->stats(stream);
+}
 void BasebandUnpackerCUDA::execute(
     std::span<const cuda::std::span<const uint8_t>> groups,
     cuda::std::span<ComplexTypeGPU> out,
@@ -251,8 +397,9 @@ void BasebandUnpackerCUDA::execute(
 }
 void BasebandUnpackerCUDA::prepare(
     std::span<const cuda::std::span<const uint8_t>> groups,
-    cudaStream_t stream) {
-    m_impl->prepare(groups, stream);
+    cudaStream_t stream,
+    std::span<const SizeType> valid) {
+    m_impl->prepare(groups, stream, valid);
 }
 void BasebandUnpackerCUDA::unpack(cuda::std::span<ComplexTypeGPU> out,
                                   SizeType sub_begin,

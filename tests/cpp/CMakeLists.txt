@@ -44,10 +44,13 @@ set(ALLOC_TEST_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_alloc_cpu_t.cpp)
 set(
   INTERNAL_TEST_SOURCES_CPU
   ${CMAKE_CURRENT_SOURCE_DIR}/boxcar_plans_trace_t.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_boxcar_cpu_t.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_lead_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_fft_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/dm_grids_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/dm_utils_t.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_driven_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_kadane_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_mask_cpu_t.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_chunk_cpu_t.cpp
@@ -69,11 +72,13 @@ set(
 
 set(
   INTERNAL_TEST_SOURCES_GPU
+  ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_boxcar_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_fft_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_tiled_parity_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_cuda_t.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_driven_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_boxcar_mask_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_fft_boxcar_cuda_t.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cuda_t.cu

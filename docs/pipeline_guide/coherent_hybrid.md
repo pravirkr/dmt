@@ -166,12 +166,12 @@ dispersion smearing inside the bottom channel, at the edge of a coarse
 window, stays within `smear_tol · tsamp`. Two consequences:
 
 - Channel width is `bw_sub / n_p`, so there are `nsub · n_p` channels across
-  the band. For subband-channelised data this makes the grid about `nsub / 2`
-  times coarser than applying the single-band `N_p²` rule to the subband
-  sampling time. That is 29× to 380× fewer coherent trials for GUPPI- or
-  MeerKAT-like data.
-- For wideband single-subband data it is correctly *denser* than that rule,
-  which leaves up to about 2 samples of smearing at the bottom of the band.
+  the band. The coarse DM step is therefore set directly by the fine-channel
+  width at the bottom of the band (`f_min`), scaling with the full-band
+  channel count `nsub · n_p` rather than with `n_p` alone.
+- Evaluating the smearing directly at `f_min` (rather than at band centre)
+  keeps residual intra-channel smearing bounded at the bottom of wide
+  fractional bands too.
 
 `plan.intra_channel_smear` reports the achieved worst case.
 
@@ -190,24 +190,36 @@ With `normalize=True`, every channel is scaled by its own noise statistics,
 measured once per block from the forward spectrum (Parseval). The chirp only
 changes phase, so these statistics are the same for all coarse trials.
 
-For Gaussian noise the output then has zero mean, and row `i` has variance
+Under stationary, uncorrelated dual-polarisation Gaussian noise with every
+channel live (and up to the finite-block estimation of each channel's mean and
+variance), the output has zero mean and row `i` has analytic variance
 `plan.get_effective_variance_grid(w)[i]` after a boxcar of `w` samples. That
-value is exact, not an estimate:
+analytic baseline:
 
-- it includes the FDMT's box smearing, with the fine FDMT's box-mean weights
+- includes the FDMT's box smearing, with the fine FDMT's box-mean weights
   (each channel contributes the weighted mean of its level-0 box; see
   {ref}`box means <box-mean>`);
-- it includes the small correlation between neighbouring samples of a channel
+- includes the small correlation between neighbouring samples of a channel
   that the channel filter introduces (`plan.get_lag_correlation`: about 0.4%
   per lag, which adds a few percent for long boxcars).
 
-So **`S/N = boxcar_sum / sqrt(variance_grid[i])`**, with no need for a
+So **`S/N = boxcar_sum / sqrt(variance_grid[i])`** requires no empirical
 calibration run on noise or on an array of ones.
 
-This holds for stationary, uncorrelated dual-polarisation Gaussian noise with
-every channel active. Dead or zero-filled channels, correlated polarisations
-and non-stationary or impulsive noise make the true variance differ from the
-grid.
+Because detected dual-polarisation intensity in each channel follows a
+$\chi^2_4$ (Gamma) distribution rather than a Gaussian, the sum over
+`nchans · w` channel-samples is Gamma-distributed with roughly
+`2 · nchans · w` shape degrees of freedom (moment-matched to the variance
+grid). When `nchans · w` is modest (narrow widths and few channels, or heavy
+masking), the upper tail at a fixed S/N threshold is heavier than a standard
+normal tail; convert quoted S/N to tail probability using the Gamma survival
+function when setting tight false-alarm budgets.
+
+Dead or zero-filled channels, correlated polarisations, a bandpass slope within
+a channel, and non-stationary or impulsive noise make the true variance differ
+from the analytic grid. When per-block channel masks or dead channels are
+present, `CohFDMTPlan.get_effective_variance_grid(w, mask)` and
+`CohFDMTBoxcar` compute the masked variance over live channels only.
 
 ```{note}
 The statistics are per-block, so a very bright pulse slightly raises its own
@@ -250,6 +262,8 @@ box length, about `nchans` (no longer the number of channel samples summed).
   Pass device arrays (`DeviceSpan`, C++) to keep the input on the GPU.
 
 ```{seealso}
+- [Coherent search with candidates](coherent_boxcar.md) for `CohFDMTBoxcar`,
+  which searches the output as it is made.
 - [Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt) for
   measured throughput.
 - [Fourier-domain variants](fourier_variants.md) for FFTW planning and wisdom.

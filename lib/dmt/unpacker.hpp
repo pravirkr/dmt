@@ -6,6 +6,8 @@
  * blocks of complex float per polarisation and subband.
  */
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 
@@ -13,6 +15,15 @@
 #include "dmt/common/types.hpp"
 
 namespace dmt::utils {
+
+/// Sums over raw samples of one subband, per polarisation, as recorded
+/// (before a lower-sideband conjugation).
+struct BasebandRawStats {
+    uint64_t clips[2]{}; // real elements at the lowest or highest level
+    double sum_re[2]{};
+    double sum_im[2]{};
+    double power[2]{}; // sum of |x|^2
+};
 
 /**
  * @brief Decodes one baseband block (one span per subband group) into the
@@ -53,12 +64,22 @@ public:
      * @brief Decodes FFT block @p ifft of subband @p isub (both
      * polarisations, nbin samples each). No validation: call validate()
      * once per block of input first.
+     *
+     * With @p stats, also sums the block's own samples into it: [0, L) of
+     * every FFT block, and the rest of the last one, so the blocks of a
+     * subband count each raw sample once.
+     *
+     * Only the subband's first @p valid raw samples are data: later ones
+     * are written as zero and left out of @p stats.
      */
-    void unpack_block(std::span<const std::span<const uint8_t>> groups,
-                      SizeType isub,
-                      SizeType ifft,
-                      ComplexType* pol0,
-                      ComplexType* pol1) const noexcept;
+    void unpack_block(
+        std::span<const std::span<const uint8_t>> groups,
+        SizeType isub,
+        SizeType ifft,
+        ComplexType* pol0,
+        ComplexType* pol1,
+        BasebandRawStats* stats = nullptr,
+        SizeType valid = std::numeric_limits<SizeType>::max()) const noexcept;
 
     /**
      * @param groups One span per subband group, each input_size(g) bytes.

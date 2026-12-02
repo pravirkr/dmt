@@ -24,9 +24,12 @@ namespace {
 /// Lightweight driver for deferred boxcar-only memory sizing (no FDMT built).
 class SizingBoxcarDriver final : public detail::BoxcarDriver {
 public:
-    SizingBoxcarDriver(SizeType chunk, uint64_t latency)
+    // `keeps_rows`: what the FDMT driver of the backend answers to
+    // set_search_keep() (a GPU FDMT reads killed rows as zero itself).
+    SizingBoxcarDriver(SizeType chunk, uint64_t latency, bool keeps_rows)
         : m_chunk(chunk),
-          m_latency(latency) {}
+          m_latency(latency),
+          m_keeps_rows(keeps_rows) {}
 
     void search(std::span<const float> /*wf*/,
                 detail::FDMTSearchSink& /*sink*/) override {}
@@ -39,7 +42,7 @@ public:
         return true;
     }
     bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) override {
-        return true;
+        return m_keeps_rows;
     }
     [[nodiscard]] FDMTMemoryUsage memory() const noexcept override {
         return {};
@@ -55,6 +58,7 @@ public:
 private:
     SizeType m_chunk;
     uint64_t m_latency;
+    bool m_keeps_rows;
 };
 
 } // namespace
@@ -460,7 +464,8 @@ public:
             .search_only      = true,
             .defer_allocation = true,
         };
-        auto driver = std::make_unique<SizingBoxcarDriver>(sizing_chunk, 0);
+        auto driver = std::make_unique<SizingBoxcarDriver>(
+            sizing_chunk, 0, exec.backend != Backend::kCPU);
         std::unique_ptr<detail::FDMTBoxcarEngine> sizing;
         if (exec.backend == Backend::kCPU) {
             sizing = detail::make_fdmt_boxcar_cpu(plan, config, planes, cfg,

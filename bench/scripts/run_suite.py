@@ -241,8 +241,13 @@ def context_arg(ctx: dict[str, str]) -> str:
 
 
 def results_root(suite: str, config: str) -> Path:
-    """bench/results/<config> (bench/results/cfdmt for the CohFDMT suite)."""
-    return REPO / "bench" / "results" / ("cfdmt" if suite == "cfdmt" else config)
+    """bench/results/<config> (or bench/results/<suite> for baseband suites)."""
+    return (
+        REPO
+        / "bench"
+        / "results"
+        / (suite if suite in ("cfdmt", "cfdmt_boxcar") else config)
+    )
 
 
 def main() -> None:  # noqa: C901, PLR0912, PLR0915
@@ -293,10 +298,12 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     ap.add_argument(
         "--suite",
         default="main",
-        choices=["main", "boxcar", "cfdmt"],
+        choices=["main", "boxcar", "cfdmt", "cfdmt_boxcar"],
         help="main: the filterbank algorithms (FDMT, DDMT, ...); boxcar: "
         "FDMTBoxcar at the preset's reference point (parkes_uwl: plus the "
-        "real-time sweep); cfdmt: the CohFDMT baseband search",
+        "real-time sweep); cfdmt: the CohFDMT baseband search; cfdmt_boxcar: "
+        "GUPPI 820 MHz single/two-stage CohFDMTBoxcar, BasebandFilterbank "
+        "and dt_step=1 reference matrix",
     )
     ap.add_argument(
         "--config",
@@ -384,7 +391,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         "threads": str(args.threads),
         "fftw_planner": args.fftw_planner,
         "max_gib": f"{args.max_gb:g}",
-        "config": args.config if args.suite != "cfdmt" else "-",
+        "config": args.config if args.suite not in ("cfdmt", "cfdmt_boxcar") else "-",
         "screen_mode": (
             screen_spec or os.environ.get("DMT_BENCH_SCREEN") or "auto"
             if args.suite == "boxcar"
@@ -428,9 +435,12 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         if run_gpu:
             runs.append((gpu_kind, rf"^BM_fdmt_boxcar_(cuda/|rt/.*/{gpu_kind}/)"))
     else:
-        prefix, stem = (
-            ("cfdmt", "suite_cfdmt") if args.suite == "cfdmt" else ("suite", "suite")
-        )
+        if args.suite == "cfdmt":
+            prefix, stem = ("cfdmt", "suite_cfdmt")
+        elif args.suite == "cfdmt_boxcar":
+            prefix, stem = ("cfdmt_boxcar", "suite_cfdmt_boxcar")
+        else:
+            prefix, stem = ("suite", "suite")
         if args.cpu:
             runs.append(("cpu", rf"^{prefix}/.*/cpu[0-9]+/"))
         if run_gpu:
@@ -504,6 +514,8 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         print(f"[{kind}] done in {(time.monotonic() - start) / 60:.1f} min")
     if args.suite == "cfdmt":
         print("Next: python bench/scripts/plot_cfdmt.py")
+    elif args.suite == "cfdmt_boxcar":
+        print("Next: python bench/scripts/summarize_cfdmt_boxcar.py")
     elif args.suite == "boxcar" and args.config == "parkes_uwl":
         print("Next: python bench/scripts/plot_uwl.py")
     elif args.suite == "main":

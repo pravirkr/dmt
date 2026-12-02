@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -394,6 +395,8 @@ inline py::capsule keep_alive(DeviceTensor&& tensor) {
 template <typename T> constexpr DLDataType dl_dtype() noexcept {
     if constexpr (std::is_same_v<T, float>) {
         return {.code = kDLFloat, .bits = 32, .lanes = 1};
+    } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+        return {.code = kDLComplex, .bits = 64, .lanes = 1};
     } else if constexpr (std::is_same_v<T, int32_t>) {
         return {.code = kDLInt, .bits = 32, .lanes = 1};
     } else {
@@ -405,6 +408,8 @@ template <typename T> constexpr DLDataType dl_dtype() noexcept {
 template <typename T> constexpr const char* dtype_name() noexcept {
     if constexpr (std::is_same_v<T, float>) {
         return "float32";
+    } else if constexpr (std::is_same_v<T, std::complex<float>>) {
+        return "complex64";
     } else if constexpr (std::is_same_v<T, int32_t>) {
         return "int32";
     } else {

@@ -48,6 +48,10 @@ inline std::vector<CohFDMTConfig> cases() {
     auto longer         = small_config();
     longer.block_nsamps = SizeType{1} << 17;
     out.push_back(longer);
+    auto skewed           = small_config();
+    skewed.skewed_input   = true;
+    skewed.subband_groups = std::vector<SizeType>(skewed.nsub, 1);
+    out.push_back(skewed);
     return out;
 }
 
@@ -70,14 +74,15 @@ inline void check_impossible_cpu() {
     CHECK(e.spectrum > (SizeType{1} << 41));
 }
 
-/// The configuration of the GPU probe: about 48 GiB in all (32 GiB
-/// spectrum, 8 GiB waterfall, 8 GiB input copy), the fine FDMT just within
-/// its 32-bit GPU index range, which bounds every single buffer below any
-/// device's memory.
+/// The configuration of the GPU probe: about 54 GiB in all (37 GiB
+/// spectrum, 8 GiB waterfall, 8 GiB fine FDMT over DM 10-40), the fine FDMT
+/// just within its 32-bit GPU index range, which bounds every single buffer
+/// below any device's memory.
 inline CohFDMTConfig beyond_device_config() {
     auto cfg         = small_config();
     cfg.nsub         = 64;
     cfg.t_p          = 64.0E-6F;
+    cfg.dm_max       = 40.0F;
     cfg.block_nsamps = SizeType{1} << 25;
     return cfg;
 }

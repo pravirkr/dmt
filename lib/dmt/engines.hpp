@@ -17,10 +17,13 @@
 #include <string_view>
 #include <vector>
 
+#include "dmt/algorithms/baseband_dechirp.hpp"
+#include "dmt/algorithms/baseband_filterbank.hpp"
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
+#include "dmt/common/baseband.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -627,10 +630,18 @@ struct CohFDMTEngineConfig {
     /// Size every working buffer (and the fine FDMT) without allocating;
     /// allocate() allocates them (CohFDMT::estimate_memory()).
     bool defer_allocation{false};
+    /// Constructor kill mask: empty or nchans entries (0 = killed).
+    std::vector<uint8_t> kill_mask;
+    /// Step by step (CohFDMTBoxcar): also keep the search row tables
+    /// (CohFDMTEngine::search_row_offsets()).
+    bool stepwise{false};
 };
 
 // Stateless: one self-contained block per execute(), one input span per
-// subband group (raw bytes, decoded per the plan's BasebandFormat).
+// subband group (raw bytes, decoded per the plan's BasebandFormat). `valid`
+// is empty (the whole block is data) or holds, per subband in ascending
+// frequency, the raw samples of its block that are data (execute_tail());
+// the rest is searched as zeros and left out of the block statistics.
 class CohFDMTEngine {
 public:
     CohFDMTEngine()                                = default;
@@ -642,12 +653,56 @@ public:
 
     // Host memory: every backend.
     virtual void execute(std::span<const std::span<const uint8_t>> groups,
-                         std::span<float> dmt) = 0;
+                         std::span<float> dmt,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid) = 0;
 
     // Device memory: GPU backends.
     virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
                          DeviceSpan<float> dmt,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid,
                          Stream stream);
+
+    // Step by step (CohFDMTBoxcar), host memory: prepare() runs one
+    // block's front end (the execute() arguments without the output), then
+    // trial(k) runs coarse trial k and returns its fine FDMT output:
+    // get_ndm_fine() rows of get_fdmt_nsamps() samples, row r's
+    // get_output_nsamps() outputs starting at get_row_offsets()[r]. The
+    // span is valid until the next trial(), prepare() or execute().
+    // execute() is prepare() and then trial() for every k. A GPU engine
+    // takes host groups in prepare() (staged as in execute()) and returns
+    // trials on the device only, through trial_device().
+    virtual void prepare(std::span<const std::span<const uint8_t>> groups,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid);
+    [[nodiscard]] virtual std::span<const float> trial(SizeType k);
+    // Device memory (GPU backends): prepare() of device groups on `stream`,
+    // and trial k's fine output on the device, ordered on `stream`.
+    virtual void prepare(std::span<const DeviceSpan<const uint8_t>> groups,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid,
+                         Stream stream);
+    [[nodiscard]] virtual DeviceSpan<const float> trial_device(SizeType k,
+                                                               Stream stream);
+    // With CohFDMTEngineConfig::stepwise: where a trial's rows start in its
+    // output (r * get_fdmt_nsamps() + get_row_offsets()[r]) and their lags
+    // (all 0), as FDMTSearchInput::row_offset and row_lag: host arrays on
+    // the CPU, device arrays on a GPU. Null otherwise.
+    [[nodiscard]] virtual const SizeType* search_row_offsets() const noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual const uint64_t* search_row_lags() const noexcept {
+        return nullptr;
+    }
+
+    // Statistics of the last block (waits for its device work).
+    [[nodiscard]] virtual CohFDMTBlockStats block_stats() = 0;
+    // The channels the last block searched (nchans entries): kept by both
+    // masks and, with normalize, not dead, as CohFDMTBlockStats::live
+    // without the statistics. On a GPU, ordered on and synchronised with
+    // `stream`.
+    virtual void block_live(std::span<uint8_t> live, Stream stream);
 
     [[nodiscard]] virtual plans::CohFDMTMemoryUsage
     memory_usage() const noexcept = 0;
@@ -663,5 +718,98 @@ std::unique_ptr<CohFDMTEngine> make_cfdmt_cpu(const plans::CohFDMTPlan& plan,
                                               const CohFDMTEngineConfig& cfg);
 std::unique_ptr<CohFDMTEngine> make_cfdmt_gpu(const plans::CohFDMTPlan& plan,
                                               const CohFDMTEngineConfig& cfg);
+
+// ---------------------------------------------------------------------------
+// BasebandFilterbank
+// ---------------------------------------------------------------------------
+
+struct BasebandFilterbankGeometry;
+
+struct BasebandFilterbankEngineConfig {
+    Exec exec{};
+    bool defer_allocation{false};
+};
+
+class BasebandFilterbankEngine {
+public:
+    BasebandFilterbankEngine()                                = default;
+    virtual ~BasebandFilterbankEngine()                       = default;
+    BasebandFilterbankEngine(const BasebandFilterbankEngine&) = delete;
+    BasebandFilterbankEngine&
+    operator=(const BasebandFilterbankEngine&)                      = delete;
+    BasebandFilterbankEngine(BasebandFilterbankEngine&&)            = delete;
+    BasebandFilterbankEngine& operator=(BasebandFilterbankEngine&&) = delete;
+
+    // Host memory: every backend.
+    virtual void execute(std::span<const std::span<const uint8_t>> groups,
+                         std::span<float> out) = 0;
+
+    // Device memory: GPU backends.
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
+                         DeviceSpan<float> out,
+                         Stream stream);
+
+    [[nodiscard]] virtual BasebandFilterbankMemoryUsage
+    memory_usage() const noexcept = 0;
+
+    /// Allocates what a deferred construction sized (no-op otherwise).
+    virtual void allocate() = 0;
+
+protected:
+    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+};
+
+std::unique_ptr<BasebandFilterbankEngine>
+make_baseband_filterbank_cpu(const BasebandFilterbankGeometry& geom,
+                             const BasebandFilterbankEngineConfig& cfg);
+std::unique_ptr<BasebandFilterbankEngine>
+make_baseband_filterbank_gpu(const BasebandFilterbankGeometry& geom,
+                             const BasebandFilterbankEngineConfig& cfg);
+
+// ---------------------------------------------------------------------------
+// BasebandDechirp
+// ---------------------------------------------------------------------------
+
+struct BasebandDechirpGeometry;
+
+struct BasebandDechirpEngineConfig {
+    Exec exec{};
+    bool defer_allocation{false};
+};
+
+class BasebandDechirpEngine {
+public:
+    BasebandDechirpEngine()                                        = default;
+    virtual ~BasebandDechirpEngine()                               = default;
+    BasebandDechirpEngine(const BasebandDechirpEngine&)            = delete;
+    BasebandDechirpEngine& operator=(const BasebandDechirpEngine&) = delete;
+    BasebandDechirpEngine(BasebandDechirpEngine&&)                 = delete;
+    BasebandDechirpEngine& operator=(BasebandDechirpEngine&&)      = delete;
+
+    // Host memory: every backend.
+    virtual void execute(std::span<const std::span<const uint8_t>> groups,
+                         std::span<ComplexType> out) = 0;
+
+    // Device memory: GPU backends.
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
+                         DeviceSpan<ComplexType> out,
+                         Stream stream);
+
+    [[nodiscard]] virtual BasebandDechirpMemoryUsage
+    memory_usage() const noexcept = 0;
+
+    /// Allocates what a deferred construction sized (no-op otherwise).
+    virtual void allocate() = 0;
+
+protected:
+    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+};
+
+std::unique_ptr<BasebandDechirpEngine>
+make_baseband_dechirp_cpu(const BasebandDechirpGeometry& geom,
+                          const BasebandDechirpEngineConfig& cfg);
+std::unique_ptr<BasebandDechirpEngine>
+make_baseband_dechirp_gpu(const BasebandDechirpGeometry& geom,
+                          const BasebandDechirpEngineConfig& cfg);
 
 } // namespace dmt::algorithms::detail
