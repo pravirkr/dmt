@@ -125,8 +125,50 @@ With `backend="cuda"`, `execute` and `execute_tail` also take device arrays
 and search them on your stream. The call returns when the block is searched,
 and the candidates are in host memory.
 
+## Two-stage pre-dechirp (`BasebandDechirp`)
+
+At high DM and very fine time resolution (`n_p <= 4`, sub-2 µs on GBT 820 MHz),
+each subband's intra-channel dispersion at `dm_min` makes `CohFDMT`'s channel
+FFT length `mbin` exceed the 4096-bin fused GPU kernel limit, falling back to
+cuFFT with multi-GiB spectrum buffers.
+
+`BasebandDechirp` splits the work into two stages:
+
+1. **Stage 1 (`BasebandDechirp`)** coherently removes a fixed reference DM
+   (`dm_ref = dm_min`) per subband via all-pass phase-only overlap-save
+   convolution (folding each subband's fractional-sample read remainder into the
+   phase ramp), and writes ascending-frequency upper-sideband `complex64`
+   voltages in `FTPRI` order (`BasebandDechirp.output_format()`).
+2. **Stage 2 (`CohFDMTBoxcar` or `CohFDMT`)** searches `dm_min = 0` to
+   `dm_max = delta_dm` on the dechirped stream (`skewed_input=False`,
+   `format=BasebandDechirp.output_format()`). Because Stage 2 only sees the
+   residual sweep `delta_dm`, `mbin` stays `<= 4096` (fused GPU kernel) down to
+   `n_p = 2` (0.68 µs on GBT 820 MHz).
+
+On a GPU backend, `BasebandDechirp.execute` returns a device `complex64` array
+that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. For
+coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
+single-stage skewed `CohFDMTBoxcar` is faster; for `n_p = 8` at wide `delta_dm`
+and always for `n_p <= 4`, two-stage is 4.7–5.4× faster and uses 4–10× less
+engine memory.
+
+## Measured GUPPI 820 MHz runtime matrix
+
+Measured via `bench/scripts/run_suite.py --suite cfdmt_boxcar` on the stitched
+GBT 820 MHz GUPPI configuration (96 × 2.93 MHz, 660.84–942.09 MHz, DM 500 + ΔDM,
+`dt_step = 1`, `max_boxcar = 128`, 10 GiB budget):
+
+:::{dropdown} Full runtime and memory tables
+:icon: table
+
+```{include} ../../bench/results/cfdmt_boxcar/plots/cfdmt_boxcar_summary.md
+```
+:::
+
 ```{seealso}
 - [Coherent hybrid search](coherent_hybrid.md) for the transform, the DM grid
   and the input formats.
 - [Boxcar search](fdmt_boxcar.md) for the scorer and its settings.
+- [Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt) for
+  benchmark reproduction and machine details.
 ```

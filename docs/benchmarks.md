@@ -355,6 +355,35 @@ stage. Each extra
 coarse trial for a wider range adds its own inverse transforms and one fine
 FDMT.
 
+### GUPPI 820 MHz baseband search matrix
+
+The `cfdmt_boxcar` suite (`run_suite.py --suite cfdmt_boxcar`) measures the
+end-to-end baseband building blocks on a stitched GBT 820 MHz GUPPI band
+(96 × 2.93 MHz, 660.84–942.09 MHz, int8 FTPRI descending + lower sideband,
+DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`, 10 GiB budget):
+
+- **Single-stage skewed `CohFDMTBoxcar`** runs at 9.7–23.8× real time on the
+  GPU at 21.8 µs (`n_p = 64`), 5.0–20.1× at 10.9 µs (`n_p = 32`), 2.2–14.8× at
+  5.5 µs (`n_p = 16`), and 2.2–4.7× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
+  1.4–1.6 GiB of engine memory on the fused kernel. Eight CPU threads run above
+  real time at 21.8 µs and 10.9 µs for ΔDM ≤ 5 (1.4–1.9× RT) and at 5.5 µs for
+  ΔDM = 2 (1.25× RT).
+- **Two-stage `BasebandDechirp(500)` + `CohFDMTBoxcar(0, ΔDM)`** removes the
+  high-DM channel-FFT wall at `n_p <= 4`: at 1.37 µs (`n_p = 4`), it is
+  4.7–5.4× faster than single-stage (1.70× real time at ΔDM = 2) with 4–10×
+  less engine memory (0.60–1.58 GiB vs 5.88 GiB), and stays on the fused GPU
+  kernel down to 0.68 µs (`n_p = 2`).
+- **`BasebandFilterbank`** produces diagnostic and RFI views of a 179 ms raw
+  block in 3.9–4.2 ms on the GPU (43–46× real time, 64–72 MiB workspace) and
+  31–88 ms on 8 CPU threads (2.0–5.8× real time).
+
+:::{dropdown} Exact numbers (GUPPI 820 MHz matrix)
+:icon: table
+
+```{include} ../bench/results/cfdmt_boxcar/plots/cfdmt_boxcar_summary.md
+```
+:::
+
 ## Reproducing
 
 The suite, runner and plot scripts are in `bench/`; `bench/README.md` gives

@@ -96,12 +96,14 @@ set(BENCH_SOURCES_SUITE
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cpu.cpp
 )
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_SUITE_CUDA
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cuda.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cuda.cu
   )
   set_source_files_properties(
