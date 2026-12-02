@@ -86,6 +86,7 @@ exclude_patterns = [
     "pipeline_guide/fdmt_boxcar.md",
     "pipeline_guide/skewed_window_fdmt.md",
     "pipeline_guide/coherent_hybrid.md",
+    "pipeline_guide/coherent_boxcar.md",
     "pipeline_guide/performance.md",
 ]
 # "any" turns ordinary RST backticks into cross-references and fails the
@@ -547,14 +548,26 @@ Compute Engines (``dmt::algorithms``)
 .. doxygenvariable:: dmt::algorithms::kFDMTAutoFuse
    :project: dmt
 
-Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``)
-----------------------------------------------------
+Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``, ``CohFDMTBoxcar``)
+-----------------------------------------------------------------------
 
 .. doxygenclass:: dmt::algorithms::FDMTBoxcar
    :project: dmt
    :members:
 
 .. doxygenclass:: dmt::algorithms::FDMTFFTBoxcar
+   :project: dmt
+   :members:
+
+.. doxygenclass:: dmt::algorithms::CohFDMTBoxcar
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::CohFDMTBoxcarConfig
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::CohFDMTBoxcarMemoryUsage
    :project: dmt
    :members:
 

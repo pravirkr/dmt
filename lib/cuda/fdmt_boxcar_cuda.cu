@@ -710,7 +710,7 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
     m_work.wait();
     if (m_driver->stages_host_input()) {
         // The transform copies each chunk into its own reserved buffer.
-        (void)run_search({}, [&] {
+        (void)run_search({}, m_plan.get_nsamps(), [&] {
             if (!keep_rows({})) {
                 throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                        "): host staging "
@@ -739,28 +739,28 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const float> waterfall, Stream queue) {
         throw std::invalid_argument("FDMTBoxcar: expected packed uint8 input");
     }
     validate_input(waterfall.size());
-    return run_search(queue, [&] {
+    return run_search(queue, m_plan.get_nsamps(), [&] {
         m_driver->search(masked(waterfall, m_input_d, queue), *this, queue);
     });
 }
 
 template <typename Search>
-CandidateDeviceResultView
-FDMTBoxcarCudaEngine::run_search(Stream queue, const Search& search) {
+CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(
+    Stream queue, SizeType n, const Search& search) {
     const auto stream = static_cast<cudaStream_t>(queue.native);
     // Before the table uploads, which go to the current device.
     gpu_utils::set_device(m_device);
     m_work.order(stream);
     commit_block_noise(stream);
     try {
-        begin_result(m_plan.get_nsamps(), queue);
+        begin_result(n, queue);
         search();
     } catch (...) {
         undo_commit();
         throw;
     }
     m_noise_ring.finish_commit();
-    m_position += m_plan.get_nsamps();
+    m_position += n;
     finish_keep(stream);
     plane_counts(stream);
     shift_candidate_times(stream);
@@ -780,7 +780,7 @@ FDMTBoxcarCudaEngine::execute(std::span<const uint8_t> waterfall) {
     }
     gpu_utils::set_device(m_device);
     m_work.wait();
-    (void)run_search({}, [&] {
+    (void)run_search({}, m_plan.get_nsamps(), [&] {
         if (!keep_rows({})) {
             throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                    "): host staging "
@@ -795,7 +795,7 @@ CandidateDeviceResultView
 FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
                               Stream queue) {
     validate_packed(waterfall.size());
-    return run_search(queue, [&] {
+    return run_search(queue, m_plan.get_nsamps(), [&] {
         if (!keep_rows(queue)) {
             throw std::logic_error(
                 "FDMTBoxcar (" DMT_GPU_NAME
@@ -804,6 +804,32 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
         }
         m_driver->search(waterfall, m_config.input_nbits, *this, queue);
     });
+}
+
+CandidateResultView FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
+                                                         SizeType n) {
+    (void)execute_driven(first_sample, n, {});
+    return copy_result({});
+}
+
+CandidateDeviceResultView FDMTBoxcarCudaEngine::execute_driven(
+    uint64_t first_sample, SizeType n, Stream queue) {
+    if (n > m_plan.get_nsamps()) {
+        throw std::invalid_argument(
+            "FDMTBoxcar: driven block longer than the plan's nsamps");
+    }
+    if (first_sample > UINT64_MAX - n) {
+        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
+    }
+    const uint64_t position = m_position;
+    m_position              = first_sample;
+    try {
+        return run_search(queue, n,
+                          [&] { m_driver->search_driven(*this, queue); });
+    } catch (...) {
+        m_position = position;
+        throw;
+    }
 }
 
 bool FDMTBoxcarCudaEngine::zero_blocks() const noexcept {
@@ -949,6 +975,11 @@ SizeType FDMTBoxcarCudaEngine::block_noise_bytes() const noexcept {
     // Device bytes only (the host halves of the slots are not budgeted).
     return staging + (m_rows.size() * sizeof(uint64_t)) +
            (slot_count() * slot_floats() * sizeof(float));
+}
+
+SizeType FDMTBoxcarCudaEngine::block_noise_host_bytes() const noexcept {
+    // The table slots' pinned host halves (memory_usage() plan and host).
+    return slot_count() * slot_floats() * sizeof(float);
 }
 
 void FDMTBoxcarCudaEngine::enable_block_noise(

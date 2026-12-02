@@ -432,6 +432,83 @@ public:
                  std::span<const SizeType> valid) override {
         gpu_utils::set_device(m_device_id);
         check_output(dmt.size());
+        const auto d_groups = stage_host_groups(groups);
+        allocate_host_output();
+        cudaStream_t stream = m_host.stream();
+        m_fence.order(stream);
+        upload_mask(mask, stream);
+        upload_valid(valid, stream);
+        run(d_groups, groups, m_out.data(), stream);
+        const gpu_host::ChunkedStager::Segment seg{
+            dmt.data(), m_out.data(), m_plan.get_dmt_size() * sizeof(float)};
+        m_host.to_host(std::span(&seg, 1)); // synchronises the stream
+    }
+
+    void prepare(std::span<const std::span<const uint8_t>> groups,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid) override {
+        gpu_utils::set_device(m_device_id);
+        const auto d_groups = stage_host_groups(groups);
+        cudaStream_t stream = m_host.stream();
+        m_fence.order(stream);
+        upload_mask(mask, stream);
+        upload_valid(valid, stream);
+        m_prepared = false;
+        front_end(d_groups, groups, stream);
+        m_fence.mark(stream);
+        m_prepared = true;
+    }
+
+    void prepare(std::span<const DeviceSpan<const uint8_t>> groups,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid,
+                 Stream stream) override {
+        gpu_utils::set_device(m_device_id);
+        std::vector<cuda::std::span<const uint8_t>> d_groups;
+        d_groups.reserve(groups.size());
+        for (const auto& g : groups) {
+            d_groups.push_back(to_cuda(g));
+        }
+        const cudaStream_t s = to_cuda(stream);
+        m_fence.order(s);
+        upload_mask(mask, s);
+        upload_valid(valid, s);
+        m_prepared = false;
+        front_end(d_groups, {}, s);
+        m_fence.mark(s);
+        m_prepared = true;
+    }
+
+    [[nodiscard]] DeviceSpan<const float> trial_device(SizeType k,
+                                                       Stream stream) override {
+        if (!m_prepared) {
+            throw std::logic_error("CohFDMT: trial_device() before prepare()");
+        }
+        if (k >= m_plan.get_ndm_coh()) {
+            throw std::out_of_range(
+                fmt::format("CohFDMT: coarse trial {} out of range [0, {})", k,
+                            m_plan.get_ndm_coh()));
+        }
+        gpu_utils::set_device(m_device_id);
+        const cudaStream_t s = to_cuda(stream);
+        m_fence.order(s);
+        trial_run(k, s);
+        m_fence.mark(s);
+        return {m_fdmt_out.data(), fdmt_plan().get_dmt_size(),
+                Device{.backend = detail::kGPUBackend, .id = m_device_id}};
+    }
+
+    [[nodiscard]] const SizeType* search_row_offsets() const noexcept override {
+        return m_search_off.bytes() == 0 ? nullptr : m_search_off.data();
+    }
+    [[nodiscard]] const uint64_t* search_row_lags() const noexcept override {
+        return m_search_lag.bytes() == 0 ? nullptr : m_search_lag.data();
+    }
+
+    // Host groups' bytes in the engine's device copies (allocated by the
+    // first host call), checked against the plan.
+    std::vector<cuda::std::span<const uint8_t>>
+    stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
         const auto& sizes = m_plan.get_subband_groups();
         if (groups.size() != sizes.size()) {
             throw std::invalid_argument(
@@ -451,14 +528,7 @@ public:
         for (SizeType g = 0; g < groups.size(); ++g) {
             d_groups.emplace_back(m_raw[g].data(), groups[g].size());
         }
-        cudaStream_t stream = m_host.stream();
-        m_fence.order(stream);
-        upload_mask(mask, stream);
-        upload_valid(valid, stream);
-        run(d_groups, groups, m_out.data(), stream);
-        const gpu_host::ChunkedStager::Segment seg{
-            dmt.data(), m_out.data(), m_plan.get_dmt_size() * sizeof(float)};
-        m_host.to_host(std::span(&seg, 1)); // synchronises the stream
+        return d_groups;
     }
 
     void execute(std::span<const DeviceSpan<const uint8_t>> groups,
@@ -489,9 +559,10 @@ public:
         SizeType workspace =
             m_work.bytes() + m_chirp.bytes() + m_twiddle.bytes() +
             m_base.bytes() + m_inc.bytes() + m_ramp.bytes() + m_power.bytes() +
-            m_shifts.bytes() + m_offsets.bytes() + m_weights.bytes() +
-            m_keep.bytes() + m_live.bytes() + m_chpow.bytes() +
-            m_notch.bytes() + m_taper.bytes() + m_unpacker->memory_bytes();
+            m_shifts.bytes() + m_offsets.bytes() + m_search_off.bytes() +
+            m_search_lag.bytes() + m_weights.bytes() + m_keep.bytes() +
+            m_live.bytes() + m_chpow.bytes() + m_notch.bytes() +
+            m_taper.bytes() + m_unpacker->memory_bytes();
         for (const auto& f : m_fwd) {
             workspace += f->workspace_bytes();
         }
@@ -506,7 +577,9 @@ public:
         }
         workspace += m_nblocks.bytes();
 
-        const SizeType output_bytes = m_plan.get_dmt_size() * sizeof(float);
+        // Stepwise (CohFDMTBoxcar): trials stay on the device, no result.
+        const SizeType output_bytes =
+            m_stepwise ? 0 : m_plan.get_dmt_size() * sizeof(float);
         return {.spectrum  = m_spec.capacity() * sizeof(ComplexTypeGPU),
                 .waterfall = m_waterfall.capacity() * sizeof(float),
                 .fdmt =
@@ -516,6 +589,24 @@ public:
                 .pinned       = m_host.pinned_bytes(),
                 .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
                 .host_staging = input == 0 ? host_staging_bytes() : 0};
+    }
+
+    void block_live(std::span<uint8_t> live, Stream stream) override {
+        const auto nchans = m_plan.get_nchans();
+        if (live.size() != nchans) {
+            throw std::invalid_argument(
+                fmt::format("CohFDMT: block_live() takes {} entries, got {}",
+                            nchans, live.size()));
+        }
+        gpu_utils::set_device(m_device_id);
+        const cudaStream_t s = to_cuda(stream);
+        m_fence.order(s);
+        gpu_utils::check_gpu_call(cudaMemcpyAsync(live.data(), live_flags(),
+                                                  nchans,
+                                                  cudaMemcpyDeviceToHost, s),
+                                  "CohFDMT: live channel download failed");
+        gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
+                                  "CohFDMT: live channel sync failed");
     }
 
     [[nodiscard]] CohFDMTBlockStats block_stats() override {
@@ -615,6 +706,10 @@ private:
     DevBuf<unsigned long long> m_ramp; // (ndm_coh, nchans)
     DevBuf<int64_t> m_shifts;          // (ndm_coh, nchans)
     DevBuf<uint64_t> m_offsets;
+    DevBuf<SizeType> m_search_off; // stepwise: search_row_offsets()
+    DevBuf<uint64_t> m_search_lag; // stepwise: zeros
+    bool m_prepared{false};        // a block's front end ran (trial_device)
+    bool m_stepwise{false}; // CohFDMTEngineConfig::stepwise: no dense result
     DevBuf<float> m_waterfall;
     DevBuf<float> m_fdmt_out;
     DevBuf<float> m_out;                // host entry point only
@@ -715,6 +810,16 @@ private:
         m_shifts.upload(shifts);
         const auto& offs = m_plan.get_row_offsets();
         m_offsets.upload(std::vector<uint64_t>(offs.begin(), offs.end()));
+        m_stepwise = cfg.stepwise;
+        if (cfg.stepwise) {
+            const auto nf = m_plan.get_fdmt_nsamps();
+            std::vector<SizeType> off(offs.size());
+            for (SizeType r = 0; r < offs.size(); ++r) {
+                off[r] = (r * nf) + offs[r];
+            }
+            m_search_off.upload(off);
+            m_search_lag.upload(std::vector<uint64_t>(offs.size(), 0));
+        }
         m_keep_h = cfdmt::combine_masks(nchans, m_kill, {});
         m_keep.upload(m_keep_h);
         m_chunk_notch.assign(m_chunks.size(), {0, 0});
@@ -946,9 +1051,10 @@ private:
             "CohFDMT: valid-sample upload failed");
     }
 
-    // Device bytes of a host call's input and result copies.
+    // Device bytes of a host call's input and result copies (stepwise: the
+    // input only, as prepare() stages no result).
     [[nodiscard]] SizeType host_staging_bytes() const {
-        SizeType bytes = m_plan.get_dmt_size() * sizeof(float);
+        SizeType bytes = m_stepwise ? 0 : m_plan.get_dmt_size() * sizeof(float);
         for (SizeType g = 0; g < m_raw.size(); ++g) {
             bytes += m_plan.get_input_size(g);
         }
@@ -956,15 +1062,22 @@ private:
     }
 
     // The first host call allocates the device copies of its input and
-    // result (outside max_memory_bytes); device calls never need them.
+    // (execute()) result, outside max_memory_bytes; device calls never
+    // need them.
     void allocate_host_staging() {
-        if (m_out.capacity() != 0) {
-            return;
-        }
         for (SizeType g = 0; g < m_raw.size(); ++g) {
-            m_raw[g].reserve(m_plan.get_input_size(g));
+            if (m_raw[g].capacity() == 0) {
+                m_raw[g].reserve(m_plan.get_input_size(g));
+            }
         }
-        m_out.reserve(m_plan.get_dmt_size());
+        if (!m_stepwise) {
+            allocate_host_output();
+        }
+    }
+    void allocate_host_output() {
+        if (m_out.capacity() == 0) {
+            m_out.reserve(m_plan.get_dmt_size());
+        }
     }
 
     // The call's channel masks ANDed, and its notch intervals per front-end
@@ -1155,36 +1268,44 @@ private:
         }
     }
 
+    // Coarse trial k of the prepared block: chirp, coherent stage and the
+    // fine FDMT into m_fdmt_out.
+    void trial_run(SizeType k, cudaStream_t stream) {
+        const auto nchans = m_plan.get_nchans();
+        const auto mbin   = m_plan.get_mbin();
+        const auto nf     = m_plan.get_fdmt_nsamps();
+        cfdmt_gpu::chirp_kernel<<<grid_for(nchans * mbin), kBlock, 0, stream>>>(
+            m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
+            static_cast<unsigned long long>(k), nchans, mbin,
+            reinterpret_cast<float2*>(m_chirp.data()));
+        if (m_fused != nullptr) {
+            coherent_fused(k, stream);
+        } else {
+            coherent_cufft(k, stream);
+        }
+        gpu_utils::check_last_gpu_error("CohFDMT: coherent stage");
+        // No reset_history(): the FDMT window's lead-in keeps its history
+        // out of every cropped output (see CohFDMTPlan).
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): allocated
+        m_fdmt->execute(
+            DeviceSpan<const float>(m_waterfall.data(), nchans * nf),
+            DeviceSpan<float>(m_fdmt_out.data(), fdmt_plan().get_dmt_size()),
+            Stream{stream});
+    }
+
     void run(std::span<const cuda::std::span<const uint8_t>> d_groups,
              std::span<const std::span<const uint8_t>> h_groups,
              float* out,
              cudaStream_t stream) {
-        const auto nchans = m_plan.get_nchans();
-        const auto mbin   = m_plan.get_mbin();
-        const auto nf     = m_plan.get_fdmt_nsamps();
-        const auto nfine  = m_plan.get_ndm_fine();
-        const auto nout   = m_plan.get_output_nsamps();
+        const auto nf    = m_plan.get_fdmt_nsamps();
+        const auto nfine = m_plan.get_ndm_fine();
+        const auto nout  = m_plan.get_output_nsamps();
 
+        m_prepared = false;
         front_end(d_groups, h_groups, stream);
+        m_prepared = true;
         for (SizeType k = 0; k < m_plan.get_ndm_coh(); ++k) {
-            cfdmt_gpu::
-                chirp_kernel<<<grid_for(nchans * mbin), kBlock, 0, stream>>>(
-                    m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
-                    static_cast<unsigned long long>(k), nchans, mbin,
-                    reinterpret_cast<float2*>(m_chirp.data()));
-            if (m_fused != nullptr) {
-                coherent_fused(k, stream);
-            } else {
-                coherent_cufft(k, stream);
-            }
-            gpu_utils::check_last_gpu_error("CohFDMT: coherent stage");
-            // No reset_history(): the FDMT window's lead-in keeps its history
-            // out of every cropped output (see CohFDMTPlan).
-            m_fdmt->execute(
-                DeviceSpan<const float>(m_waterfall.data(), nchans * nf),
-                DeviceSpan<float>(m_fdmt_out.data(),
-                                  fdmt_plan().get_dmt_size()),
-                Stream{stream});
+            trial_run(k, stream);
             crop_kernel<<<grid_for(nfine * nout), kBlock, 0, stream>>>(
                 m_fdmt_out.data(), m_offsets.data(), nfine, nf, nout,
                 out + (k * nfine * nout));

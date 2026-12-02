@@ -11,12 +11,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
 
+#include "dmt/common/backend.hpp"
 #include "dmt/common/baseband.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
@@ -24,6 +28,37 @@
 #include "dmt/device_macros.hpp"
 #include "dmt/dm_utils.hpp"
 #include "dmt/unpacker.hpp"
+
+namespace dmt::plans::detail {
+
+/**
+ * Internal CohFDMT plans with a search lead-in (CohFDMTBoxcar). Every block
+ * returns get_output_nsamps() = core + lead_nsamps output samples: the first
+ * lead_nsamps repeat the previous block's last ones, so a stateless boxcar
+ * of up to lead_nsamps + 1 samples sees every window ending in the core.
+ * The stride stays core * n_p. An automatic block adds ceil(lead_nsamps /
+ * lc) FFT blocks to the block chosen without a lead-in and keeps its stride
+ * (min_useful_fraction and the mbin preference compare the block without
+ * them); an explicit block_nsamps keeps its length and gives up stride.
+ * Output sample 0 keeps its time (get_output_time_offset()).
+ */
+struct CohFDMTPlanAccess {
+    static CohFDMTPlan
+    make(const CohFDMTConfig& config,
+         SizeType lead_nsamps,
+         SizeType max_base_nfft  = std::numeric_limits<SizeType>::max(),
+         bool allow_prefer_short = true);
+    [[nodiscard]] static SizeType lead_nsamps(const CohFDMTPlan& plan) noexcept;
+    [[nodiscard]] static SizeType base_nfft(const CohFDMTPlan& plan) noexcept;
+    [[nodiscard]] static SizeType
+    min_base_nfft(const CohFDMTPlan& plan) noexcept;
+    [[nodiscard]] static SizeType
+    floor_base_nfft(const CohFDMTPlan& plan) noexcept;
+    [[nodiscard]] static bool
+    used_mbin_preference(const CohFDMTPlan& plan) noexcept;
+};
+
+} // namespace dmt::plans::detail
 
 namespace dmt::cfdmt {
 
@@ -345,6 +380,180 @@ make_block_stats(const plans::CohFDMTPlan& plan,
         }
     }
     return st;
+}
+
+// The largest subband read offset (0 without skewed_input).
+[[nodiscard]] inline SizeType max_read_offset(const plans::CohFDMTPlan& plan) {
+    const auto& off = plan.get_subband_read_offsets();
+    return off.empty() ? 0 : *std::ranges::max_element(off);
+}
+
+// execute_tail(): raw samples of each subband's block that are data, in
+// ascending frequency (subband s starts at its read offset). `what` names
+// the caller in the error.
+[[nodiscard]] inline std::vector<SizeType>
+tail_valid(const plans::CohFDMTPlan& plan, SizeType n_valid, const char* what) {
+    const SizeType block = plan.get_block_nsamps();
+    const SizeType limit = block + max_read_offset(plan);
+    if (n_valid == 0 || n_valid > limit) {
+        throw std::invalid_argument(
+            fmt::format("{}: execute_tail() n_valid={} must be in [1, {}] "
+                        "(block_nsamps {} + largest subband read offset {})",
+                        what, n_valid, limit, block, limit - block));
+    }
+    const auto& off = plan.get_subband_read_offsets();
+    const auto nsub = plan.get_nsub();
+    const bool desc = plan.get_format().descending;
+    std::vector<SizeType> valid(nsub);
+    for (SizeType isub = 0; isub < nsub; ++isub) {
+        const SizeType m = desc ? nsub - 1 - isub : isub;
+        valid[isub] = n_valid > off[m] ? std::min(block, n_valid - off[m]) : 0;
+    }
+    return valid;
+}
+
+// Leading outputs of a tail block that depend on data only: output j
+// needs at most block_nsamps - (nout - 1 - j) n_p samples of each
+// subband's block (consecutive outputs are n_p raw samples apart and a
+// whole block holds every output), so every n_p samples missing from
+// the subband with the largest read offset costs one output.
+[[nodiscard]] inline SizeType tail_outputs(const plans::CohFDMTPlan& plan,
+                                           SizeType n_valid) {
+    const SizeType missing =
+        plan.get_block_nsamps() + max_read_offset(plan) - n_valid;
+    const SizeType n_p  = plan.get_n_p();
+    const SizeType lost = (missing + n_p - 1) / n_p;
+    const SizeType nout = plan.get_output_nsamps();
+    return lost >= nout ? 0 : nout - lost;
+}
+
+/**
+ * Fits an automatic block (`config.block_nsamps == 0`) within
+ * `config.max_memory_bytes` against an engine's real deferred `budgeted()`
+ * bytes (not only CohFDMTPlan's lower-bound estimate).
+ *
+ * `build(plan, reuse_from)` returns a deferred state built on `plan`; when
+ * `reuse_from != nullptr`, `plan` shares its `mbin` so per-mbin tables (such
+ * as CohFDMTBoxcar's search planes) can be reused. `budgeted(state)` gives
+ * the bytes counted against `max_memory_bytes` and `plan_of(state)` gives
+ * `const plans::CohFDMTPlan&`.
+ *
+ * Returns immediately with zero extra builds when `max_memory_bytes == 0` or
+ * the initial plan's engine already fits. An explicit `block_nsamps` over
+ * budget throws; an automatic block binary-searches base FFT blocks in
+ * `[floor_base_nfft, base_nfft)` for the largest block clearing
+ * `min_useful_fraction` that fits, falling back to the non-preferred mbin if
+ * the mbin preference was active and cannot fit.
+ */
+template <typename Build, typename Budgeted, typename PlanOf>
+auto fit_auto_block(const CohFDMTConfig& config,
+                    SizeType lead_nsamps,
+                    Backend backend,
+                    const char* what,
+                    Build&& build,
+                    Budgeted&& budgeted,
+                    PlanOf&& plan_of) {
+    using Access          = plans::detail::CohFDMTPlanAccess;
+    const SizeType budget = config.max_memory_bytes;
+    const auto gib        = [](SizeType bytes) {
+        return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
+    };
+
+    auto first        = build(Access::make(config, lead_nsamps), nullptr);
+    using State       = decltype(first);
+    const auto needed = budgeted(first);
+    if (budget == 0 || needed <= budget) {
+        return first;
+    }
+    if (config.block_nsamps != 0) {
+        throw std::invalid_argument(
+            fmt::format("{}: this configuration needs {:.3f} GiB on {}, over "
+                        "max_memory_bytes ({:.3f} GiB)",
+                        what, gib(needed), to_string(backend), gib(budget)));
+    }
+
+    SizeType best_fail_bytes = needed;
+    SizeType best_fail_block = plan_of(first).get_block_nsamps();
+    bool held_by_floor       = Access::floor_base_nfft(plan_of(first)) >
+                               Access::min_base_nfft(plan_of(first));
+    const auto note_fail     = [&](const State& s, SizeType bytes) {
+        if (bytes < best_fail_bytes) {
+            best_fail_bytes = bytes;
+            best_fail_block = plan_of(s).get_block_nsamps();
+            held_by_floor   = Access::floor_base_nfft(plan_of(s)) >
+                              Access::min_base_nfft(plan_of(s));
+        }
+    };
+
+    const auto search_mbin =
+        [&](const State& initial,
+            bool allow_prefer_short) -> std::optional<State> {
+        const auto& p0 = plan_of(initial);
+        SizeType lo    = Access::floor_base_nfft(p0);
+        SizeType hi    = Access::base_nfft(p0);
+        if (lo >= hi) {
+            return std::nullopt;
+        }
+        auto best =
+            build(Access::make(config, lead_nsamps, lo, allow_prefer_short),
+                  &initial);
+        const SizeType need_lo = budgeted(best);
+        if (need_lo > budget) {
+            note_fail(best, need_lo);
+            return std::nullopt;
+        }
+        while (lo + 1 < hi) {
+            const SizeType mid = lo + ((hi - lo) / 2);
+            auto cand          = build(
+                Access::make(config, lead_nsamps, mid, allow_prefer_short),
+                &best);
+            if (budgeted(cand) <= budget) {
+                lo   = mid;
+                best = std::move(cand);
+            } else {
+                hi = mid;
+            }
+        }
+        return best;
+    };
+
+    if (auto fitted = search_mbin(first, true)) {
+        return std::move(*fitted);
+    }
+    if (Access::used_mbin_preference(plan_of(first))) {
+        try {
+            auto alt =
+                build(Access::make(config, lead_nsamps,
+                                   std::numeric_limits<SizeType>::max(), false),
+                      nullptr);
+            const SizeType alt_need = budgeted(alt);
+            if (alt_need <= budget) {
+                return alt;
+            }
+            note_fail(alt, alt_need);
+            if (auto fitted = search_mbin(alt, false)) {
+                return std::move(*fitted);
+            }
+        } catch (const std::invalid_argument& e) {
+            // The non-preferred mbin cannot meet the plan-level budget or
+            // min_useful_fraction either; report the best bound below.
+            static_cast<void>(e);
+        }
+    }
+    if (held_by_floor) {
+        throw std::invalid_argument(fmt::format(
+            "{}: min_useful_fraction={} needs block_nsamps={} and {:.3f} GiB "
+            "on {}, over max_memory_bytes ({:.3f} GiB); raise the budget, "
+            "lower min_useful_fraction or narrow the DM range",
+            what, config.min_useful_fraction, best_fail_block,
+            gib(best_fail_bytes), to_string(backend), gib(budget)));
+    }
+    throw std::invalid_argument(fmt::format(
+        "{}: the shortest valid block (block_nsamps={}) needs {:.3f} GiB on "
+        "{}, over max_memory_bytes ({:.3f} GiB); raise the budget or narrow "
+        "the DM range",
+        what, best_fail_block, gib(best_fail_bytes), to_string(backend),
+        gib(budget)));
 }
 
 } // namespace dmt::cfdmt

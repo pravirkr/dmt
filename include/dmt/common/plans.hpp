@@ -705,6 +705,11 @@ struct CohFDMTMemoryUsage {
  * and the time formula above are unchanged. Any subband_groups work: the
  * caller fills each subband of a group's span from its own offset.
  */
+class CohFDMTPlan;
+namespace detail {
+struct CohFDMTPlanAccess; // internal: plans with a search lead-in
+} // namespace detail
+
 class CohFDMTPlan {
 public:
     /**
@@ -754,6 +759,9 @@ public:
     [[nodiscard]] SizeType get_nchans() const noexcept;
     /// @brief Channel bandwidth in MHz
     [[nodiscard]] float get_bw_chan() const noexcept;
+    /// @brief Centre frequency of every fine channel in MHz, ascending
+    /// (`f_min + (c + 0.5) * bw_chan`, length `get_nchans()`)
+    [[nodiscard]] std::vector<double> get_channel_frequencies() const;
     /// @brief Output (detected) sampling interval in seconds (n_p * tbin)
     [[nodiscard]] float get_tsamp() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
@@ -783,6 +791,9 @@ public:
     [[nodiscard]] SizeType get_msamp() const noexcept;
     /// @brief Valid output samples per DM row per block
     [[nodiscard]] SizeType get_output_nsamps() const noexcept;
+    /// @brief Output samples each block repeats from the previous one
+    /// (0 on a plain plan; max_boxcar - 1 on CohFDMTBoxcar::get_plan())
+    [[nodiscard]] SizeType get_lead_in_nsamps() const noexcept;
     /// @brief Seconds from the block's first raw sample to output sample 0
     /// (arrival time at get_f_ref())
     [[nodiscard]] double get_output_time_offset() const noexcept;
@@ -836,6 +847,20 @@ public:
     get_channel_shifts(SizeType idm_coh) const;
     /// @brief Start of each fine row's output in the FDMT output row
     [[nodiscard]] const std::vector<SizeType>& get_row_offsets() const noexcept;
+    /**
+     * @brief DM-seam ownership, one flag per output row (get_ndm(), coarse-
+     * major): 1 if the row's DM lies in its coarse trial's cell.
+     *
+     * Neighbouring coarse windows overlap, so near a seam two rows of
+     * different trials search almost the same DM. Each DM belongs to one
+     * cell: trial k owns its fine rows of delay dt with -h < dt <= h, h the
+     * cell's half-width in fine delay samples (get_dm_step_coh() / 2), and
+     * trial 0 also owns dt = -h (dm_min). The rule compares the integer
+     * delays with one h, so a DM on a seam goes to the lower trial and no
+     * DM is owned twice. Rows outside [dm_min, dm_max] are not owned. Every
+     * row is still searched; the flag is for sifting candidates.
+     */
+    [[nodiscard]] const std::vector<uint8_t>& get_row_owned() const noexcept;
     /// @brief Largest residual intra-channel smearing of the coarse grid, in
     /// tsamp (bottom channel, window edge; <= smear_tol)
     [[nodiscard]] float get_intra_channel_smear() const noexcept;
@@ -894,6 +919,15 @@ public:
     [[nodiscard]] std::string summary() const;
 
 private:
+    friend struct detail::CohFDMTPlanAccess;
+    // Plan whose blocks also return the previous block's last lead_nsamps
+    // output samples, with an optional cap on automatic base FFT blocks and
+    // Gate-B mbin preference control (detail::CohFDMTPlanAccess).
+    CohFDMTPlan(const CohFDMTConfig& config,
+                SizeType lead_nsamps,
+                SizeType max_base_nfft,
+                bool allow_prefer_short);
+
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };

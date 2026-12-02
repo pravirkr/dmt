@@ -47,6 +47,15 @@ class TestPlan:
         assert plan.dmt_size == plan.ndm * plan.output_nsamps
         assert plan.input_size() == 4 * plan.block_nsamps * plan.nsub
         assert plan.intra_channel_smear <= 1.0
+        assert plan.lead_in_nsamps == 0
+        freqs = plan.channel_frequencies
+        assert freqs.dtype == np.float64
+        assert freqs.shape == (plan.nchans,)
+        np.testing.assert_allclose(
+            freqs,
+            plan.f_min + (np.arange(plan.nchans) + 0.5) * plan.bw_chan,
+            rtol=1e-12,
+        )
 
     def test_coarse_windows_tile_the_range(self) -> None:
         plan = CohFDMTPlan(small_config())

@@ -12,6 +12,7 @@
 #include "dmt/dmt.hpp"
 
 #include "bindings/bind.hpp"
+#include "bindings/boxcar_result.hpp"
 #include "dlpack_utils.hpp"
 #include "pybind_utils.hpp"
 
@@ -24,29 +25,6 @@ using algorithms::FDMTBoxcarMemoryUsage;
 using algorithms::FDMTFFTBoxcar;
 
 namespace {
-struct BoxcarResult {
-    py::array_t<RawCandidate> candidates;
-    CandidateCounts counts;
-    uint64_t input_sample_begin;
-    SizeType input_nsamps;
-    py::array_t<CandidateCounts> plane_counts;
-};
-BoxcarResult own_result(CandidateResultView view) {
-    py::array_t<RawCandidate> array(
-        static_cast<py::ssize_t>(view.candidates.size()));
-    if (!view.candidates.empty()) {
-        std::memcpy(array.mutable_data(), view.candidates.data(),
-                    view.candidates.size_bytes());
-    }
-    py::array_t<CandidateCounts> planes(
-        static_cast<py::ssize_t>(view.plane_counts.size()));
-    if (!view.plane_counts.empty()) {
-        std::memcpy(planes.mutable_data(), view.plane_counts.data(),
-                    view.plane_counts.size_bytes());
-    }
-    return {std::move(array), view, view.input_sample_begin, view.input_nsamps,
-            std::move(planes)};
-}
 
 // Device-memory execute() of FDMTBoxcar / FDMTFFTBoxcar: the block (float32,
 // or packed uint8 at the config's input_nbits) is read in place on the

@@ -77,7 +77,17 @@ public:
         m_w0.assign(nchans, 1.0F);
         m_w1.assign(nchans, 1.0F);
         m_off.assign(nchans, 0.0F);
-        m_live = cfdmt::combine_masks(nchans, m_kill, {});
+        m_live     = cfdmt::combine_masks(nchans, m_kill, {});
+        m_stepwise = cfg.stepwise;
+        if (cfg.stepwise) {
+            const auto nf    = plan.get_fdmt_nsamps();
+            const auto& offs = plan.get_row_offsets();
+            m_search_off.resize(offs.size());
+            for (SizeType r = 0; r < offs.size(); ++r) {
+                m_search_off[r] = (r * nf) + offs[r];
+            }
+            m_search_lag.assign(offs.size(), 0);
+        }
         m_raw_stats.resize(plan.get_nsub() * plan.get_nfft());
         if (plan.get_config().normalize) {
             m_deferred.assign(m_power,
@@ -128,18 +138,46 @@ public:
                 "(get_dmt_size()), got {}",
                 m_plan.get_dmt_size(), dmt.size()));
         }
-        m_valid.assign(valid.begin(), valid.end());
-        front_end(groups, mask, valid);
+        prepare(groups, mask, valid);
         const auto ndm_coh = m_plan.get_ndm_coh();
         for (SizeType k = 0; k < ndm_coh; ++k) {
-            // No reset_history(): the FDMT window's lead-in keeps its
-            // history out of every cropped output (see CohFDMTPlan).
-            coherent_trial(k);
-            // The facade allocates every engine it executes.
-            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-            m_fdmt->execute(m_waterfall, m_fdmt_out);
+            static_cast<void>(trial(k));
             crop_rows(k, dmt);
         }
+    }
+
+    void prepare(std::span<const std::span<const uint8_t>> groups,
+                 const CohFDMTMask& mask,
+                 std::span<const SizeType> valid) override {
+        m_valid.assign(valid.begin(), valid.end());
+        m_prepared = false;
+        front_end(groups, mask, valid);
+        m_prepared = true;
+    }
+
+    [[nodiscard]] std::span<const float> trial(SizeType k) override {
+        if (!m_prepared) {
+            throw std::logic_error("CohFDMT: trial() before prepare()");
+        }
+        if (k >= m_plan.get_ndm_coh()) {
+            throw std::out_of_range(
+                fmt::format("CohFDMT: coarse trial {} out of range [0, {})", k,
+                            m_plan.get_ndm_coh()));
+        }
+        // No reset_history(): the FDMT window's lead-in keeps its history
+        // out of every cropped output (see CohFDMTPlan).
+        coherent_trial(k);
+        // The facade allocates every engine it executes.
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        m_fdmt->execute(m_waterfall, m_fdmt_out);
+        return m_fdmt_out;
+    }
+
+    [[nodiscard]] const SizeType* search_row_offsets() const noexcept override {
+        return m_search_off.empty() ? nullptr : m_search_off.data();
+    }
+    [[nodiscard]] const uint64_t* search_row_lags() const noexcept override {
+        return m_search_lag.empty() ? nullptr : m_search_lag.data();
     }
 
     [[nodiscard]] plans::CohFDMTMemoryUsage
@@ -147,6 +185,9 @@ public:
         const auto fdmt_mem =
             m_fdmt ? m_fdmt->get_memory_usage() : m_fdmt_planned;
         const auto& d = m_deferred;
+        // Stepwise (CohFDMTBoxcar): trials are read in place, no result.
+        const SizeType output =
+            m_stepwise ? 0 : m_plan.get_dmt_size() * sizeof(float);
         return {.spectrum  = d.size(m_spec) * sizeof(ComplexType),
                 .waterfall = d.size(m_waterfall) * sizeof(float),
                 .fdmt = fdmt_mem.total() + (d.size(m_fdmt_out) * sizeof(float)),
@@ -159,8 +200,10 @@ public:
                       m_off.size() + m_chpow.size() + m_taper.size()) *
                      sizeof(float)) +
                     m_live.size() + m_kill.size() +
+                    (m_search_off.size() * sizeof(SizeType)) +
+                    (m_search_lag.size() * sizeof(uint64_t)) +
                     (m_raw_stats.size() * sizeof(utils::BasebandRawStats)),
-                .output = m_plan.get_dmt_size() * sizeof(float)};
+                .output = output};
     }
 
     [[nodiscard]] CohFDMTBlockStats block_stats() override {
@@ -181,6 +224,15 @@ public:
         return cfdmt::make_block_stats(m_plan, sub, m_chpow, m_live, m_valid);
     }
 
+    void block_live(std::span<uint8_t> live, Stream /*stream*/) override {
+        if (live.size() != m_live.size()) {
+            throw std::invalid_argument(
+                fmt::format("CohFDMT: block_live() takes {} entries, got {}",
+                            m_live.size(), live.size()));
+        }
+        std::ranges::copy(m_live, live.begin());
+    }
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return Backend::kCPU;
@@ -190,6 +242,11 @@ private:
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
     // The last call's raw samples per subband that are data (empty: all).
     std::vector<SizeType> m_valid;
+    bool m_prepared{false}; // a block's front end ran (trial() may run)
+    bool m_stepwise{false}; // CohFDMTEngineConfig::stepwise: no result
+    // CohFDMTEngineConfig::stepwise: search_row_offsets() / lags.
+    std::vector<SizeType> m_search_off;
+    std::vector<uint64_t> m_search_lag;
     int m_nthreads;
     static constexpr SizeType kChunk = 8;
     // Power partials per (sub, ifft, chan): |X0|^2, |X1|^2, X0 conj(X1).

@@ -10,6 +10,7 @@ adapters below.
 from __future__ import annotations
 
 import contextlib
+import threading
 import warnings
 from typing import TYPE_CHECKING, Any
 
@@ -772,8 +773,134 @@ class TestCohFDMT:
             coh.execute(xp.empty(coh.input_size() // 2, np.int16))
         with pytest.raises(TypeError, match="device array"):
             coh.execute([xp.asarray(data), data])
+        with pytest.raises(TypeError, match="not mixed"):
+            coh.execute([data, xp.asarray(data)])
+        notch = xp.asarray(np.array([[395.0, 396.0]], dtype=np.float64))
+        with pytest.raises(TypeError, match="device array"):
+            coh.execute(xp.asarray(data), notch=notch)
         with pytest.raises(ValueError, match="cpu backend"):
             CohFDMT(cfg).execute(xp.asarray(data))
+
+
+class TestCohFDMTBoxcar:
+    @staticmethod
+    def _config(**kw: object) -> dmtlib.CohFDMTBoxcarConfig:
+        cfdmt = dmtlib.CohFDMTConfig(
+            400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, block_nsamps=1 << 17, **kw
+        )
+        return dmtlib.CohFDMTBoxcarConfig(
+            cfdmt, dmtlib.BoxcarConfig(64, detect_thresh=7.0)
+        )
+
+    @staticmethod
+    def _block(search: dmtlib.CohFDMTBoxcar) -> np.ndarray:
+        """One block of noise with a pulse in its core."""
+        plan = search.plan
+        k = plan.ndm_coh // 2
+        dm = float(plan.dm_grid_coh[k])
+        t_ref = plan.output_time_offset + (plan.output_nsamps // 2) * plan.tsamp
+        t_inf = t_ref - dm / 2.41e-4 / plan.f_ref**2
+        v = dmtlib.simulate_baseband(
+            plan.f_center,
+            plan.bw_sub,
+            plan.nsub,
+            search.block_nsamps,
+            [(dm, t_inf, 1.0e4, 0.0)],
+            16.0,
+            31,
+            1,
+        )
+        return dmtlib.pack_baseband(v, plan.format, 1.0)
+
+    @staticmethod
+    def _same(a: dmtlib.BoxcarResult, b: dmtlib.BoxcarResult) -> None:
+        order = ["dm_idx", "peak_sample", "filter_idx"]
+        assert a.candidates.size > 0
+        assert (a.input_sample_begin, a.input_nsamps) == (
+            b.input_sample_begin,
+            b.input_nsamps,
+        )
+        np.testing.assert_array_equal(
+            np.sort(a.candidates, order=order), np.sort(b.candidates, order=order)
+        )
+
+    def test_execute_matches_host(self, cuda: str, xp: Lib) -> None:
+        # Host and device input on one GPU instance give the same candidates,
+        # with a per-call mask and on a caller's stream too.
+        search = dmtlib.CohFDMTBoxcar(self._config(), backend=cuda)
+        raw = self._block(search)
+        want = search.execute(raw)
+        search.reset_history()
+        got = search.execute(xp.asarray(raw))
+        assert isinstance(got.candidates, np.ndarray)
+        self._same(want, got)
+        nchans = search.plan.nchans
+        kill = np.ones(nchans, dtype=np.uint8)
+        kill[-nchans // 4 :] = 0
+        search.reset_history()
+        want = search.execute(raw, mask=kill)
+        stream = xp.stream()
+        with xp.use(stream):
+            d_raw = xp.asarray(raw)
+        search.reset_history()
+        got = search.execute(d_raw, mask=kill, stream=stream)
+        self._same(want, got)
+        np.testing.assert_array_equal(search.block_stats()["live"], kill)
+
+    def test_groups_complex64_and_tail(self, cuda: str, xp: Lib) -> None:
+        cfg = self._config(subband_groups=[6, 10])
+        search = dmtlib.CohFDMTBoxcar(cfg, backend=cuda)
+        raw = self._block(search)
+        cut = search.input_size(0)
+        groups = [raw[:cut], raw[cut:]]
+        want = search.execute(groups)
+        search.reset_history()
+        self._same(want, search.execute([xp.asarray(g) for g in groups]))
+        search32 = dmtlib.CohFDMTBoxcar(
+            self._config(format=dmtlib.BasebandFormat(nbits=32)), backend=cuda
+        )
+        # The same voltages as complex64 (one sample per (re, im) pair).
+        samples = raw.view(np.int8).astype(np.float32).view(np.complex64)
+        n_valid = search32.block_nsamps - 1000
+        want = search32.execute_tail(samples, n_valid)
+        search32.reset_history()
+        got = search32.execute_tail(xp.asarray(samples), n_valid)
+        self._same(want, got)
+        with pytest.raises(RuntimeError, match="reset_history"):
+            search32.execute(xp.asarray(samples))
+
+    def test_errors(self, cuda: str, xp: Lib) -> None:
+        cfg = self._config()
+        search = dmtlib.CohFDMTBoxcar(cfg, backend=cuda)
+        data = np.zeros(search.input_size(), dtype=np.uint8)
+        with pytest.raises(TypeError, match="stream"):
+            search.execute(data, stream=0)
+        with pytest.raises(TypeError, match="uint8 or int8"):
+            search.execute(xp.empty(search.input_size() // 2, np.int16))
+        with pytest.raises(TypeError, match="device array"):
+            search.execute([xp.asarray(data), data])
+        with pytest.raises(TypeError, match="not mixed"):
+            search.execute([data, xp.asarray(data)])
+        mask = xp.asarray(np.ones(search.plan.nchans, dtype=np.uint8))
+        with pytest.raises(TypeError, match="host array"):
+            search.execute(xp.asarray(data), mask=mask)
+        notch = xp.asarray(np.array([[395.0, 396.0]], dtype=np.float64))
+        with pytest.raises(TypeError, match="device array"):
+            search.execute(xp.asarray(data), notch=notch)
+        with pytest.raises(ValueError, match="cpu backend"):
+            dmtlib.CohFDMTBoxcar(cfg).execute(xp.asarray(data))
+
+    def test_device_call_does_not_allocate_host_staging(
+        self, cuda: str, xp: Lib
+    ) -> None:
+        search = dmtlib.CohFDMTBoxcar(self._config(), backend=cuda)
+        before = search.memory_usage
+        assert before.transform["host_staging"] > 0
+        raw = self._block(search)
+        search.execute(xp.asarray(raw))
+        after = search.memory_usage
+        assert after.transform["host_staging"] == before.transform["host_staging"]
+        assert after.budgeted == before.budgeted
 
 
 # Stream semantics checked against PyTorch and CuPy. Each producer holds its
@@ -1146,6 +1273,96 @@ class TestCudaArrayInterface:
         got = fdmt.execute(x)
         assert isinstance(got, cp.ndarray)
         np.testing.assert_array_equal(got.get(), want)
+
+
+class TestCohFDMTBoxcarStreams:
+    """Stream isolation and producer ordering for CohFDMTBoxcar device calls."""
+
+    def test_non_blocking_stream_isolation(self, cp: Any) -> None:  # noqa: ANN401
+        cfg = TestCohFDMTBoxcar._config()
+        search = dmtlib.CohFDMTBoxcar(cfg, backend="cuda")
+        raw = TestCohFDMTBoxcar._block(search)
+        want = search.execute(raw)
+        # Warm up kernels/cuFFT before gating an unrelated blocking stream.
+        nb = cp.cuda.Stream(non_blocking=True)
+        with nb:
+            d_raw = cp.asarray(raw)
+            search.reset_history()
+            search.execute(d_raw, stream=nb)
+        blocking = cp.cuda.Stream(non_blocking=False)
+        cp.cuda.Device().synchronize()
+
+        with _StreamGate() as gate:
+            gate.wait(blocking.ptr)
+            got: list[dmtlib.BoxcarResult] = []
+            err: list[BaseException] = []
+
+            def run() -> None:
+                try:
+                    with nb:
+                        search.reset_history()
+                        got.append(search.execute(d_raw, stream=nb))
+                except BaseException as exc:  # noqa: BLE001
+                    err.append(exc)
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            worker.join(timeout=5.0)
+            finished_while_gated = not worker.is_alive()
+            gate.release()
+            worker.join(timeout=10.0)
+
+        assert not err, f"worker failed: {err[0]!r}"
+        assert finished_while_gated
+        TestCohFDMTBoxcar._same(got[0], want)
+
+    @pytest.mark.parametrize("same_stream", [True, False])
+    def test_producer_ordering(
+        self,
+        cp: Any,  # noqa: ANN401
+        same_stream: bool,
+    ) -> None:
+        cfg = TestCohFDMTBoxcar._config()
+        search = dmtlib.CohFDMTBoxcar(cfg, backend="cuda")
+        raw = TestCohFDMTBoxcar._block(search)
+        want = search.execute(raw)
+        src = cp.asarray(raw)
+        # Warm up on a non-blocking stream.
+        prod = cp.cuda.Stream(non_blocking=True)
+        cons = prod if same_stream else cp.cuda.Stream(non_blocking=True)
+        with cons:
+            search.reset_history()
+            search.execute(src, stream=cons)
+        cp.cuda.Device().synchronize()
+
+        with _StreamGate() as gate:
+            with prod:
+                d_buf = cp.zeros_like(src)
+                gate.wait(prod.ptr)
+                d_buf[...] = src
+            got: list[dmtlib.BoxcarResult] = []
+            err: list[BaseException] = []
+
+            def run() -> None:
+                try:
+                    # Keep `prod` current so CuPy's __dlpack__(stream=cons)
+                    # emits the cross-stream dependency when cons != prod.
+                    with prod:
+                        search.reset_history()
+                        got.append(search.execute(d_buf, stream=cons))
+                except BaseException as exc:  # noqa: BLE001
+                    err.append(exc)
+
+            worker = threading.Thread(target=run)
+            worker.start()
+            worker.join(timeout=0.2)
+            assert worker.is_alive()  # must wait for producer gate
+            gate.release()
+            worker.join(timeout=10.0)
+            assert not worker.is_alive()
+
+        assert not err, f"worker failed: {err[0]!r}"
+        TestCohFDMTBoxcar._same(got[0], want)
 
 
 class _DLPackMask:

@@ -240,5 +240,33 @@ void CohFDMTEngine::execute(
     Stream /*stream*/) {
     throw_no_device_memory("CohFDMT::execute", backend());
 }
+void CohFDMTEngine::prepare(
+    std::span<const std::span<const uint8_t>> /*groups*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/) {
+    throw std::invalid_argument(
+        fmt::format("CohFDMT: step-by-step execution is not available on {}",
+                    to_string(backend())));
+}
+std::span<const float> CohFDMTEngine::trial(SizeType /*k*/) {
+    throw std::invalid_argument(
+        fmt::format("CohFDMT: step-by-step execution is not available on {}",
+                    to_string(backend())));
+}
+void CohFDMTEngine::prepare(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    const CohFDMTMask& /*mask*/,
+    std::span<const SizeType> /*valid*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("CohFDMT::prepare", backend());
+}
+void CohFDMTEngine::block_live(std::span<uint8_t> /*live*/, Stream /*stream*/) {
+    throw std::invalid_argument(fmt::format(
+        "CohFDMT: block_live() is not available on {}", to_string(backend())));
+}
+DeviceSpan<const float> CohFDMTEngine::trial_device(SizeType /*k*/,
+                                                    Stream /*stream*/) {
+    throw_no_device_memory("CohFDMT::trial_device", backend());
+}
 
 } // namespace dmt::algorithms::detail

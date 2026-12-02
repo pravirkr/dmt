@@ -4,6 +4,8 @@
 #include <complex>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -35,6 +37,15 @@ TEST_CASE("CohFDMTPlan geometry and exact coarse grid", "[cfdmt][cpu]") {
     CHECK(plan.get_nchans() == 64);
     CHECK(plan.get_tbin() == Catch::Approx(1.0E-6));
     CHECK(plan.get_tsamp() == Catch::Approx(4.0E-6));
+    CHECK(plan.get_lead_in_nsamps() == 0);
+    const auto freqs = plan.get_channel_frequencies();
+    REQUIRE(freqs.size() == plan.get_nchans());
+    for (SizeType c = 0; c < freqs.size(); ++c) {
+        CHECK(freqs[c] ==
+              Catch::Approx(static_cast<double>(plan.get_f_min()) +
+                            ((static_cast<double>(c) + 0.5) *
+                             static_cast<double>(plan.get_bw_chan()))));
+    }
     REQUIRE(plan.get_ndm_coh() > 1);
 
     SECTION("coarse windows tile [dm_min, dm_max]") {
@@ -490,6 +501,72 @@ TEST_CASE("CohFDMTPlan get_dm resolves adjacent rows at DM 520",
     CHECK(float_ties > 0); // the float grid alone cannot tell them apart
     CHECK_THROWS_AS(plan.get_dm(plan.get_ndm_coh(), 0), std::out_of_range);
     CHECK_THROWS_AS(plan.get_dm(0, nfine), std::out_of_range);
+}
+
+TEST_CASE("CohFDMTPlan owns every DM once across coarse seams",
+          "[cfdmt][cpu]") {
+    auto skewed         = small_config();
+    skewed.skewed_input = true;
+    for (const auto& base : {small_config(), skewed}) {
+        for (const SizeType dt_step : {1, 2, 4}) {
+            auto cfg    = base;
+            cfg.dt_step = dt_step;
+            CAPTURE(cfg.skewed_input, dt_step);
+            const CohFDMTPlan plan(cfg);
+            const auto ncoh  = plan.get_ndm_coh();
+            const auto nfine = plan.get_ndm_fine();
+            const auto& own  = plan.get_row_owned();
+            REQUIRE(ncoh >= 3);
+            REQUIRE(own.size() == plan.get_ndm());
+            const double dm_min = cfg.dm_min;
+            const double dm_max = cfg.dm_max;
+            const double step   = (dm_max - dm_min) / static_cast<double>(ncoh);
+            const double fine   = plan.get_dm(0, 1) - plan.get_dm(0, 0);
+            const double tol    = 1.0E-9 * dm_max;
+            std::vector<double> owned;
+            for (SizeType k = 0; k < ncoh; ++k) {
+                SizeType n = 0;
+                for (SizeType r = 0; r < nfine; ++r) {
+                    if (own[(k * nfine) + r] == 0) {
+                        continue;
+                    }
+                    ++n;
+                    const double dm = plan.get_dm(k, r);
+                    const double lo = dm_min + (static_cast<double>(k) * step);
+                    // In its own cell (ties to the lower trial).
+                    CHECK(dm >= lo - tol);
+                    CHECK(dm <= lo + step + tol);
+                    owned.push_back(dm);
+                }
+                CHECK(n > 0);
+            }
+            // Strictly increasing over the grid order: no DM owned twice.
+            for (SizeType i = 1; i < owned.size(); ++i) {
+                CHECK(owned[i] > owned[i - 1]);
+            }
+            // No hole: every row inside [dm_min, dm_max) has an owned row
+            // within one fine step; the owned rows reach both ends.
+            CHECK(owned.front() <= dm_min + fine + tol);
+            CHECK(owned.back() >= dm_max - fine - tol);
+            for (SizeType k = 0; k < ncoh; ++k) {
+                for (SizeType r = 0; r < nfine; ++r) {
+                    const double dm = plan.get_dm(k, r);
+                    if (dm < dm_min || dm >= dm_max) {
+                        continue;
+                    }
+                    const auto it = std::ranges::lower_bound(owned, dm);
+                    double near   = std::numeric_limits<double>::max();
+                    if (it != owned.end()) {
+                        near = *it - dm;
+                    }
+                    if (it != owned.begin()) {
+                        near = std::min(near, dm - *std::prev(it));
+                    }
+                    CHECK(near <= fine + tol);
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("CohFDMTPlan keeps the variance grids it computed", "[cfdmt][cpu]") {

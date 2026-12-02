@@ -1220,6 +1220,35 @@ inline void check_useful_floor_and_budget(const Exec& exec) {
                     std::invalid_argument);
     over.max_memory_bytes = usage.total();
     CHECK(CohFDMT::estimate_memory(over, exec).total() == usage.total());
+
+    // An automatic block (block_nsamps = 0) with max_memory_bytes just below
+    // the default engine's memory shrinks to fit rather than throwing.
+    auto auto_tight             = cfg;
+    auto_tight.block_nsamps     = 0;
+    auto_tight.max_memory_bytes = usage.total() - 1;
+    const auto shrunk_est       = CohFDMT::estimate_memory(auto_tight, exec);
+    const CohFDMT shrunk(auto_tight, exec);
+    CHECK(shrunk.get_memory_usage().total() == shrunk_est.total());
+    CHECK(shrunk.get_memory_usage().total() <= auto_tight.max_memory_bytes);
+    CHECK(shrunk.get_block_nsamps() < free_plan.get_block_nsamps());
+
+    // When the budget is below the engine's memory at the min_useful_fraction
+    // floor, both constructor and estimate throw naming the floor.
+    auto engine_floor                = cfg;
+    engine_floor.min_useful_fraction = 0.9F;
+    const auto ef_usage = CohFDMT::estimate_memory(engine_floor, exec);
+    engine_floor.max_memory_bytes = ef_usage.total() - 1;
+    try {
+        const CohFDMT s(engine_floor, exec);
+        FAIL("expected std::invalid_argument");
+    } catch (const std::invalid_argument& e) {
+        const std::string msg = e.what();
+        CAPTURE(msg);
+        CHECK(msg.find("min_useful_fraction") != std::string::npos);
+        CHECK(msg.find("GiB") != std::string::npos);
+    }
+    CHECK_THROWS_AS(CohFDMT::estimate_memory(engine_floor, exec),
+                    std::invalid_argument);
 }
 
 } // namespace dmt::test::cfdmt

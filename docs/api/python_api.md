@@ -218,6 +218,15 @@ it with any result you publish.
    :undoc-members:
    :show-inheritance:
 
+.. autoclass:: dmtlib.CohFDMTBoxcar
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: dmtlib.CohFDMTBoxcarConfig
+   :members:
+   :undoc-members:
+
 .. autoclass:: dmtlib.BoxcarConfig
    :members:
    :undoc-members:
@@ -247,6 +256,10 @@ it with any result you publish.
    :undoc-members:
 
 .. autoclass:: dmtlib.FDMTBoxcarMemoryEstimate
+   :members:
+   :undoc-members:
+
+.. autoclass:: dmtlib.CohFDMTBoxcarMemoryUsage
    :members:
    :undoc-members:
 

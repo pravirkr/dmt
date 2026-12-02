@@ -18,6 +18,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/cfdmt_common.hpp"
 #include "dmt/engines.hpp"
 
 namespace dmt::algorithms {
@@ -86,72 +87,61 @@ public:
     Impl(const CohFDMTConfig& config,
          Exec exec,
          std::span<const uint8_t> kill_mask,
-         bool estimate_only = false)
-        : m_plan(config),
-          m_cfg{.exec             = exec,
-                .defer_allocation = true,
-                .kill_mask = checked_mask(m_plan.get_nchans(), kill_mask)},
-          m_engine(make_cfdmt_engine(m_plan, m_cfg)) {
-        const SizeType budget = config.max_memory_bytes;
-        const SizeType needed = m_engine->memory_usage().total();
-        if (budget != 0 && needed > budget) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT: this configuration needs {:.3f} GiB on {}, over "
-                "max_memory_bytes ({:.3f} GiB)",
-                static_cast<double>(needed) / (1ULL << 30U),
-                to_string(exec.backend),
-                static_cast<double>(budget) / (1ULL << 30U)));
-        }
+         bool estimate_only = false) {
+        m_cfg.exec             = exec;
+        m_cfg.defer_allocation = true;
+        struct Built {
+            std::unique_ptr<plans::CohFDMTPlan> plan;
+            std::unique_ptr<detail::CohFDMTEngine> engine;
+            Built(std::unique_ptr<plans::CohFDMTPlan> p,
+                  std::unique_ptr<detail::CohFDMTEngine> e) noexcept
+                : plan(std::move(p)),
+                  engine(std::move(e)) {}
+            Built(Built&&) noexcept = default;
+            Built& operator=(Built&& other) noexcept {
+                if (this != &other) {
+                    engine.reset();
+                    plan   = std::move(other.plan);
+                    engine = std::move(other.engine);
+                }
+                return *this;
+            }
+            Built(const Built&)            = delete;
+            Built& operator=(const Built&) = delete;
+            ~Built()                       = default;
+        };
+        auto built = cfdmt::fit_auto_block(
+            config, 0, exec.backend, "CohFDMT",
+            [&](plans::CohFDMTPlan plan, const Built* /*reuse*/) -> Built {
+                if (m_cfg.kill_mask.empty() && !kill_mask.empty()) {
+                    m_cfg.kill_mask =
+                        checked_mask(plan.get_nchans(), kill_mask);
+                }
+                auto ptr =
+                    std::make_unique<plans::CohFDMTPlan>(std::move(plan));
+                auto eng = make_cfdmt_engine(*ptr, m_cfg);
+                return {std::move(ptr), std::move(eng)};
+            },
+            [](const Built& b) { return b.engine->memory_usage().total(); },
+            [](const Built& b) -> const plans::CohFDMTPlan& {
+                return *b.plan;
+            });
+        m_plan   = std::move(built.plan);
+        m_engine = std::move(built.engine);
         if (!estimate_only) {
             m_engine->allocate();
         }
     }
 
-    // Largest subband read offset (0 without skewed_input).
-    [[nodiscard]] SizeType max_read_offset() const {
-        const auto& off = m_plan.get_subband_read_offsets();
-        return off.empty() ? 0 : *std::ranges::max_element(off);
-    }
-
-    // execute_tail(): raw samples of each subband's block that are data, in
-    // ascending frequency (subband s starts at its read offset).
     [[nodiscard]] std::vector<SizeType> tail_valid(SizeType n_valid) const {
-        const SizeType block = m_plan.get_block_nsamps();
-        const SizeType limit = block + max_read_offset();
-        if (n_valid == 0 || n_valid > limit) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT: execute_tail() n_valid={} must be in [1, {}] "
-                "(block_nsamps {} + largest subband read offset {})",
-                n_valid, limit, block, limit - block));
-        }
-        const auto& off = m_plan.get_subband_read_offsets();
-        const auto nsub = m_plan.get_nsub();
-        const bool desc = m_plan.get_format().descending;
-        std::vector<SizeType> valid(nsub);
-        for (SizeType isub = 0; isub < nsub; ++isub) {
-            const SizeType m = desc ? nsub - 1 - isub : isub;
-            valid[isub] =
-                n_valid > off[m] ? std::min(block, n_valid - off[m]) : 0;
-        }
-        return valid;
+        return cfdmt::tail_valid(*m_plan, n_valid, "CohFDMT");
     }
-
-    // Leading outputs of a tail block that depend on data only: output j
-    // needs at most block_nsamps - (nout - 1 - j) n_p samples of each
-    // subband's block (consecutive outputs are n_p raw samples apart and a
-    // whole block holds every output), so every n_p samples missing from
-    // the subband with the largest read offset costs one output.
     [[nodiscard]] SizeType tail_outputs(SizeType n_valid) const {
-        const SizeType missing =
-            m_plan.get_block_nsamps() + max_read_offset() - n_valid;
-        const SizeType n_p  = m_plan.get_n_p();
-        const SizeType lost = (missing + n_p - 1) / n_p;
-        const SizeType nout = m_plan.get_output_nsamps();
-        return lost >= nout ? 0 : nout - lost;
+        return cfdmt::tail_outputs(*m_plan, n_valid);
     }
 
-    // The engine holds a reference to m_plan; declaration order matters.
-    plans::CohFDMTPlan m_plan;
+    // The engine holds a reference to *m_plan; declaration order matters.
+    std::unique_ptr<plans::CohFDMTPlan> m_plan;
     detail::CohFDMTEngineConfig m_cfg;
     std::unique_ptr<detail::CohFDMTEngine> m_engine;
     // execute() is const but runs on the engine's buffers: calls from
@@ -170,7 +160,7 @@ CohFDMT::CohFDMT(CohFDMT&& other) noexcept            = default;
 CohFDMT& CohFDMT::operator=(CohFDMT&& other) noexcept = default;
 
 const plans::CohFDMTPlan& CohFDMT::get_plan() const noexcept {
-    return m_impl->m_plan;
+    return *m_impl->m_plan;
 }
 Backend CohFDMT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
 int CohFDMT::nthreads() const noexcept {
@@ -181,22 +171,22 @@ int CohFDMT::device() const noexcept {
     return backend() == Backend::kCPU ? -1 : m_impl->m_cfg.exec.device;
 }
 SizeType CohFDMT::get_block_nsamps() const noexcept {
-    return m_impl->m_plan.get_block_nsamps();
+    return m_impl->m_plan->get_block_nsamps();
 }
 SizeType CohFDMT::get_stride_nsamps() const noexcept {
-    return m_impl->m_plan.get_stride_nsamps();
+    return m_impl->m_plan->get_stride_nsamps();
 }
 SizeType CohFDMT::get_output_nsamps() const noexcept {
-    return m_impl->m_plan.get_output_nsamps();
+    return m_impl->m_plan->get_output_nsamps();
 }
 SizeType CohFDMT::get_input_size(SizeType igroup) const {
-    return m_impl->m_plan.get_input_size(igroup);
+    return m_impl->m_plan->get_input_size(igroup);
 }
 SizeType CohFDMT::get_dmt_size() const noexcept {
-    return m_impl->m_plan.get_dmt_size();
+    return m_impl->m_plan->get_dmt_size();
 }
 SizeType CohFDMT::get_buffer_size() const noexcept {
-    return m_impl->m_plan.get_buffer_size();
+    return m_impl->m_plan->get_buffer_size();
 }
 plans::CohFDMTMemoryUsage CohFDMT::get_memory_usage() const noexcept {
     return m_impl->m_engine->memory_usage();
@@ -246,7 +236,7 @@ void CohFDMT::execute(std::span<const DataType> data_in,
                       std::span<float> dmt,
                       const CohFDMTMask& mask) const {
     const std::span<const uint8_t> group = as_bytes_view(data_in);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), dmt, mask, {});
 }
@@ -264,7 +254,7 @@ void CohFDMT::execute(std::span<const std::span<const DataType>> groups,
     for (const auto& g : groups) {
         bytes.push_back(as_bytes_view(g));
     }
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, dmt, mask, {});
 }
@@ -284,7 +274,7 @@ void CohFDMT::execute(DeviceSpan<const DataType> d_data_in,
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
     const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_dmt, mask, {}, stream);
 }
@@ -308,7 +298,7 @@ void CohFDMT::execute(std::span<const DeviceSpan<const DataType>> d_groups,
     }
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_dmt, mask, {}, stream);
 }
@@ -326,7 +316,7 @@ SizeType CohFDMT::execute_tail(std::span<const DataType> data_in,
                                const CohFDMTMask& mask) const {
     const std::span<const uint8_t> group = as_bytes_view(data_in);
     const auto valid                     = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), dmt, mask, valid);
     return m_impl->tail_outputs(n_valid);
@@ -350,7 +340,7 @@ CohFDMT::execute_tail(std::span<const std::span<const DataType>> groups,
         bytes.push_back(as_bytes_view(g));
     }
     const auto valid = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, dmt, mask, valid);
     return m_impl->tail_outputs(n_valid);
@@ -374,7 +364,7 @@ SizeType CohFDMT::execute_tail(DeviceSpan<const DataType> d_data_in,
                          "CohFDMT::execute_tail");
     const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
     const auto valid                      = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_dmt, mask, valid, stream);
     return m_impl->tail_outputs(n_valid);
@@ -404,7 +394,7 @@ CohFDMT::execute_tail(std::span<const DeviceSpan<const DataType>> d_groups,
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute_tail");
     const auto valid = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(m_impl->m_plan);
+    check_input_type<DataType>(*m_impl->m_plan);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_dmt, mask, valid, stream);
     return m_impl->tail_outputs(n_valid);

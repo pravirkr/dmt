@@ -630,6 +630,9 @@ struct CohFDMTEngineConfig {
     bool defer_allocation{false};
     /// Constructor kill mask: empty or nchans entries (0 = killed).
     std::vector<uint8_t> kill_mask;
+    /// Step by step (CohFDMTBoxcar): also keep the search row tables
+    /// (CohFDMTEngine::search_row_offsets()).
+    bool stepwise{false};
 };
 
 // Stateless: one self-contained block per execute(), one input span per
@@ -659,8 +662,45 @@ public:
                          std::span<const SizeType> valid,
                          Stream stream);
 
+    // Step by step (CohFDMTBoxcar), host memory: prepare() runs one
+    // block's front end (the execute() arguments without the output), then
+    // trial(k) runs coarse trial k and returns its fine FDMT output:
+    // get_ndm_fine() rows of get_fdmt_nsamps() samples, row r's
+    // get_output_nsamps() outputs starting at get_row_offsets()[r]. The
+    // span is valid until the next trial(), prepare() or execute().
+    // execute() is prepare() and then trial() for every k. A GPU engine
+    // takes host groups in prepare() (staged as in execute()) and returns
+    // trials on the device only, through trial_device().
+    virtual void prepare(std::span<const std::span<const uint8_t>> groups,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid);
+    [[nodiscard]] virtual std::span<const float> trial(SizeType k);
+    // Device memory (GPU backends): prepare() of device groups on `stream`,
+    // and trial k's fine output on the device, ordered on `stream`.
+    virtual void prepare(std::span<const DeviceSpan<const uint8_t>> groups,
+                         const CohFDMTMask& mask,
+                         std::span<const SizeType> valid,
+                         Stream stream);
+    [[nodiscard]] virtual DeviceSpan<const float> trial_device(SizeType k,
+                                                               Stream stream);
+    // With CohFDMTEngineConfig::stepwise: where a trial's rows start in its
+    // output (r * get_fdmt_nsamps() + get_row_offsets()[r]) and their lags
+    // (all 0), as FDMTSearchInput::row_offset and row_lag: host arrays on
+    // the CPU, device arrays on a GPU. Null otherwise.
+    [[nodiscard]] virtual const SizeType* search_row_offsets() const noexcept {
+        return nullptr;
+    }
+    [[nodiscard]] virtual const uint64_t* search_row_lags() const noexcept {
+        return nullptr;
+    }
+
     // Statistics of the last block (waits for its device work).
     [[nodiscard]] virtual CohFDMTBlockStats block_stats() = 0;
+    // The channels the last block searched (nchans entries): kept by both
+    // masks and, with normalize, not dead, as CohFDMTBlockStats::live
+    // without the statistics. On a GPU, ordered on and synchronised with
+    // `stream`.
+    virtual void block_live(std::span<uint8_t> live, Stream stream);
 
     [[nodiscard]] virtual plans::CohFDMTMemoryUsage
     memory_usage() const noexcept = 0;

@@ -250,6 +250,8 @@ box length, about `nchans` (no longer the number of channel samples summed).
   Pass device arrays (`DeviceSpan`, C++) to keep the input on the GPU.
 
 ```{seealso}
+- [Coherent search with candidates](coherent_boxcar.md) for `CohFDMTBoxcar`,
+  which searches the output as it is made.
 - [Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt) for
   measured throughput.
 - [Fourier-domain variants](fourier_variants.md) for FFTW planning and wisdom.

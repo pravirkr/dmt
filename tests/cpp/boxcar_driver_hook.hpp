@@ -117,6 +117,10 @@ private:
             m_hook.trip();
             m_inner->search_zero(sink);
         }
+        void search_driven(FDMTSearchSink& sink, Stream stream) override {
+            m_hook.trip();
+            m_inner->search_driven(sink, stream);
+        }
         void reset(Stream stream) override { m_inner->reset(stream); }
         void allocate() override { m_inner->allocate(); }
         [[nodiscard]] bool stages_host_input() const noexcept override {

@@ -533,6 +533,13 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("n_p", &CohFDMTPlan::get_n_p)
         .def_property_readonly("nchans", &CohFDMTPlan::get_nchans)
         .def_property_readonly("bw_chan", &CohFDMTPlan::get_bw_chan)
+        .def_property_readonly(
+            "channel_frequencies",
+            [](const CohFDMTPlan& p) {
+                return as_pyarray(p.get_channel_frequencies());
+            },
+            "Centre frequency of every fine channel in MHz, ascending "
+            "(float64 array of length ``nchans``).")
         .def_property_readonly("tsamp", &CohFDMTPlan::get_tsamp)
         .def_property_readonly("f_ref", &CohFDMTPlan::get_f_ref)
         .def_property_readonly("nbin", &CohFDMTPlan::get_nbin)
@@ -545,6 +552,10 @@ void bind_plans(py::module_& mod) {
                                &CohFDMTPlan::get_overlap_nsamps)
         .def_property_readonly("msamp", &CohFDMTPlan::get_msamp)
         .def_property_readonly("output_nsamps", &CohFDMTPlan::get_output_nsamps)
+        .def_property_readonly(
+            "lead_in_nsamps", &CohFDMTPlan::get_lead_in_nsamps,
+            "Output samples each block repeats from the previous one (0 on a "
+            "plain plan; ``max_boxcar - 1`` on ``CohFDMTBoxcar.plan``).")
         .def_property_readonly("output_time_offset",
                                &CohFDMTPlan::get_output_time_offset)
         .def_property_readonly(
@@ -595,6 +606,17 @@ void bind_plans(py::module_& mod) {
             "block and steps back at the next one (piecewise monotonic): "
             "sort, or search per block, where one increasing DM axis is "
             "needed.")
+        .def_property_readonly(
+            "row_owned",
+            [](const CohFDMTPlan& p) {
+                return as_pyarray_ref(p.get_row_owned());
+            },
+            "uint8 flag of every output row (``dm_grid_final`` order): 1 if "
+            "the row owns its DM. Neighbouring coarse windows overlap; trial "
+            "k owns its fine rows of delay dt with -h < dt <= h (h = half "
+            "the coarse step in fine delay samples; trial 0 also owns "
+            "dt = -h), so each DM in [dm_min, dm_max] has one owner. Every "
+            "row is searched; use the flag to sift candidates.")
         .def("get_dm", &CohFDMTPlan::get_dm, "idm_coh"_a, "idm_fine"_a,
              "DM of output row (``idm_coh``, ``idm_fine``) in double "
              "precision: ``dm_grid_final[idm_coh * ndm_fine + idm_fine]`` "

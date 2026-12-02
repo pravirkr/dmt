@@ -19,11 +19,14 @@
 #include "dmt/utils/simulate.hpp"
 
 #include "bindings/bind.hpp"
+#include "bindings/boxcar_result.hpp"
 #include "dlpack_utils.hpp"
 #include "pybind_utils.hpp"
 
 namespace dmt {
 using algorithms::CohFDMT;
+using algorithms::CohFDMTBoxcar;
+using algorithms::FDMTBoxcarMemoryUsage;
 
 namespace py = pybind11;
 using namespace pybind11::literals; // NOLINT
@@ -69,18 +72,28 @@ struct PyMask {
     [[nodiscard]] CohFDMTMask view() const { return {channel, notch}; }
 };
 
-PyMask extract_mask(const py::object& mask, const py::object& notch) {
+PyMask extract_mask(const py::object& mask,
+                    const py::object& notch,
+                    const char* name) {
     PyMask m;
     m.channel = extract_kill_mask(mask);
     if (notch.is_none()) {
         return m;
     }
+    if (py::hasattr(notch, "__cuda_array_interface__") ||
+        has_non_host_dlpack_device(notch)) {
+        throw py::type_error(fmt::format(
+            "{}: notch must be a host array or sequence, got a device array",
+            name));
+    }
     const auto arr =
         py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(
             notch);
     if (!arr || (arr.size() != 0 && (arr.ndim() != 2 || arr.shape(1) != 2))) {
-        throw py::type_error("CohFDMT.execute: notch must be an (n, 2) array "
-                             "or a sequence of (f_lo, f_hi) pairs in MHz");
+        throw py::type_error(
+            fmt::format("{}: notch must be an (n, 2) array or a sequence of "
+                        "(f_lo, f_hi) pairs in MHz",
+                        name));
     }
     const auto n = arr.size() == 0 ? 0 : static_cast<SizeType>(arr.shape(0));
     m.notch.resize(n);
@@ -122,22 +135,20 @@ SizeType coh_run(const CohFDMT& coh,
     return coh.get_plan().get_output_nsamps();
 }
 
-// Device-memory call: every group a C-contiguous device array on the
-// instance's device, all 1-byte integers or all complex64; the result is a
-// device array of the first group's library (or a view of `out`).
-std::pair<py::object, SizeType>
-coh_execute_device(const CohFDMT& coh,
-                   const std::vector<py::object>& items,
-                   const Device& device,
-                   const py::object& out,
-                   const py::object& stream,
-                   const CohCall& c) {
-    const DeviceCall call = device_call(
-        c.name, coh.backend(), coh.device(),
-        DeviceArray{.obj = items.front(), .device = device}, stream);
+// Device groups of one call: every group a C-contiguous device array on
+// the instance's device, all 1-byte integers or all complex64 (`complex`).
+struct DeviceGroups {
     std::vector<DeviceTensor> tensors;
-    tensors.reserve(items.size());
     bool complex = false;
+};
+
+DeviceGroups consume_groups(const DeviceCall& call,
+                            const std::vector<py::object>& items,
+                            const char* name) {
+    DeviceGroups g;
+    g.tensors.reserve(items.size());
+    auto& tensors = g.tensors;
+    bool& complex = g.complex;
     for (const auto& item : items) {
         auto t             = call.consume(item, "every baseband block");
         const auto dtype   = t.tensor().dtype;
@@ -151,37 +162,21 @@ coh_execute_device(const CohFDMT& coh,
                 "{}: baseband blocks must be uint8 or int8 arrays (the "
                 "config's BasebandFormat decides the decoding), or complex64 "
                 "for nbits = 32, all groups alike; got {}",
-                c.name, dl_dtype_name(dtype)));
+                name, dl_dtype_name(dtype)));
         }
         complex = is_complex;
         if (!t.is_c_contiguous()) {
-            throw py::type_error(fmt::format(
-                "{}: baseband blocks must be C-contiguous", c.name));
+            throw py::type_error(
+                fmt::format("{}: baseband blocks must be C-contiguous", name));
         }
         tensors.push_back(std::move(t));
     }
-    const auto& plan = coh.get_plan();
-    auto result      = device_output<float>(
-        call, items.front(), out, {plan.get_ndm(), plan.get_output_nsamps()});
-    const auto run = [&]<typename T>() {
-        std::vector<DeviceSpan<const T>> groups;
-        groups.reserve(tensors.size());
-        for (const auto& t : tensors) {
-            groups.push_back(call.span<const T>(t));
-        }
-        return coh_run(coh, c, std::span<const DeviceSpan<const T>>(groups),
-                       call.span<float>(result.tensor), call.native_stream());
-    };
-    const SizeType n = complex ? run.template operator()<std::complex<float>>()
-                               : run.template operator()<uint8_t>();
-    return {std::move(result.array), n};
+    return g;
 }
 
-std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
-                                                const py::object& data,
-                                                const py::object& out,
-                                                const py::object& stream,
-                                                const CohCall& c) {
+// The groups of `data`: a list or tuple (one array per subband group), or
+// one array.
+std::vector<py::object> group_items(const py::object& data) {
     std::vector<py::object> items;
     if (py::isinstance<py::list>(data) || py::isinstance<py::tuple>(data)) {
         for (const auto& item : data) {
@@ -190,27 +185,80 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
     } else {
         items.push_back(data);
     }
-    if (!items.empty()) {
-        if (const auto device = gpu_device_of(items.front())) {
-            return coh_execute_device(coh, items, *device, out, stream, c);
-        }
-    }
+    return items;
+}
+
+// Host groups of one call, kept alive (and contiguous) for it.
+std::vector<py::array> host_groups(const std::vector<py::object>& items,
+                                   const py::object& stream,
+                                   const char* name) {
     if (!stream.is_none()) {
         throw py::type_error(fmt::format(
-            "{}: stream applies to device arrays only, got host data", c.name));
+            "{}: stream applies to device arrays only, got host data", name));
     }
-    // Keep every group alive (and contiguous) for the call.
     std::vector<py::array> arrays;
     arrays.reserve(items.size());
     for (const auto& item : items) {
+        if (gpu_device_of(item).has_value()) {
+            throw py::type_error(fmt::format(
+                "{}: every baseband block must be on the host or on the "
+                "device, not mixed",
+                name));
+        }
         arrays.push_back(py::array::ensure(item));
         if (!arrays.back()) {
             throw py::type_error(
                 fmt::format("{}: expected a NumPy array or a list of arrays "
                             "(one per subband group)",
-                            c.name));
+                            name));
         }
     }
+    return arrays;
+}
+
+// Device-memory call: the result is a device array of the first group's
+// library (or a view of `out`).
+std::pair<py::object, SizeType>
+coh_execute_device(const CohFDMT& coh,
+                   const std::vector<py::object>& items,
+                   const Device& device,
+                   const py::object& out,
+                   const py::object& stream,
+                   const CohCall& c) {
+    const DeviceCall call = device_call(
+        c.name, coh.backend(), coh.device(),
+        DeviceArray{.obj = items.front(), .device = device}, stream);
+    const DeviceGroups g = consume_groups(call, items, c.name);
+    const auto& plan     = coh.get_plan();
+    auto result          = device_output<float>(
+        call, items.front(), out, {plan.get_ndm(), plan.get_output_nsamps()});
+    const auto run = [&]<typename T>() {
+        std::vector<DeviceSpan<const T>> groups;
+        groups.reserve(g.tensors.size());
+        for (const auto& t : g.tensors) {
+            groups.push_back(call.span<const T>(t));
+        }
+        return coh_run(coh, c, std::span<const DeviceSpan<const T>>(groups),
+                       call.span<float>(result.tensor), call.native_stream());
+    };
+    const SizeType n = g.complex
+                           ? run.template operator()<std::complex<float>>()
+                           : run.template operator()<uint8_t>();
+    return {std::move(result.array), n};
+}
+
+std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
+                                                const py::object& data,
+                                                const py::object& out,
+                                                const py::object& stream,
+                                                const CohCall& c) {
+    const auto items = group_items(data);
+    if (!items.empty()) {
+        if (const auto device = gpu_device_of(items.front())) {
+            return coh_execute_device(coh, items, *device, out, stream, c);
+        }
+    }
+    const auto arrays = host_groups(items, stream, c.name);
     if (!out.is_none() && !py::isinstance<py::array>(out)) {
         throw py::type_error(
             fmt::format("{}: out must be a NumPy array for host data", c.name));
@@ -247,7 +295,7 @@ py::object coh_execute(const CohFDMT& coh,
                        const py::object& stream,
                        const py::object& mask_obj,
                        const py::object& notch_obj) {
-    const PyMask mask = extract_mask(mask_obj, notch_obj);
+    const PyMask mask = extract_mask(mask_obj, notch_obj, "CohFDMT.execute");
     return coh_execute_any(
                coh, data, out, stream,
                {.name = "CohFDMT.execute", .n_valid = {}, .mask = mask})
@@ -261,8 +309,9 @@ py::tuple coh_execute_tail(const CohFDMT& coh,
                            const py::object& stream,
                            const py::object& mask_obj,
                            const py::object& notch_obj) {
-    const PyMask mask = extract_mask(mask_obj, notch_obj);
-    auto [array, n]   = coh_execute_any(
+    const PyMask mask =
+        extract_mask(mask_obj, notch_obj, "CohFDMT.execute_tail");
+    auto [array, n] = coh_execute_any(
         coh, data, out, stream,
         {.name = "CohFDMT.execute_tail", .n_valid = n_valid, .mask = mask});
     return py::make_tuple(std::move(array), n);
@@ -293,6 +342,76 @@ py::dict coh_stats_dict(CohFDMTBlockStats st, SizeType nsub) {
             as_pyarray(std::move(st.dc_mean)).reshape({ns, py::ssize_t{2}}),
         "power"_a =
             as_pyarray(std::move(st.power)).reshape({ns, py::ssize_t{2}}));
+}
+
+template <typename Groups> constexpr bool kDeviceGroups = false;
+template <typename T>
+constexpr bool kDeviceGroups<std::span<const DeviceSpan<const T>>> = true;
+
+// One CohFDMTBoxcar call: execute(), or execute_tail() when n_valid is set.
+template <typename Groups>
+CandidateResultView box_run(CohFDMTBoxcar& search,
+                            const CohCall& c,
+                            const Groups& groups,
+                            Stream stream) {
+    constexpr bool kDevice = kDeviceGroups<Groups>;
+    const py::gil_scoped_release release;
+    if (c.n_valid) {
+        if constexpr (kDevice) {
+            return search.execute_tail(groups, *c.n_valid, c.mask.view(),
+                                       stream);
+        } else {
+            return search.execute_tail(groups, *c.n_valid, c.mask.view());
+        }
+    }
+    if constexpr (kDevice) {
+        return search.execute(groups, c.mask.view(), stream);
+    } else {
+        return search.execute(groups, c.mask.view());
+    }
+}
+
+// A CohFDMTBoxcar call on host or device groups; the candidates are copied
+// (the call's view is valid only until the next call).
+BoxcarResult box_execute_any(CohFDMTBoxcar& search,
+                             const py::object& data,
+                             const py::object& stream,
+                             const CohCall& c) {
+    const auto items = group_items(data);
+    if (!items.empty()) {
+        if (const auto device = gpu_device_of(items.front())) {
+            const DeviceCall call = device_call(
+                c.name, search.backend(), search.device(),
+                DeviceArray{.obj = items.front(), .device = *device}, stream);
+            const DeviceGroups g = consume_groups(call, items, c.name);
+            const auto run       = [&]<typename T>() {
+                std::vector<DeviceSpan<const T>> groups;
+                groups.reserve(g.tensors.size());
+                for (const auto& t : g.tensors) {
+                    groups.push_back(call.span<const T>(t));
+                }
+                return box_run(search, c,
+                               std::span<const DeviceSpan<const T>>(groups),
+                               call.native_stream());
+            };
+            return own_result(
+                g.complex ? run.template operator()<std::complex<float>>()
+                          : run.template operator()<uint8_t>());
+        }
+    }
+    const auto arrays = host_groups(items, stream, c.name);
+    const auto run    = [&]<typename T>() {
+        std::vector<std::span<const T>> groups;
+        groups.reserve(arrays.size());
+        for (const auto& a : arrays) {
+            groups.push_back(host_view<T>(a, c.name));
+        }
+        return box_run(search, c, std::span<const std::span<const T>>(groups),
+                       Stream{});
+    };
+    const bool complex = !arrays.empty() && host_complex(arrays.front());
+    return own_result(complex ? run.template operator()<std::complex<float>>()
+                              : run.template operator()<uint8_t>());
 }
 
 } // namespace
@@ -344,8 +463,9 @@ void bind_cfdmt(py::module_& mod) {
             ``P`` (polarisation), ``RI`` (real/imaginary), ``T`` (time) and
             ``F`` (subband). ``"FTPRI"`` (default) is GUPPI raw; ``"PRITF"``
             is LOFAR; ``"TFPRI"`` is time-major PSRDADA.
-        nbits : {8, 4, 2}, optional
-            Bits per real element (default 8).
+        nbits : {8, 4, 2, 32}, optional
+            Bits per real element (default 8; 32 selects float32 real/imag,
+            i.e. ``complex64`` with ``RI`` innermost).
         is_signed : bool, optional
             Two's complement (default) or offset binary (``uint8 - 128``,
             4-bit ``code - 8``). Ignored for 2-bit.
@@ -684,6 +804,270 @@ void bind_cfdmt(py::module_& mod) {
                  per row that depend on data only (up to the channel
                  filter's leakage, as between consecutive blocks).
              )doc");
+
+    py::class_<CohFDMTBoxcarConfig>(mod, "CohFDMTBoxcarConfig", R"doc(
+        Settings of a :class:`CohFDMTBoxcar` search: the transform
+        (:class:`CohFDMTConfig`, with ``normalize`` true) and its boxcar
+        search (:class:`BoxcarConfig`: float rows, boxcar widths only).
+        )doc")
+        .def(py::init([](const CohFDMTConfig& cfdmt,
+                         const BoxcarConfig& boxcar) {
+                 return CohFDMTBoxcarConfig{.cfdmt = cfdmt, .boxcar = boxcar};
+             }),
+             "cfdmt"_a, "boxcar"_a = BoxcarConfig{})
+        .def_readwrite("cfdmt", &CohFDMTBoxcarConfig::cfdmt)
+        .def_readwrite("boxcar", &CohFDMTBoxcarConfig::boxcar);
+
+    py::class_<CohFDMTBoxcarMemoryUsage>(mod, "CohFDMTBoxcarMemoryUsage",
+                                         R"doc(
+        Memory of a :class:`CohFDMTBoxcar`, in bytes
+        (:attr:`CohFDMTBoxcar.memory_usage`,
+        :meth:`CohFDMTBoxcar.estimate_memory`).
+        )doc")
+        .def_property_readonly(
+            "transform",
+            [](const CohFDMTBoxcarMemoryUsage& m) {
+                return coh_memory_dict(m.transform);
+            },
+            "The transform's memory, by kind (as "
+            ":meth:`CohFDMT.memory_usage`).")
+        .def_readonly("search", &CohFDMTBoxcarMemoryUsage::search,
+                      "The search's memory (:class:`FDMTBoxcarMemoryUsage`).")
+        .def_readonly("tables", &CohFDMTBoxcarMemoryUsage::tables,
+                      "Noise tables of blocks with their own live channels: "
+                      "the search's share and the cached sets.")
+        .def_readonly("candidates", &CohFDMTBoxcarMemoryUsage::candidates,
+                      "The block's candidate store.")
+        .def_readonly("host", &CohFDMTBoxcarMemoryUsage::host,
+                      "Of total, bytes in host memory on a GPU backend "
+                      "(reported, not budgeted); 0 on the CPU.")
+        .def_property_readonly("total", &CohFDMTBoxcarMemoryUsage::total)
+        .def_property_readonly(
+            "budgeted", &CohFDMTBoxcarMemoryUsage::budgeted,
+            "The part of total that ``cfdmt.max_memory_bytes`` bounds: device "
+            "memory on a GPU, everything on the CPU.")
+        .def("__repr__", [](const CohFDMTBoxcarMemoryUsage& m) {
+            return fmt::format(
+                "CohFDMTBoxcarMemoryUsage(total={}, budgeted={}, "
+                "transform={}, search={}, tables={}, candidates={}, host={})",
+                m.total(), m.budgeted(), m.transform.total(), m.search.total(),
+                m.tables, m.candidates, m.host);
+        });
+
+    py::class_<CohFDMTBoxcar>(mod, "CohFDMTBoxcar", R"doc(
+        Coherent dedispersion and boxcar search of baseband blocks:
+        :class:`CohFDMT`'s transform with :class:`FDMTBoxcar`'s search,
+        returning candidates instead of the DM-time plane.
+
+        Blocks are read as for :class:`CohFDMT` (``block_nsamps`` raw
+        samples per subband, advancing by ``stride_nsamps``). Every block
+        also searches the previous block's last ``lead_in_nsamps``
+        (``max_boxcar - 1``) output samples, so no state is kept between
+        blocks; candidates whose window ends there are left to the previous
+        block. Block b's output sample 0 is stream sample ``b * core``
+        (``core = plan.output_nsamps - lead_in_nsamps``); a candidate's
+        ``peak_sample`` (the window's trailing end) is at
+        ``plan.output_time_offset + peak_sample * plan.tsamp`` after the
+        stream's first raw sample, at ``plan.f_ref``. :meth:`reset_history`
+        starts a new stream.
+
+        ``dm_idx`` is ``k * plan.ndm_fine + r`` for coarse trial k and fine
+        row r, and ``dm`` is ``plan.dm_grid_final[dm_idx]``. Neighbouring
+        coarse windows overlap; ``plan.row_owned`` flags the row that owns
+        each DM.
+
+        Each block may take a mask (``mask``, ``notch``). Thresholds and
+        S/N use the noise of the block's live channels
+        (``block_stats()["live"]``); a block whose live channels differ
+        from the constructor's gets its own noise tables, computed when
+        first seen (the last three sets are kept), which costs about as
+        much as ``plan.get_effective_variance_grid`` for every width.
+
+        Parameters
+        ----------
+        config : CohFDMTBoxcarConfig
+            The transform and the search.
+        nthreads : int, optional
+            OpenMP threads on the CPU backend (default 1).
+        backend : str, optional
+            Keyword-only: ``'cpu'`` (default) or a GPU backend.
+        device : int, optional
+            Keyword-only GPU device (default 0).
+        kill_mask : array, optional
+            Keyword-only host channel mask (nchans bool or integer, low
+            frequency first, 0 = killed).
+
+        Raises
+        ------
+        ValueError
+            For an invalid or unsupported config, or when the instance needs
+            more than a nonzero ``config.cfdmt.max_memory_bytes``.
+        )doc")
+        .def(py::init([](const CohFDMTBoxcarConfig& config, int nthreads,
+                         std::string_view backend, int device,
+                         const py::object& kill_mask) {
+                 const auto kill = extract_kill_mask(kill_mask);
+                 const auto exec = make_exec(backend, nthreads, device);
+                 // Pure C++ from here: other Python threads run meanwhile.
+                 const py::gil_scoped_release release;
+                 return CohFDMTBoxcar(config, exec, kill);
+             }),
+             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+             "device"_a = 0, "kill_mask"_a = py::none())
+        .def_static(
+            "estimate_memory",
+            [](const CohFDMTBoxcarConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const auto kill = extract_kill_mask(kill_mask);
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return CohFDMTBoxcar::estimate_memory(config, exec, kill);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0, "kill_mask"_a = py::none(),
+            R"doc(
+            Memory a ``CohFDMTBoxcar`` built with the same arguments would
+            hold at construction (:class:`CohFDMTBoxcarMemoryUsage`), computed
+            without allocating it: equal to its :attr:`memory_usage` before
+            any host-memory call on a GPU backend (where host calls lazily
+            allocate ``transform["host_staging"]`` outside
+            ``max_memory_bytes``; device-only callers never allocate it). A
+            GPU backend needs the device but allocates no device buffers.
+            Raises as the constructor would.
+            )doc")
+        .def(
+            "execute",
+            [](CohFDMTBoxcar& search, const py::object& data,
+               const py::object& stream, const py::object& mask_obj,
+               const py::object& notch_obj) {
+                const PyMask mask =
+                    extract_mask(mask_obj, notch_obj, "CohFDMTBoxcar.execute");
+                return box_execute_any(search, data, stream,
+                                       {.name    = "CohFDMTBoxcar.execute",
+                                        .n_valid = {},
+                                        .mask    = mask});
+            },
+            "data"_a, py::kw_only(), "stream"_a = py::none(),
+            "mask"_a = py::none(), "notch"_a = py::none(),
+            R"doc(
+            Search the stream's next block.
+
+            Parameters
+            ----------
+            data : array or list of array
+                As for :meth:`CohFDMT.execute`: a C-contiguous uint8/int8
+                block of ``input_size()`` bytes (complex64 with
+                ``format.nbits == 32``), or one array per subband group;
+                NumPy arrays on every backend, device arrays (PyTorch, CuPy,
+                Numba, ...) on this instance's device on a GPU backend.
+            stream : int or stream, optional
+                Keyword-only, device data only: the stream the block is read
+                and searched on (as for :meth:`CohFDMT.execute`). The call
+                returns when the block is searched.
+            mask, notch : array, optional
+                Keyword-only per-block channel mask and notch ranges, as for
+                :meth:`CohFDMT.execute`.
+
+            Returns
+            -------
+            BoxcarResult
+                The block's candidates (host memory, owned by the result).
+                ``input_sample_begin`` and ``input_nsamps`` give the stream
+                output samples the block searched for: its core (block 0 also
+                its lead-in).
+            )doc")
+        .def(
+            "execute_tail",
+            [](CohFDMTBoxcar& search, const py::object& data, SizeType n_valid,
+               const py::object& stream, const py::object& mask_obj,
+               const py::object& notch_obj) {
+                const PyMask mask = extract_mask(mask_obj, notch_obj,
+                                                 "CohFDMTBoxcar.execute_tail");
+                return box_execute_any(search, data, stream,
+                                       {.name    = "CohFDMTBoxcar.execute_tail",
+                                        .n_valid = n_valid,
+                                        .mask    = mask});
+            },
+            "data"_a, "n_valid"_a, py::kw_only(), "stream"_a = py::none(),
+            "mask"_a = py::none(), "notch"_a = py::none(),
+            R"doc(
+            Search the stream's last block, of which only the first
+            ``n_valid`` raw samples per subband are data (as
+            :meth:`CohFDMT.execute_tail`). Only the outputs those samples
+            make are searched, and the stream ends: the next
+            :meth:`execute` or :meth:`execute_tail` raises ``RuntimeError``
+            until :meth:`reset_history`.
+
+            Parameters
+            ----------
+            data, stream, mask, notch
+                As for :meth:`execute`.
+            n_valid : int
+                1 to ``block_nsamps`` plus the largest subband read offset.
+
+            Returns
+            -------
+            BoxcarResult
+                As for :meth:`execute`; ``input_nsamps`` may be short, or 0
+                when the data end within the lead-in.
+            )doc")
+        .def(
+            "reset_history",
+            [](CohFDMTBoxcar& search) { search.reset_history(); },
+            "Start a new stream: the next block is block 0.")
+        .def_property_readonly("searched_nsamps",
+                               &CohFDMTBoxcar::get_searched_nsamps,
+                               "Stream output samples searched so far (0 "
+                               "after :meth:`reset_history`).")
+        .def_property_readonly(
+            "plan", &CohFDMTBoxcar::get_plan,
+            py::return_value_policy::reference_internal,
+            "The plan, with the lead-in: its ``output_nsamps`` is the core "
+            "(``stride_nsamps // n_p``) plus ``lead_in_nsamps``.")
+        .def_property_readonly(
+            "config",
+            [](const CohFDMTBoxcar& search) { return search.get_config(); })
+        .def_property_readonly(
+            "search_plans",
+            [](const CohFDMTBoxcar& search) {
+                const auto planes = search.get_search_plans();
+                return std::vector<plans::BoxcarPlanePlan>(planes.begin(),
+                                                           planes.end());
+            },
+            "The fine rows' search plane (one table set for every trial).")
+        .def_property_readonly(
+            "lead_in_nsamps", &CohFDMTBoxcar::get_lead_in_nsamps,
+            "Output samples each block repeats from the previous one "
+            "(``max_boxcar - 1``).")
+        .def_property_readonly("block_nsamps", &CohFDMTBoxcar::get_block_nsamps)
+        .def_property_readonly("stride_nsamps",
+                               &CohFDMTBoxcar::get_stride_nsamps)
+        .def("input_size", &CohFDMTBoxcar::get_input_size, "igroup"_a = 0,
+             "Bytes of subband group ``igroup`` per block.")
+        .def(
+            "block_stats",
+            [](const CohFDMTBoxcar& search) {
+                CohFDMTBlockStats st;
+                {
+                    const py::gil_scoped_release release;
+                    st = search.get_block_stats();
+                }
+                return coh_stats_dict(std::move(st),
+                                      search.get_plan().get_nsub());
+            },
+            "Statistics of the last block, as :meth:`CohFDMT.block_stats`.")
+        .def_property_readonly("nthreads", &CohFDMTBoxcar::nthreads)
+        .def_property_readonly("device", &CohFDMTBoxcar::device)
+        .def_property_readonly("backend",
+                               [](const CohFDMTBoxcar& search) {
+                                   return std::string(
+                                       to_string(search.backend()));
+                               })
+        .def_property_readonly("memory_usage", &CohFDMTBoxcar::get_memory_usage)
+        .def("summary", &CohFDMTBoxcar::summary)
+        .def("__repr__", &CohFDMTBoxcar::summary);
 
     mod.def(
         "simulate_baseband",
