@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "dmt/algorithms/baseband_filterbank.hpp"
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
@@ -716,5 +717,52 @@ std::unique_ptr<CohFDMTEngine> make_cfdmt_cpu(const plans::CohFDMTPlan& plan,
                                               const CohFDMTEngineConfig& cfg);
 std::unique_ptr<CohFDMTEngine> make_cfdmt_gpu(const plans::CohFDMTPlan& plan,
                                               const CohFDMTEngineConfig& cfg);
+
+// ---------------------------------------------------------------------------
+// BasebandFilterbank
+// ---------------------------------------------------------------------------
+
+struct BasebandFilterbankGeometry;
+
+struct BasebandFilterbankEngineConfig {
+    Exec exec{};
+    bool defer_allocation{false};
+};
+
+class BasebandFilterbankEngine {
+public:
+    BasebandFilterbankEngine()                                = default;
+    virtual ~BasebandFilterbankEngine()                       = default;
+    BasebandFilterbankEngine(const BasebandFilterbankEngine&) = delete;
+    BasebandFilterbankEngine&
+    operator=(const BasebandFilterbankEngine&)                      = delete;
+    BasebandFilterbankEngine(BasebandFilterbankEngine&&)            = delete;
+    BasebandFilterbankEngine& operator=(BasebandFilterbankEngine&&) = delete;
+
+    // Host memory: every backend.
+    virtual void execute(std::span<const std::span<const uint8_t>> groups,
+                         std::span<float> out) = 0;
+
+    // Device memory: GPU backends.
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
+                         DeviceSpan<float> out,
+                         Stream stream);
+
+    [[nodiscard]] virtual BasebandFilterbankMemoryUsage
+    memory_usage() const noexcept = 0;
+
+    /// Allocates what a deferred construction sized (no-op otherwise).
+    virtual void allocate() = 0;
+
+protected:
+    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+};
+
+std::unique_ptr<BasebandFilterbankEngine>
+make_baseband_filterbank_cpu(const BasebandFilterbankGeometry& geom,
+                             const BasebandFilterbankEngineConfig& cfg);
+std::unique_ptr<BasebandFilterbankEngine>
+make_baseband_filterbank_gpu(const BasebandFilterbankGeometry& geom,
+                             const BasebandFilterbankEngineConfig& cfg);
 
 } // namespace dmt::algorithms::detail

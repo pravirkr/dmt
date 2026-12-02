@@ -782,6 +782,97 @@ class TestCohFDMT:
             CohFDMT(cfg).execute(xp.asarray(data))
 
 
+class TestBasebandFilterbank:
+    def test_execute_matches_host(self, cuda: str, xp: Lib) -> None:
+        cfg = dmtlib.BasebandFilterbankConfig(
+            1400.0,
+            4.0,
+            4,
+            512,
+            n_v=32,
+            tscrunch=4,
+            per_pol=False,
+            format=dmtlib.BasebandFormat(descending=True),
+        )
+        fb = dmtlib.BasebandFilterbank(cfg, backend=cuda)
+        rng = np.random.default_rng(21)
+        data = rng.integers(0, 256, fb.input_size(), dtype=np.uint8)
+        want = fb.execute(data)
+        got = fb.execute(xp.asarray(data))
+        assert xp.is_array(got)
+        assert tuple(got.shape) == want.shape
+        np.testing.assert_allclose(
+            xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+        # out= reuse and per_pol=True with groups + complex64.
+        out = xp.empty(fb.output_size, np.float32)
+        got2 = fb.execute(xp.asarray(data), out=out, stream=xp.stream())
+        xp.synchronize()
+        np.testing.assert_allclose(
+            xp.get(got2), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+    def test_groups_per_pol_and_complex64(self, cuda: str, xp: Lib) -> None:
+        cfg_grp = dmtlib.BasebandFilterbankConfig(
+            1400.0,
+            4.0,
+            6,
+            256,
+            n_v=16,
+            tscrunch=3,
+            per_pol=True,
+            subband_groups=[2, 4],
+        )
+        fb_grp = dmtlib.BasebandFilterbank(cfg_grp, backend=cuda)
+        rng = np.random.default_rng(22)
+        groups = [
+            rng.integers(0, 256, fb_grp.input_size(g), dtype=np.uint8) for g in (0, 1)
+        ]
+        want = fb_grp.execute(groups)
+        got = fb_grp.execute([xp.asarray(g) for g in groups])
+        assert tuple(got.shape) == (2, fb_grp.output_nsamps, fb_grp.nchans)
+        np.testing.assert_allclose(
+            xp.get(got), want, rtol=0, atol=1e-5 * np.abs(want).max()
+        )
+
+        cfg_c = dmtlib.BasebandFilterbankConfig(
+            1400.0,
+            4.0,
+            4,
+            256,
+            n_v=16,
+            tscrunch=2,
+            format=dmtlib.BasebandFormat(nbits=32),
+        )
+        fb_c = dmtlib.BasebandFilterbank(cfg_c, backend=cuda)
+        data = (
+            rng.normal(0.0, 5.0, size=fb_c.input_size() // 4)
+            .astype(np.float32)
+            .view(np.complex64)
+        )
+        want_c = fb_c.execute(data)
+        got_c = fb_c.execute(xp.asarray(data))
+        np.testing.assert_allclose(
+            xp.get(got_c), want_c, rtol=0, atol=1e-5 * np.abs(want_c).max()
+        )
+
+    def test_errors(self, cuda: str, xp: Lib) -> None:
+        cfg = dmtlib.BasebandFilterbankConfig(1400.0, 4.0, 4, 256, n_v=16, tscrunch=2)
+        fb = dmtlib.BasebandFilterbank(cfg, backend=cuda)
+        data = np.zeros(fb.input_size(), dtype=np.uint8)
+        with pytest.raises(TypeError, match="stream"):
+            fb.execute(data, stream=0)
+        with pytest.raises(TypeError, match="uint8 or int8"):
+            fb.execute(xp.empty(fb.input_size() // 2, np.int16))
+        with pytest.raises(TypeError, match="device array"):
+            fb.execute([xp.asarray(data), data])
+        with pytest.raises(TypeError, match="not mixed"):
+            fb.execute([data, xp.asarray(data)])
+        with pytest.raises(ValueError, match="cpu backend"):
+            dmtlib.BasebandFilterbank(cfg).execute(xp.asarray(data))
+
+
 class TestCohFDMTBoxcar:
     @staticmethod
     def _config(**kw: object) -> dmtlib.CohFDMTBoxcarConfig:

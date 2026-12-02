@@ -498,6 +498,18 @@ Compute Engines (``dmt::algorithms``)
    :project: dmt
    :members:
 
+.. doxygenclass:: dmt::algorithms::BasebandFilterbank
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::BasebandFilterbankConfig
+   :project: dmt
+   :members:
+
+.. doxygenstruct:: dmt::BasebandFilterbankMemoryUsage
+   :project: dmt
+   :members:
+
 .. doxygenclass:: dmt::algorithms::FDMTFFT
    :project: dmt
    :members:

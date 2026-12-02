@@ -269,4 +269,11 @@ DeviceSpan<const float> CohFDMTEngine::trial_device(SizeType /*k*/,
     throw_no_device_memory("CohFDMT::trial_device", backend());
 }
 
+void BasebandFilterbankEngine::execute(
+    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+    DeviceSpan<float> /*out*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("BasebandFilterbank::execute", backend());
+}
+
 } // namespace dmt::algorithms::detail

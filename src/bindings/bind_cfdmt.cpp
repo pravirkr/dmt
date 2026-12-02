@@ -24,6 +24,7 @@
 #include "pybind_utils.hpp"
 
 namespace dmt {
+using algorithms::BasebandFilterbank;
 using algorithms::CohFDMT;
 using algorithms::CohFDMTBoxcar;
 using algorithms::FDMTBoxcarMemoryUsage;
@@ -412,6 +413,84 @@ BoxcarResult box_execute_any(CohFDMTBoxcar& search,
     const bool complex = !arrays.empty() && host_complex(arrays.front());
     return own_result(complex ? run.template operator()<std::complex<float>>()
                               : run.template operator()<uint8_t>());
+}
+
+py::object fb_execute(const BasebandFilterbank& fb,
+                      const py::object& data,
+                      const py::object& out,
+                      const py::object& stream) {
+    constexpr const char* kName = "BasebandFilterbank.execute";
+    const auto items            = group_items(data);
+    const auto nout             = fb.get_output_nsamps();
+    const auto nchans           = fb.get_nchans();
+    const bool per_pol          = fb.get_config().per_pol;
+
+    if (!items.empty()) {
+        if (const auto device = gpu_device_of(items.front())) {
+            const DeviceCall call = device_call(
+                kName, fb.backend(), fb.device(),
+                DeviceArray{.obj = items.front(), .device = *device}, stream);
+            const DeviceGroups g = consume_groups(call, items, kName);
+            std::vector<SizeType> shape{nout, nchans};
+            if (per_pol) {
+                shape.insert(shape.begin(), SizeType{2});
+            }
+            auto result = device_output<float>(call, items.front(), out, shape);
+            const auto run = [&]<typename T>() {
+                std::vector<DeviceSpan<const T>> groups;
+                groups.reserve(g.tensors.size());
+                for (const auto& t : g.tensors) {
+                    groups.push_back(call.span<const T>(t));
+                }
+                const py::gil_scoped_release release;
+                fb.execute(std::span<const DeviceSpan<const T>>(groups),
+                           call.span<float>(result.tensor),
+                           call.native_stream());
+            };
+            if (g.complex) {
+                run.template operator()<std::complex<float>>();
+            } else {
+                run.template operator()<uint8_t>();
+            }
+            return std::move(result.array);
+        }
+    }
+
+    const auto arrays = host_groups(items, stream, kName);
+    if (!out.is_none() && !py::isinstance<py::array>(out)) {
+        throw py::type_error(
+            fmt::format("{}: out must be a NumPy array for host data", kName));
+    }
+    auto buf = float_output_buffer(
+        fb.get_output_size(), "BasebandFilterbank", "output_size",
+        out.is_none() ? std::nullopt
+                      : std::optional<py::array>(out.cast<py::array>()));
+    const std::span<float> dst(buf.mutable_data(), buf.size());
+    const auto run = [&]<typename T>() {
+        std::vector<std::span<const T>> groups;
+        groups.reserve(arrays.size());
+        for (const auto& a : arrays) {
+            groups.push_back(host_view<T>(a, kName));
+        }
+        const py::gil_scoped_release release;
+        fb.execute(std::span<const std::span<const T>>(groups), dst);
+    };
+    const bool complex = !arrays.empty() && host_complex(arrays.front());
+    if (complex) {
+        run.template operator()<std::complex<float>>();
+    } else {
+        run.template operator()<uint8_t>();
+    }
+
+    const auto sn    = static_cast<py::ssize_t>(nout);
+    const auto sc    = static_cast<py::ssize_t>(nchans);
+    const auto fsize = static_cast<py::ssize_t>(sizeof(float));
+    if (per_pol) {
+        return py::array_t<float>({py::ssize_t{2}, sn, sc},
+                                  {sn * sc * fsize, sc * fsize, fsize},
+                                  buf.data(), buf);
+    }
+    return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.data(), buf);
 }
 
 } // namespace
@@ -1068,6 +1147,241 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("memory_usage", &CohFDMTBoxcar::get_memory_usage)
         .def("summary", &CohFDMTBoxcar::summary)
         .def("__repr__", &CohFDMTBoxcar::summary);
+
+    py::class_<BasebandFilterbankConfig>(mod, "BasebandFilterbankConfig", R"doc(
+        Parameters of a :class:`BasebandFilterbank` channelisation stage.
+
+        Parameters
+        ----------
+        f_center : float
+            Centre of the whole band (all subbands) in MHz.
+        bw_sub : float
+            Subband bandwidth in MHz; the raw sampling interval is 1 / bw_sub.
+        nsub : int
+            Number of subbands (all groups together).
+        block_nsamps : int
+            Raw samples per subband per :meth:`BasebandFilterbank.execute`
+            block (at least ``n_v``).
+        n_v : int, optional
+            Keyword-only. Channels per subband (FFT length): even integer in
+            [8, 4096] (default 32).
+        tscrunch : int, optional
+            Keyword-only. Consecutive 50%-overlapping Hann spectra averaged per
+            output row (default 1; 0 averages every frame of the block into one
+            spectrum).
+        per_pol : bool, optional
+            Keyword-only. False (default): Stokes I (``|X|^2 + |Y|^2``) as
+            ``(output_nsamps, nchans)``. True: separate polarisations
+            (``|X|^2``, ``|Y|^2``) as ``(2, output_nsamps, nchans)``.
+        format : BasebandFormat, optional
+            Keyword-only. Input layout and encoding (default GUPPI FTPRI int8).
+        subband_groups : list of int, optional
+            Keyword-only. Subbands per input group (input order; must sum to
+            ``nsub``; empty = one group).
+        )doc")
+        .def(py::init([](float f_center, float bw_sub, SizeType nsub,
+                         SizeType block_nsamps, SizeType n_v, SizeType tscrunch,
+                         bool per_pol, const BasebandFormat& format,
+                         std::vector<SizeType> subband_groups) {
+                 return BasebandFilterbankConfig{.f_center     = f_center,
+                                                 .bw_sub       = bw_sub,
+                                                 .nsub         = nsub,
+                                                 .block_nsamps = block_nsamps,
+                                                 .n_v          = n_v,
+                                                 .tscrunch     = tscrunch,
+                                                 .per_pol      = per_pol,
+                                                 .format       = format,
+                                                 .subband_groups =
+                                                     std::move(subband_groups)};
+             }),
+             "f_center"_a, "bw_sub"_a, "nsub"_a, "block_nsamps"_a,
+             py::kw_only(), "n_v"_a = 32, "tscrunch"_a = 1, "per_pol"_a = false,
+             "format"_a         = BasebandFormat{},
+             "subband_groups"_a = std::vector<SizeType>{})
+        .def_readwrite("f_center", &BasebandFilterbankConfig::f_center)
+        .def_readwrite("bw_sub", &BasebandFilterbankConfig::bw_sub)
+        .def_readwrite("nsub", &BasebandFilterbankConfig::nsub)
+        .def_readwrite("block_nsamps", &BasebandFilterbankConfig::block_nsamps)
+        .def_readwrite("n_v", &BasebandFilterbankConfig::n_v)
+        .def_readwrite("tscrunch", &BasebandFilterbankConfig::tscrunch)
+        .def_readwrite("per_pol", &BasebandFilterbankConfig::per_pol)
+        .def_readwrite("format", &BasebandFilterbankConfig::format)
+        .def_readwrite("subband_groups",
+                       &BasebandFilterbankConfig::subband_groups)
+        .def("__repr__", [](const BasebandFilterbankConfig& c) {
+            return fmt::format(
+                "BasebandFilterbankConfig(f_center={}, bw_sub={}, nsub={}, "
+                "block_nsamps={}, n_v={}, tscrunch={}, per_pol={})",
+                c.f_center, c.bw_sub, c.nsub, c.block_nsamps, c.n_v, c.tscrunch,
+                c.per_pol ? "True" : "False");
+        });
+
+    py::class_<BasebandFilterbankMemoryUsage>(mod,
+                                              "BasebandFilterbankMemoryUsage",
+                                              R"doc(
+        Memory of a :class:`BasebandFilterbank`, in bytes
+        (:attr:`BasebandFilterbank.memory_usage`,
+        :meth:`BasebandFilterbank.estimate_memory`).
+        )doc")
+        .def_readonly("workspace", &BasebandFilterbankMemoryUsage::workspace,
+                      "Scratch buffers, tables and FFT work areas (GPU: also "
+                      "the device copies of host input and output once "
+                      "allocated by the first host-memory call).")
+        .def_readonly("output", &BasebandFilterbankMemoryUsage::output,
+                      "Caller-provided output bytes per execute() (not part of "
+                      "total).")
+        .def_readonly("pinned", &BasebandFilterbankMemoryUsage::pinned,
+                      "GPU: pinned host bytes currently held for host-memory "
+                      "calls (not in total).")
+        .def_readonly("host_pinned",
+                      &BasebandFilterbankMemoryUsage::host_pinned,
+                      "GPU: pinned host bytes a host-memory call allocates "
+                      "when output reaches the staging threshold (not in "
+                      "total; 0 on CPU).")
+        .def_readonly("host_staging",
+                      &BasebandFilterbankMemoryUsage::host_staging,
+                      "GPU: device bytes the first host-memory call allocates "
+                      "for input and output copies (not in total; 0 once "
+                      "allocated, and on CPU).")
+        .def_property_readonly("total", &BasebandFilterbankMemoryUsage::total,
+                               "Total allocated where the instance runs.")
+        .def("__repr__", [](const BasebandFilterbankMemoryUsage& m) {
+            return fmt::format(
+                "BasebandFilterbankMemoryUsage(total={}, workspace={}, "
+                "output={}, pinned={}, host_pinned={}, host_staging={})",
+                m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
+                m.host_staging);
+        });
+
+    py::class_<BasebandFilterbank>(mod, "BasebandFilterbank", R"doc(
+        Channelises raw baseband voltage blocks into detected float32 intensity
+        spectra in time-major order and ascending sky frequency.
+
+        Applies a power-normalised periodic Hann window over 50%-overlapping
+        frames of ``n_v`` raw samples per subband (hop ``n_v // 2``), forward
+        Fourier transforms each frame, fftshifts to ascending frequency,
+        detects intensity (Stokes I ``|X|^2 + |Y|^2`` or separate
+        polarisations), and averages ``tscrunch`` consecutive overlapping
+        spectra per output row.
+
+        Channel ``c`` (``0 <= c < nchans``) is centered at ``f0 + c * df`` MHz
+        with ``f0 == f_min`` and ``df == bw_sub / n_v > 0``. Advancing
+        consecutive blocks by ``stride_nsamps`` raw samples tiles the stream
+        with full 50% overlap across block boundaries.
+
+        Parameters
+        ----------
+        config : BasebandFilterbankConfig
+            Channelisation settings.
+        nthreads : int, optional
+            OpenMP threads on the CPU backend (default 1); GPU backends ignore
+            it.
+        backend : {'cpu', 'cuda', 'hip'}, optional
+            Keyword-only. Where to run (default ``'cpu'``).
+        device : int, optional
+            Keyword-only. Device ordinal on a GPU backend (default 0).
+        )doc")
+        .def(py::init([](const BasebandFilterbankConfig& config, int nthreads,
+                         std::string_view backend, int device) {
+                 const auto exec = make_exec(backend, nthreads, device);
+                 const py::gil_scoped_release release;
+                 return BasebandFilterbank(config, exec);
+             }),
+             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+             "device"_a = 0)
+        .def_static(
+            "estimate_memory",
+            [](const BasebandFilterbankConfig& config, int nthreads,
+               std::string_view backend, int device) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const py::gil_scoped_release release;
+                return BasebandFilterbank::estimate_memory(config, exec);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0,
+            "Memory a ``BasebandFilterbank`` built with the same arguments "
+            "would allocate at construction, computed without allocating it: "
+            "equal to its :attr:`memory_usage`.")
+        .def("execute", &fb_execute, "data"_a, py::kw_only(),
+             "out"_a = py::none(), "stream"_a = py::none(),
+             R"doc(
+             Channelise one baseband block.
+
+             Parameters
+             ----------
+             data : array or list of array
+                 C-contiguous uint8/int8 block of ``input_size()`` bytes (any
+                 shape), or one array per subband group (complex64 for
+                 ``format.nbits == 32``). NumPy arrays work on every backend;
+                 on a GPU backend device arrays (PyTorch, CuPy, Numba or any
+                 ``__dlpack__`` / ``__cuda_array_interface__`` array on this
+                 instance's device; all groups alike) are read in place.
+             out : array, optional
+                 Keyword-only float32 buffer of at least ``output_size``
+                 elements to reuse (else one is allocated): a NumPy array for
+                 host data, a writeable C-contiguous device array for device
+                 data.
+             stream : int or stream, optional
+                 Keyword-only, device data only: CUDA/HIP stream handle or
+                 framework stream object (default: current stream of the
+                 input's library).
+
+             Returns
+             -------
+             array
+                 Float32 array of shape ``(output_nsamps, nchans)`` (Stokes I)
+                 or ``(2, output_nsamps, nchans)`` (``per_pol=True``), in
+                 ascending sky frequency. For device data, a device array of
+                 the data's (or ``out``'s) library, returned asynchronously on
+                 ``stream``.
+             )doc")
+        .def_property_readonly(
+            "config",
+            [](const BasebandFilterbank& fb) { return fb.get_config(); })
+        .def_property_readonly("backend",
+                               [](const BasebandFilterbank& fb) {
+                                   return std::string(to_string(fb.backend()));
+                               })
+        .def_property_readonly("nthreads", &BasebandFilterbank::nthreads)
+        .def_property_readonly("device", &BasebandFilterbank::device)
+        .def_property_readonly("f_min", &BasebandFilterbank::get_f_min)
+        .def_property_readonly("f_max", &BasebandFilterbank::get_f_max)
+        .def_property_readonly("bw", &BasebandFilterbank::get_bw)
+        .def_property_readonly("f0", &BasebandFilterbank::get_f0)
+        .def_property_readonly("df", &BasebandFilterbank::get_df)
+        .def_property_readonly(
+            "channel_frequencies",
+            [](const BasebandFilterbank& fb) {
+                return as_pyarray(fb.get_channel_frequencies());
+            },
+            "Centre frequency of every output channel in MHz, ascending "
+            "(float64 array of length ``nchans``).")
+        .def_property_readonly("nsub", &BasebandFilterbank::get_nsub)
+        .def_property_readonly("subband_groups",
+                               &BasebandFilterbank::get_subband_groups)
+        .def_property_readonly("n_v", &BasebandFilterbank::get_n_v)
+        .def_property_readonly("nchans", &BasebandFilterbank::get_nchans)
+        .def_property_readonly("npol", &BasebandFilterbank::get_npol)
+        .def_property_readonly("hop_nsamps",
+                               &BasebandFilterbank::get_hop_nsamps)
+        .def_property_readonly("nframes", &BasebandFilterbank::get_nframes)
+        .def_property_readonly("tscrunch", &BasebandFilterbank::get_tscrunch)
+        .def_property_readonly("tbin", &BasebandFilterbank::get_tbin)
+        .def_property_readonly("tsamp", &BasebandFilterbank::get_tsamp)
+        .def_property_readonly("block_nsamps",
+                               &BasebandFilterbank::get_block_nsamps)
+        .def_property_readonly("stride_nsamps",
+                               &BasebandFilterbank::get_stride_nsamps)
+        .def_property_readonly("output_nsamps",
+                               &BasebandFilterbank::get_output_nsamps)
+        .def_property_readonly("output_size",
+                               &BasebandFilterbank::get_output_size)
+        .def("input_size", &BasebandFilterbank::get_input_size, "igroup"_a = 0,
+             "Bytes of subband group ``igroup`` per block.")
+        .def_property_readonly("memory_usage",
+                               &BasebandFilterbank::get_memory_usage)
+        .def("summary", &BasebandFilterbank::summary)
+        .def("__repr__", &BasebandFilterbank::summary);
 
     mod.def(
         "simulate_baseband",
