@@ -117,36 +117,30 @@ void fill_cfdmt_tables(const plans::CohFDMTPlan& plan,
                        std::span<const uint8_t> live,
                        std::span<float> thresh,
                        std::span<float> inv_sigma) {
-    const auto nfine = plan.get_ndm_fine();
+    const auto nrows = p.coord_indices.size();
     const auto nw    = p.widths.size();
-    for (SizeType f = 0; f < nw; ++f) {
-        // Trial 0's rows: every trial has the same grid.
-        const auto grid = plan.get_effective_variance_grid(p.widths[f], live);
-        for (SizeType d = 0; d < p.coord_indices.size(); ++d) {
-            const SizeType r = p.coord_indices[d];
-            if (r >= nfine) {
-                throw std::logic_error(
-                    "CohFDMTBoxcar: plane row outside the fine grid");
+    std::vector<double> vars(nrows * nw);
+    plans::detail::CohFDMTPlanAccess::fine_variance_matrix(
+        plan, p.widths, p.coord_indices, live, vars);
+    const double noise_sigma   = static_cast<double>(config.noise_sigma);
+    const double detect_thresh = static_cast<double>(config.detect_thresh);
+    for (SizeType i = 0; i < nrows * nw; ++i) {
+        const double var = vars[i];
+        float inv        = 0.0F;
+        float th         = std::numeric_limits<float>::max();
+        if (var > 0.0) {
+            const double sigma = noise_sigma * std::sqrt(var);
+            inv                = static_cast<float>(1.0 / sigma);
+            th                 = static_cast<float>(detect_thresh * sigma);
+            if (!utils::is_finite_bits(inv) || !utils::is_finite_bits(th) ||
+                inv <= 0.0F || th <= 0.0F) {
+                throw std::invalid_argument(
+                    "CohFDMTBoxcar: noise threshold or scale leaves "
+                    "finite float range");
             }
-            const auto var = static_cast<double>(grid[r]);
-            float inv      = 0.0F;
-            float th       = std::numeric_limits<float>::max();
-            if (var > 0.0) {
-                const double sigma =
-                    static_cast<double>(config.noise_sigma) * std::sqrt(var);
-                inv = static_cast<float>(1.0 / sigma);
-                th  = static_cast<float>(
-                    static_cast<double>(config.detect_thresh) * sigma);
-                if (!utils::is_finite_bits(inv) || !utils::is_finite_bits(th) ||
-                    inv <= 0.0F || th <= 0.0F) {
-                    throw std::invalid_argument(
-                        "CohFDMTBoxcar: noise threshold or scale leaves "
-                        "finite float range");
-                }
-            }
-            inv_sigma[(d * nw) + f] = inv;
-            thresh[(d * nw) + f]    = th;
         }
+        inv_sigma[i] = inv;
+        thresh[i]    = th;
     }
 }
 
@@ -394,7 +388,8 @@ CohFDMTBlockStats CohFDMTBlockSearch::block_stats() const {
 // that.
 void CohFDMTBlockSearch::collect(const CandidateResultView& view,
                                  SizeType k,
-                                 uint64_t keep_from) {
+                                 uint64_t first,
+                                 uint64_t local_keep) {
     const auto nfine   = m_plan.get_ndm_fine();
     const auto& dms    = m_plan.get_dm_grid_final();
     const SizeType cap = m_cap;
@@ -406,7 +401,7 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
     m_counts.dropped_global += view.dropped_global;
     m_counts.dropped_per_dm += view.dropped_per_dm;
     for (auto c : view.candidates) {
-        if (c.peak_sample < keep_from) {
+        if (c.peak_sample < local_keep) {
             ++lead_out;
             continue;
         }
@@ -415,6 +410,9 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
             ++m_counts.dropped_global;
             continue;
         }
+        c.peak_sample += first;
+        c.begin_sample += first;
+        c.end_sample += first;
         const SizeType row = (k * nfine) + c.dm_idx;
         c.dm_idx           = static_cast<uint32_t>(row);
         c.dm               = dms[row];
@@ -494,18 +492,24 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
                                     : cfdmt::tail_outputs(m_plan, n_valid);
     choose_tables(stream);
     m_cands.clear();
-    m_counts                 = {};
-    const uint64_t keep_from = drop_lead ? first + m_lead : first;
+    m_counts                  = {};
+    const uint64_t keep_from  = drop_lead ? first + m_lead : first;
+    const uint64_t local_keep = drop_lead ? m_lead : 0;
     // Nothing to keep: a tail too short to reach past the lead-in.
     const SizeType ntrials = first + n > keep_from ? m_plan.get_ndm_coh() : 0;
     for (SizeType k = 0; k < ntrials; ++k) {
+        // Score in block-local sample indices [0, n) after reset_history(),
+        // then offset kept candidates by `first` in collect(). That way
+        // skip_cold_prefix suppresses zero-padded partial windows [0, w - 2]
+        // on every block (not only block 0) so cold lead-in windows never
+        // enter peak tracking or consume per-DM caps on later blocks.
         // On a GPU, trials and the scorer run on `stream` (the caller's
         // stream for device input, default stream for host input), so a
         // trial's rows are scored before the next trial overwrites them and
         // non-blocking streams never stall on the legacy default stream.
         const float* rows = m_gpu ? m_coh->trial_device(k, stream).data()
                                   : m_coh->trial(k).data();
-        m_driver->set_rows(rows, first, n);
+        m_driver->set_rows(rows, 0, n);
         m_scorer->reset_history(stream);
         if (m_block_noise) {
             // After the reset: a reset drops a pushed entry.
@@ -514,13 +518,13 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
             m_scorer->push_block_noise(std::move(entry));
         }
         if (m_gpu) {
-            static_cast<void>(m_scorer->execute_driven(first, n, stream));
-            collect(m_scorer->copy_result(stream), k, keep_from);
+            static_cast<void>(m_scorer->execute_driven(0, n, stream));
+            collect(m_scorer->copy_result(stream), k, first, local_keep);
             static_cast<void>(m_scorer->flush_device(stream));
-            collect(m_scorer->copy_result(stream), k, keep_from);
+            collect(m_scorer->copy_result(stream), k, first, local_keep);
         } else {
-            collect(m_scorer->execute_driven(first, n), k, keep_from);
-            collect(m_scorer->flush(), k, keep_from);
+            collect(m_scorer->execute_driven(0, n), k, first, local_keep);
+            collect(m_scorer->flush(), k, first, local_keep);
         }
     }
     m_driver->set_rows(nullptr, 0, 0);
@@ -830,6 +834,14 @@ CohFDMTBoxcar::estimate_memory(const CohFDMTBoxcarConfig& config,
                                std::span<const uint8_t> kill_mask) {
     const Impl impl(config, exec, kill_mask, true);
     return impl.m_search->memory_usage();
+}
+CohFDMTBoxcarPlan
+CohFDMTBoxcar::estimate_plan(const CohFDMTBoxcarConfig& config,
+                             Exec exec,
+                             std::span<const uint8_t> kill_mask) {
+    const Impl impl(config, exec, kill_mask, true);
+    return {.plan   = impl.m_search->plan(),
+            .memory = impl.m_search->memory_usage()};
 }
 const plans::CohFDMTPlan& CohFDMTBoxcar::get_plan() const noexcept {
     return m_impl->m_search->plan();

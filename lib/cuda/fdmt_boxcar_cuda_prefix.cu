@@ -323,17 +323,17 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
         keep_q, detected_all, plane_slots, plane_cap, pending);
     const int tid       = static_cast<int>(threadIdx.x);
     const auto lookback = static_cast<uint32_t>(max_width - 1);
-    RowNoisePlay<kBlockNoise> play{};
-    const auto noise = resolve_row_noise<T, kBlockNoise>(
+    const auto noise    = resolve_row_noise<T, kBlockNoise>(
         input, row_index, nfilters, max_width, widths, thresholds, inv_sigma,
-        integer_thresholds, block_tables, play);
+        integer_thresholds, block_tables);
     const uint32_t* wtab = widths;
     const T* ttab        = noise.thr_row();
     if (shared_tables) {
         T* s_thr       = ring + mask + 1;
         auto* s_widths = reinterpret_cast<uint32_t*>(s_thr + nfilters);
-        stage_row_tables<T, kBlockThreads, kBlockNoise>(s_thr, s_widths, widths,
-                                                        nfilters, noise, play);
+        stage_row_tables<T, kBlockThreads, kBlockNoise>(
+            s_thr, s_widths, widths, nfilters, noise, block_tables,
+            row_index * nfilters);
         wtab = s_widths;
         ttab = s_thr;
     }

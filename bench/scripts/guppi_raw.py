@@ -16,7 +16,7 @@ recorded data.
   CHAN_BW``. ``CHAN_BW < 0`` means channel 0 is the top of the band. The
   sideband of the samples is not taken from the header.
 
-    python tools/guppi_raw.py BLP03/*_0006.*.raw     # index, PKTIDX gaps
+    python bench/scripts/guppi_raw.py BLP03/*_0006.*.raw  # index, PKTIDX gaps
 """
 
 from __future__ import annotations

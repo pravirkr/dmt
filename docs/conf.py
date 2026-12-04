@@ -595,6 +595,14 @@ Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``, ``CohFDMTBoxcar``)
    :project: dmt
    :members:
 
+.. doxygenstruct:: dmt::CohFDMTBoxcarPlan
+   :project: dmt
+   :members:
+
+.. doxygenclass:: dmt::MemoryBudgetError
+   :project: dmt
+   :members:
+
 .. doxygenstruct:: dmt::algorithms::FDMTBoxcarMemoryUsage
    :project: dmt
    :members:

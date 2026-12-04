@@ -293,22 +293,51 @@ inline void check_memory(const Exec& exec) {
         tight.cfdmt.max_memory_bytes = est.budgeted();
         CHECK_NOTHROW(CohFDMTBoxcar(tight, exec, ctor));
         tight.cfdmt.max_memory_bytes = est.budgeted() - 1;
-        CHECK_THROWS_AS(CohFDMTBoxcar(tight, exec, ctor),
-                        std::invalid_argument);
-        CHECK_THROWS_AS(CohFDMTBoxcar::estimate_memory(tight, exec, ctor),
+        CHECK_THROWS_AS(CohFDMTBoxcar(tight, exec, ctor), MemoryBudgetError);
+        try {
+            (void)CohFDMTBoxcar::estimate_memory(tight, exec, ctor);
+            FAIL("expected MemoryBudgetError");
+        } catch (const MemoryBudgetError& e) {
+            CHECK(e.required_bytes() == est.budgeted());
+            CHECK(e.budget_bytes() == tight.cfdmt.max_memory_bytes);
+        }
+        // Still caught as std::invalid_argument for backwards compatibility.
+        CHECK_THROWS_AS(CohFDMTBoxcar::estimate_plan(tight, exec, ctor),
                         std::invalid_argument);
     }
     // Automatic block sizing shrinks against the real engine's budgeted()
     // bytes when max_memory_bytes is tighter than the default auto block.
     auto auto_cfg               = base;
     auto_cfg.cfdmt.block_nsamps = 0;
-    const auto full_est   = CohFDMTBoxcar::estimate_memory(auto_cfg, exec);
-    const auto full_block = CohFDMTBoxcar(auto_cfg, exec).get_block_nsamps();
-    auto shrunk_cfg       = auto_cfg;
+    const auto full_planned     = CohFDMTBoxcar::estimate_plan(auto_cfg, exec);
+    const auto full_est = CohFDMTBoxcar::estimate_memory(auto_cfg, exec);
+    const CohFDMTBoxcar full_eng(auto_cfg, exec);
+    const auto full_block = full_eng.get_block_nsamps();
+    same(full_planned.memory, full_est);
+    CHECK(full_planned.plan.get_block_nsamps() == full_block);
+    CHECK(full_planned.plan.get_stride_nsamps() ==
+          full_eng.get_stride_nsamps());
+    CHECK(full_planned.plan.get_lead_in_nsamps() ==
+          full_eng.get_lead_in_nsamps());
+    CHECK(full_planned.plan.get_subband_read_offsets() ==
+          full_eng.get_plan().get_subband_read_offsets());
+    CHECK(full_planned.plan.get_useful_fraction() >=
+          static_cast<double>(auto_cfg.cfdmt.min_useful_fraction));
+    // Plain CohFDMTPlan useful_fraction equals stride / block.
+    const plans::CohFDMTPlan plain_plan(auto_cfg.cfdmt);
+    CHECK(plain_plan.get_useful_fraction() ==
+          Catch::Approx(static_cast<double>(plain_plan.get_stride_nsamps()) /
+                        static_cast<double>(plain_plan.get_block_nsamps())));
+    auto shrunk_cfg                   = auto_cfg;
     shrunk_cfg.cfdmt.max_memory_bytes = full_est.budgeted() - 1;
+    const auto shrunk_planned = CohFDMTBoxcar::estimate_plan(shrunk_cfg, exec);
     const auto shrunk_est = CohFDMTBoxcar::estimate_memory(shrunk_cfg, exec);
     const CohFDMTBoxcar shrunk(shrunk_cfg, exec);
     same(shrunk_est, shrunk.get_memory_usage());
+    same(shrunk_planned.memory, shrunk.get_memory_usage());
+    CHECK(shrunk_planned.plan.get_block_nsamps() == shrunk.get_block_nsamps());
+    CHECK(shrunk_planned.plan.get_stride_nsamps() ==
+          shrunk.get_stride_nsamps());
     CHECK(shrunk.get_memory_usage().budgeted() <=
           shrunk_cfg.cfdmt.max_memory_bytes);
     CHECK(shrunk.get_block_nsamps() < full_block);
@@ -322,16 +351,34 @@ inline void check_memory(const Exec& exec) {
     CHECK(half.get_memory_usage().budgeted() <=
           half_cfg.cfdmt.max_memory_bytes);
     CHECK(half.get_block_nsamps() < shrunk.get_block_nsamps());
-    // A floor whose shortest block exceeds the budget throws naming it.
+    // A floor whose shortest block exceeds the budget throws MemoryBudgetError.
     auto floor_cfg                      = auto_cfg;
     floor_cfg.cfdmt.min_useful_fraction = 0.9F;
-    const auto floor_est = CohFDMTBoxcar::estimate_memory(floor_cfg, exec);
+    const auto floor_planned = CohFDMTBoxcar::estimate_plan(floor_cfg, exec);
+    CHECK(floor_planned.plan.get_useful_fraction() >= 0.9);
+    const auto floor_est             = floor_planned.memory;
     floor_cfg.cfdmt.max_memory_bytes = floor_est.budgeted() - 1;
     CHECK_THROWS_WITH(
         CohFDMTBoxcar(floor_cfg, exec),
         Catch::Matchers::ContainsSubstring("min_useful_fraction"));
-    CHECK_THROWS_AS(CohFDMTBoxcar::estimate_memory(floor_cfg, exec),
-                    std::invalid_argument);
+    try {
+        (void)CohFDMTBoxcar::estimate_plan(floor_cfg, exec);
+        FAIL("expected MemoryBudgetError");
+    } catch (const MemoryBudgetError& e) {
+        CHECK(e.required_bytes() > e.budget_bytes());
+        CHECK(e.budget_bytes() == floor_cfg.cfdmt.max_memory_bytes);
+    }
+    // Non-budget invalid config throws std::invalid_argument, not
+    // MemoryBudgetError.
+    auto bad_cfg            = auto_cfg;
+    bad_cfg.cfdmt.normalize = false;
+    try {
+        (void)CohFDMTBoxcar::estimate_plan(bad_cfg, exec);
+        FAIL("expected std::invalid_argument");
+    } catch (const MemoryBudgetError&) {
+        FAIL("invalid config must not throw MemoryBudgetError");
+    } catch (const std::invalid_argument&) {
+    }
 }
 
 // A stream of two blocks and a tail: a pulse in the tail's searched outputs
@@ -481,6 +528,48 @@ inline void check_tail_skewed(const Exec& exec) {
         CHECK(c.peak_sample >= tail.input_sample_begin);
         CHECK(c.peak_sample < tail.input_sample_begin + tail.input_nsamps);
     }
+}
+
+// On blocks >= 1, skip_cold_prefix must still suppress zero-padded partial
+// windows [first, first + width - 2] after the per-block scorer reset:
+// otherwise a bright pulse early in block 1's lead-in drags a widest-width
+// contiguous excursion's begin_sample into the partial prefix (below
+// first + lead).
+inline void check_block_cold_prefix(const Exec& exec) {
+    auto cfg                 = small_search_config();
+    cfg.boxcar.max_boxcar    = 16;
+    cfg.boxcar.wtsp          = 16.0F; // widths {1, 16}
+    cfg.boxcar.detect_thresh = 6.0F;
+    cfg.boxcar.peak_mode     = PeakFindingMode::kContiguousPeakPerWidth;
+    CohFDMTBoxcar search(cfg, exec);
+    const auto& plan    = search.get_plan();
+    const SizeType lead = search.get_lead_in_nsamps(); // 15
+    const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
+    const SizeType total =
+        search.get_block_nsamps() + search.get_stride_nsamps();
+    // Put a bright impulse at block 1's local sample 2 (inside the cold
+    // partial prefix [0, 14] of width 16). Its full width-16 window first
+    // completes at local sample 15 (stream sample core + lead).
+    const SizeType pulse_sample = core + 2;
+    const auto v  = stream_of(plan, cfg.cfdmt, total, {pulse_sample}, {1});
+    const auto b0 = block_bytes(search, v, total, 0);
+    const auto b1 = block_bytes(search, v, total, 1);
+
+    // Block 0 (first == 0): advance stream to block 1.
+    static_cast<void>(search.execute<uint8_t>(std::span<const uint8_t>(b0)));
+    const auto r1 = search.execute<uint8_t>(std::span<const uint8_t>(b1));
+    REQUIRE(r1.input_sample_begin == core + lead);
+    SizeType wide_hits = 0;
+    for (const auto& c : r1.candidates) {
+        CHECK(c.peak_sample >= core + lead);
+        if (c.width == 16) {
+            ++wide_hits;
+            // Must not start inside the zero-padded partial prefix [core, core
+            // + 14].
+            CHECK(c.begin_sample >= core + lead);
+        }
+    }
+    CHECK(wide_hits > 0);
 }
 
 // Unsupported settings are refused at construction.

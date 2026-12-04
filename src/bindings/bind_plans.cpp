@@ -556,6 +556,11 @@ void bind_plans(py::module_& mod) {
             "lead_in_nsamps", &CohFDMTPlan::get_lead_in_nsamps,
             "Output samples each block repeats from the previous one (0 on a "
             "plain plan; ``max_boxcar - 1`` on ``CohFDMTBoxcar.plan``).")
+        .def_property_readonly(
+            "useful_fraction", &CohFDMTPlan::get_useful_fraction,
+            "Share of the block (excluding any extra FFT blocks added for the "
+            "search lead-in) that is valid output: the quantity checked "
+            "against ``CohFDMTConfig.min_useful_fraction``.")
         .def_property_readonly("output_time_offset",
                                &CohFDMTPlan::get_output_time_offset)
         .def_property_readonly(

@@ -10,24 +10,29 @@ def _reference_filterbank(
     voltages: np.ndarray,
     cfg: dmtlib.BasebandFilterbankConfig,
 ) -> np.ndarray:
-    """Direct NumPy periodic-Hann STFT reference on (2, nsub, nsamps) voltages."""
+    """Direct NumPy edge-aligned midpoint-Hann STFT reference on (2, nsub, nsamps)."""
     nsub = cfg.nsub
     nsamps = cfg.block_nsamps
     n_v = cfg.n_v
-    hop = n_v // 2
+    hop = max(1, n_v // 2)
     nframes = (nsamps - n_v) // hop + 1
     tsc = nframes if cfg.tscrunch == 0 else cfg.tscrunch
     nout = nframes // tsc
 
-    w_raw = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_v) / n_v))
+    idx = np.arange(n_v, dtype=np.float64)
+    w_raw = 0.5 * (1.0 - np.cos(2.0 * np.pi * (idx + 0.5) / n_v))
     hann = (w_raw / np.sqrt(n_v * np.sum(w_raw**2))).astype(np.float64)
+    if n_v % 2 == 0:
+        win = hann * np.exp(-1j * np.pi * idx / n_v)
+    else:
+        win = hann.astype(np.complex128)
 
     npol = 2 if cfg.per_pol else 1
     out = np.zeros((npol, nout, nsub, n_v), dtype=np.float64)
     for t in range(nout):
         for k in range(tsc):
             s0 = (t * tsc + k) * hop
-            seg = voltages[:, :, s0 : s0 + n_v].astype(np.complex128) * hann
+            seg = voltages[:, :, s0 : s0 + n_v].astype(np.complex128) * win
             spec = np.fft.fftshift(np.fft.fft(seg, axis=-1), axes=-1)
             pwr = spec.real**2 + spec.imag**2
             if cfg.per_pol:
@@ -66,7 +71,7 @@ def test_geometry_and_memory_estimate(backend: str) -> None:
     assert fb.output_nsamps == fb.nframes // 4
     assert fb.stride_nsamps == fb.output_nsamps * 4 * 16
     assert fb.output_size == fb.output_nsamps * fb.nchans
-    assert fb.f0 == pytest.approx(fb.f_min)
+    assert fb.f0 == pytest.approx(fb.f_min + 0.5 * fb.df)
     assert fb.df == pytest.approx(2.9296875 / 32.0)
     assert fb.tsamp == pytest.approx(4 * 16 / (2.9296875e6))
 
@@ -74,6 +79,10 @@ def test_geometry_and_memory_estimate(backend: str) -> None:
     assert freqs.dtype == np.float64
     assert freqs.shape == (fb.nchans,)
     np.testing.assert_allclose(freqs, fb.f0 + np.arange(fb.nchans) * fb.df, rtol=1e-12)
+    cplan = dmtlib.CohFDMTPlan(
+        dmtlib.CohFDMTConfig(1400.0, 2.9296875, 4, 32 / 2.9296875e6, 0.0, 1.0)
+    )
+    np.testing.assert_array_equal(freqs, cplan.channel_frequencies)
 
     assert est.workspace == mem.workspace
     assert est.output == mem.output
@@ -85,7 +94,7 @@ def test_geometry_and_memory_estimate(backend: str) -> None:
 
 @pytest.mark.parametrize("backend", _backends())
 @pytest.mark.parametrize("per_pol", [False, True])
-@pytest.mark.parametrize("n_v", [8, 32, 100])
+@pytest.mark.parametrize("n_v", [1, 2, 3, 5, 8, 15, 32, 100])
 def test_matches_numpy_reference(backend: str, per_pol: bool, n_v: int) -> None:
     nsamps = 3 * n_v + 17
     cfg = dmtlib.BasebandFilterbankConfig(
@@ -120,13 +129,14 @@ def test_tone_placement_and_power_conservation(
 ) -> None:
     nsub, n_v, nsamps = 4, 32, 256
     target_sub = 1
-    bin_m = -7
-    target_ch = target_sub * n_v + (n_v // 2 + bin_m)
+    target_u = n_v // 2 - 7
+    target_ch = target_sub * n_v + target_u
+    freq_bin = target_u + 0.5 - 0.5 * n_v
     amp = 30.0
 
     t = np.arange(nsamps, dtype=np.float64)
     v = np.zeros((2, nsub, nsamps), dtype=np.complex64)
-    v[0, target_sub, :] = (amp * np.exp(2j * np.pi * bin_m * t / n_v)).astype(
+    v[0, target_sub, :] = (amp * np.exp(2j * np.pi * freq_bin * t / n_v)).astype(
         np.complex64
     )
 
@@ -195,7 +205,11 @@ def test_groups_formats_out_buffer_and_line_view(backend: str) -> None:
 def test_errors() -> None:
     with pytest.raises(ValueError, match="n_v"):
         dmtlib.BasebandFilterbank(
-            dmtlib.BasebandFilterbankConfig(1400.0, 4.0, 2, 256, n_v=15)
+            dmtlib.BasebandFilterbankConfig(1400.0, 4.0, 2, 256, n_v=0)
+        )
+    with pytest.raises(ValueError, match="n_v"):
+        dmtlib.BasebandFilterbank(
+            dmtlib.BasebandFilterbankConfig(1400.0, 4.0, 2, 256, n_v=4097)
         )
     with pytest.raises(ValueError, match="block_nsamps"):
         dmtlib.BasebandFilterbank(

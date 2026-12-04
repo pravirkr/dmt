@@ -41,19 +41,18 @@ public:
         : m_geom(geom),
           m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_table(utils::make_decode_table(geom.config.format)),
-          m_hann(detail::make_hann_window(geom.n_v)),
+          m_window(detail::make_channel_window(geom.n_v)),
           m_im_sign(geom.config.format.lower_sideband ? -1.0F : 1.0F),
           m_stride(utils::fft_row_stride<ComplexType>(geom.n_v)),
           m_batch(choose_batch(m_stride, geom.tscrunch)),
-          m_fft_full(utils::FFTKind::kC2CForward,
-                     geom.n_v,
-                     2 * m_batch,
-                     m_stride,
-                     m_stride),
           m_allocated(!cfg.defer_allocation) {
-        if (const SizeType rem = geom.tscrunch % m_batch; rem != 0) {
-            m_fft_rem.emplace(utils::FFTKind::kC2CForward, geom.n_v, 2 * rem,
-                              m_stride, m_stride);
+        if (geom.n_v > 1) {
+            m_fft_full.emplace(utils::FFTKind::kC2CForward, geom.n_v,
+                               2 * m_batch, m_stride, m_stride);
+            if (const SizeType rem = geom.tscrunch % m_batch; rem != 0) {
+                m_fft_rem.emplace(utils::FFTKind::kC2CForward, geom.n_v,
+                                  2 * rem, m_stride, m_stride);
+            }
         }
         m_deferred.defer(cfg.defer_allocation);
         const auto nt = static_cast<SizeType>(m_nthreads);
@@ -84,6 +83,7 @@ public:
         const auto nsub                   = m_geom.config.nsub;
         const auto n_v                    = m_geom.n_v;
         const auto half                   = n_v / 2;
+        const auto shift                  = n_v - half;
         const auto hop                    = m_geom.hop;
         const auto tscrunch               = m_geom.tscrunch;
         const auto nout                   = m_geom.nout;
@@ -134,12 +134,17 @@ public:
                         ComplexType* pol1      = pol0 + m_stride;
                         decode_windowed(data, base, st, pol0, pol1);
                     }
-                    if (count == m_batch) {
-                        m_fft_full.c2c(scratch);
-                    } else {
-                        // Built whenever tscrunch % m_batch != 0.
-                        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-                        m_fft_rem->c2c(scratch);
+                    if (n_v > 1) {
+                        if (count == m_batch) {
+                            // Built whenever n_v > 1.
+                            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                            m_fft_full->c2c(scratch);
+                        } else {
+                            // Built whenever n_v > 1 and tscrunch % m_batch !=
+                            // 0.
+                            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                            m_fft_rem->c2c(scratch);
+                        }
                     }
                     for (SizeType q = 0; q < count; ++q) {
                         const auto* x0 = reinterpret_cast<const float*>(
@@ -147,14 +152,15 @@ public:
                         const auto* x1 = reinterpret_cast<const float*>(
                             scratch + (((2 * q) + 1) * m_stride));
                         if (per_pol) {
-                            accumulate_per_pol(x0 + (2 * half), x1 + (2 * half),
-                                               acc0, acc1, half);
-                            accumulate_per_pol(x0, x1, acc0 + half, acc1 + half,
+                            accumulate_per_pol(x0 + (2 * shift),
+                                               x1 + (2 * shift), acc0, acc1,
                                                half);
+                            accumulate_per_pol(x0, x1, acc0 + half, acc1 + half,
+                                               shift);
                         } else {
-                            accumulate_stokes_i(x0 + (2 * half),
-                                                x1 + (2 * half), acc0, half);
-                            accumulate_stokes_i(x0, x1, acc0 + half, half);
+                            accumulate_stokes_i(x0 + (2 * shift),
+                                                x1 + (2 * shift), acc0, half);
+                            accumulate_stokes_i(x0, x1, acc0 + half, shift);
                         }
                     }
                 }
@@ -183,7 +189,7 @@ public:
         const SizeType scratch_bytes =
             m_deferred.size(m_scratch) * sizeof(ComplexType);
         const SizeType acc_bytes   = m_deferred.size(m_acc) * sizeof(double);
-        const SizeType table_bytes = (m_hann.size() * sizeof(float)) +
+        const SizeType table_bytes = (m_window.size() * sizeof(ComplexType)) +
                                      sizeof(utils::BasebandDecodeTable);
         return {.workspace = scratch_bytes + acc_bytes + table_bytes,
                 .output    = m_geom.output_size * sizeof(float)};
@@ -269,19 +275,23 @@ private:
     void interleaved8(const uint8_t* __restrict__ src,
                       ComplexType* __restrict__ pol0,
                       ComplexType* __restrict__ pol1) const noexcept {
-        auto* d0                    = reinterpret_cast<float*>(pol0);
-        auto* d1                    = reinterpret_cast<float*>(pol1);
-        const float* __restrict__ w = m_hann.data();
-        const float sgn             = m_im_sign;
-        const SizeType n_v          = m_geom.n_v;
+        auto* d0                          = reinterpret_cast<float*>(pol0);
+        auto* d1                          = reinterpret_cast<float*>(pol1);
+        const ComplexType* __restrict__ w = m_window.data();
+        const float sgn                   = m_im_sign;
+        const SizeType n_v                = m_geom.n_v;
 #pragma omp simd
         for (SizeType i = 0; i < n_v; ++i) {
-            const float wi  = w[i];
-            const float ws  = wi * sgn;
-            d0[2 * i]       = wi * decode8<Signed>(src[4 * i]);
-            d0[(2 * i) + 1] = ws * decode8<Signed>(src[(4 * i) + 1]);
-            d1[2 * i]       = wi * decode8<Signed>(src[(4 * i) + 2]);
-            d1[(2 * i) + 1] = ws * decode8<Signed>(src[(4 * i) + 3]);
+            const float wr  = w[i].real();
+            const float wi  = w[i].imag();
+            const float a0  = decode8<Signed>(src[4 * i]);
+            const float b0  = sgn * decode8<Signed>(src[(4 * i) + 1]);
+            const float a1  = decode8<Signed>(src[(4 * i) + 2]);
+            const float b1  = sgn * decode8<Signed>(src[(4 * i) + 3]);
+            d0[2 * i]       = (wr * a0) - (wi * b0);
+            d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
+            d1[2 * i]       = (wr * a1) - (wi * b1);
+            d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
         }
     }
 
@@ -291,22 +301,26 @@ private:
                   const utils::BasebandStrides& st,
                   ComplexType* __restrict__ pol0,
                   ComplexType* __restrict__ pol1) const noexcept {
-        auto* d0                    = reinterpret_cast<float*>(pol0);
-        auto* d1                    = reinterpret_cast<float*>(pol1);
-        const uint8_t* p0           = data + base;
-        const uint8_t* p1           = data + base + st.pol;
-        const float* __restrict__ w = m_hann.data();
-        const float sgn             = m_im_sign;
-        const SizeType ts           = st.time;
-        const SizeType ri           = st.ri;
-        const SizeType n_v          = m_geom.n_v;
+        auto* d0                          = reinterpret_cast<float*>(pol0);
+        auto* d1                          = reinterpret_cast<float*>(pol1);
+        const uint8_t* p0                 = data + base;
+        const uint8_t* p1                 = data + base + st.pol;
+        const ComplexType* __restrict__ w = m_window.data();
+        const float sgn                   = m_im_sign;
+        const SizeType ts                 = st.time;
+        const SizeType ri                 = st.ri;
+        const SizeType n_v                = m_geom.n_v;
         for (SizeType i = 0; i < n_v; ++i) {
-            const float wi  = w[i];
-            const float ws  = wi * sgn;
-            d0[2 * i]       = wi * decode8<Signed>(p0[i * ts]);
-            d0[(2 * i) + 1] = ws * decode8<Signed>(p0[(i * ts) + ri]);
-            d1[2 * i]       = wi * decode8<Signed>(p1[i * ts]);
-            d1[(2 * i) + 1] = ws * decode8<Signed>(p1[(i * ts) + ri]);
+            const float wr  = w[i].real();
+            const float wi  = w[i].imag();
+            const float a0  = decode8<Signed>(p0[i * ts]);
+            const float b0  = sgn * decode8<Signed>(p0[(i * ts) + ri]);
+            const float a1  = decode8<Signed>(p1[i * ts]);
+            const float b1  = sgn * decode8<Signed>(p1[(i * ts) + ri]);
+            d0[2 * i]       = (wr * a0) - (wi * b0);
+            d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
+            d1[2 * i]       = (wr * a1) - (wi * b1);
+            d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
         }
     }
 
@@ -315,10 +329,10 @@ private:
                    const utils::BasebandStrides& st,
                    ComplexType* __restrict__ pol0,
                    ComplexType* __restrict__ pol1) const noexcept {
-        const float* __restrict__ w = m_hann.data();
-        const float sgn             = m_im_sign;
-        const SizeType ts           = st.time;
-        const SizeType n_v          = m_geom.n_v;
+        const ComplexType* __restrict__ w = m_window.data();
+        const float sgn                   = m_im_sign;
+        const SizeType ts                 = st.time;
+        const SizeType n_v                = m_geom.n_v;
         for (SizeType i = 0; i < n_v; ++i) {
             ComplexType c0{};
             ComplexType c1{};
@@ -326,10 +340,14 @@ private:
                         sizeof(ComplexType));
             std::memcpy(&c1, data + (4 * (base + st.pol + (i * ts))),
                         sizeof(ComplexType));
-            const float wi = w[i];
-            const float ws = wi * sgn;
-            pol0[i]        = {wi * c0.real(), ws * c0.imag()};
-            pol1[i]        = {wi * c1.real(), ws * c1.imag()};
+            const float wr = w[i].real();
+            const float wi = w[i].imag();
+            const float a0 = c0.real();
+            const float b0 = sgn * c0.imag();
+            const float a1 = c1.real();
+            const float b1 = sgn * c1.imag();
+            pol0[i]        = {(wr * a0) - (wi * b0), (wr * b0) + (wi * a0)};
+            pol1[i]        = {(wr * a1) - (wi * b1), (wr * b1) + (wi * a1)};
         }
     }
 
@@ -339,31 +357,35 @@ private:
                      const utils::BasebandStrides& st,
                      ComplexType* __restrict__ pol0,
                      ComplexType* __restrict__ pol1) const noexcept {
-        const auto& v               = m_table.value;
-        const float* __restrict__ w = m_hann.data();
-        const float sgn             = m_im_sign;
-        const SizeType n_v          = m_geom.n_v;
-        const auto at               = [&](SizeType e) {
+        const auto& v                     = m_table.value;
+        const ComplexType* __restrict__ w = m_window.data();
+        const float sgn                   = m_im_sign;
+        const SizeType n_v                = m_geom.n_v;
+        const auto at                     = [&](SizeType e) {
             return v[data[e / PerByte]][e % PerByte];
         };
         for (SizeType i = 0; i < n_v; ++i) {
             const SizeType e0 = base + (i * st.time);
             const SizeType e1 = e0 + st.pol;
-            const float wi    = w[i];
-            const float ws    = wi * sgn;
-            pol0[i]           = {wi * at(e0), ws * at(e0 + st.ri)};
-            pol1[i]           = {wi * at(e1), ws * at(e1 + st.ri)};
+            const float wr    = w[i].real();
+            const float wi    = w[i].imag();
+            const float a0    = at(e0);
+            const float b0    = sgn * at(e0 + st.ri);
+            const float a1    = at(e1);
+            const float b1    = sgn * at(e1 + st.ri);
+            pol0[i]           = {(wr * a0) - (wi * b0), (wr * b0) + (wi * a0)};
+            pol1[i]           = {(wr * a1) - (wi * b1), (wr * b1) + (wi * a1)};
         }
     }
 
     const detail::BasebandFilterbankGeometry& m_geom;
     int m_nthreads;
     utils::BasebandDecodeTable m_table;
-    std::vector<float> m_hann;
+    std::vector<ComplexType> m_window;
     float m_im_sign;
     SizeType m_stride;
     SizeType m_batch;
-    utils::FFTWRowPlan m_fft_full;
+    std::optional<utils::FFTWRowPlan> m_fft_full;
     std::optional<utils::FFTWRowPlan> m_fft_rem;
     utils::FFTVector<ComplexType> m_scratch;
     std::vector<double> m_acc;

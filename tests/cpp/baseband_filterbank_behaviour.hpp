@@ -16,6 +16,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "dmt/algorithms/baseband_filterbank.hpp"
+#include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/utils/simulate.hpp"
 
 #include "test_helpers.hpp"
@@ -24,7 +25,7 @@ namespace dmt::test::filterbank {
 
 using algorithms::BasebandFilterbank;
 
-/// Direct double-precision periodic-Hann STFT + fftshift + detect + tscrunch
+/// Direct double-precision edge-aligned midpoint-Hann STFT + detect + tscrunch
 /// reference on upper-sideband ascending complex voltages of shape
 /// `(2, nsub, block_nsamps)`.
 inline std::vector<float>
@@ -33,8 +34,7 @@ reference_filterbank(std::span<const ComplexType> voltages,
     const SizeType nsub = cfg.nsub;
     const SizeType ns   = cfg.block_nsamps;
     const SizeType n_v  = cfg.n_v;
-    const SizeType half = n_v / 2;
-    const SizeType hop  = n_v / 2;
+    const SizeType hop  = std::max<SizeType>(1, n_v / 2);
     const SizeType nf   = ((ns - n_v) / hop) + 1;
     const SizeType tsc  = cfg.tscrunch == 0 ? nf : cfg.tscrunch;
     const SizeType nout = nf / tsc;
@@ -45,7 +45,7 @@ reference_filterbank(std::span<const ComplexType> voltages,
     double sum_w2 = 0.0;
     for (SizeType i = 0; i < n_v; ++i) {
         const double w = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi *
-                                               static_cast<double>(i) /
+                                               (static_cast<double>(i) + 0.5) /
                                                static_cast<double>(n_v)));
         w_raw[i]       = w;
         sum_w2 += w * w;
@@ -69,12 +69,15 @@ reference_filterbank(std::span<const ComplexType> voltages,
             for (SizeType f = t * tsc; f < (t + 1) * tsc; ++f) {
                 const SizeType s0 = f * hop;
                 for (SizeType u = 0; u < n_v; ++u) {
-                    const SizeType k = (u < half) ? (u + half) : (u - half);
+                    // Edge-aligned channel u is centred at frequency offset
+                    // (u + 0.5 - n_v / 2) * df from subband DC.
+                    const double freq_bin = (static_cast<double>(u) + 0.5) -
+                                            (0.5 * static_cast<double>(n_v));
                     std::complex<double> x0{0.0, 0.0};
                     std::complex<double> x1{0.0, 0.0};
                     for (SizeType i = 0; i < n_v; ++i) {
-                        const double ang = -2.0 * std::numbers::pi *
-                                           static_cast<double>(k * i) /
+                        const double ang = -2.0 * std::numbers::pi * freq_bin *
+                                           static_cast<double>(i) /
                                            static_cast<double>(n_v);
                         const std::complex<double> e(std::cos(ang),
                                                      std::sin(ang));
@@ -146,7 +149,7 @@ inline void run_shared_behaviour(Exec exec) {
         CHECK(fb.get_f_min() == Catch::Approx(1392.0F));
         CHECK(fb.get_f_max() == Catch::Approx(1408.0F));
         CHECK(fb.get_bw() == Catch::Approx(16.0F));
-        CHECK(fb.get_f0() == Catch::Approx(1392.0));
+        CHECK(fb.get_f0() == Catch::Approx(1392.125));
         CHECK(fb.get_df() == Catch::Approx(0.25));
         CHECK(fb.get_nsub() == 4);
         CHECK(fb.get_n_v() == 16);
@@ -165,8 +168,19 @@ inline void run_shared_behaviour(Exec exec) {
         REQUIRE(freqs.size() == 64);
         for (SizeType c = 0; c < freqs.size(); ++c) {
             CHECK(freqs[c] ==
-                  Catch::Approx(1392.0 + (static_cast<double>(c) * 0.25)));
+                  Catch::Approx(1392.0 +
+                                ((static_cast<double>(c) + 0.5) * 0.25)));
         }
+        // Channel frequencies match CohFDMTPlan identically when n_v == n_p.
+        const plans::CohFDMTPlan cplan(CohFDMTConfig{
+            .f_center = cfg.f_center,
+            .bw_sub   = cfg.bw_sub,
+            .nsub     = cfg.nsub,
+            .t_p      = static_cast<float>(cfg.n_v) / (cfg.bw_sub * 1.0E6F),
+            .dm_min   = 0.0F,
+            .dm_max   = 1.0F});
+        REQUIRE(cplan.get_n_p() == cfg.n_v);
+        CHECK(freqs == cplan.get_channel_frequencies());
 
         CHECK(est.workspace == mem.workspace);
         CHECK(est.output == mem.output);
@@ -178,102 +192,204 @@ inline void run_shared_behaviour(Exec exec) {
     }
 
     SECTION("exact agreement with direct Hann DFT reference (float32)") {
-        for (const bool per_pol : {false, true}) {
-            auto cfg         = small_config();
-            cfg.per_pol      = per_pol;
-            cfg.format.nbits = 32;
-            cfg.format.order = "FTPRI";
-            cfg.n_v          = 12;  // non-power-of-two even n_v
-            cfg.block_nsamps = 123; // not a multiple of hop
-            cfg.tscrunch     = 4;
+        for (const SizeType n_v : {SizeType{1}, SizeType{2}, SizeType{3},
+                                   SizeType{5}, SizeType{12}, SizeType{15}}) {
+            for (const bool per_pol : {false, true}) {
+                auto cfg         = small_config();
+                cfg.per_pol      = per_pol;
+                cfg.format.nbits = 32;
+                cfg.format.order = "FTPRI";
+                cfg.n_v          = n_v;
+                cfg.block_nsamps = 123; // not a multiple of hop
+                cfg.tscrunch     = 4;
 
-            const auto v =
-                utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
-                                         cfg.block_nsamps, {}, 3.0F, 19, 1);
-            const auto raw_bytes = utils::pack_baseband(
-                v, cfg.nsub, cfg.block_nsamps, cfg.format, 1.0F);
-            std::vector<ComplexType> cpx(raw_bytes.size() /
-                                         sizeof(ComplexType));
-            std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
-
-            const BasebandFilterbank fb(cfg, exec);
-            std::vector<float> got(fb.get_output_size());
-            fb.execute<ComplexType>(cpx, got);
-
-            const auto want = reference_filterbank(v, cfg);
-            require_close(got, want, 1.0E-5);
-        }
-    }
-
-    SECTION("tone channel placement across all sideband and ordering combos") {
-        constexpr SizeType kNsub    = 4;
-        constexpr SizeType kNv      = 32;
-        constexpr SizeType kNsamps  = 256;
-        constexpr SizeType kTargetS = 2; // ascending subband 2
-        // Baseband bin m = +5 -> fftshifted channel u = kNv/2 + 5 = 21
-        constexpr int kBinM         = 5;
-        constexpr SizeType kTargetU = (kNv / 2) + static_cast<SizeType>(kBinM);
-        constexpr SizeType kTargetC = (kTargetS * kNv) + kTargetU;
-        constexpr double kAmp       = 40.0;
-
-        std::vector<ComplexType> v(2 * kNsub * kNsamps,
-                                   ComplexType{0.0F, 0.0F});
-        for (SizeType n = 0; n < kNsamps; ++n) {
-            const double ang =
-                2.0 * std::numbers::pi *
-                static_cast<double>(kBinM * static_cast<int>(n)) /
-                static_cast<double>(kNv);
-            // Put tone in pol 0 only to also verify per_pol isolation.
-            v[(kTargetS * kNsamps) + n] = {
-                static_cast<float>(kAmp * std::cos(ang)),
-                static_cast<float>(kAmp * std::sin(ang))};
-        }
-
-        for (const bool desc : {false, true}) {
-            for (const bool lsb : {false, true}) {
-                BasebandFilterbankConfig cfg{
-                    .f_center       = 1400.0F,
-                    .bw_sub         = 4.0F,
-                    .nsub           = kNsub,
-                    .block_nsamps   = kNsamps,
-                    .n_v            = kNv,
-                    .tscrunch       = 0,
-                    .per_pol        = true,
-                    .format         = BasebandFormat{.order          = "FTPRI",
-                                                     .nbits          = 32,
-                                                     .descending     = desc,
-                                                     .lower_sideband = lsb},
-                    .subband_groups = {}};
-                const auto raw_bytes =
-                    utils::pack_baseband(v, kNsub, kNsamps, cfg.format, 1.0F);
+                const auto v =
+                    utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                             cfg.block_nsamps, {}, 3.0F, 19, 1);
+                const auto raw_bytes = utils::pack_baseband(
+                    v, cfg.nsub, cfg.block_nsamps, cfg.format, 1.0F);
                 std::vector<ComplexType> cpx(raw_bytes.size() /
                                              sizeof(ComplexType));
                 std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
 
                 const BasebandFilterbank fb(cfg, exec);
-                REQUIRE(fb.get_output_nsamps() == 1);
                 std::vector<float> got(fb.get_output_size());
                 fb.execute<ComplexType>(cpx, got);
 
-                const SizeType nchans = fb.get_nchans();
-                // Exact periodic Hann response on bin kTargetC:
-                // 2/3 |A|^2 in peak bin, 1/6 |A|^2 in +/-1 neighbours, 0 else.
-                const double p_total = kAmp * kAmp;
-                CHECK(got[kTargetC] ==
-                      Catch::Approx((2.0 / 3.0) * p_total).epsilon(1.0E-4));
-                CHECK(got[kTargetC - 1] ==
-                      Catch::Approx((1.0 / 6.0) * p_total).epsilon(1.0E-4));
-                CHECK(got[kTargetC + 1] ==
-                      Catch::Approx((1.0 / 6.0) * p_total).epsilon(1.0E-4));
-                double sum_pol0 = 0.0;
-                double sum_pol1 = 0.0;
-                for (SizeType c = 0; c < nchans; ++c) {
-                    sum_pol0 += got[c];
-                    sum_pol1 += got[nchans + c];
-                }
-                CHECK(sum_pol0 == Catch::Approx(p_total).epsilon(1.0E-4));
-                CHECK(sum_pol1 == Catch::Approx(0.0).margin(1.0E-6));
+                const auto want = reference_filterbank(v, cfg);
+                require_close(got, want, 1.0E-5);
             }
+        }
+    }
+
+    SECTION("tone channel placement across all sideband and ordering combos") {
+        constexpr SizeType kNsub    = 4;
+        constexpr SizeType kNsamps  = 256;
+        constexpr SizeType kTargetS = 2; // ascending subband 2
+        constexpr double kAmp       = 40.0;
+
+        // Test both even (n_v=32, half-bin shifted) and odd (n_v=15) grids,
+        // including edge channel u=0 (verifies no Nyquist wrap-around).
+        for (const SizeType kNv : {SizeType{32}, SizeType{15}}) {
+            for (const SizeType kTargetU :
+                 {SizeType{0}, (kNv / 2) + SizeType{5}}) {
+                const SizeType kTargetC = (kTargetS * kNv) + kTargetU;
+                const double freq_bin = (static_cast<double>(kTargetU) + 0.5) -
+                                        (0.5 * static_cast<double>(kNv));
+
+                std::vector<ComplexType> v(2 * kNsub * kNsamps,
+                                           ComplexType{0.0F, 0.0F});
+                for (SizeType n = 0; n < kNsamps; ++n) {
+                    const double ang = 2.0 * std::numbers::pi * freq_bin *
+                                       static_cast<double>(n) /
+                                       static_cast<double>(kNv);
+                    // Put tone in pol 0 only to also verify per_pol isolation.
+                    v[(kTargetS * kNsamps) + n] = {
+                        static_cast<float>(kAmp * std::cos(ang)),
+                        static_cast<float>(kAmp * std::sin(ang))};
+                }
+
+                for (const bool desc : {false, true}) {
+                    for (const bool lsb : {false, true}) {
+                        BasebandFilterbankConfig cfg{
+                            .f_center     = 1400.0F,
+                            .bw_sub       = 4.0F,
+                            .nsub         = kNsub,
+                            .block_nsamps = kNsamps,
+                            .n_v          = kNv,
+                            .tscrunch     = 0,
+                            .per_pol      = true,
+                            .format = BasebandFormat{.order          = "FTPRI",
+                                                     .nbits          = 32,
+                                                     .descending     = desc,
+                                                     .lower_sideband = lsb},
+                            .subband_groups = {}};
+                        const auto raw_bytes = utils::pack_baseband(
+                            v, kNsub, kNsamps, cfg.format, 1.0F);
+                        std::vector<ComplexType> cpx(raw_bytes.size() /
+                                                     sizeof(ComplexType));
+                        std::memcpy(cpx.data(), raw_bytes.data(),
+                                    raw_bytes.size());
+
+                        const BasebandFilterbank fb(cfg, exec);
+                        REQUIRE(fb.get_output_nsamps() == 1);
+                        std::vector<float> got(fb.get_output_size());
+                        fb.execute<ComplexType>(cpx, got);
+
+                        const SizeType nchans = fb.get_nchans();
+                        // Exact Hann response on bin kTargetC: 2/3 |A|^2 in
+                        // peak bin, 1/6 |A|^2 in +/-1 neighbours (wrapping
+                        // within the subband at u = 0), 0 elsewhere.
+                        const double p_total = kAmp * kAmp;
+                        CHECK(got[kTargetC] ==
+                              Catch::Approx((2.0 / 3.0) * p_total)
+                                  .epsilon(1.0E-4));
+                        if (kTargetU > 0) {
+                            CHECK(got[kTargetC - 1] ==
+                                  Catch::Approx((1.0 / 6.0) * p_total)
+                                      .epsilon(1.0E-4));
+                            CHECK(got[kTargetC + 1] ==
+                                  Catch::Approx((1.0 / 6.0) * p_total)
+                                      .epsilon(1.0E-4));
+                        } else {
+                            // Edge channel u=0 peaks purely at u=0 (2/3), not
+                            // split 50/50 between u=0 and u=n_v-1.
+                            CHECK(got[kTargetC + 1] ==
+                                  Catch::Approx((1.0 / 6.0) * p_total)
+                                      .epsilon(1.0E-4));
+                        }
+                        double sum_pol0 = 0.0;
+                        double sum_pol1 = 0.0;
+                        for (SizeType c = 0; c < nchans; ++c) {
+                            sum_pol0 += got[c];
+                            sum_pol1 += got[nchans + c];
+                        }
+                        CHECK(sum_pol0 ==
+                              Catch::Approx(p_total).epsilon(1.0E-4));
+                        CHECK(sum_pol1 == Catch::Approx(0.0).margin(1.0E-6));
+                    }
+                }
+            }
+        }
+    }
+
+    SECTION("tone channel matches CohFDMT channel power (even and odd n_p)") {
+        constexpr SizeType kNsub    = 2;
+        constexpr SizeType kTargetS = 1;
+        for (const SizeType kNp : {SizeType{16}, SizeType{5}}) {
+            const SizeType kTargetU = kNp / 3;
+            const SizeType kTargetC = (kTargetS * kNp) + kTargetU;
+            const double bw_sub     = 4.0;
+            const CohFDMTConfig ccfg{
+                .f_center  = 1400.0F,
+                .bw_sub    = static_cast<float>(bw_sub),
+                .nsub      = kNsub,
+                .t_p       = static_cast<float>(kNp) /
+                             static_cast<float>(bw_sub * 1.0E6),
+                .dm_min    = 0.0F,
+                .dm_max    = 1.0F,
+                .normalize = true,
+                .format    = BasebandFormat{.order = "FTPRI", .nbits = 32}};
+            const algorithms::CohFDMT coh(ccfg, exec);
+            const auto& plan = coh.get_plan();
+            REQUIRE(plan.get_n_p() == kNp);
+            const SizeType nsamps = plan.get_block_nsamps();
+
+            const BasebandFilterbankConfig fcfg{.f_center     = ccfg.f_center,
+                                                .bw_sub       = ccfg.bw_sub,
+                                                .nsub         = kNsub,
+                                                .block_nsamps = nsamps,
+                                                .n_v          = kNp,
+                                                .tscrunch     = 0,
+                                                .per_pol      = false,
+                                                .format       = ccfg.format};
+            const BasebandFilterbank fb(fcfg, exec);
+            CHECK(fb.get_channel_frequencies() ==
+                  plan.get_channel_frequencies());
+
+            // Inject tone at exact sky centre of channel kTargetC.
+            const double f_sub_ctr =
+                plan.get_f_min() +
+                ((static_cast<double>(kTargetS) + 0.5) * bw_sub);
+            const double f_tone = plan.get_channel_frequencies()[kTargetC];
+            const double df_rel = (f_tone - f_sub_ctr) / bw_sub;
+            std::vector<ComplexType> v(2 * kNsub * nsamps,
+                                       ComplexType{0.0F, 0.0F});
+            for (SizeType n = 0; n < nsamps; ++n) {
+                const double ang =
+                    2.0 * std::numbers::pi * df_rel * static_cast<double>(n);
+                const ComplexType val{static_cast<float>(10.0 * std::cos(ang)),
+                                      static_cast<float>(10.0 * std::sin(ang))};
+                v[(kTargetS * nsamps) + n]           = val;
+                v[((kNsub + kTargetS) * nsamps) + n] = val;
+            }
+            const auto raw_bytes =
+                utils::pack_baseband(v, kNsub, nsamps, ccfg.format, 1.0F);
+            std::vector<ComplexType> cpx(raw_bytes.size() /
+                                         sizeof(ComplexType));
+            std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
+
+            std::vector<float> fb_out(fb.get_output_size());
+            fb.execute<ComplexType>(cpx, fb_out);
+            const auto fb_peak = static_cast<SizeType>(
+                std::max_element(fb_out.begin(), fb_out.end()) -
+                fb_out.begin());
+
+            std::vector<float> coh_out(plan.get_dmt_size());
+            coh.execute<ComplexType>(cpx, coh_out);
+            const auto stats  = coh.get_block_stats();
+            SizeType coh_peak = 0;
+            float best_pow    = -1.0F;
+            for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+                const float p = stats.channel_power[2 * c] +
+                                stats.channel_power[(2 * c) + 1];
+                if (p > best_pow) {
+                    best_pow = p;
+                    coh_peak = c;
+                }
+            }
+            CHECK(fb_peak == kTargetC);
+            CHECK(coh_peak == kTargetC);
         }
     }
 
@@ -285,15 +401,9 @@ inline void run_shared_behaviour(Exec exec) {
         constexpr SizeType kTsc    = 2;
         constexpr double kAmp      = 12.0;
 
-        // Place an impulse well inside the interior so both overlapping Hann
-        // frames cover it. The two squared periodic Hann weights sum to
-        // sin^4 + cos^4, between 1/2 and 1 over a hop; sample 100 is n_v / 8
-        // past a frame start, where the sum equals its mean 3/4 and the
-        // recovered energy equals the impulse's.
-        std::vector<ComplexType> v(2 * kNsub * kNsamps,
-                                   ComplexType{0.0F, 0.0F});
-        v[(1 * kNsamps) + 100] = {static_cast<float>(kAmp), 0.0F};
-
+        // Place an impulse at every position across one hop well inside the
+        // interior: each position's recovered energy lies in [2/3, 4/3] E and
+        // the mean over a hop equals E identically.
         BasebandFilterbankConfig cfg{
             .f_center       = 1400.0F,
             .bw_sub         = 4.0F,
@@ -304,21 +414,32 @@ inline void run_shared_behaviour(Exec exec) {
             .per_pol        = false,
             .format         = BasebandFormat{.order = "FTPRI", .nbits = 32},
             .subband_groups = {}};
-        const auto raw_bytes =
-            utils::pack_baseband(v, kNsub, kNsamps, cfg.format, 1.0F);
-        std::vector<ComplexType> cpx(raw_bytes.size() / sizeof(ComplexType));
-        std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
-
         const BasebandFilterbank fb(cfg, exec);
+        const SizeType hop = fb.get_hop_nsamps();
+        const double e_ref = kAmp * kAmp;
+        double mean_energy = 0.0;
         std::vector<float> got(fb.get_output_size());
-        fb.execute<ComplexType>(cpx, got);
-
-        double energy = 0.0;
-        for (const float x : got) {
-            energy += static_cast<double>(x);
+        for (SizeType off = 0; off < hop; ++off) {
+            std::vector<ComplexType> v(2 * kNsub * kNsamps,
+                                       ComplexType{0.0F, 0.0F});
+            v[(1 * kNsamps) + 96 + off] = {static_cast<float>(kAmp), 0.0F};
+            const auto raw_bytes =
+                utils::pack_baseband(v, kNsub, kNsamps, cfg.format, 1.0F);
+            std::vector<ComplexType> cpx(raw_bytes.size() /
+                                         sizeof(ComplexType));
+            std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
+            fb.execute<ComplexType>(cpx, got);
+            double energy = 0.0;
+            for (const float x : got) {
+                energy += static_cast<double>(x);
+            }
+            energy *= static_cast<double>(fb.get_tscrunch() * hop);
+            CHECK(energy >= (2.0 / 3.0) * e_ref * (1.0 - 1.0E-4));
+            CHECK(energy <= (4.0 / 3.0) * e_ref * (1.0 + 1.0E-4));
+            mean_energy += energy;
         }
-        energy *= static_cast<double>(fb.get_tscrunch() * fb.get_hop_nsamps());
-        CHECK(energy == Catch::Approx(kAmp * kAmp).epsilon(1.0E-4));
+        mean_energy /= static_cast<double>(hop);
+        CHECK(mean_energy == Catch::Approx(e_ref).epsilon(1.0E-4));
     }
 
     SECTION("formats (8/4/2-bit, unsigned, TFPRI/PRITF) and subband_groups") {
@@ -443,15 +564,11 @@ inline void run_shared_behaviour(Exec exec) {
         CHECK_THROWS_AS(BasebandFilterbank(bad, exec), std::invalid_argument);
 
         bad     = small_config();
-        bad.n_v = 6; // < 8
+        bad.n_v = 0; // < 1
         CHECK_THROWS_AS(BasebandFilterbank(bad, exec), std::invalid_argument);
 
         bad     = small_config();
-        bad.n_v = 15; // odd
-        CHECK_THROWS_AS(BasebandFilterbank(bad, exec), std::invalid_argument);
-
-        bad     = small_config();
-        bad.n_v = 4098; // > 4096
+        bad.n_v = 4097; // > 4096
         CHECK_THROWS_AS(BasebandFilterbank(bad, exec), std::invalid_argument);
 
         bad              = small_config();

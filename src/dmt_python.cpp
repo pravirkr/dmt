@@ -1,3 +1,4 @@
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -6,6 +7,7 @@
 #include <pybind11/stl.h>
 
 #include "dmt/common/build_info.hpp"
+#include "dmt/common/types.hpp"
 
 #include "bindings/bind.hpp"
 #include "pybind_utils.hpp"
@@ -25,6 +27,31 @@ PYBIND11_MODULE(libdmt, mod) { // NOLINT
     )doc";
 
     dmt::bind_logging(mod);
+
+    static PyObject* mem_budget_exc = PyErr_NewExceptionWithDoc(
+        "dmtlib.libdmt.MemoryBudgetError",
+        "Raised when a configuration requires more memory than its "
+        "``max_memory_bytes`` budget allows (subclasses ``ValueError``; "
+        "carries ``required_bytes`` and ``budget_bytes``).",
+        PyExc_ValueError, nullptr);
+    if (mem_budget_exc == nullptr) {
+        throw py::error_already_set();
+    }
+    mod.add_object("MemoryBudgetError", py::handle(mem_budget_exc));
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) {
+                std::rethrow_exception(p);
+            }
+        } catch (const dmt::MemoryBudgetError& e) {
+            py::object exc_type =
+                py::reinterpret_borrow<py::object>(mem_budget_exc);
+            py::object err             = exc_type(e.what());
+            err.attr("required_bytes") = e.required_bytes();
+            err.attr("budget_bytes")   = e.budget_bytes();
+            PyErr_SetObject(mem_budget_exc, err.ptr());
+        }
+    });
     mod.def(
         "available_backends",
         [] {

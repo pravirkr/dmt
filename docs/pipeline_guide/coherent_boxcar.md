@@ -97,16 +97,18 @@ block's live channels: kept by the constructor's `kill_mask` and the block's
 
 A block whose live channels differ from the constructor's gets its own noise
 tables. They are computed the first time that set of channels is seen, and
-the last three sets are kept. A new set costs about as much as
-`plan.get_effective_variance_grid` for every width. Keep masks stable from
-block to block where you can. Set `BoxcarConfig.per_call_masks` to reserve
-the memory for per-block tables at construction.
+the last three sets are kept. A new set refills the fine FDMT tree once across
+all widths (typically under a millisecond on large plans). Set
+`BoxcarConfig.per_call_masks` to reserve the memory for per-block tables at
+construction.
 
 ## Memory
 
-`CohFDMTBoxcar.estimate_memory(cfg, backend=...)` returns what an instance
-would hold at construction without allocating it, and `search.memory_usage`
-reports the same right after construction. Both give a
+`CohFDMTBoxcar.estimate_plan(cfg, backend=...)` resolves the budget-fitted
+plan and memory estimate (`CohFDMTBoxcarPlan`, with `.plan` and `.memory`)
+without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
+returns the memory breakdown alone, and `search.memory_usage` reports the same
+right after construction. Both give a
 `CohFDMTBoxcarMemoryUsage`: the transform (`transform`), the search
 (`search`), the per-block noise tables (`tables`) and the candidate store
 (`candidates`). On a GPU, `host` is the part in host memory, and a first
@@ -115,8 +117,9 @@ host-memory (NumPy) call lazily allocates a device copy of the input block
 callers never allocate it. A nonzero `cfg.cfdmt.max_memory_bytes` bounds
 `budgeted`, which is all of it on the CPU and the device part on a GPU: an
 automatic block (`block_nsamps = 0`) is shortened to fit (subject to
-`min_useful_fraction`), and construction raises `ValueError` when no valid
-block fits or an explicit `block_nsamps` needs more.
+`min_useful_fraction`), and construction raises `MemoryBudgetError` (a
+`ValueError` subclass with `.required_bytes` and `.budget_bytes`) when no
+valid block fits or an explicit `block_nsamps` needs more.
 
 ## GPU and device input
 

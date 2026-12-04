@@ -794,6 +794,11 @@ public:
     /// @brief Output samples each block repeats from the previous one
     /// (0 on a plain plan; max_boxcar - 1 on CohFDMTBoxcar::get_plan())
     [[nodiscard]] SizeType get_lead_in_nsamps() const noexcept;
+    /// @brief Share of the block (excluding any extra FFT blocks added for the
+    /// search lead-in) that is valid output: the quantity checked against
+    /// CohFDMTConfig::min_useful_fraction. Equals get_stride_nsamps() /
+    /// get_block_nsamps() when get_lead_in_nsamps() == 0.
+    [[nodiscard]] double get_useful_fraction() const noexcept;
     /// @brief Seconds from the block's first raw sample to output sample 0
     /// (arrival time at get_f_ref())
     [[nodiscard]] double get_output_time_offset() const noexcept;

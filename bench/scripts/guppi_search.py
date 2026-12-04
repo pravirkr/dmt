@@ -1,9 +1,9 @@
 """Reference baseband dedispersion search driver for GUPPI RAW files.
 
 Not part of the installed ``dmtlib`` package: an executable reference script
-under ``tools/`` demonstrating the full raw-time baseband search pipeline:
+under ``bench/scripts/`` demonstrating the full raw-time baseband search pipeline:
 
-    GUPPI RAW blocks (tools/guppi_raw.py)
+    GUPPI RAW blocks (bench/scripts/guppi_raw.py)
       -> BasebandFilterbank time view (n_v=32) + line view (n_v=4096)
       -> TEST STAND-IN RFI flagger (whole-band time noise replacement,
          per-channel outlier flags, narrowband line notches)

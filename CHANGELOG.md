@@ -12,11 +12,12 @@ All notable changes to `dmt` are listed here. The format follows
   engine, raw voltages in and candidates out (CPU and GPU, host and device
   input, Python too). Each coarse trial is searched as it is made, so the
   DM-time plane is never stored. Blocks are stateless, with `execute_tail()`,
-  per-block masks and `estimate_memory()`.
+  per-block masks, `estimate_memory()` and non-allocating `estimate_plan()`.
 - **`CohFDMT` at high DM:** `skewed_input` reads every subband from its own
   offset (`get_subband_read_offsets()`), so a block covers the sweep of
   `dm_max - dm_min` only. `min_useful_fraction` and `max_memory_bytes` size
-  the automatic block.
+  the automatic block; budget failures raise `MemoryBudgetError`
+  (`required_bytes`, `budget_bytes`).
 - **`CohFDMT` masks and statistics:** a constructor `kill_mask`, per-call
   `CohFDMTMask` (channel mask and sky-frequency notches), `get_block_stats()`,
   and variance grids over live channels
@@ -24,17 +25,17 @@ All notable changes to `dmt` are listed here. The format follows
 - **`CohFDMT` input:** complex64 voltages (`BasebandFormat::nbits = 32`, host
   and device) and `execute_tail()` for a short final block.
 - **`CohFDMTPlan`:** `get_dm(k, r)` in double precision, `get_row_owned()`
-  for DM-seam ownership, `get_channel_frequencies()` and
-  `get_lead_in_nsamps()`.
-- **`BasebandFilterbank`:** intensity spectra from raw baseband (Hann STFT,
-  `n_v` 8 to 4096, `tscrunch`, Stokes I or per polarisation), CPU and GPU,
-  Python too.
+  for DM-seam ownership, `get_channel_frequencies()`, `get_lead_in_nsamps()`
+  and `get_useful_fraction()`.
+- **`BasebandFilterbank`:** intensity spectra from raw baseband (edge-aligned
+  midpoint-Hann STFT, `n_v` 1 to 4096, `tscrunch`, Stokes I or per
+  polarisation), CPU and GPU, Python too.
 - **`BasebandDechirp`:** removes a fixed reference DM from every subband and
   writes complex64 voltages that `CohFDMT` and `CohFDMTBoxcar` read directly
   (CPU and GPU, Python too). It keeps high-DM searches at very fine time
   resolution on the fused GPU kernel.
-- **Tools and benchmarks:** `tools/guppi_raw.py` (GUPPI RAW reader),
-  `tools/guppi_search.py` (reference search loop), and a `cfdmt_boxcar`
+- **Scripts and benchmarks:** `bench/scripts/guppi_raw.py` (GUPPI RAW reader),
+  `bench/scripts/guppi_search.py` (reference search loop), and a `cfdmt_boxcar`
   benchmark suite with results for a GBT 820 MHz setup.
 
 ### Changed

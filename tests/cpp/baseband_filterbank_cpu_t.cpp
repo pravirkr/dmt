@@ -10,19 +10,19 @@ TEST_CASE("BasebandFilterbank CPU behaviour", "[baseband_filterbank][cpu]") {
 
 TEST_CASE("BasebandFilterbank CPU large n_v=4096 line view",
           "[baseband_filterbank][cpu]") {
-    constexpr SizeType kNsub   = 2;
-    constexpr SizeType kNv     = 4096;
-    constexpr SizeType kNsamps = 16384; // 7 overlapping frames
-    constexpr SizeType kSub    = 1;
-    constexpr int kBinM        = -137;
-    constexpr SizeType kCh =
-        (kSub * kNv) + (kNv / 2) + static_cast<SizeType>(kBinM);
+    constexpr SizeType kNsub    = 2;
+    constexpr SizeType kNv      = 4096;
+    constexpr SizeType kNsamps  = 16384; // 7 overlapping frames
+    constexpr SizeType kSub     = 1;
+    constexpr SizeType kTargetU = (kNv / 2) - 137;
+    constexpr SizeType kCh      = (kSub * kNv) + kTargetU;
+    constexpr double kFreqBin   = (static_cast<double>(kTargetU) + 0.5) -
+                                  (0.5 * static_cast<double>(kNv));
 
     std::vector<ComplexType> v(2 * kNsub * kNsamps, ComplexType{0.0F, 0.0F});
     for (SizeType n = 0; n < kNsamps; ++n) {
-        const double ang = 2.0 * std::numbers::pi *
-                           static_cast<double>(kBinM * static_cast<int>(n)) /
-                           static_cast<double>(kNv);
+        const double ang = 2.0 * std::numbers::pi * kFreqBin *
+                           static_cast<double>(n) / static_cast<double>(kNv);
         v[(kSub * kNsamps) + n] = {static_cast<float>(20.0 * std::cos(ang)),
                                    static_cast<float>(20.0 * std::sin(ang))};
     }
