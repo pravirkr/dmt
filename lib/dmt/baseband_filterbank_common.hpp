@@ -3,7 +3,9 @@
 // Shared geometry validation, Hann window and helpers for BasebandFilterbank
 // (facade, CPU engine and GPU engine).
 
+#include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <limits>
 #include <numbers>
@@ -21,7 +23,7 @@
 
 namespace dmt::algorithms::detail {
 
-inline constexpr SizeType kFilterbankMinNv = 8;
+inline constexpr SizeType kFilterbankMinNv = 1;
 inline constexpr SizeType kFilterbankMaxNv = 4096;
 
 /// Validated geometry shared by the BasebandFilterbank facade and engines.
@@ -85,10 +87,9 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
             "BasebandFilterbank: upper band edge ({} MHz) exceeds float range",
             f_max));
     }
-    if (config.n_v < kFilterbankMinNv || config.n_v > kFilterbankMaxNv ||
-        (config.n_v % 2) != 0) {
+    if (config.n_v < kFilterbankMinNv || config.n_v > kFilterbankMaxNv) {
         throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: n_v={} must be an even integer in [{}, {}]",
+            "BasebandFilterbank: n_v={} must be an integer in [{}, {}]",
             config.n_v, kFilterbankMinNv, kFilterbankMaxNv));
     }
     if (config.block_nsamps < config.n_v) {
@@ -134,7 +135,7 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
     g.f_min_d = f_min;
     g.tbin    = 1.0 / (static_cast<double>(config.bw_sub) * 1.0E6);
     g.n_v     = config.n_v;
-    g.hop     = config.n_v / 2;
+    g.hop     = std::max<SizeType>(1, config.n_v / 2);
     g.df = static_cast<double>(config.bw_sub) / static_cast<double>(config.n_v);
     g.nframes  = ((config.block_nsamps - g.n_v) / g.hop) + 1;
     g.tscrunch = config.tscrunch == 0 ? g.nframes : config.tscrunch;
@@ -160,24 +161,38 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
     return g;
 }
 
-/// Power-normalised periodic Hann window of length `n_v`:
-///   w[i] = 0.5 * (1 - cos(2*pi*i / n_v)) / sqrt(n_v * sum_j w_raw[j]^2).
-/// By Parseval's theorem, sum_k |FFT(w * x)[k]|^2 = (sum_i w_raw[i]^2 |x[i]|^2)
-/// / sum_j w_raw[j]^2 (the weighted mean power per raw sample).
-[[nodiscard]] inline std::vector<float> make_hann_window(SizeType n_v) {
+/// Power-normalised midpoint-sampled Hann window of length `n_v`, multiplied
+/// by the half-bin frequency shift `exp(-i * pi * idx / n_v)` when `n_v` is
+/// even so that fftshifted channels tile each subband edge-to-edge at centres
+/// `f_min + (c + 0.5) * df` (odd `n_v` is already edge-aligned with no shift):
+///   w_raw[idx] = 0.5 * (1 - cos(2*pi*(idx + 0.5) / n_v))
+///   w[idx]     = w_raw[idx] / sqrt(n_v * sum_j w_raw[j]^2).
+/// By Parseval's theorem, sum_k |FFT(w_c * x)[k]|^2 =
+/// (sum_idx w_raw[idx]^2 |x[idx]|^2) / sum_j w_raw[j]^2.
+[[nodiscard]] inline std::vector<ComplexType>
+make_channel_window(SizeType n_v) {
     std::vector<double> raw(n_v);
     double sum_w2 = 0.0;
     for (SizeType i = 0; i < n_v; ++i) {
         const double w = 0.5 * (1.0 - std::cos(2.0 * std::numbers::pi *
-                                               static_cast<double>(i) /
+                                               (static_cast<double>(i) + 0.5) /
                                                static_cast<double>(n_v)));
         raw[i]         = w;
         sum_w2 += w * w;
     }
-    const double scale = 1.0 / std::sqrt(static_cast<double>(n_v) * sum_w2);
-    std::vector<float> out(n_v);
+    const double scale    = 1.0 / std::sqrt(static_cast<double>(n_v) * sum_w2);
+    const bool shift_half = (n_v % 2) == 0;
+    std::vector<ComplexType> out(n_v);
     for (SizeType i = 0; i < n_v; ++i) {
-        out[i] = static_cast<float>(raw[i] * scale);
+        const double mag = raw[i] * scale;
+        if (shift_half) {
+            const double ang = -std::numbers::pi * static_cast<double>(i) /
+                               static_cast<double>(n_v);
+            out[i]           = {static_cast<float>(mag * std::cos(ang)),
+                                static_cast<float>(mag * std::sin(ang))};
+        } else {
+            out[i] = {static_cast<float>(mag), 0.0F};
+        }
     }
     return out;
 }

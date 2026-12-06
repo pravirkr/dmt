@@ -175,8 +175,10 @@ private:
     void enable_block_noise();
     void choose_tables(Stream stream);
 
-    void
-    collect(const CandidateResultView& view, SizeType k, uint64_t keep_from);
+    void collect(const CandidateResultView& view,
+                 SizeType k,
+                 uint64_t first,
+                 uint64_t local_keep);
     CandidateResultView
     trials(uint64_t first, bool drop_lead, SizeType n_valid, Stream stream);
     void cap_candidates();

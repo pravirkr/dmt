@@ -74,11 +74,11 @@ __device__ __forceinline__ float decode(const uint8_t* data,
                static_cast<unsigned>(e % per)];
 }
 
-// Fused unpack + periodic Hann windowing + sideband conjugation into
-// contiguous scratch rows (frame_idx, pol, n_v).
+// Fused unpack + complex windowing (Hann + half-bin shift for even n_v) +
+// sideband conjugation into contiguous scratch rows (frame_idx, pol, n_v).
 __global__ void __launch_bounds__(kBlock)
     unpack_hann_kernel(const SubbandDesc* __restrict__ desc,
-                       const float* __restrict__ hann,
+                       const float2* __restrict__ win,
                        const float* __restrict__ lut,
                        unsigned nbits,
                        bool is_signed,
@@ -136,11 +136,12 @@ __global__ void __launch_bounds__(kBlock)
             b1 = decode(d.data, e1 + d.ri, nbits, is_signed, lut);
         }
 
-        const float w  = hann[i];
-        const float ws = w * im_sign;
-        float2* dst    = scratch + (idx * 2 * n_v);
-        dst[i]         = {w * a0, ws * b0};
-        dst[n_v + i]   = {w * a1, ws * b1};
+        const float2 w = win[i];
+        b0 *= im_sign;
+        b1 *= im_sign;
+        float2* dst  = scratch + (idx * 2 * n_v);
+        dst[i]       = {(w.x * a0) - (w.y * b0), (w.x * b0) + (w.y * a0)};
+        dst[n_v + i] = {(w.x * a1) - (w.y * b1), (w.x * b1) + (w.y * a1)};
     }
 }
 
@@ -162,6 +163,7 @@ __global__ void __launch_bounds__(kBlock)
                           float* __restrict__ out) {
     const uint64_t total_cells = ns * nt * n_v;
     const uint64_t half        = n_v / 2;
+    const uint64_t shift       = n_v - half;
     const uint64_t stride      = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t cell =
              (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
@@ -171,7 +173,7 @@ __global__ void __launch_bounds__(kBlock)
         const uint64_t lt  = tmp % nt;
         const uint64_t ls  = tmp / nt;
 
-        const uint64_t k        = (u < half) ? (u + half) : (u - half);
+        const uint64_t k        = (u < half) ? (u + shift) : (u - half);
         const uint64_t base_idx = ((ls * nt) + lt) * nf;
 
         double acc0 = 0.0;
@@ -222,7 +224,8 @@ __global__ void __launch_bounds__(kBlock)
     const uint64_t lt       = tmp % nt;
     const uint64_t ls       = tmp / nt;
     const uint64_t half     = n_v / 2;
-    const uint64_t k        = (u < half) ? (u + half) : (u - half);
+    const uint64_t shift    = n_v - half;
+    const uint64_t k        = (u < half) ? (u + shift) : (u - half);
     const uint64_t base_idx = ((ls * nt) + lt) * nf;
 
     double acc0 = 0.0;
@@ -363,9 +366,11 @@ public:
 
     [[nodiscard]] BasebandFilterbankMemoryUsage
     memory_usage() const noexcept override {
-        SizeType workspace = m_scratch.bytes() + m_hann.bytes() +
-                             m_lut.bytes() + m_desc.bytes() +
-                             m_fft_full->workspace_bytes();
+        SizeType workspace = m_scratch.bytes() + m_window.bytes() +
+                             m_lut.bytes() + m_desc.bytes();
+        if (m_fft_full) {
+            workspace += m_fft_full->workspace_bytes();
+        }
         if (m_fft_rem) {
             workspace += m_fft_rem->workspace_bytes();
         }
@@ -400,7 +405,7 @@ private:
     std::unique_ptr<utils::CUFFTManager> m_fft_rem;
 
     DevBuf<ComplexTypeGPU> m_scratch;
-    DevBuf<float> m_hann;
+    DevBuf<float2> m_window;
     DevBuf<float> m_lut;
     std::vector<SubbandDesc> m_desc_h;
     DevBuf<SubbandDesc> m_desc;
@@ -444,15 +449,22 @@ private:
         }
 
         m_scratch.reserve(full_frames * 2 * n_v);
-        m_fft_full = std::make_unique<utils::CUFFTManager>(
-            utils::FFTKind::kC2CForward, n_v, full_frames * 2, m_device_id);
-        if (rem_frames > 0) {
-            m_fft_rem = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CForward, n_v, rem_frames * 2, m_device_id);
+        if (n_v > 1) {
+            m_fft_full = std::make_unique<utils::CUFFTManager>(
+                utils::FFTKind::kC2CForward, n_v, full_frames * 2, m_device_id);
+            if (rem_frames > 0) {
+                m_fft_rem = std::make_unique<utils::CUFFTManager>(
+                    utils::FFTKind::kC2CForward, n_v, rem_frames * 2,
+                    m_device_id);
+            }
         }
 
-        const auto hann = detail::make_hann_window(n_v);
-        m_hann.upload(hann);
+        const auto win_h = detail::make_channel_window(n_v);
+        std::vector<float2> win_gpu(n_v);
+        for (SizeType i = 0; i < n_v; ++i) {
+            win_gpu[i] = {win_h[i].real(), win_h[i].imag()};
+        }
+        m_window.upload(win_gpu);
 
         const auto& fmt = m_geom.config.format;
         if (fmt.nbits != 8 && fmt.nbits != 32) {
@@ -523,7 +535,7 @@ private:
                    SizeType nt,
                    SizeType nf,
                    bool accumulate,
-                   const utils::CUFFTManager& fft,
+                   const utils::CUFFTManager* fft,
                    float* d_out,
                    cudaStream_t stream) {
         const auto& fmt           = m_geom.config.format;
@@ -535,7 +547,7 @@ private:
         const uint64_t total_elems  = total_frames * n_v;
 
         unpack_hann_kernel<<<grid_for(total_elems), kBlock, 0, stream>>>(
-            m_desc.data(), m_hann.data(), m_lut.data(),
+            m_desc.data(), m_window.data(), m_lut.data(),
             static_cast<unsigned>(fmt.nbits), fmt.is_signed,
             fmt.lower_sideband ? -1.0F : 1.0F, sub_begin, t_begin, k_begin, ns,
             nt, nf, m_geom.tscrunch, n_v, m_geom.hop,
@@ -543,9 +555,11 @@ private:
         gpu_utils::check_last_gpu_error(
             "BasebandFilterbank: unpack_hann kernel");
 
-        const cuda::std::span<ComplexTypeGPU> span(m_scratch.data(),
-                                                   total_frames * 2 * n_v);
-        fft.execute(span, stream);
+        if (fft != nullptr) {
+            const cuda::std::span<ComplexTypeGPU> span(m_scratch.data(),
+                                                       total_frames * 2 * n_v);
+            fft->execute(span, stream);
+        }
 
         const uint64_t total_cells = ns * nt * n_v;
         if (total_cells < kWideCellThreshold && nf >= kWideFrameThreshold) {
@@ -577,7 +591,8 @@ private:
         if (m_regime == ChunkRegime::kSubband) {
             for (SizeType s0 = 0; s0 < nsub; s0 += m_chunk) {
                 const SizeType ns = std::min(m_chunk, nsub - s0);
-                const auto& fft   = (ns == m_chunk) ? *m_fft_full : *m_fft_rem;
+                const auto* fft =
+                    (ns == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                 run_chunk(s0, 0, 0, ns, nout, tscrunch, false, fft, d_out,
                           stream);
             }
@@ -587,8 +602,8 @@ private:
             for (SizeType s = 0; s < nsub; ++s) {
                 for (SizeType t0 = 0; t0 < nout; t0 += m_chunk) {
                     const SizeType nt = std::min(m_chunk, nout - t0);
-                    const auto& fft =
-                        (nt == m_chunk) ? *m_fft_full : *m_fft_rem;
+                    const auto* fft =
+                        (nt == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                     run_chunk(s, t0, 0, 1, nt, tscrunch, false, fft, d_out,
                               stream);
                 }
@@ -599,8 +614,8 @@ private:
             for (SizeType t = 0; t < nout; ++t) {
                 for (SizeType k0 = 0; k0 < tscrunch; k0 += m_chunk) {
                     const SizeType nf = std::min(m_chunk, tscrunch - k0);
-                    const auto& fft =
-                        (nf == m_chunk) ? *m_fft_full : *m_fft_rem;
+                    const auto* fft =
+                        (nf == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                     run_chunk(s, t, k0, 1, 1, nf, k0 > 0, fft, d_out, stream);
                 }
             }

@@ -120,6 +120,11 @@ TEST_CASE("CohFDMTBoxcar execute_tail with skewed input (gpu)",
     test::cfdmt_boxcar::check_tail_skewed(Exec::cuda());
 }
 
+TEST_CASE("CohFDMTBoxcar suppresses cold partial windows on later blocks (gpu)",
+          "[cfdmt][gpu][cfdmt_boxcar]") {
+    test::cfdmt_boxcar::check_block_cold_prefix(Exec::cuda());
+}
+
 TEST_CASE("CohFDMTBoxcar refuses unsupported settings (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
     test::cfdmt_boxcar::check_refusals(Exec::cuda());

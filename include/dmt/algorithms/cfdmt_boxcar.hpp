@@ -67,6 +67,19 @@ struct CohFDMTBoxcarMemoryUsage {
     [[nodiscard]] SizeType budgeted() const noexcept { return total() - host; }
 };
 
+/**
+ * @brief Plan and memory estimate chosen by CohFDMTBoxcar::estimate_plan()
+ * without allocating any engine buffers.
+ */
+struct CohFDMTBoxcarPlan {
+    /// The resolved plan (including the search lead-in and budget-fitted block
+    /// length), identical to CohFDMTBoxcar::get_plan().
+    plans::CohFDMTPlan plan;
+    /// Exact construction-time memory usage, identical to
+    /// CohFDMTBoxcar::estimate_memory().
+    CohFDMTBoxcarMemoryUsage memory;
+};
+
 } // namespace dmt
 
 namespace dmt::algorithms {
@@ -95,16 +108,27 @@ namespace dmt::algorithms {
  * stream's first raw sample, at get_plan().get_f_ref().
  * reset_history() starts a new stream.
  *
+ * **Block starts.** A block's data end at the next block's first searched
+ * sample (its input_sample_begin). In the contiguous peak modes a run above
+ * threshold that crosses that sample is closed there by the earlier block
+ * and reported with the peak of that part; the later block reports the run
+ * as well when the peak of the part it sees is at or after that sample.
+ * Such a pulse appears in both blocks, at the same DM row and width;
+ * cluster candidates in time across blocks to merge them.
+ *
  * **Candidates.** dm_idx = k * ndm_fine + r for coarse trial k and fine
  * row r, dm the row's get_dm_grid_final() entry
  * (get_plan().get_dm(k, r) in double). Neighbouring coarse windows overlap;
- * get_plan().get_row_owned() flags the row that owns each DM. Each block
- * keeps at most max_candidates (or max_candidates_per_plane if nonzero), the
- * first in trial order (kDropNew) or the brightest of those the trials kept
- * (kKeepBrightest). The scorer applies max_cands_per_dm and the block cap
- * per trial before the lead-in is dropped, so when a block overflows,
- * lead-in candidates can take places of core ones, and lead-in candidates
- * dropped inside the scorer remain in the drop and detection counts.
+ * get_plan().get_row_owned() flags the row that owns each DM. Candidate caps
+ * (max_candidates, max_candidates_per_plane and max_cands_per_dm) apply per
+ * execute() block (so longer blocks hold proportionally fewer candidates per
+ * second at the same cap). Each block keeps at most max_candidates (or
+ * max_candidates_per_plane if nonzero), the first in trial order (kDropNew)
+ * or the brightest of those the trials kept (kKeepBrightest). The scorer
+ * applies max_cands_per_dm and the block cap per trial before the lead-in is
+ * dropped, so when a block overflows, lead-in candidates can take places of
+ * core ones, and lead-in candidates dropped inside the scorer remain in the
+ * drop and detection counts.
  *
  * **Masks.** Each block may take a CohFDMTMask (channels and notches, as
  * CohFDMT::execute()). Thresholds and S/N use get_effective_variance_grid()
@@ -113,8 +137,8 @@ namespace dmt::algorithms {
  * whose live channels differ from the constructor's gets its own tables
  * (the last three sets are kept), computed when first seen; the notch is
  * not in the tables. Without per_call_masks, the first such block also
- * sets up the per-block tables. A new set costs about as much as
- * get_effective_variance_grid() for every width (seconds on large plans).
+ * sets up the per-block tables. A new mask refills the fine FDMT tree's
+ * length histogram once across all widths (a few milliseconds on large plans).
  * On the CPU the Kadane screen keeps the constructor's gate under a
  * block's own tables, so a block whose mask changes the noise a lot is
  * screened more slowly (same candidates).
@@ -123,6 +147,10 @@ namespace dmt::algorithms {
  * removes each channel's block mean, which lowers the noise of a w-sample
  * sum by about w / get_plan().get_msamp(): wide widths on short blocks are
  * searched conservatively.
+ *
+ * **Threads and streams.** Not thread-safe: an instance tracks stream position
+ * and owns its working buffers, so concurrent calls on the same instance are
+ * not supported (use one instance per thread or stream, as for FDMTBoxcar).
  *
  * CPU and GPU backends. Input in host memory, or in device memory on a
  * GPU backend; candidates are in host memory.
@@ -133,8 +161,9 @@ public:
      * @brief Builds the plan (with its lead-in), the transform and the
      * search.
      * @param kill_mask empty, or one entry per channel (0 = killed).
-     * @throws std::invalid_argument for an invalid or unsupported config,
-     * or memory (get_memory_usage().budgeted()) over a nonzero
+     * @throws std::invalid_argument for an invalid or unsupported config.
+     * @throws MemoryBudgetError (derives from std::invalid_argument) when
+     * memory (get_memory_usage().budgeted()) exceeds a nonzero
      * config.cfdmt.max_memory_bytes.
      */
     explicit CohFDMTBoxcar(const CohFDMTBoxcarConfig& config,
@@ -292,12 +321,29 @@ public:
      * host-memory calls lazily allocate transform.host_staging outside
      * max_memory_bytes). A GPU backend needs the device but allocates no
      * device buffers.
-     * @throws std::invalid_argument as the constructor would.
+     * @throws std::invalid_argument or MemoryBudgetError as the constructor
+     * would.
      */
     [[nodiscard]] static CohFDMTBoxcarMemoryUsage
     estimate_memory(const CohFDMTBoxcarConfig& config,
                     Exec exec                          = {},
                     std::span<const uint8_t> kill_mask = {});
+
+    /**
+     * @brief Plan and memory estimate a CohFDMTBoxcar built with these
+     * arguments would choose, computed without allocating any engine buffers.
+     *
+     * Lets callers inspect the budget-fitted block length, stride, read
+     * offsets and memory usage before sizing their own buffers or constructing
+     * the engine. A GPU backend needs the device but allocates no device
+     * buffers.
+     * @throws std::invalid_argument or MemoryBudgetError as the constructor
+     * would.
+     */
+    [[nodiscard]] static CohFDMTBoxcarPlan
+    estimate_plan(const CohFDMTBoxcarConfig& config,
+                  Exec exec                          = {},
+                  std::span<const uint8_t> kill_mask = {});
 
 private:
     class Impl;

@@ -24,10 +24,12 @@ namespace dmt {
  * @brief Parameters of a BasebandFilterbank channelisation stage.
  *
  * Unpacks raw dual-polarisation subband baseband blocks (in any
- * BasebandFormat), applies a periodic Hann window over 50%-overlapping frames
- * of `n_v` raw samples per subband, Fourier transforms each frame, detects
- * intensity (Stokes I `|X|^2 + |Y|^2` or separate polarisations), and averages
- * groups of `tscrunch` consecutive overlapping spectra into float32
+ * BasebandFormat), applies a power-normalised midpoint-sampled Hann window
+ * over overlapping frames of `n_v` raw samples per subband (hop `max(1, n_v /
+ * 2)`), frequency-shifts even `n_v` by half a bin so channels tile each
+ * subband edge-to-edge (matching CohFDMT), Fourier transforms each frame,
+ * detects intensity (Stokes I `|X|^2 + |Y|^2` or separate polarisations), and
+ * averages groups of `tscrunch` consecutive overlapping spectra into float32
  * time-major output rows in ascending sky frequency.
  */
 struct BasebandFilterbankConfig {
@@ -39,7 +41,8 @@ struct BasebandFilterbankConfig {
     SizeType nsub{};
     /// Raw samples per subband per execute() block (>= n_v).
     SizeType block_nsamps{};
-    /// Channels per subband (FFT length): even integer in [8, 4096].
+    /// Channels per subband (FFT length): integer in [1, 4096] (any CohFDMT
+    /// n_p in this range is accepted).
     SizeType n_v{32};
     /// Overlapping Hann spectra averaged per output row (0 averages all frames
     /// of the block into one spectrum; otherwise in [1, get_nframes()]).
@@ -91,35 +94,43 @@ namespace dmt::algorithms {
  * intensity spectra (zero-DM filterbank view or incoherent first pass).
  *
  * Each subband is unpacked (undoing `format.descending` and
- * `format.lower_sideband`), windowed with a power-normalised periodic Hann
- * window of length `n_v` with 50% overlap (hop `n_v / 2`), forward Fourier
- * transformed, fftshifted to ascending sky frequency, detected to intensity,
- * and averaged over `tscrunch` consecutive overlapping spectra.
+ * `format.lower_sideband`), windowed with a power-normalised midpoint-sampled
+ * Hann window of length `n_v` (`0.5 * (1 - cos(2*pi*(i + 0.5) / n_v))`,
+ * rectangular at `n_v <= 2`) with hop `max(1, n_v / 2)`, frequency-shifted by
+ * half a bin when `n_v` is even so channels are edge-aligned to each subband,
+ * forward Fourier transformed (skipped when `n_v == 1`), fftshifted to
+ * ascending sky frequency, detected to intensity, and averaged over `tscrunch`
+ * consecutive overlapping spectra.
  *
  * **Power normalisation.** Each frame's Hann window is scaled by
  * `1 / sqrt(n_v * sum(w^2))` so that summing detected power across the `n_v`
  * channels of a subband equals the window-weighted mean raw power per sample
  * (independent of `n_v` and `tscrunch`). For a stationary signal of power P
- * per raw sample, the channel sum per output row equals P. The squared Hann
- * windows of overlapping frames do not sum to a constant, so for an interior
- * impulse of energy E the sum over time and channels times
+ * per raw sample, the channel sum per output row equals P. For `n_v >= 5`
+ * the squared Hann windows of overlapping frames do not sum to a constant, so
+ * for an interior impulse of energy E the sum over time and channels times
  * `tscrunch * hop_nsamps` lies between 2E/3 and 4E/3 depending on where the
- * impulse falls within a hop, and equals E on average over positions.
+ * impulse falls within a hop, and equals E on average over positions. For
+ * `n_v <= 4` it equals E at every position.
  *
  * **Output layout.** Row-major float32 in time-major order:
  * - `per_pol = false`: `(get_output_nsamps(), get_nchans())`
  * - `per_pol = true`: `(2, get_output_nsamps(), get_nchans())` (pol 0, then
  *   pol 1, each contiguous `(get_output_nsamps(), get_nchans())`).
  *
- * Channel `c = s * n_v + u` (`0 <= s < nsub`, `0 <= u < n_v`) is centered at
- * `get_f0() + c * get_df()` MHz in ascending frequency (`get_f0() ==
- * get_f_min()`, `get_df() == bw_sub / n_v > 0`; `u = n_v / 2` is the subband
- * DC centre, matching CohFDMT's notch bin grid).
+ * Channel `c = s * n_v + u` (`0 <= s < nsub`, `0 <= u < n_v`) covers
+ * `[get_f_min() + c * get_df(), get_f_min() + (c + 1) * get_df())` MHz and is
+ * centred at `get_f0() + c * get_df()` MHz in ascending frequency
+ * (`get_f0() == get_f_min() + 0.5 * get_df()`, `get_df() == bw_sub / n_v > 0`),
+ * matching `CohFDMTPlan::get_channel_frequencies()`. For even `n_v`, subband
+ * DC sits on the boundary between `u = n_v / 2 - 1` and `u = n_v / 2`; for
+ * odd `n_v`, `u = n_v / 2` is centred on subband DC.
  *
- * **Tiling.** Output row `t` averages overlapping frames covering raw samples
- * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + hop)`. Advancing consecutive
- * blocks by `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw
- * samples tiles the stream with full 50% overlap across block boundaries.
+ * **Tiling.** Output row `t` averages `tscrunch` frames covering raw samples
+ * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + n_v - hop)`. Advancing
+ * consecutive blocks by
+ * `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw samples
+ * tiles the stream with the same frame overlap across block boundaries.
  *
  * **Threads and streams.** One instance owns one set of working buffers:
  * concurrent execute() calls are serialised, and GPU device calls on different
@@ -156,7 +167,8 @@ public:
     [[nodiscard]] float get_f_max() const noexcept;
     /// @brief Total bandwidth in MHz (nsub * bw_sub).
     [[nodiscard]] float get_bw() const noexcept;
-    /// @brief Centre frequency of output channel 0 in MHz (== get_f_min()).
+    /// @brief Centre frequency of output channel 0 in MHz
+    /// (== get_f_min() + 0.5 * get_df()).
     [[nodiscard]] double get_f0() const noexcept;
     /// @brief Output channel spacing in MHz (bw_sub / n_v, > 0).
     [[nodiscard]] double get_df() const noexcept;
@@ -174,7 +186,8 @@ public:
     [[nodiscard]] SizeType get_nchans() const noexcept;
     /// @brief Output polarisations: 1 (Stokes I) or 2 (per_pol = true).
     [[nodiscard]] SizeType get_npol() const noexcept;
-    /// @brief Raw samples between consecutive 50%-overlapping frames (n_v / 2).
+    /// @brief Raw samples between consecutive overlapping frames
+    /// (max(1, n_v / 2)).
     [[nodiscard]] SizeType get_hop_nsamps() const noexcept;
     /// @brief Complete overlapping frames in one input block.
     [[nodiscard]] SizeType get_nframes() const noexcept;

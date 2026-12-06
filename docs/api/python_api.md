@@ -289,6 +289,15 @@ it with any result you publish.
    :members:
    :undoc-members:
 
+.. autoclass:: dmtlib.CohFDMTBoxcarPlan
+   :members:
+   :undoc-members:
+
+.. autoexception:: dmtlib.MemoryBudgetError
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. autofunction:: dmtlib.generate_box_width_trials
 ```
 

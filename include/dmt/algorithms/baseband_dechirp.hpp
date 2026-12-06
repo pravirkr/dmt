@@ -107,7 +107,11 @@ namespace dmt::algorithms {
  * get_output_nsamps()` tiles consecutive output blocks seamlessly with no gap
  * or overlap. Because the per-subband filter is linear and time-invariant, the
  * read offsets may equally be applied to the dechirped output stream instead of
- * the raw input.
+ * the raw input. Runs whose block seams align with the FFT step
+ * (`get_nbin() - 2 * get_noverlap()`) match bit-for-bit; comparing runs whose
+ * FFT-block boundaries sit at different offsets shows small wrap leakage at
+ * the FFT-block edges (~-75 dB for a strong pulse, ~5% of noise sigma at edge
+ * samples) from the untapered all-pass chirp.
  *
  * **Output layout.** Contiguous `std::complex<float>` in `FTPRI` order
  * `(nsub, get_output_nsamps(), 2)` (ascending sky frequency, upper sideband),

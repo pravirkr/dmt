@@ -226,9 +226,16 @@ def test_complex64_equals_bytes() -> None:
 
 def _memory(backend: str) -> None:
     cfg = search_config()
+    planned = CohFDMTBoxcar.estimate_plan(cfg, backend=backend)
     est = CohFDMTBoxcar.estimate_memory(cfg, backend=backend)
     search = CohFDMTBoxcar(cfg, backend=backend)
     got = search.memory_usage
+    assert planned.plan.block_nsamps == search.plan.block_nsamps
+    assert planned.plan.stride_nsamps == search.plan.stride_nsamps
+    assert planned.plan.lead_in_nsamps == search.plan.lead_in_nsamps
+    assert planned.plan.useful_fraction == pytest.approx(search.plan.useful_fraction)
+    assert planned.memory.budgeted == est.budgeted == got.budgeted
+    assert "CohFDMTBoxcarPlan" in repr(planned)
     assert est.total == got.total > 0
     assert est.budgeted == got.budgeted == est.total - est.host
     assert est.transform == got.transform
@@ -245,10 +252,26 @@ def _memory(backend: str) -> None:
     cfg.cfdmt.max_memory_bytes = est.budgeted
     CohFDMTBoxcar(cfg, backend=backend)
     cfg.cfdmt.max_memory_bytes = est.budgeted - 1
-    with pytest.raises(ValueError, match="max_memory_bytes"):
+    with pytest.raises(dmtlib.MemoryBudgetError, match="max_memory_bytes") as exc_info:
         CohFDMTBoxcar(cfg, backend=backend)
-    with pytest.raises(ValueError, match="max_memory_bytes"):
+    assert isinstance(exc_info.value, ValueError)
+    assert exc_info.value.required_bytes == est.budgeted
+    assert exc_info.value.budget_bytes == est.budgeted - 1
+    with pytest.raises(dmtlib.MemoryBudgetError):
         CohFDMTBoxcar.estimate_memory(cfg, backend=backend)
+    with pytest.raises(dmtlib.MemoryBudgetError):
+        CohFDMTBoxcar.estimate_plan(cfg, backend=backend)
+
+    # useful_fraction checks the block excluding lead-in FFT blocks.
+    auto_cfg = search_config()
+    auto_cfg.cfdmt.block_nsamps = 0
+    auto_cfg.cfdmt.min_useful_fraction = 0.9
+    auto_planned = CohFDMTBoxcar.estimate_plan(auto_cfg, backend=backend)
+    assert auto_planned.plan.useful_fraction >= 0.9
+    plain = CohFDMTPlan(auto_cfg.cfdmt)
+    assert plain.useful_fraction == pytest.approx(
+        plain.stride_nsamps / plain.block_nsamps
+    )
 
 
 def test_memory_cpu() -> None:

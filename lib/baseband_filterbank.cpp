@@ -120,16 +120,16 @@ float BasebandFilterbank::get_bw() const noexcept {
     return m_impl->m_geom.f_max - m_impl->m_geom.f_min;
 }
 double BasebandFilterbank::get_f0() const noexcept {
-    return m_impl->m_geom.f_min_d;
+    return m_impl->m_geom.f_min_d + (0.5 * m_impl->m_geom.df);
 }
 double BasebandFilterbank::get_df() const noexcept { return m_impl->m_geom.df; }
 std::vector<double> BasebandFilterbank::get_channel_frequencies() const {
     const auto nchans = m_impl->m_geom.nchans;
-    const double f0   = m_impl->m_geom.f_min_d;
+    const double fmin = m_impl->m_geom.f_min_d;
     const double df   = m_impl->m_geom.df;
     std::vector<double> freqs(nchans);
     for (SizeType c = 0; c < nchans; ++c) {
-        freqs[c] = f0 + (static_cast<double>(c) * df);
+        freqs[c] = fmin + ((static_cast<double>(c) + 0.5) * df);
     }
     return freqs;
 }
@@ -212,7 +212,7 @@ std::string BasebandFilterbank::summary() const {
         backend() == Backend::kCPU ? fmt::format("{} threads", nthreads())
                                    : fmt::format("device {}", device()),
         g.f_min, g.f_max, g.config.nsub, g.config.bw_sub, g.groups.size(),
-        g.n_v, g.nchans, g.df, g.f_min_d, g.config.block_nsamps, g.hop,
+        g.n_v, g.nchans, g.df, get_f0(), g.config.block_nsamps, g.hop,
         g.nframes, g.tscrunch, g.nout, g.tsamp, g.stride_nsamps,
         g.config.per_pol ? "per-pol (2 pols)" : "Stokes I", mib(mem.workspace),
         mib(mem.output));

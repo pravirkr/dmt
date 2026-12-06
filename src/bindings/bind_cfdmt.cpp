@@ -708,12 +708,13 @@ void bind_cfdmt(py::module_& mod) {
             delay at ``dm_min``: the block covers the sweep of ``dm_max -
             dm_min`` (default False).
         min_useful_fraction : float, optional
-            Smallest share of the automatic block that is valid output
-            (``stride_nsamps / block_nsamps``), in [0, 1) (default 0.25; 0
-            turns it off). An explicit ``block_nsamps`` is never changed.
+            Smallest share of the automatic block (excluding extra FFT blocks
+            added for the search lead-in on ``CohFDMTBoxcar``) that is valid
+            output (``CohFDMTPlan.useful_fraction``), in [0, 1) (default 0.25;
+            0 turns it off). An explicit ``block_nsamps`` is never changed.
         max_memory_bytes : int, optional
-            Memory budget in bytes for the automatic block and the engine;
-            0 (default) = no limit.
+            Memory budget in bytes for the automatic block and the engine
+            (default 10 GiB); 0 = no limit.
         )doc")
         .def(
             py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
@@ -748,7 +749,7 @@ void bind_cfdmt(py::module_& mod) {
             "normalize"_a = true, "format"_a = BasebandFormat{},
             "subband_groups"_a = std::vector<SizeType>{},
             "skewed_input"_a = false, "min_useful_fraction"_a = 0.25F,
-            "max_memory_bytes"_a = 0)
+            "max_memory_bytes"_a = SizeType{10} << 30)
         .def_readwrite("f_center", &CohFDMTConfig::f_center)
         .def_readwrite("bw_sub", &CohFDMTConfig::bw_sub)
         .def_readwrite("nsub", &CohFDMTConfig::nsub)
@@ -1002,6 +1003,25 @@ void bind_cfdmt(py::module_& mod) {
                 m.tables, m.candidates, m.host);
         });
 
+    py::class_<CohFDMTBoxcarPlan>(mod, "CohFDMTBoxcarPlan", R"doc(
+        Plan and memory estimate returned by
+        :meth:`CohFDMTBoxcar.estimate_plan` without allocating any engine
+        buffers.
+        )doc")
+        .def_readonly("plan", &CohFDMTBoxcarPlan::plan,
+                      "Resolved :class:`CohFDMTPlan` (including the search "
+                      "lead-in and budget-fitted block length).")
+        .def_readonly(
+            "memory", &CohFDMTBoxcarPlan::memory,
+            "Exact construction-time :class:`CohFDMTBoxcarMemoryUsage`.")
+        .def("__repr__", [](const CohFDMTBoxcarPlan& p) {
+            return fmt::format(
+                "CohFDMTBoxcarPlan(block_nsamps={}, stride_nsamps={}, "
+                "budgeted={})",
+                p.plan.get_block_nsamps(), p.plan.get_stride_nsamps(),
+                p.memory.budgeted());
+        });
+
     py::class_<CohFDMTBoxcar>(mod, "CohFDMTBoxcar", R"doc(
         Coherent dedispersion and boxcar search of baseband blocks:
         :class:`CohFDMT`'s transform with :class:`FDMTBoxcar`'s search,
@@ -1019,6 +1039,14 @@ void bind_cfdmt(py::module_& mod) {
         stream's first raw sample, at ``plan.f_ref``. :meth:`reset_history`
         starts a new stream.
 
+        A block's data end at the next block's first searched sample
+        (its ``input_sample_begin``). In the contiguous peak modes a run
+        above threshold that crosses that sample is closed there by the
+        earlier block, and the later block reports it as well when the peak
+        of the part it sees is at or after that sample. Such a pulse appears
+        in both blocks, at the same ``dm_idx`` and width; cluster candidates
+        in time across blocks to merge them.
+
         ``dm_idx`` is ``k * plan.ndm_fine + r`` for coarse trial k and fine
         row r, and ``dm`` is ``plan.dm_grid_final[dm_idx]``. Neighbouring
         coarse windows overlap; ``plan.row_owned`` flags the row that owns
@@ -1028,8 +1056,12 @@ void bind_cfdmt(py::module_& mod) {
         S/N use the noise of the block's live channels
         (``block_stats()["live"]``); a block whose live channels differ
         from the constructor's gets its own noise tables, computed when
-        first seen (the last three sets are kept), which costs about as
-        much as ``plan.get_effective_variance_grid`` for every width.
+        first seen (the last three sets are kept), refilling the fine FDMT
+        tree once across all widths (a few milliseconds on large plans).
+
+        Not thread-safe: an instance tracks stream position and owns its
+        working buffers, so use one instance per thread or stream (as for
+        :class:`FDMTBoxcar`).
 
         Parameters
         ----------
@@ -1084,6 +1116,25 @@ void bind_cfdmt(py::module_& mod) {
             ``max_memory_bytes``; device-only callers never allocate it). A
             GPU backend needs the device but allocates no device buffers.
             Raises as the constructor would.
+            )doc")
+        .def_static(
+            "estimate_plan",
+            [](const CohFDMTBoxcarConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const auto kill = extract_kill_mask(kill_mask);
+                const py::gil_scoped_release release;
+                return CohFDMTBoxcar::estimate_plan(config, exec, kill);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0, "kill_mask"_a = py::none(),
+            R"doc(
+            Plan and memory estimate a ``CohFDMTBoxcar`` built with the same
+            arguments would choose (:class:`CohFDMTBoxcarPlan`), computed
+            without allocating any engine buffers. Raises
+            :class:`MemoryBudgetError` (a ``ValueError`` subclass) when the
+            budget cannot be met, or ``ValueError`` for an invalid config.
             )doc")
         .def(
             "execute",
@@ -1232,8 +1283,8 @@ void bind_cfdmt(py::module_& mod) {
             Raw samples per subband per :meth:`BasebandFilterbank.execute`
             block (at least ``n_v``).
         n_v : int, optional
-            Keyword-only. Channels per subband (FFT length): even integer in
-            [8, 4096] (default 32).
+            Keyword-only. Channels per subband (FFT length): integer in
+            [1, 4096] (default 32).
         tscrunch : int, optional
             Keyword-only. Consecutive 50%-overlapping Hann spectra averaged per
             output row (default 1; 0 averages every frame of the block into one
@@ -1326,17 +1377,19 @@ void bind_cfdmt(py::module_& mod) {
         Channelises raw baseband voltage blocks into detected float32 intensity
         spectra in time-major order and ascending sky frequency.
 
-        Applies a power-normalised periodic Hann window over 50%-overlapping
-        frames of ``n_v`` raw samples per subband (hop ``n_v // 2``), forward
-        Fourier transforms each frame, fftshifts to ascending frequency,
-        detects intensity (Stokes I ``|X|^2 + |Y|^2`` or separate
-        polarisations), and averages ``tscrunch`` consecutive overlapping
-        spectra per output row.
+        Applies a power-normalised midpoint-sampled Hann window over
+        overlapping frames of ``n_v`` raw samples per subband (hop
+        ``max(1, n_v // 2)``), half-bin shifts even ``n_v`` so channels tile
+        each subband edge-to-edge, forward Fourier transforms each frame
+        (skipped for ``n_v == 1``), fftshifts to ascending frequency, detects
+        intensity (Stokes I ``|X|^2 + |Y|^2`` or separate polarisations), and
+        averages ``tscrunch`` consecutive overlapping spectra per output row.
 
-        Channel ``c`` (``0 <= c < nchans``) is centered at ``f0 + c * df`` MHz
-        with ``f0 == f_min`` and ``df == bw_sub / n_v > 0``. Advancing
-        consecutive blocks by ``stride_nsamps`` raw samples tiles the stream
-        with full 50% overlap across block boundaries.
+        Channel ``c`` (``0 <= c < nchans``) is centred at ``f0 + c * df`` MHz
+        with ``f0 == f_min + 0.5 * df`` and ``df == bw_sub / n_v > 0``,
+        matching :attr:`CohFDMTPlan.channel_frequencies`. Advancing consecutive
+        blocks by ``stride_nsamps`` raw samples tiles the stream seamlessly
+        across block boundaries.
 
         Parameters
         ----------
@@ -1559,7 +1612,11 @@ void bind_cfdmt(py::module_& mod) {
         :class:`CohFDMTBoxcar` configured with ``dm_min=0``,
         ``dm_max=delta_dm``, and ``format=BasebandDechirp.output_format()``
         searches ``[dm_ref, dm_ref + delta_dm]`` while keeping the downstream
-        channel FFT short at fine time resolutions.
+        channel FFT short at fine time resolutions. Runs whose block seams
+        align with the FFT step match bit-for-bit; runs with different
+        FFT-block boundary alignments show small edge leakage (~-75 dB for
+        a strong pulse, ~5% of noise sigma at FFT-block edges) from the
+        untapered all-pass chirp.
 
         Parameters
         ----------

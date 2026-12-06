@@ -130,14 +130,17 @@ struct CohFDMTConfig {
     /// dm_max - dm_min instead of dm_max. The caller fills each subband of
     /// a group's buffer from its own read position.
     bool skewed_input{false};
-    /// Smallest share of the automatic block that is valid output
-    /// (get_stride_nsamps() / get_block_nsamps()), in [0, 1). The automatic
-    /// block is raised to reach it (within max_memory_bytes); 0 turns the
-    /// floor off. An explicit block_nsamps is never changed.
+    /// Smallest share of the automatic block (excluding any extra FFT blocks
+    /// added for the search lead-in on CohFDMTBoxcar) that is valid output
+    /// (CohFDMTPlan::get_useful_fraction()), in [0, 1). On plain CohFDMT this
+    /// equals get_stride_nsamps() / get_block_nsamps(); on CohFDMTBoxcar
+    /// get_stride_nsamps() / get_block_nsamps() is lower by the lead-in share.
+    /// The automatic block is raised to reach it (within max_memory_bytes); 0
+    /// turns the floor off. An explicit block_nsamps is never changed.
     float min_useful_fraction{0.25F};
     /// Memory budget in bytes for the automatic block and the engine
-    /// (CohFDMT::estimate_memory()); 0 = no limit.
-    SizeType max_memory_bytes{0};
+    /// (CohFDMT::estimate_memory()); default 10 GiB, 0 = no limit.
+    SizeType max_memory_bytes{SizeType{10} << 30};
     /// Input layout and encoding.
     BasebandFormat format{};
     /// Subbands per input group (e.g. one group per GUPPI node file), in

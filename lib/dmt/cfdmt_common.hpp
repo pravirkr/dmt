@@ -56,6 +56,13 @@ struct CohFDMTPlanAccess {
     floor_base_nfft(const CohFDMTPlan& plan) noexcept;
     [[nodiscard]] static bool
     used_mbin_preference(const CohFDMTPlan& plan) noexcept;
+    /// Fine-row variance for every (row_indices[d], widths[f]) pair, laid out
+    /// as out[d * widths.size() + f], from one tree-histogram pass over live.
+    static void fine_variance_matrix(const CohFDMTPlan& plan,
+                                     std::span<const uint32_t> widths,
+                                     std::span<const uint32_t> row_indices,
+                                     std::span<const uint8_t> live,
+                                     std::span<double> out);
 };
 
 } // namespace dmt::plans::detail
@@ -466,10 +473,11 @@ auto fit_auto_block(const CohFDMTConfig& config,
         return first;
     }
     if (config.block_nsamps != 0) {
-        throw std::invalid_argument(
+        throw MemoryBudgetError(
             fmt::format("{}: this configuration needs {:.3f} GiB on {}, over "
                         "max_memory_bytes ({:.3f} GiB)",
-                        what, gib(needed), to_string(backend), gib(budget)));
+                        what, gib(needed), to_string(backend), gib(budget)),
+            needed, budget);
     }
 
     SizeType best_fail_bytes = needed;
@@ -541,19 +549,22 @@ auto fit_auto_block(const CohFDMTConfig& config,
         }
     }
     if (held_by_floor) {
-        throw std::invalid_argument(fmt::format(
-            "{}: min_useful_fraction={} needs block_nsamps={} and {:.3f} GiB "
-            "on {}, over max_memory_bytes ({:.3f} GiB); raise the budget, "
-            "lower min_useful_fraction or narrow the DM range",
-            what, config.min_useful_fraction, best_fail_block,
-            gib(best_fail_bytes), to_string(backend), gib(budget)));
+        throw MemoryBudgetError(
+            fmt::format("{}: min_useful_fraction={} needs block_nsamps={} and "
+                        "{:.3f} GiB on {}, over max_memory_bytes ({:.3f} GiB); "
+                        "raise the budget, lower min_useful_fraction or narrow "
+                        "the DM range",
+                        what, config.min_useful_fraction, best_fail_block,
+                        gib(best_fail_bytes), to_string(backend), gib(budget)),
+            best_fail_bytes, budget);
     }
-    throw std::invalid_argument(fmt::format(
-        "{}: the shortest valid block (block_nsamps={}) needs {:.3f} GiB on "
-        "{}, over max_memory_bytes ({:.3f} GiB); raise the budget or narrow "
-        "the DM range",
-        what, best_fail_block, gib(best_fail_bytes), to_string(backend),
-        gib(budget)));
+    throw MemoryBudgetError(
+        fmt::format("{}: the shortest valid block (block_nsamps={}) needs "
+                    "{:.3f} GiB on {}, over max_memory_bytes ({:.3f} GiB); "
+                    "raise the budget or narrow the DM range",
+                    what, best_fail_block, gib(best_fail_bytes),
+                    to_string(backend), gib(budget)),
+        best_fail_bytes, budget);
 }
 
 } // namespace dmt::cfdmt

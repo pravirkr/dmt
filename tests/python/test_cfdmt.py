@@ -161,7 +161,7 @@ class TestSkewedInput:
         cfg = small_config(skewed_input=True, subband_groups=[1] * 16)
         assert cfg.skewed_input
         assert cfg.min_useful_fraction == pytest.approx(0.25)
-        assert cfg.max_memory_bytes == 0
+        assert cfg.max_memory_bytes == 10 << 30
         plan = CohFDMTPlan(cfg)
         off = plan.subband_read_offsets.astype(np.int64)
         assert off.shape == (16,)

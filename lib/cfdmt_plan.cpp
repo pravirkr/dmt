@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/baseband_layout.hpp"
+#include "dmt/boxcar_noise.hpp"
 #include "dmt/cfdmt_common.hpp"
 #include "dmt/dm_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
@@ -40,17 +42,25 @@ constexpr double kHzPerMHz = 1.0E6;
 constexpr SizeType kPreferredMaxMbin = 4096;
 constexpr double kLongMbinCost       = 3.4;
 
-// Run of contiguous channels in one fine row sharing the same integer box
-// length s = lround(smearing) + 1.
-struct SmearRun {
-    SizeType lo;
-    SizeType hi;
-    IndexType s;
+// Tail and optional head parent indices of one non-leaf FDMT tree coordinate
+// (head == kNoHead when the coordinate has no head merge).
+struct TreeEdge {
+    static constexpr uint32_t kNoHead = UINT32_MAX;
+    uint32_t tail;
+    uint32_t head;
 };
 
 // Variance grids a plan has computed (CohFDMTPlan::Impl). A copy of the plan
 // starts with an empty cache.
+//
+// Like BoxcarNoiseModel, leaf box lengths alternate across neighbouring
+// channels, so the cache keeps a bottom-up FDMT tree histogram of (box length,
+// live channel count) rather than per-row channel runs. The layout is built
+// once; each distinct mask refills the counts in one bottom-up pass shared
+// across every boxcar width.
 struct VarianceCache {
+    using LengthBin = algorithms::detail::BoxcarLengthBin;
+
     VarianceCache()  = default;
     ~VarianceCache() = default;
     VarianceCache(const VarianceCache& /*other*/) {}
@@ -59,12 +69,19 @@ struct VarianceCache {
     VarianceCache& operator=(VarianceCache&&) = delete;
 
     std::mutex mutex;
-    bool runs_ready{false};
+    bool tree_ready{false};
+    SizeType root{0};
     IndexType s_max{1};
     std::vector<uint8_t> s_used;
-    std::vector<SmearRun> runs;
-    std::vector<SizeType> row_run_off; // ndm_fine + 1
-    std::vector<double> lag_corr;      // cached lag_correlation up to max lag
+    std::vector<uint32_t> leaf_len;
+    std::vector<uint32_t> leaf_chan;
+    std::vector<std::vector<TreeEdge>> edges; // [l] for l = 1..root
+    std::vector<std::vector<SizeType>> offsets;
+    std::array<std::vector<LengthBin>, 2> below;
+    std::vector<LengthBin> root_bins;
+    bool hist_valid{false};
+    std::vector<uint8_t> hist_mask; // empty = all-live, else 0/1 mask
+    std::vector<double> lag_corr;   // cached lag_correlation up to max lag
     std::map<SizeType, std::vector<double>>
         width_terms; // per width: terms[s] = box_weight(s)^2 * channel_var(s)
     std::map<SizeType, std::vector<float>> all; // per boxcar width
@@ -230,6 +247,14 @@ public:
     // Output samples per block: the core (the stride) and the lead-in.
     SizeType nout() const noexcept { return m_nout + m_lead; }
     SizeType lead_nsamps() const noexcept { return m_lead; }
+    // Share of the block that is stride, leaving out the FFT blocks an
+    // automatic block adds for the lead-in (min_useful_fraction and the
+    // mbin preference decide as without a lead-in).
+    [[nodiscard]] double useful_fraction() const noexcept {
+        const SizeType l = (m_mbin - (2 * (m_noverlap / m_n_p))) * m_n_p;
+        return static_cast<double>(stride_nsamps()) /
+               static_cast<double>(m_block_nsamps - (m_nfft_lead * l));
+    }
     SizeType base_nfft() const noexcept { return m_nfft - m_nfft_lead; }
     SizeType min_base_nfft() const noexcept { return m_nfft_min; }
     SizeType floor_base_nfft() const noexcept { return m_nfft_floor; }
@@ -366,39 +391,149 @@ public:
         return last.second;
     }
 
-    void ensure_smear_runs(VarianceCache& cache) const {
-        if (cache.runs_ready) {
+    static std::vector<VarianceCache::LengthBin>&
+    cache_bins(VarianceCache& cache, SizeType level) noexcept {
+        return level == cache.root ? cache.root_bins : cache.below[level & 1U];
+    }
+
+    void ensure_tree_layout(VarianceCache& cache) const {
+        if (cache.tree_ready) {
             return;
         }
-        const auto smearing = fdmt_plan().get_smearing_grid_final();
-        const auto nfine    = ndm_fine();
-        cache.row_run_off.resize(nfine + 1);
-        cache.runs.clear();
-        cache.runs.reserve(nfine * 4);
+        const auto& pc  = fdmt_plan().get_container();
+        const auto root = fdmt_plan().get_niters();
+        cache.root      = root;
+        cache.offsets.resize(root + 1);
+        cache.edges.resize(root + 1);
+        SizeType below_max[2]{0, 0};
         IndexType s_max = 1;
-        for (SizeType i = 0; i < nfine; ++i) {
-            cache.row_run_off[i] = cache.runs.size();
-            const float* row     = smearing.data() + (i * m_nchans);
-            SizeType c           = 0;
-            while (c < m_nchans) {
-                const auto s = static_cast<IndexType>(std::lround(row[c])) + 1;
-                s_max        = std::max(s_max, s);
-                SizeType hi  = c + 1;
-                while (hi < m_nchans &&
-                       static_cast<IndexType>(std::lround(row[hi])) + 1 == s) {
-                    ++hi;
+
+        for (SizeType l = 0; l <= root; ++l) {
+            const auto& coords = pc.coordinates[l];
+            auto& off          = cache.offsets[l];
+            auto& out          = cache_bins(cache, l);
+            if (l == 0) {
+                off.resize(coords.size() + 1);
+                cache.leaf_len.resize(coords.size());
+                cache.leaf_chan.resize(coords.size());
+                out.resize(coords.size());
+                for (SizeType i = 0; i < coords.size(); ++i) {
+                    off[i]        = i;
+                    const auto& c = coords[i];
+                    const auto dt = pc.grids[0][c.i_sub].dt_grid[c.i_dt];
+                    const auto s =
+                        pc.level0_boxes.empty()
+                            ? static_cast<IndexType>(std::abs(dt)) + 1
+                            : static_cast<IndexType>(pc.level0_boxes[i].s) + 1;
+                    s_max              = std::max(s_max, s);
+                    const auto len     = static_cast<uint32_t>(s);
+                    cache.leaf_len[i]  = len;
+                    cache.leaf_chan[i] = static_cast<uint32_t>(c.i_sub);
+                    out[i]             = {len, 1U};
                 }
-                cache.runs.push_back({.lo = c, .hi = hi, .s = s});
-                c = hi;
+                off[coords.size()] = coords.size();
+            } else {
+                const SizeType prev = pc.state_shape[l - 1].nsamps;
+                const auto& in      = cache_bins(cache, l - 1);
+                const auto& in_off  = cache.offsets[l - 1];
+                auto& edges         = cache.edges[l];
+                edges.resize(coords.size());
+                off.assign(coords.size() + 1, 0);
+                for (SizeType i = 0; i < coords.size(); ++i) {
+                    const auto& c = coords[i];
+                    const auto a =
+                        static_cast<uint32_t>(c.tail_buf_offset / prev);
+                    const auto b =
+                        c.i_coord_head != SIZE_MAX
+                            ? static_cast<uint32_t>(c.head_buf_offset / prev)
+                            : TreeEdge::kNoHead;
+                    edges[i] = {a, b};
+                    const std::span<const VarianceCache::LengthBin> sa{
+                        in.data() + in_off[a], in.data() + in_off[a + 1]};
+                    std::span<const VarianceCache::LengthBin> sb;
+                    if (b != TreeEdge::kNoHead) {
+                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
+                    }
+                    off[i + 1] =
+                        algorithms::detail::merge_length_bins(sa, sb, nullptr);
+                }
+                for (SizeType i = 0; i < coords.size(); ++i) {
+                    off[i + 1] += off[i];
+                }
+                out.resize(off.back());
+                for (SizeType i = 0; i < coords.size(); ++i) {
+                    const auto [a, b] = edges[i];
+                    const std::span<const VarianceCache::LengthBin> sa{
+                        in.data() + in_off[a], in.data() + in_off[a + 1]};
+                    std::span<const VarianceCache::LengthBin> sb;
+                    if (b != TreeEdge::kNoHead) {
+                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
+                    }
+                    static_cast<void>(algorithms::detail::merge_length_bins(
+                        sa, sb, out.data() + off[i]));
+                }
+            }
+            if (l < root) {
+                below_max[l & 1U] = std::max(below_max[l & 1U], out.size());
             }
         }
-        cache.row_run_off[nfine] = cache.runs.size();
-        cache.s_max              = s_max;
+        cache.below[0].reserve(below_max[0]);
+        cache.below[1].reserve(below_max[1]);
+        cache.s_max = s_max;
         cache.s_used.assign(static_cast<SizeType>(s_max) + 1, 0);
-        for (const auto& run : cache.runs) {
-            cache.s_used[static_cast<SizeType>(run.s)] = 1;
+        for (const uint32_t len : cache.leaf_len) {
+            cache.s_used[len] = 1;
         }
-        cache.runs_ready = true;
+        cache.hist_mask.clear();
+        cache.hist_valid = true;
+        cache.tree_ready = true;
+    }
+
+    static void fill_tree_locked(VarianceCache& cache,
+                                 std::span<const uint8_t> key) {
+        if (cache.hist_valid && std::ranges::equal(cache.hist_mask, key)) {
+            return;
+        }
+        const SizeType root = cache.root;
+        {
+            auto& out        = cache_bins(cache, 0);
+            const SizeType n = cache.leaf_len.size();
+            out.resize(n);
+            const uint32_t* lens  = cache.leaf_len.data();
+            const uint32_t* chans = cache.leaf_chan.data();
+            if (key.empty()) {
+                for (SizeType i = 0; i < n; ++i) {
+                    out[i] = {lens[i], 1U};
+                }
+            } else {
+                const uint8_t* mask = key.data();
+                for (SizeType i = 0; i < n; ++i) {
+                    out[i] = {lens[i], mask[chans[i]] != 0 ? 1U : 0U};
+                }
+            }
+        }
+        for (SizeType l = 1; l <= root; ++l) {
+            const auto& in     = cache_bins(cache, l - 1);
+            const auto& in_off = cache.offsets[l - 1];
+            const auto& off    = cache.offsets[l];
+            const auto& edges  = cache.edges[l];
+            auto& out          = cache_bins(cache, l);
+            out.resize(off.back());
+            const SizeType n = edges.size();
+            for (SizeType i = 0; i < n; ++i) {
+                const auto [a, b] = edges[i];
+                const std::span<const VarianceCache::LengthBin> sa{
+                    in.data() + in_off[a], in.data() + in_off[a + 1]};
+                std::span<const VarianceCache::LengthBin> sb;
+                if (b != TreeEdge::kNoHead) {
+                    sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
+                }
+                static_cast<void>(algorithms::detail::merge_length_bins(
+                    sa, sb, out.data() + off[i]));
+            }
+        }
+        cache.hist_mask.assign(key.begin(), key.end());
+        cache.hist_valid = true;
     }
 
     const std::vector<double>& ensure_width_terms(VarianceCache& cache,
@@ -433,43 +568,82 @@ public:
     std::vector<float>
     variance_grid_locked(VarianceCache& cache,
                          SizeType boxcar_width,
-                         std::span<const uint8_t> live) const {
-        ensure_smear_runs(cache);
-        const auto& terms  = ensure_width_terms(cache, boxcar_width);
-        const auto nfine   = ndm_fine();
-        const auto& runs   = cache.runs;
-        const auto& offset = cache.row_run_off;
+                         std::span<const uint8_t> key) const {
+        ensure_tree_layout(cache);
+        fill_tree_locked(cache, key);
+        const auto& terms = ensure_width_terms(cache, boxcar_width);
+        const auto nfine  = ndm_fine();
+        const auto& off   = cache.offsets[cache.root];
+        const auto& rb    = cache.root_bins;
         std::vector<float> fine(nfine);
-        if (live.empty()) {
-            for (SizeType i = 0; i < nfine; ++i) {
-                double var = 0.0;
-                for (SizeType k = offset[i]; k < offset[i + 1]; ++k) {
-                    const auto& run = runs[k];
-                    var += static_cast<double>(run.hi - run.lo) *
-                           terms[static_cast<SizeType>(run.s)];
-                }
-                fine[i] = static_cast<float>(var);
-            }
-            return tile_fine(fine);
-        }
-        std::vector<SizeType> prefix(m_nchans + 1, 0);
-        for (SizeType c = 0; c < m_nchans; ++c) {
-            prefix[c + 1] =
-                prefix[c] + (live[c] != 0 ? SizeType{1} : SizeType{0});
-        }
         for (SizeType i = 0; i < nfine; ++i) {
             double var = 0.0;
-            for (SizeType k = offset[i]; k < offset[i + 1]; ++k) {
-                const auto& run    = runs[k];
-                const SizeType cnt = prefix[run.hi] - prefix[run.lo];
-                if (cnt > 0) {
-                    var += static_cast<double>(cnt) *
-                           terms[static_cast<SizeType>(run.s)];
+            for (SizeType k = off[i]; k < off[i + 1]; ++k) {
+                const auto& e = rb[k];
+                if (e.count != 0) {
+                    var += static_cast<double>(e.count) * terms[e.len];
                 }
             }
             fine[i] = static_cast<float>(var);
         }
         return tile_fine(fine);
+    }
+
+    void fine_variance_matrix(std::span<const uint32_t> widths,
+                              std::span<const uint32_t> row_indices,
+                              std::span<const uint8_t> live,
+                              std::span<double> out) const {
+        if (!live.empty() && live.size() != m_nchans) {
+            throw std::invalid_argument(fmt::format(
+                "CohFDMTPlan: live mask has {} entries, expected {} (nchans)",
+                live.size(), m_nchans));
+        }
+        const auto nw    = widths.size();
+        const auto nrows = row_indices.size();
+        const auto nfine = ndm_fine();
+        if (out.size() != nrows * nw) {
+            throw std::logic_error(
+                "CohFDMTPlan: fine variance matrix output size mismatch");
+        }
+        std::vector<uint8_t> key;
+        if (std::ranges::any_of(live, [](uint8_t v) { return v == 0; })) {
+            key.resize(live.size());
+            std::ranges::transform(live, key.begin(), [](uint8_t v) {
+                return static_cast<uint8_t>(v != 0 ? 1 : 0);
+            });
+        }
+        auto& cache = m_var_cache;
+        const std::scoped_lock lock(cache.mutex);
+        ensure_tree_layout(cache);
+        fill_tree_locked(cache, key);
+        std::vector<const double*> width_ptrs(nw);
+        for (SizeType f = 0; f < nw; ++f) {
+            width_ptrs[f] = ensure_width_terms(cache, widths[f]).data();
+        }
+        const auto& off = cache.offsets[cache.root];
+        const auto& rb  = cache.root_bins;
+        for (SizeType d = 0; d < nrows; ++d) {
+            const SizeType r = row_indices[d];
+            if (r >= nfine) {
+                throw std::logic_error(
+                    "CohFDMTBoxcar: plane row outside the fine grid");
+            }
+            const SizeType beg = off[r];
+            const SizeType end = off[r + 1];
+            double* dst        = out.data() + (d * nw);
+            for (SizeType f = 0; f < nw; ++f) {
+                const double* terms = width_ptrs[f];
+                double var          = 0.0;
+                for (SizeType k = beg; k < end; ++k) {
+                    const auto& e = rb[k];
+                    if (e.count != 0) {
+                        var += static_cast<double>(e.count) * terms[e.len];
+                    }
+                }
+                // Match get_effective_variance_grid() float rounding.
+                dst[f] = static_cast<double>(static_cast<float>(var));
+            }
+        }
     }
 
     // DC gain of every row: the output for a unit constant input, sum over
@@ -969,11 +1143,13 @@ private:
             }
             const SizeType base = m_nfft - m_nfft_lead;
             if (base <= m_nfft_min) {
-                throw std::invalid_argument(fmt::format(
-                    "CohFDMT: the shortest valid block (block_nsamps={}) "
-                    "needs {:.3f} GiB, over max_memory_bytes ({:.3f} GiB); "
-                    "raise the budget or narrow the DM range",
-                    m_block_nsamps, gib(est), gib(budget)));
+                throw MemoryBudgetError(
+                    fmt::format(
+                        "CohFDMT: the shortest valid block (block_nsamps={}) "
+                        "needs {:.3f} GiB, over max_memory_bytes ({:.3f} GiB); "
+                        "raise the budget or narrow the DM range",
+                        m_block_nsamps, gib(est), gib(budget)),
+                    est, budget);
             }
             // limit caps the block without the lead-in's FFT blocks.
             const auto scaled = static_cast<SizeType>(
@@ -990,15 +1166,18 @@ private:
             choose_block(novc, lc, l, lead,
                          std::numeric_limits<SizeType>::max());
             build_fdmt_plan(delta);
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT: min_useful_fraction={} needs block_nsamps={} and "
-                "{:.3f} GiB (spectrum {:.3f} GiB), over max_memory_bytes "
-                "({:.3f} GiB), which allows {:.1f}% valid output "
-                "(block_nsamps={}); raise the budget, lower "
-                "min_useful_fraction or narrow the DM range",
-                c.min_useful_fraction, m_block_nsamps,
-                gib(memory_estimate().total()), gib(spectrum_bytes(m_nfft)),
-                gib(budget), 100.0 * have, have_block));
+            const SizeType floor_bytes = memory_estimate().total();
+            throw MemoryBudgetError(
+                fmt::format(
+                    "CohFDMT: min_useful_fraction={} needs block_nsamps={} and "
+                    "{:.3f} GiB (spectrum {:.3f} GiB), over max_memory_bytes "
+                    "({:.3f} GiB), which allows {:.1f}% valid output "
+                    "(block_nsamps={}); raise the budget, lower "
+                    "min_useful_fraction or narrow the DM range",
+                    c.min_useful_fraction, m_block_nsamps, gib(floor_bytes),
+                    gib(spectrum_bytes(m_nfft)), gib(budget), 100.0 * have,
+                    have_block),
+                floor_bytes, budget);
         }
         return true;
     }
@@ -1261,15 +1440,6 @@ private:
         return static_cast<SizeType>(ahead) + 2;
     }
 
-    // Share of the block that is stride, leaving out the FFT blocks an
-    // automatic block adds for the lead-in (min_useful_fraction and the
-    // mbin preference decide as without a lead-in).
-    [[nodiscard]] double useful_fraction() const noexcept {
-        const SizeType l = (m_mbin - (2 * (m_noverlap / m_n_p))) * m_n_p;
-        return static_cast<double>(stride_nsamps()) /
-               static_cast<double>(m_block_nsamps - (m_nfft_lead * l));
-    }
-
     static double gib(SizeType bytes) {
         return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
     }
@@ -1370,6 +1540,9 @@ SizeType CohFDMTPlan::get_output_nsamps() const noexcept {
 }
 SizeType CohFDMTPlan::get_lead_in_nsamps() const noexcept {
     return m_impl->lead_nsamps();
+}
+double CohFDMTPlan::get_useful_fraction() const noexcept {
+    return m_impl->useful_fraction();
 }
 double CohFDMTPlan::get_output_time_offset() const noexcept {
     return m_impl->output_time_offset();
@@ -1493,6 +1666,14 @@ detail::CohFDMTPlanAccess::floor_base_nfft(const CohFDMTPlan& plan) noexcept {
 bool detail::CohFDMTPlanAccess::used_mbin_preference(
     const CohFDMTPlan& plan) noexcept {
     return plan.m_impl->used_mbin_preference();
+}
+void detail::CohFDMTPlanAccess::fine_variance_matrix(
+    const CohFDMTPlan& plan,
+    std::span<const uint32_t> widths,
+    std::span<const uint32_t> row_indices,
+    std::span<const uint8_t> live,
+    std::span<double> out) {
+    plan.m_impl->fine_variance_matrix(widths, row_indices, live, out);
 }
 
 } // namespace dmt::plans

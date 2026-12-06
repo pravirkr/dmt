@@ -364,7 +364,7 @@ descending + lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`,
 10 GiB budget). The noise gives no candidates above the threshold:
 
 - **Single-stage skewed `CohFDMTBoxcar`** runs at 9.7–23.8× real time on the
-  GPU at 21.8 µs (`n_p = 64`), 5.0–20.1× at 10.9 µs (`n_p = 32`), 2.2–14.8× at
+  GPU at 21.8 µs (`n_p = 64`), 5.0–20.2× at 10.9 µs (`n_p = 32`), 2.2–14.8× at
   5.5 µs (`n_p = 16`), and 2.2–4.7× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
   1.4–1.6 GiB of engine memory on the fused kernel. Eight CPU threads run above
   real time at 21.8 µs and 10.9 µs for ΔDM ≤ 5 (1.4–1.9× RT) and at 5.5 µs for
@@ -375,8 +375,8 @@ descending + lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`,
   less engine memory (0.6–1.6 GiB vs 5.9 GiB; peak device memory 1.9–4.5×
   lower), and stays on the fused GPU kernel down to 0.68 µs (`n_p = 2`).
 - **`BasebandFilterbank`** produces diagnostic and RFI views of a 179 ms raw
-  block in 3.9–4.2 ms on the GPU (43–46× real time, 64–72 MiB workspace) and
-  31–88 ms on 8 CPU threads (2.0–5.8× real time).
+  block in 3.8–4.2 ms on the GPU (42–47× real time, 64–72 MiB workspace) and
+  38–88 ms on 8 CPU threads (2.0–4.8× real time).
 
 :::{dropdown} Exact numbers (GUPPI 820 MHz matrix)
 :icon: table

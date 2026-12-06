@@ -532,19 +532,6 @@ make_row_writer(const BoxcarRow& row,
     }
 }
 
-// The per-call tables in play for one row (several across a mask change).
-// Indexed at run time, so a kernel keeps them in local memory: they live
-// apart from RowNoise, whose scalars the per-sample bookkeeping reads and
-// which must stay in registers.
-struct BlockNoiseArrays {
-    const float* in_play[4][2];
-    const uint64_t* in_play_i[4];
-    int n_play = 0;
-};
-
-template <bool kBlockNoise>
-using RowNoisePlay = std::conditional_t<kBlockNoise, BlockNoiseArrays, NoKeep>;
-
 template <typename T, bool kBlockNoise> struct RowNoise {
     const float* plane_thr     = nullptr;
     const float* plane_inv     = nullptr;
@@ -553,6 +540,7 @@ template <typename T, bool kBlockNoise> struct RowNoise {
     const float* thr_float     = nullptr;
     const uint64_t* thr_int    = nullptr;
     uint64_t row_support       = 0;
+    uint8_t active_mask        = 0;
     bool mixed                 = false;
     bool custom                = false;
 
@@ -580,45 +568,70 @@ template <typename T, bool kBlockNoise> struct RowNoise {
         }
     }
 
-    DMT_D __forceinline__ uint64_t
-    min_ithr_at(SizeType f, const RowNoisePlay<kBlockNoise>& play) const {
+    DMT_D __forceinline__ uint64_t min_ithr_at(SizeType f,
+                                               const BlockTables& bt,
+                                               SizeType row_off) const {
         if constexpr (kBlockNoise) {
             if (mixed) {
-                uint64_t th = play.in_play_i[0][f];
-                for (int j = 1; j < play.n_play; ++j) {
-                    th = th < play.in_play_i[j][f] ? th : play.in_play_i[j][f];
-                }
+                bool have       = false;
+                uint64_t th     = 0;
+                const auto fold = [&](int e, int k) {
+                    if ((active_mask & (1U << ((e << 1) | k))) != 0U) {
+                        const uint64_t* p = bt.ithr[e][k];
+                        const uint64_t v =
+                            (p != nullptr ? p + row_off : plane_ithr)[f];
+                        th   = (!have || v < th) ? v : th;
+                        have = true;
+                    }
+                };
+                fold(0, 0);
+                fold(0, 1);
+                fold(1, 0);
+                fold(1, 1);
                 return th;
             }
         } else {
-            (void)play;
+            (void)bt;
+            (void)row_off;
         }
         return thr_int[f];
     }
 
     DMT_D __forceinline__ float
-    min_fthr_at(SizeType f, const RowNoisePlay<kBlockNoise>& play) const {
+    min_fthr_at(SizeType f, const BlockTables& bt, SizeType row_off) const {
         if constexpr (kBlockNoise) {
             if (mixed) {
-                float th = play.in_play[0][0][f];
-                for (int j = 1; j < play.n_play; ++j) {
-                    th =
-                        th < play.in_play[j][0][f] ? th : play.in_play[j][0][f];
-                }
+                bool have       = false;
+                float th        = 0.0F;
+                const auto fold = [&](int e, int k) {
+                    if ((active_mask & (1U << ((e << 1) | k))) != 0U) {
+                        const float* p = bt.thr[e][k];
+                        const float v =
+                            (p != nullptr ? p + row_off : plane_thr)[f];
+                        th   = (!have || v < th) ? v : th;
+                        have = true;
+                    }
+                };
+                fold(0, 0);
+                fold(0, 1);
+                fold(1, 0);
+                fold(1, 1);
                 return th;
             }
         } else {
-            (void)play;
+            (void)bt;
+            (void)row_off;
         }
         return thr_float[f];
     }
 
-    DMT_D __forceinline__ T
-    min_thr_at(SizeType f, const RowNoisePlay<kBlockNoise>& play) const {
+    DMT_D __forceinline__ T min_thr_at(SizeType f,
+                                       const BlockTables& bt,
+                                       SizeType row_off) const {
         if constexpr (std::is_integral_v<T>) {
-            return min_ithr_at(f, play);
+            return min_ithr_at(f, bt, row_off);
         } else {
-            return min_fthr_at(f, play);
+            return min_fthr_at(f, bt, row_off);
         }
     }
 };
@@ -626,7 +639,9 @@ template <typename T, bool kBlockNoise> struct RowNoise {
 // Resolve the per-call kill-mask tables active for this row's sample range.
 // One table: the row reads it as the constructor's. Several ("mixed"): the
 // screen takes their per-width minimum (a lower bound for every endpoint)
-// and the bookkeeping picks the table per sample.
+// and the bookkeeping picks the table per sample. Tracking active (e, k)
+// slots in a 4-bit mask keeps the prologue entirely in registers (no local-
+// memory array spill per thread).
 template <typename T, bool kBlockNoise>
 DMT_D __forceinline__ RowNoise<T, kBlockNoise>
 resolve_row_noise(const FDMTSearchInput& input,
@@ -637,41 +652,47 @@ resolve_row_noise(const FDMTSearchInput& input,
                   const float* thresholds,
                   const float* inv_sigma,
                   const uint64_t* integer_thresholds,
-                  const BlockTables& block_tables,
-                  RowNoisePlay<kBlockNoise>& play) {
+                  const BlockTables& block_tables) {
     RowNoise<T, kBlockNoise> noise;
-    noise.plane_thr = thresholds + (row_index * nfilters);
-    noise.plane_inv = inv_sigma + (row_index * nfilters);
-    noise.inv_row   = noise.plane_inv;
-    noise.thr_float = noise.plane_thr;
+    const SizeType row_off = row_index * nfilters;
+    noise.plane_thr        = thresholds + row_off;
+    noise.plane_inv        = inv_sigma + row_off;
+    noise.inv_row          = noise.plane_inv;
+    noise.thr_float        = noise.plane_thr;
     if constexpr (std::is_integral_v<T>) {
-        noise.plane_ithr = integer_thresholds + (row_index * nfilters);
+        noise.plane_ithr = integer_thresholds + row_off;
     }
     noise.thr_int = noise.plane_ithr;
     if constexpr (kBlockNoise) {
         if (block_tables.count > 0) {
-            noise.row_support = block_tables.support[row_index];
-            const uint64_t s0 = input.sample_begin;
-            const uint64_t s1 = s0 + input.nsamps - 1;
-            const int e0      = block_entry(block_tables, s0);
-            const int e1      = block_entry(block_tables, s1);
-            const auto add    = [&](int e, int k) {
+            noise.row_support        = block_tables.support[row_index];
+            const uint64_t s0        = input.sample_begin;
+            const uint64_t s1        = s0 + input.nsamps - 1;
+            const int e0             = block_entry(block_tables, s0);
+            const int e1             = block_entry(block_tables, s1);
+            const float* first_t     = nullptr;
+            const float* first_v     = nullptr;
+            const uint64_t* first_it = nullptr;
+            int n_distinct           = 0;
+            const auto add           = [&](int e, int k) {
                 const float* t     = block_pick(block_tables.thr, e, k);
                 const float* v     = block_pick(block_tables.inv, e, k);
                 const uint64_t* it = block_pick(block_tables.ithr, e, k);
-                t = t != nullptr ? t + (row_index * nfilters) : noise.plane_thr;
-                v = v != nullptr ? v + (row_index * nfilters) : noise.plane_inv;
-                it = it != nullptr ? it + (row_index * nfilters)
-                                   : noise.plane_ithr;
-                for (int j = 0; j < play.n_play; ++j) {
-                    if (play.in_play[j][0] == t) {
-                        return;
-                    }
+                t  = t != nullptr ? t + row_off : noise.plane_thr;
+                v  = v != nullptr ? v + row_off : noise.plane_inv;
+                it = it != nullptr ? it + row_off : noise.plane_ithr;
+                if (n_distinct == 0) {
+                    first_t    = t;
+                    first_v    = v;
+                    first_it   = it;
+                    n_distinct = 1;
+                    noise.active_mask |=
+                        static_cast<uint8_t>(1U << ((e << 1) | k));
+                } else if (t != first_t) {
+                    n_distinct = 2;
+                    noise.active_mask |=
+                        static_cast<uint8_t>(1U << ((e << 1) | k));
                 }
-                play.in_play[play.n_play][0] = t;
-                play.in_play[play.n_play][1] = v;
-                play.in_play_i[play.n_play]  = it;
-                ++play.n_play;
             };
             for (int e = e0; e <= e1; ++e) {
                 const uint64_t first = block_pick(block_tables.first, e);
@@ -691,10 +712,10 @@ resolve_row_noise(const FDMTSearchInput& input,
                     add(e, 0);
                 }
             }
-            if (play.n_play == 1) {
-                noise.thr_float = play.in_play[0][0];
-                noise.inv_row   = play.in_play[0][1];
-                noise.thr_int   = play.in_play_i[0];
+            if (n_distinct == 1) {
+                noise.thr_float = first_t;
+                noise.inv_row   = first_v;
+                noise.thr_int   = first_it;
             } else {
                 noise.mixed = true;
             }
@@ -711,10 +732,11 @@ stage_row_tables(T* s_thr,
                  const uint32_t* widths,
                  SizeType nfilters,
                  const RowNoise<T, kBlockNoise>& noise,
-                 const RowNoisePlay<kBlockNoise>& play) {
+                 const BlockTables& block_tables,
+                 SizeType row_off) {
     const int tid = static_cast<int>(threadIdx.x);
     for (SizeType f = tid; f < nfilters; f += kBlockThreads) {
-        s_thr[f]    = noise.min_thr_at(f, play);
+        s_thr[f]    = noise.min_thr_at(f, block_tables, row_off);
         s_widths[f] = widths[f];
     }
 }

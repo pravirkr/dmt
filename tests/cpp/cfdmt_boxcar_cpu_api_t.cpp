@@ -40,6 +40,11 @@ TEST_CASE("CohFDMTBoxcar execute_tail with skewed input",
     check_tail_skewed(Exec::cpu());
 }
 
+TEST_CASE("CohFDMTBoxcar suppresses cold partial windows on later blocks",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_block_cold_prefix(Exec::cpu());
+}
+
 TEST_CASE("CohFDMTBoxcar refuses unsupported settings",
           "[cfdmt][cpu][cfdmt_boxcar]") {
     check_refusals(Exec::cpu());

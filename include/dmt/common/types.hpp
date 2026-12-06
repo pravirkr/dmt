@@ -9,6 +9,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -65,5 +67,37 @@ concept ByteDataType = std::is_integral_v<T> && sizeof(T) == 1 &&
  * @brief FDMT mode for the FDMT tree.
  */
 enum class FDMTMode : uint8_t { kFull = 0, kValid = 1, kRoll = 2 };
+
+/**
+ * @brief Thrown when a configuration requires more memory than its
+ * `max_memory_bytes` budget allows.
+ *
+ * Derives from `std::invalid_argument`, so callers catching
+ * `std::invalid_argument` continue to catch it; callers that want to
+ * distinguish an over-budget error from an invalid configuration can catch
+ * `MemoryBudgetError` and inspect required_bytes() and budget_bytes().
+ */
+class MemoryBudgetError : public std::invalid_argument {
+public:
+    MemoryBudgetError(const std::string& message,
+                      SizeType required_bytes,
+                      SizeType budget_bytes)
+        : std::invalid_argument(message),
+          m_required_bytes(required_bytes),
+          m_budget_bytes(budget_bytes) {}
+
+    /// @brief Budgeted bytes the rejected configuration requires.
+    [[nodiscard]] SizeType required_bytes() const noexcept {
+        return m_required_bytes;
+    }
+    /// @brief The caller's `max_memory_bytes` budget that was exceeded.
+    [[nodiscard]] SizeType budget_bytes() const noexcept {
+        return m_budget_bytes;
+    }
+
+private:
+    SizeType m_required_bytes;
+    SizeType m_budget_bytes;
+};
 
 } // namespace dmt
