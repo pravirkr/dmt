@@ -1,5 +1,6 @@
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <pybind11/pybind11.h>
@@ -41,7 +42,7 @@ PYBIND11_MODULE(libdmt, mod) { // NOLINT
     py::register_exception_translator([](std::exception_ptr p) {
         try {
             if (p) {
-                std::rethrow_exception(p);
+                std::rethrow_exception(std::move(p));
             }
         } catch (const dmt::MemoryBudgetError& e) {
             py::object exc_type =
