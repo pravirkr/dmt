@@ -154,7 +154,9 @@ TEST_CASE("CohFDMTPlan multi-subband grid is ~nsub/2 coarser than the "
                             .t_p          = 10.0E-6F,
                             .dm_min       = 0.0F,
                             .dm_max       = 500.0F,
-                            .block_nsamps = 0};
+                            .block_nsamps = 0,
+                            // The plan only: the grid, whatever its memory.
+                            .max_memory_bytes = 0};
     const CohFDMTPlan plan(cfg);
     // Old rule: ceil(delay * tbin / (2 t_p^2)) with the subband tbin.
     const double delay =
@@ -482,7 +484,9 @@ TEST_CASE("CohFDMTPlan get_dm resolves adjacent rows at DM 520",
                             .dm_min       = 519.99F,
                             .dm_max       = 520.0F,
                             .skewed_input = true,
-                            .format       = BasebandFormat{.order = "FTPRI"}};
+                            // The plan only: the grid, whatever its memory.
+                            .max_memory_bytes = 0,
+                            .format = BasebandFormat{.order = "FTPRI"}};
     const CohFDMTPlan plan(cfg);
     REQUIRE(plan.get_n_p() == 1);
     const auto nfine    = plan.get_ndm_fine();

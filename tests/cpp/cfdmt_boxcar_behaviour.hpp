@@ -569,6 +569,9 @@ inline void check_block_cold_prefix(const Exec& exec) {
             CHECK(c.begin_sample >= core + lead);
         }
     }
+    // Block 1 sees the run from its first full window on. Block 0 reports
+    // the same run up to its last sample (see "Block starts" in
+    // dmt/algorithms/cfdmt_boxcar.hpp).
     CHECK(wide_hits > 0);
 }
 

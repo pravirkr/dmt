@@ -724,7 +724,8 @@ TEST_CASE("CohFDMT (gpu) spectrum beyond 2^31 elements",
                       .dm_min   = 0.0F,
                       .dm_max   = 0.2F,
                       .format   = BasebandFormat{.order = "FTPRI"}};
-    cfg.block_nsamps = ((SizeType{9} << 28U) / (2 * cfg.nsub));
+    cfg.block_nsamps     = ((SizeType{9} << 28U) / (2 * cfg.nsub));
+    cfg.max_memory_bytes = 0; // over the default budget by design
     const plans::CohFDMTPlan plan(cfg);
     const auto spec_elems =
         SizeType{2} * plan.get_nsub() * plan.get_nfft() * plan.get_nbin();

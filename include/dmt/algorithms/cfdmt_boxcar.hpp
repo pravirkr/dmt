@@ -108,6 +108,14 @@ namespace dmt::algorithms {
  * stream's first raw sample, at get_plan().get_f_ref().
  * reset_history() starts a new stream.
  *
+ * **Block starts.** A block's data end at the next block's first searched
+ * sample (its input_sample_begin). In the contiguous peak modes a run above
+ * threshold that crosses that sample is closed there by the earlier block
+ * and reported with the peak of that part; the later block reports the run
+ * as well when the peak of the part it sees is at or after that sample.
+ * Such a pulse appears in both blocks, at the same DM row and width;
+ * cluster candidates in time across blocks to merge them.
+ *
  * **Candidates.** dm_idx = k * ndm_fine + r for coarse trial k and fine
  * row r, dm the row's get_dm_grid_final() entry
  * (get_plan().get_dm(k, r) in double). Neighbouring coarse windows overlap;

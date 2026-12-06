@@ -713,8 +713,8 @@ void bind_cfdmt(py::module_& mod) {
             output (``CohFDMTPlan.useful_fraction``), in [0, 1) (default 0.25;
             0 turns it off). An explicit ``block_nsamps`` is never changed.
         max_memory_bytes : int, optional
-            Memory budget in bytes for the automatic block and the engine;
-            0 (default) = no limit.
+            Memory budget in bytes for the automatic block and the engine
+            (default 10 GiB); 0 = no limit.
         )doc")
         .def(
             py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
@@ -749,7 +749,7 @@ void bind_cfdmt(py::module_& mod) {
             "normalize"_a = true, "format"_a = BasebandFormat{},
             "subband_groups"_a = std::vector<SizeType>{},
             "skewed_input"_a = false, "min_useful_fraction"_a = 0.25F,
-            "max_memory_bytes"_a = 0)
+            "max_memory_bytes"_a = SizeType{10} << 30)
         .def_readwrite("f_center", &CohFDMTConfig::f_center)
         .def_readwrite("bw_sub", &CohFDMTConfig::bw_sub)
         .def_readwrite("nsub", &CohFDMTConfig::nsub)
@@ -1038,6 +1038,14 @@ void bind_cfdmt(py::module_& mod) {
         ``plan.output_time_offset + peak_sample * plan.tsamp`` after the
         stream's first raw sample, at ``plan.f_ref``. :meth:`reset_history`
         starts a new stream.
+
+        A block's data end at the next block's first searched sample
+        (its ``input_sample_begin``). In the contiguous peak modes a run
+        above threshold that crosses that sample is closed there by the
+        earlier block, and the later block reports it as well when the peak
+        of the part it sees is at or after that sample. Such a pulse appears
+        in both blocks, at the same ``dm_idx`` and width; cluster candidates
+        in time across blocks to merge them.
 
         ``dm_idx`` is ``k * plan.ndm_fine + r`` for coarse trial k and fine
         row r, and ``dm`` is ``plan.dm_grid_final[dm_idx]``. Neighbouring

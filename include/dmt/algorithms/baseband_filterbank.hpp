@@ -106,11 +106,12 @@ namespace dmt::algorithms {
  * `1 / sqrt(n_v * sum(w^2))` so that summing detected power across the `n_v`
  * channels of a subband equals the window-weighted mean raw power per sample
  * (independent of `n_v` and `tscrunch`). For a stationary signal of power P
- * per raw sample, the channel sum per output row equals P. For even `n_v >= 4`
+ * per raw sample, the channel sum per output row equals P. For `n_v >= 5`
  * the squared Hann windows of overlapping frames do not sum to a constant, so
  * for an interior impulse of energy E the sum over time and channels times
  * `tscrunch * hop_nsamps` lies between 2E/3 and 4E/3 depending on where the
- * impulse falls within a hop, and equals E on average over positions.
+ * impulse falls within a hop, and equals E on average over positions. For
+ * `n_v <= 4` it equals E at every position.
  *
  * **Output layout.** Row-major float32 in time-major order:
  * - `per_pol = false`: `(get_output_nsamps(), get_nchans())`
@@ -125,10 +126,11 @@ namespace dmt::algorithms {
  * DC sits on the boundary between `u = n_v / 2 - 1` and `u = n_v / 2`; for
  * odd `n_v`, `u = n_v / 2` is centred on subband DC.
  *
- * **Tiling.** Output row `t` averages overlapping frames covering raw samples
- * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + hop)`. Advancing consecutive
- * blocks by `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw
- * samples tiles the stream with full 50% overlap across block boundaries.
+ * **Tiling.** Output row `t` averages `tscrunch` frames covering raw samples
+ * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + n_v - hop)`. Advancing
+ * consecutive blocks by
+ * `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw samples
+ * tiles the stream with the same frame overlap across block boundaries.
  *
  * **Threads and streams.** One instance owns one set of working buffers:
  * concurrent execute() calls are serialised, and GPU device calls on different

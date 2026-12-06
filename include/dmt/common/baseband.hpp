@@ -139,8 +139,8 @@ struct CohFDMTConfig {
     /// turns the floor off. An explicit block_nsamps is never changed.
     float min_useful_fraction{0.25F};
     /// Memory budget in bytes for the automatic block and the engine
-    /// (CohFDMT::estimate_memory()); 0 = no limit.
-    SizeType max_memory_bytes{0};
+    /// (CohFDMT::estimate_memory()); default 10 GiB, 0 = no limit.
+    SizeType max_memory_bytes{SizeType{10} << 30};
     /// Input layout and encoding.
     BasebandFormat format{};
     /// Subbands per input group (e.g. one group per GUPPI node file), in

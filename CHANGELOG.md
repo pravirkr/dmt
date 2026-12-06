@@ -15,9 +15,7 @@ All notable changes to `dmt` are listed here. The format follows
   per-block masks, `estimate_memory()` and non-allocating `estimate_plan()`.
 - **`CohFDMT` at high DM:** `skewed_input` reads every subband from its own
   offset (`get_subband_read_offsets()`), so a block covers the sweep of
-  `dm_max - dm_min` only. `min_useful_fraction` and `max_memory_bytes` size
-  the automatic block; budget failures raise `MemoryBudgetError`
-  (`required_bytes`, `budget_bytes`).
+  `dm_max - dm_min` only.
 - **`CohFDMT` masks and statistics:** a constructor `kill_mask`, per-call
   `CohFDMTMask` (channel mask and sky-frequency notches), `get_block_stats()`,
   and variance grids over live channels

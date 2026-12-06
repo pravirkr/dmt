@@ -68,22 +68,25 @@ inline void check_all(const Exec& exec) {
 /// (over 2 TB: `nsub` 16, 2^33 samples) is beyond any host is sized, never
 /// allocated (an allocation would throw).
 inline void check_impossible_cpu() {
-    auto cfg         = small_config();
-    cfg.block_nsamps = SizeType{1} << 33;
-    const auto e     = CohFDMT::estimate_memory(cfg, Exec::cpu());
+    auto cfg             = small_config();
+    cfg.block_nsamps     = SizeType{1} << 33;
+    cfg.max_memory_bytes = 0; // no budget: the estimate itself is the test
+    const auto e         = CohFDMT::estimate_memory(cfg, Exec::cpu());
     CHECK(e.spectrum > (SizeType{1} << 41));
 }
 
 /// The configuration of the GPU probe: about 54 GiB in all (37 GiB
 /// spectrum, 8 GiB waterfall, 8 GiB fine FDMT over DM 10-40), the fine FDMT
 /// just within its 32-bit GPU index range, which bounds every single buffer
-/// below any device's memory.
+/// below any device's memory. No budget, so the estimate returns instead of
+/// throwing MemoryBudgetError.
 inline CohFDMTConfig beyond_device_config() {
-    auto cfg         = small_config();
-    cfg.nsub         = 64;
-    cfg.t_p          = 64.0E-6F;
-    cfg.dm_max       = 40.0F;
-    cfg.block_nsamps = SizeType{1} << 25;
+    auto cfg             = small_config();
+    cfg.nsub             = 64;
+    cfg.t_p              = 64.0E-6F;
+    cfg.dm_max           = 40.0F;
+    cfg.block_nsamps     = SizeType{1} << 25;
+    cfg.max_memory_bytes = 0;
     return cfg;
 }
 
