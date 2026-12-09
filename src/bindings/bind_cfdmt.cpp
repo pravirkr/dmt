@@ -40,7 +40,7 @@ using ByteArray = py::array_t<uint8_t, py::array::c_style>;
 // Baseband samples as given: bytes (uint8 or int8, decoded per the
 // config's BasebandFormat) or complex64 (BasebandFormat nbits = 32).
 bool host_complex(const py::array& arr) {
-    return arr.dtype().kind() == 'c' && arr.itemsize() == 8;
+    return arr.dtype().equal(py::dtype::of<std::complex<float>>());
 }
 
 // A C-contiguous host block of element type T (uint8_t: any 1-byte integer
@@ -168,7 +168,7 @@ DeviceGroups consume_groups(const DeviceCall& call,
         }
         complex = is_complex;
         if (!t.is_c_contiguous()) {
-            throw py::type_error(
+            throw py::value_error(
                 fmt::format("{}: baseband blocks must be C-contiguous", name));
         }
         tensors.push_back(std::move(t));
@@ -286,9 +286,9 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
     const auto ndm   = static_cast<py::ssize_t>(plan.get_ndm());
     const auto nout  = static_cast<py::ssize_t>(plan.get_output_nsamps());
     const auto fsize = static_cast<py::ssize_t>(sizeof(float));
-    return {
-        py::array_t<float>({ndm, nout}, {nout * fsize, fsize}, buf.data(), buf),
-        n};
+    return {py::array_t<float>({ndm, nout}, {nout * fsize, fsize},
+                               buf.mutable_data(), buf),
+            n};
 }
 
 py::object coh_execute(const CohFDMT& coh,
@@ -317,14 +317,6 @@ py::tuple coh_execute_tail(const CohFDMT& coh,
         coh, data, out, stream,
         {.name = "CohFDMT.execute_tail", .n_valid = n_valid, .mask = mask});
     return py::make_tuple(std::move(array), n);
-}
-
-py::dict coh_memory_dict(const plans::CohFDMTMemoryUsage& m) {
-    return py::dict("spectrum"_a = m.spectrum, "waterfall"_a = m.waterfall,
-                    "fdmt"_a = m.fdmt, "workspace"_a = m.workspace,
-                    "output"_a = m.output, "pinned"_a = m.pinned,
-                    "host_pinned"_a  = m.host_pinned,
-                    "host_staging"_a = m.host_staging, "total"_a = m.total());
 }
 
 py::dict coh_stats_dict(CohFDMTBlockStats st, SizeType nsub) {
@@ -489,9 +481,10 @@ py::object fb_execute(const BasebandFilterbank& fb,
     if (per_pol) {
         return py::array_t<float>({py::ssize_t{2}, sn, sc},
                                   {sn * sc * fsize, sc * fsize, fsize},
-                                  buf.data(), buf);
+                                  buf.mutable_data(), buf);
     }
-    return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.data(), buf);
+    return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.mutable_data(),
+                              buf);
 }
 
 py::object dc_execute(const BasebandDechirp& dc,
@@ -590,7 +583,9 @@ void bind_cfdmt(py::module_& mod) {
         pulse_toa : float
             Pulse time of arrival at the lowest channel, in samples.
         amplitude : float, optional
-            Peak amplitude (default 1).
+            Per-channel integrated fluence (sum of weights deposited into each
+            channel, default 1; peak sample value scales as
+            ``amplitude / dt_sub``).
 
         Returns
         -------
@@ -788,12 +783,8 @@ void bind_cfdmt(py::module_& mod) {
         .def_readonly("plan", &CohFDMTPlanEstimate::plan,
                       "Resolved :class:`CohFDMTPlan` (including any "
                       "budget-fitted block length).")
-        .def_property_readonly(
-            "memory",
-            [](const CohFDMTPlanEstimate& p) {
-                return coh_memory_dict(p.memory);
-            },
-            "Exact construction-time memory usage.")
+        .def_readonly("memory", &CohFDMTPlanEstimate::memory,
+                      "Exact construction-time :class:`CohFDMTMemoryUsage`.")
         .def("__repr__", [](const CohFDMTPlanEstimate& p) {
             return fmt::format(
                 "CohFDMTPlanEstimate(block_nsamps={}, stride_nsamps={}, "
@@ -858,13 +849,11 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("dmt_size", &CohFDMT::get_dmt_size)
         .def("input_size", &CohFDMT::get_input_size, "igroup"_a = 0,
              "Bytes of subband group ``igroup`` per block.")
-        .def(
-            "memory_usage",
-            [](const CohFDMT& coh) {
-                return coh_memory_dict(coh.get_memory_usage());
-            },
-            "Bytes allocated by the engine, by kind (``output`` is the "
-            "caller's result buffer and not part of ``total``).")
+        .def_property_readonly(
+            "memory_usage", &CohFDMT::get_memory_usage,
+            "Bytes allocated by the engine (:class:`CohFDMTMemoryUsage`; "
+            "``output`` is the caller's result buffer and not part of "
+            "``total``).")
         .def("summary", &CohFDMT::summary,
              "Human-readable summary: plan, engine configuration and memory.")
         .def(
@@ -901,18 +890,14 @@ void bind_cfdmt(py::module_& mod) {
                const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const auto kill = extract_kill_mask(kill_mask);
-                plans::CohFDMTMemoryUsage usage;
-                {
-                    const py::gil_scoped_release release;
-                    usage = CohFDMT::estimate_memory(config, exec, kill);
-                }
-                return coh_memory_dict(usage);
+                const py::gil_scoped_release release;
+                return CohFDMT::estimate_memory(config, exec, kill);
             },
             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
             "device"_a = 0, "kill_mask"_a = py::none(),
             "What ``CohFDMT(config, nthreads, backend=..., device=...)`` "
-            "would allocate, computed without allocating it: equal to that "
-            "instance's ``memory_usage()``.")
+            "would allocate (:class:`CohFDMTMemoryUsage`), computed without "
+            "allocating it: equal to that instance's :attr:`memory_usage`.")
         .def_static(
             "estimate_plan",
             [](const CohFDMTConfig& config, int nthreads,
@@ -1021,13 +1006,9 @@ void bind_cfdmt(py::module_& mod) {
         (:attr:`CohFDMTBoxcar.memory_usage`,
         :meth:`CohFDMTBoxcar.estimate_memory`).
         )doc")
-        .def_property_readonly(
-            "transform",
-            [](const CohFDMTBoxcarMemoryUsage& m) {
-                return coh_memory_dict(m.transform);
-            },
-            "The transform's memory, by kind (as "
-            ":meth:`CohFDMT.memory_usage`).")
+        .def_readonly("transform", &CohFDMTBoxcarMemoryUsage::transform,
+                      "The transform's memory (:class:`CohFDMTMemoryUsage`, "
+                      "as :attr:`CohFDMT.memory_usage`).")
         .def_readonly("search", &CohFDMTBoxcarMemoryUsage::search,
                       "The search's memory (:class:`FDMTBoxcarMemoryUsage`).")
         .def_readonly("tables", &CohFDMTBoxcarMemoryUsage::tables,
@@ -1262,8 +1243,14 @@ void bind_cfdmt(py::module_& mod) {
             )doc")
         .def(
             "reset_history",
-            [](CohFDMTBoxcar& search) { search.reset_history(); },
+            [](CohFDMTBoxcar& search) {
+                const py::gil_scoped_release release;
+                search.reset_history();
+            },
             "Start a new stream: the next block is block 0.")
+        .def("get_candidate_frontier", &CohFDMTBoxcar::get_candidate_frontier,
+             "Stream output samples whose candidates are complete (equals "
+             ":attr:`searched_nsamps`, as blocks are stateless).")
         .def_property_readonly("searched_nsamps",
                                &CohFDMTBoxcar::get_searched_nsamps,
                                "Stream output samples searched so far (0 "

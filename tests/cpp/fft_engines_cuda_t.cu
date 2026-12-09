@@ -884,4 +884,61 @@ TEST_CASE("FDMTFFT GPU memory_usage().output reports output buffer size",
     CHECK(est.usage.output == mem.output);
 }
 
+TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
+          "[fdmt_fft_gpu][ddmt_fft_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto gpu         = test::gpu_exec();
+    const SizeType nchans  = 32;
+    const SizeType nsamps  = 256;
+    const SizeType nbits   = 8;
+    const SizeType nbeams  = 2;
+    const SizeType tm_size = nbeams * nsamps * nchans;
+    std::vector<uint8_t> packed(tm_size);
+    for (SizeType i = 0; i < tm_size; ++i) {
+        packed[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFU);
+    }
+    thrust::device_vector<uint8_t> d_packed(packed.begin(), packed.end());
+    const DeviceSpan<const uint8_t> d_in(
+        thrust::raw_pointer_cast(d_packed.data()), d_packed.size());
+
+    {
+        const plans::FDMTPlan plan(kFMin, kFMax, nchans, nsamps, kTsamp, 32);
+        FDMTFFT host_eng(plan, true, gpu, nbeams);
+        FDMTFFT dev_eng(plan, true, gpu, nbeams);
+        std::vector<float> host_out(nbeams * plan.get_dmt_size());
+        host_eng.execute_time_major(packed, nbits, host_out);
+
+        thrust::device_vector<float> d_out(host_out.size(), 0.0F);
+        dev_eng.execute_time_major(
+            d_in, nbits,
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
+                              d_out.size()));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got = to_host(d_out);
+        CHECK(got == host_out);
+    }
+
+    {
+        const std::vector<float> dms = {0.0F, 5.0F, 12.0F, 20.0F};
+        const plans::DDMTPlan plan(kFMin, kFMax, nchans, kTsamp, dms, nbits);
+        DDMTFFT host_eng(plan, gpu, nbeams);
+        DDMTFFT dev_eng(plan, gpu, nbeams);
+        const SizeType out_n =
+            nbeams * dms.size() * host_eng.get_output_nsamps(nsamps);
+        std::vector<float> host_out(out_n);
+        host_eng.execute_time_major(packed, nsamps, host_out);
+
+        thrust::device_vector<float> d_out(out_n, 0.0F);
+        dev_eng.execute_time_major(
+            d_in, nsamps,
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
+                              d_out.size()));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got = to_host(d_out);
+        CHECK(got == host_out);
+    }
+}
+
 } // namespace dmt

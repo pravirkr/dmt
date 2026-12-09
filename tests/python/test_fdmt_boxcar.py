@@ -101,13 +101,14 @@ def test_validation_and_owned_results() -> None:
     search.reset_history()
     search.execute(np.zeros_like(data))
     np.testing.assert_array_equal(result.candidates, saved)
+    with pytest.raises(TypeError, match="float32"):
+        search.execute(data.astype(np.float64))
     for invalid in [
-        data.astype(np.float64),
         data[:, ::-1],
         data.reshape(128),
         data[:, :-1],
     ]:
-        with pytest.raises(ValueError, match="float32"):
+        with pytest.raises(ValueError):
             search.execute(invalid)
     with pytest.raises(ValueError):
         FDMTBoxcar(plan, cfg, nbeams=0)
@@ -180,7 +181,7 @@ def test_packed_streaming_and_centered_reference(
             np.testing.assert_allclose(a[name], b[name], rtol=2e-5)
         else:
             np.testing.assert_array_equal(a[name], b[name])
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         packed.execute(np.zeros((2, 7, samples), np.float32))
     with pytest.raises(ValueError):
         packed.execute(pack_lsb_first(codes[:, :, :samples], bits)[:, :, :-1].copy())

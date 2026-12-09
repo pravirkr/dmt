@@ -70,15 +70,24 @@ DeviceTensor consume_device_waterfall(const Engine& eng,
     return input;
 }
 
-// Host float32 waterfall of FDMT / FDMTFFT: (nchans, nsamps) or (nbeams,
-// nchans, nsamps).
+// Host float32 waterfall of FDMT / FDMTFFT: rejects uint8 with a clear
+// TypeError pointing to `nbits=`, rejects other non-float32 dtypes with
+// TypeError, and rejects non-contiguous / wrong shape with ValueError.
 template <typename Engine>
-void check_float_waterfall(const Engine& eng,
-                           std::string_view what,
-                           const py::array& waterfall) {
+py::array_t<float, py::array::c_style> require_float_waterfall(
+    const Engine& eng, std::string_view what, const py::array& waterfall_obj) {
+    if (waterfall_obj.dtype().kind() == 'u' && waterfall_obj.itemsize() == 1) {
+        throw py::type_error(fmt::format(
+            "{}: got a uint8 waterfall; pass nbits for packed input or "
+            "convert to float32 explicitly",
+            what));
+    }
+    auto waterfall =
+        require_contiguous_array<float>(waterfall_obj, what, "float32");
     const auto& plan = eng.get_plan();
     check_input_shape(what, "waterfall", waterfall, eng.get_nbeams(),
                       plan.get_nchans(), plan.get_nsamps(), "nchans, nsamps");
+    return waterfall;
 }
 
 // Host packed waterfall of FDMT / FDMTFFT: (nchans, row_bytes) or (nbeams,
@@ -92,6 +101,26 @@ void check_packed_waterfall(const Engine& eng,
     check_input_shape(what, "waterfall_packed", packed, eng.get_nbeams(),
                       plan.get_nchans(), packed_bytes(plan.get_nsamps(), nbits),
                       "nchans, row_bytes");
+}
+
+// Host finalize() view of the stepper's dmt buffer: keeps `dmt` alive
+// (not `self`, which may replace `_dmt_buffer` on the next reset()) and
+// exposes a writeable view.
+template <typename Engine>
+py::object fdmt_finalize_host(const Engine& eng, const py::object& buffer) {
+    auto dmt          = buffer.cast<py::array_t<float, py::array::c_style>>();
+    const auto& plan  = eng.get_plan();
+    const auto ndms   = plan.get_dmt_ndms();
+    const auto nsamps = plan.get_dmt_nsamps();
+    const auto fsize  = sizeof(float);
+    if (eng.get_nbeams() == 1) {
+        return py::array_t<float>({ndms, nsamps}, {nsamps * fsize, fsize},
+                                  dmt.mutable_data(), dmt);
+    }
+    return py::array_t<float>(
+        {eng.get_nbeams(), ndms, nsamps},
+        {plan.get_dmt_size() * fsize, nsamps * fsize, fsize},
+        dmt.mutable_data(), dmt);
 }
 
 // Device-memory execute() of FDMT and FDMTFFT: asynchronous on the stream,
@@ -161,9 +190,7 @@ py::object fdmt_execute_tail_host(Engine& eng,
                 eng.execute_tail(in_span, *nbits, n_tail, dmt);
             });
     }
-    const auto waterfall =
-        require_contiguous_array<float>(waterfall_obj, what, "float32");
-    check_float_waterfall(eng, what, waterfall);
+    const auto waterfall = require_float_waterfall(eng, what, waterfall_obj);
     const std::span<const float> in_span(waterfall.data(), waterfall.size());
     return fdmt_execute_to_array(
         eng, name, waterfall.ndim() == 3,
@@ -763,16 +790,8 @@ void bind_fdmt(py::module_& mod) {
             "execute",
             [](FDMT& fdmt, const py::array& waterfall_obj,
                const std::optional<py::array>& out) -> py::object {
-                if (waterfall_obj.dtype().kind() == 'u' &&
-                    waterfall_obj.itemsize() == 1) {
-                    throw py::type_error(
-                        "FDMT.execute: got a uint8 waterfall; pass nbits "
-                        "for packed input (execute(waterfall_packed, nbits=...)) "
-                        "or convert to float32 explicitly");
-                }
-                const auto waterfall = require_contiguous_array<float>(
-                    waterfall_obj, "FDMT.execute", "float32");
-                check_float_waterfall(fdmt, "FDMT.execute", waterfall);
+                const auto waterfall = require_float_waterfall(
+                    fdmt, "FDMT.execute", waterfall_obj);
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
                 return fdmt_execute_to_array(
@@ -940,17 +959,9 @@ void bind_fdmt(py::module_& mod) {
             "reset",
             [](const py::object& self, const py::array& waterfall_obj,
                const std::optional<py::array>& dmt_opt) {
-                auto& fdmt = self.cast<FDMT&>();
-                if (waterfall_obj.dtype().kind() == 'u' &&
-                    waterfall_obj.itemsize() == 1) {
-                    throw py::type_error(
-                        "FDMT.reset: got a uint8 waterfall; pass nbits for "
-                        "packed input (reset(waterfall_packed, nbits=...)) or "
-                        "convert to float32 explicitly");
-                }
-                const auto waterfall = require_contiguous_array<float>(
-                    waterfall_obj, "FDMT.reset", "float32");
-                check_float_waterfall(fdmt, "FDMT.reset", waterfall);
+                auto& fdmt           = self.cast<FDMT&>();
+                const auto waterfall = require_float_waterfall(
+                    fdmt, "FDMT.reset", waterfall_obj);
                 auto dmt = stepper_dmt_buffer(fdmt, "FDMT.reset", dmt_opt);
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
@@ -1027,15 +1038,23 @@ void bind_fdmt(py::module_& mod) {
         .def("view_level_data",
              [](const py::object& self) {
                  auto& fdmt = self.cast<FDMT&>();
-                 auto span  = fdmt.view_level_data();
+                 std::span<const float> span;
+                 {
+                     const py::gil_scoped_release release;
+                     span = fdmt.view_level_data();
+                 }
                  return py::array_t<float>(static_cast<py::ssize_t>(span.size()),
                                            span.data(), self);
              })
         .def(
             "view_subband_data",
             [](const py::object& self, SizeType subband_idx) {
-                auto& fdmt    = self.cast<FDMT&>();
-                auto sub_view = fdmt.view_subband(subband_idx);
+                auto& fdmt = self.cast<FDMT&>();
+                algorithms::FDMTSubbandView sub_view;
+                {
+                    const py::gil_scoped_release release;
+                    sub_view = fdmt.view_subband(subband_idx);
+                }
                 return py::array_t<float>(
                     {sub_view.ndt, sub_view.nsamps},
                     {sub_view.nsamps * sizeof(float), sizeof(float)},
@@ -1046,9 +1065,10 @@ void bind_fdmt(py::module_& mod) {
             "view_subband",
             [](const py::object& self, SizeType subband_idx) {
                 auto& fdmt = self.cast<FDMT&>();
+                const py::gil_scoped_release release;
                 return fdmt.view_subband(subband_idx);
             },
-            py::arg("subband_idx"))
+            py::arg("subband_idx"), py::keep_alive<0, 1>())
         .def(
             "finalize",
             [](const py::object& self, const py::object& stream) -> py::object {
@@ -1062,22 +1082,7 @@ void bind_fdmt(py::module_& mod) {
                 if (!py::isinstance<py::array>(buffer)) {
                     return fdmt_device_result(fdmt, buffer);
                 }
-                py::array_t<float, py::array::c_style> dmt =
-                    self.attr("_dmt_buffer")
-                        .cast<py::array_t<float, py::array::c_style>>();
-                const auto& plan  = fdmt.get_plan();
-                const auto ndms   = plan.get_dmt_ndms();
-                const auto nsamps = plan.get_dmt_nsamps();
-                const auto fsize  = sizeof(float);
-                if (fdmt.get_nbeams() == 1) {
-                    return py::array_t<float>({ndms, nsamps},
-                                              {nsamps * fsize, fsize},
-                                              dmt.data(), self);
-                }
-                return py::array_t<float>(
-                    {fdmt.get_nbeams(), ndms, nsamps},
-                    {plan.get_dmt_size() * fsize, nsamps * fsize, fsize},
-                    dmt.data(), self);
+                return fdmt_finalize_host(fdmt, buffer);
             },
             py::kw_only(), py::arg("stream") = py::none(),
             "Advance to the root and return the transform, (n_delays, "
@@ -1090,6 +1095,7 @@ void bind_fdmt(py::module_& mod) {
         .def_property_readonly("num_subbands", &FDMT::num_subbands)
         .def_property_readonly("is_finished", &FDMT::is_finished)
         .def("reset_history", &FDMT::reset_history,
+             py::call_guard<py::gil_scoped_release>(),
              "Reset the internal history buffers for valid-mode streaming.")
         .def("history_state_size", &FDMT::history_state_size,
              R"doc(
@@ -1557,6 +1563,46 @@ void bind_fdmt(py::module_& mod) {
             "``(nsamps, sample_bytes)`` or ``(nbeams, nsamps, sample_bytes)`` "
             "uint8 at ``nbits``; shares the streaming history.")
         .def(
+            "execute_time_major",
+            [](FDMTFFT& fdmt, const DeviceArray& filterbank_packed,
+               SizeType nbits, const py::object& out,
+               const py::object& stream) {
+                const DeviceCall call =
+                    device_call("FDMTFFT.execute_time_major", fdmt.backend(),
+                                fdmt.device(), filterbank_packed, stream);
+                const auto input = call.consume<uint8_t>(
+                    filterbank_packed.obj, "filterbank_packed", false);
+                const auto& dl   = input.tensor();
+                const auto& plan = fdmt.get_plan();
+                check_input_shape(
+                    "FDMTFFT.execute_time_major", "filterbank_packed",
+                    std::span<const int64_t>(dl.shape,
+                                             static_cast<SizeType>(dl.ndim)),
+                    fdmt.get_nbeams(), plan.get_nsamps(),
+                    packed_bytes(plan.get_nchans(), nbits),
+                    "nsamps, sample_bytes");
+                std::vector<SizeType> shape{plan.get_dmt_ndms(),
+                                            plan.get_dmt_nsamps()};
+                if (dl.ndim == 3) {
+                    shape.insert(shape.begin(), fdmt.get_nbeams());
+                }
+                auto result =
+                    device_output<float>(call, filterbank_packed.obj, out,
+                                         shape);
+                {
+                    const py::gil_scoped_release release;
+                    fdmt.execute_time_major(call.span<const uint8_t>(input),
+                                            nbits,
+                                            call.span<float>(result.tensor),
+                                            call.native_stream());
+                }
+                return result.array;
+            },
+            py::arg("filterbank_packed"), py::kw_only(), py::arg("nbits"),
+            py::arg("out") = py::none(), py::arg("stream") = py::none(),
+            "Device-memory overload of :meth:`execute_time_major` (GPU "
+            "backends).")
+        .def(
             "reset",
             [](const py::object& self, const py::array& packed_obj,
                SizeType nbits, const std::optional<py::array>& dmt_opt) {
@@ -1586,9 +1632,8 @@ void bind_fdmt(py::module_& mod) {
             "execute",
             [](FDMTFFT& fdmt, const py::array& waterfall_obj,
                const std::optional<py::array>& out) -> py::object {
-                const auto waterfall = require_contiguous_array<float>(
-                    waterfall_obj, "FDMTFFT.execute", "float32");
-                check_float_waterfall(fdmt, "FDMTFFT.execute", waterfall);
+                const auto waterfall = require_float_waterfall(
+                    fdmt, "FDMTFFT.execute", waterfall_obj);
                 const auto& plan = fdmt.get_plan();
                 const auto expected =
                     fdmt.get_nbeams() * plan.get_nchans() * plan.get_nsamps();
@@ -1712,9 +1757,8 @@ void bind_fdmt(py::module_& mod) {
             [](const py::object& self, const py::array& waterfall_obj,
                const std::optional<py::array>& dmt_opt) {
                 auto& fdmt           = self.cast<FDMTFFT&>();
-                const auto waterfall = require_contiguous_array<float>(
-                    waterfall_obj, "FDMTFFT.reset", "float32");
-                check_float_waterfall(fdmt, "FDMTFFT.reset", waterfall);
+                const auto waterfall = require_float_waterfall(
+                    fdmt, "FDMTFFT.reset", waterfall_obj);
                 auto dmt = stepper_dmt_buffer(fdmt, "FDMTFFT.reset", dmt_opt);
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
@@ -1752,15 +1796,23 @@ void bind_fdmt(py::module_& mod) {
         .def("view_level_data",
              [](const py::object& self) {
                  auto& fdmt = self.cast<FDMTFFT&>();
-                 auto span  = fdmt.view_level_data();
+                 std::span<const float> span;
+                 {
+                     const py::gil_scoped_release release;
+                     span = fdmt.view_level_data();
+                 }
                  return py::array_t<float>(
                      static_cast<py::ssize_t>(span.size()), span.data(), self);
              })
         .def(
             "view_subband_data",
             [](const py::object& self, SizeType subband_idx) {
-                auto& fdmt    = self.cast<FDMTFFT&>();
-                auto sub_view = fdmt.view_subband(subband_idx);
+                auto& fdmt = self.cast<FDMTFFT&>();
+                algorithms::FDMTSubbandView sub_view;
+                {
+                    const py::gil_scoped_release release;
+                    sub_view = fdmt.view_subband(subband_idx);
+                }
                 return py::array_t<float>(
                     {sub_view.ndt, sub_view.nsamps},
                     {sub_view.nsamps * sizeof(float), sizeof(float)},
@@ -1771,9 +1823,10 @@ void bind_fdmt(py::module_& mod) {
             "view_subband",
             [](const py::object& self, SizeType subband_idx) {
                 auto& fdmt = self.cast<FDMTFFT&>();
+                const py::gil_scoped_release release;
                 return fdmt.view_subband(subband_idx);
             },
-            py::arg("subband_idx"))
+            py::arg("subband_idx"), py::keep_alive<0, 1>())
         .def(
             "finalize",
             [](const py::object& self, const py::object& stream) -> py::object {
@@ -1787,22 +1840,7 @@ void bind_fdmt(py::module_& mod) {
                 if (!py::isinstance<py::array>(buffer)) {
                     return fdmt_device_result(fdmt, buffer);
                 }
-                py::array_t<float, py::array::c_style> dmt =
-                    self.attr("_dmt_buffer")
-                        .cast<py::array_t<float, py::array::c_style>>();
-                const auto& plan   = fdmt.get_plan();
-                const auto ncoords = plan.get_dmt_ndms();
-                const auto nsamps  = plan.get_dmt_nsamps();
-                const auto fsize   = sizeof(float);
-                if (fdmt.get_nbeams() == 1) {
-                    return py::array_t<float>({ncoords, nsamps},
-                                              {nsamps * fsize, fsize},
-                                              dmt.data(), self);
-                }
-                return py::array_t<float>(
-                    {fdmt.get_nbeams(), ncoords, nsamps},
-                    {plan.get_dmt_size() * fsize, nsamps * fsize, fsize},
-                    dmt.data(), self);
+                return fdmt_finalize_host(fdmt, buffer);
             },
             py::kw_only(), py::arg("stream") = py::none())
         .def_property_readonly("current_level", &FDMTFFT::current_level)
@@ -1810,7 +1848,8 @@ void bind_fdmt(py::module_& mod) {
         .def_property_readonly("remaining_levels", &FDMTFFT::remaining_levels)
         .def_property_readonly("num_subbands", &FDMTFFT::num_subbands)
         .def_property_readonly("is_finished", &FDMTFFT::is_finished)
-        .def("reset_history", &FDMTFFT::reset_history)
+        .def("reset_history", &FDMTFFT::reset_history,
+             py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &FDMTFFT::history_state_size,
              "Floats of the valid-mode streaming history (0 in full and roll "
              "mode); the layout (beam, channel, sample) is the same on every "
@@ -2028,21 +2067,15 @@ void bind_fdmt(py::module_& mod) {
         "add_frb_track",
         [](py::array& waterfall, const FDMTPlan& plan, SizeType dm_idx,
            float amplitude, IndexType toffset, SizeType width) {
-            if (!waterfall.dtype().is(py::dtype::of<float>())) {
-                throw py::value_error(
-                    "add_frb_track: waterfall must have dtype float32");
-            }
-            if ((waterfall.flags() & py::array::c_style) == 0) {
-                throw py::value_error(
-                    "add_frb_track: waterfall must be C-contiguous");
-            }
-            if (!waterfall.writeable()) {
+            auto wf = require_contiguous_array<float>(
+                waterfall, "add_frb_track", "float32");
+            if (!wf.writeable()) {
                 throw py::value_error(
                     "add_frb_track: waterfall must be writeable");
             }
             algorithms::add_frb_track(
-                std::span<float>(static_cast<float*>(waterfall.mutable_data()),
-                                 static_cast<SizeType>(waterfall.size())),
+                std::span<float>(wf.mutable_data(),
+                                 static_cast<SizeType>(wf.size())),
                 plan, dm_idx, amplitude, toffset, width);
         },
         py::arg("waterfall").noconvert(), py::arg("plan"), py::arg("dm_idx"),

@@ -303,6 +303,15 @@ void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
 }
+void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                                 SizeType nsamps,
+                                 DeviceSpan<float> d_dmt,
+                                 Stream stream) {
+    m_impl->check_device(d_filterbank_packed, "DDMTFFT::execute_time_major");
+    m_impl->check_device(d_dmt, "DDMTFFT::execute_time_major");
+    m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,
+                                         stream);
+}
 
 SizeType DDMTFFT::get_output_nsamps(SizeType input_nsamps) const noexcept {
     return m_impl->m_engine->get_output_nsamps(input_nsamps);

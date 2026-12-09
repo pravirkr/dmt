@@ -745,6 +745,29 @@ public:
         work.mark();
     }
 
+    void execute_time_major(DeviceSpan<const uint8_t> filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> dmt,
+                            Stream stream) override {
+        check_packed("execute_time_major(device packed)");
+        const auto nbits = m_plan.get_nbits();
+        const auto rows  = m_nbeams * m_nchans;
+        const auto samp_bytes =
+            bit_pack_utils::packed_row_bytes(m_nchans, nbits);
+        check_size(filterbank_packed.size(), m_nbeams * nsamps * samp_bytes,
+                   "execute_time_major (input)");
+        check_size(dmt.size(), out_size(nsamps), "execute_time_major (output)");
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        const auto st = to_cuda(stream);
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
+        m_unpacked_d.reserve(rows * nsamps);
+        fourier_gpu::unpack_time_major(filterbank_packed.data(),
+                                       m_unpacked_d.data(), nbits, m_nbeams,
+                                       m_nchans, nsamps, st);
+        core(m_unpacked_d.data(), nsamps, dmt.data(), st);
+        work.mark();
+    }
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return detail::kGPUBackend;

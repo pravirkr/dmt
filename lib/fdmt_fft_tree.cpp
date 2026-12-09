@@ -472,25 +472,33 @@ void fit_segments(const Geometry& geom,
                   const std::function<void()>& rebuild,
                   const std::function<SizeType()>& bytes,
                   const std::function<SizeType()>& hop) {
+    if (max_memory == 0) {
+        return;
+    }
     constexpr double kGiB  = 1U << 30U;
     const SizeType discard = std::max(geom.skip, geom.support);
     const SizeType n_min   = min_segment_length(geom);
     while (bytes() > max_memory) {
+        const SizeType needed = bytes();
         if (mode == FDMTMode::kRoll) {
-            throw std::invalid_argument(fmt::format(
-                "{}: mode 'roll' needs {:.2f} GiB (one transform of the whole "
-                "block), over max_memory_bytes ({:.2f} GiB)",
-                who, static_cast<double>(bytes()) / kGiB,
-                static_cast<double>(max_memory) / kGiB));
+            throw MemoryBudgetError(
+                fmt::format("{}: mode 'roll' needs {:.2f} GiB (one transform "
+                            "of the whole block), over max_memory_bytes "
+                            "({:.2f} GiB)",
+                            who, static_cast<double>(needed) / kGiB,
+                            static_cast<double>(max_memory) / kGiB),
+                needed, max_memory);
         }
         const SizeType n = std::min(geom.n_fft, hop() + discard + geom.guard);
         if (n <= n_min) {
-            throw std::invalid_argument(fmt::format(
-                "{}: this configuration needs {:.2f} GiB with the shortest "
-                "overlap-save segments tried ({} samples), over "
-                "max_memory_bytes ({:.2f} GiB)",
-                who, static_cast<double>(bytes()) / kGiB, n,
-                static_cast<double>(max_memory) / kGiB));
+            throw MemoryBudgetError(
+                fmt::format(
+                    "{}: this configuration needs {:.2f} GiB with the shortest "
+                    "overlap-save segments tried ({} samples), over "
+                    "max_memory_bytes ({:.2f} GiB)",
+                    who, static_cast<double>(needed) / kGiB, n,
+                    static_cast<double>(max_memory) / kGiB),
+                needed, max_memory);
         }
         const SizeType prev = hop();
         max_segment         = std::max(n / 2, n_min);

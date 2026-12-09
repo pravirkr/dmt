@@ -113,13 +113,15 @@ public:
                 : config.max_candidates * sizeof(RawCandidate);
         if (const SizeType fixed =
                 used.peaks + used.candidates - host_cands + stage_bytes;
-            fixed >= max_memory) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTFFTBoxcar: the boxcar buffers alone need {:.2f} GiB, "
-                "over max_memory_bytes ({:.2f} GiB); lower max_boxcar or "
-                "max_candidates, or raise the budget",
-                static_cast<double>(fixed) / (1U << 30U),
-                static_cast<double>(max_memory) / (1U << 30U)));
+            max_memory > 0 && fixed >= max_memory) {
+            detail::throw_memory_budget_error(
+                fmt::format(
+                    "FDMTFFTBoxcar: the boxcar buffers alone need {:.2f} GiB, "
+                    "over max_memory_bytes ({:.2f} GiB); lower max_boxcar or "
+                    "max_candidates, or raise the budget",
+                    detail::bytes_to_gib(fixed),
+                    detail::bytes_to_gib(max_memory)),
+                fixed + 1, max_memory);
         }
         fdmt_fft::fit_segments(
             geom, FDMTMode::kValid, max_memory, "FDMTFFTBoxcar",
@@ -336,12 +338,15 @@ FDMTFFTBoxcar::estimate_minimum_memory(const plans::FDMTPlan& plan,
         return estimate_memory(plan, config, use_box_smearing, exec, nbeams,
                                fractional_delays, budget, kill_mask);
     };
-    auto e        = estimate(std::numeric_limits<SizeType>::max());
+    auto e        = estimate(0);
     SizeType best = e.usage.budgeted();
     for (;;) {
+        if (e.usage.budgeted() <= 1) {
+            break;
+        }
         try {
             e = estimate(e.usage.budgeted() - 1);
-        } catch (const std::invalid_argument&) {
+        } catch (const MemoryBudgetError&) {
             break;
         }
         best = std::min(best, e.usage.budgeted());

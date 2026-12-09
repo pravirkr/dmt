@@ -246,7 +246,7 @@ def _memory(backend: str) -> None:
         got.host,
     )
     assert est.total == (
-        est.transform["total"] + est.search.total + est.tables + est.candidates
+        est.transform.total + est.search.total + est.tables + est.candidates
     )
     assert (est.host == 0) == (backend == "cpu")
     cfg.cfdmt.max_memory_bytes = est.budgeted
@@ -412,15 +412,15 @@ def test_auto_block_budget_gpu(gpu_backend: str) -> None:
 def test_gpu_host_staging_lazy_allocation(gpu_backend: str) -> None:
     cfg = search_config()
     est = CohFDMTBoxcar.estimate_memory(cfg, backend=gpu_backend)
-    assert est.transform["host_staging"] > 0
+    assert est.transform.host_staging > 0
     search = CohFDMTBoxcar(cfg, backend=gpu_backend)
     before = search.memory_usage
-    assert before.transform["host_staging"] == est.transform["host_staging"]
+    assert before.transform.host_staging == est.transform.host_staging
     raw = np.zeros(search.input_size(), dtype=np.uint8)
     search.execute(raw)
     after = search.memory_usage
-    assert after.transform["host_staging"] == 0
-    assert after.budgeted == before.budgeted + est.transform["host_staging"]
+    assert after.transform.host_staging == 0
+    assert after.budgeted == before.budgeted + est.transform.host_staging
 
 
 def test_keep_brightest_by_width_step2_cpu() -> None:

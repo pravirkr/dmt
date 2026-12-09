@@ -187,7 +187,7 @@ private:
             return py::type_error(fmt::format(
                 "__cuda_array_interface__: unsupported typestr '{}'", s));
         };
-        if (s.size() < 3 || s[0] == '>') { // big-endian data is not native
+        if (s.size() < 3 || (s[0] != '<' && s[0] != '|' && s[0] != '=')) {
             throw bad();
         }
         uint8_t code = 0;
@@ -210,13 +210,24 @@ private:
         default:
             throw bad();
         }
+        const std::string_view width_str(s.data() + 2, s.size() - 2);
+        if (width_str.empty() ||
+            !std::ranges::all_of(width_str, [](unsigned char ch) {
+                return ch >= '0' && ch <= '9';
+            })) {
+            throw bad();
+        }
         int bytes = 0;
         try {
-            bytes = std::stoi(s.substr(2));
+            std::size_t pos = 0;
+            bytes           = std::stoi(std::string(width_str), &pos);
+            if (pos != width_str.size()) {
+                throw bad();
+            }
         } catch (const std::exception&) {
             throw bad();
         }
-        if (bytes <= 0 || bytes > 32) {
+        if (bytes <= 0 || bytes > 16) {
             throw bad();
         }
         return {
@@ -472,6 +483,10 @@ inline DeviceTensor DeviceTensor::consume(py::handle obj,
 /// the current stream of `like`'s array library (see dmtlib._device).
 inline std::uintptr_t resolve_stream(const py::object& stream,
                                      py::handle like) {
+    if (py::isinstance<py::bool_>(stream)) {
+        throw py::type_error(
+            "stream must be an int, a stream object, or None, not bool");
+    }
     if (py::isinstance<py::int_>(stream)) {
         return stream.cast<std::uintptr_t>();
     }
@@ -526,11 +541,15 @@ struct DeviceCall {
     [[nodiscard]] DeviceTensor consume(py::handle obj,
                                        std::string_view arg) const {
         const auto dev = gpu_device_of(obj);
-        if (!dev || !accepts(*dev)) {
+        if (!dev) {
             throw py::type_error(fmt::format(
-                "{}: {} must be a device array on {} (like the input){}", what,
-                arg, device_name(device),
-                dev ? fmt::format(", got {}", device_name(*dev)) : ""));
+                "{}: {} must be a device array on {} (like the input)", what,
+                arg, device_name(device)));
+        }
+        if (!accepts(*dev)) {
+            throw py::value_error(fmt::format(
+                "{}: {} must be a device array on {} (like the input), got {}",
+                what, arg, device_name(device), device_name(*dev)));
         }
         if (has_dlpack(obj)) {
             return DeviceTensor::consume(obj, dlpack_stream(), stream);
@@ -557,11 +576,11 @@ struct DeviceCall {
                             dtype_name<T>(), dl_dtype_name(t.tensor().dtype)));
         }
         if (!t.is_c_contiguous()) {
-            throw py::type_error(
+            throw py::value_error(
                 fmt::format("{}: {} must be C-contiguous", what, arg));
         }
         if (writable && (t.read_only() || t.copied())) {
-            throw py::type_error(fmt::format(
+            throw py::value_error(fmt::format(
                 "{}: {} must be writeable in place (the producer exported a "
                 "read-only array or a copy)",
                 what, arg));

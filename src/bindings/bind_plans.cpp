@@ -684,20 +684,52 @@ void bind_plans(py::module_& mod) {
             "max_lag"_a,
             "Correlation coefficient of detected noise within a channel at "
             "lags 0..max_lag.")
-        .def(
-            "memory_estimate",
-            [](const CohFDMTPlan& plan) {
-                const auto m = plan.get_memory_estimate();
-                return py::dict("spectrum"_a  = m.spectrum,
-                                "waterfall"_a = m.waterfall, "fdmt"_a = m.fdmt,
-                                "workspace"_a = m.workspace,
-                                "output"_a = m.output, "total"_a = m.total());
-            },
-            "Rough engine memory in bytes, by kind, from the plan alone: a "
-            "lower bound. ``CohFDMT.estimate_memory(config)`` gives the "
-            "exact figure for a backend.")
+        .def("memory_estimate", &CohFDMTPlan::get_memory_estimate,
+             "Rough engine memory in bytes, by kind "
+             "(:class:`CohFDMTMemoryUsage`), "
+             "from the plan alone: a lower bound. "
+             "``CohFDMT.estimate_memory(config)`` gives the exact figure for a "
+             "backend.")
         .def("summary", &CohFDMTPlan::summary,
              "Human-readable summary of the CohFDMT plan.");
+
+    py::class_<plans::CohFDMTMemoryUsage>(mod, "CohFDMTMemoryUsage", R"doc(
+        Memory of a :class:`CohFDMT` engine, in bytes
+        (:attr:`CohFDMT.memory_usage`, :meth:`CohFDMT.estimate_memory`,
+        :attr:`CohFDMTPlanEstimate.memory`,
+        :attr:`CohFDMTBoxcarMemoryUsage.transform`).
+
+        ``output`` (the caller-side result buffer), ``pinned``, ``host_pinned``
+        and ``host_staging`` are reported alongside ``total`` and are not part
+        of ``total``.
+        )doc")
+        .def_readonly("spectrum", &plans::CohFDMTMemoryUsage::spectrum)
+        .def_readonly("waterfall", &plans::CohFDMTMemoryUsage::waterfall)
+        .def_readonly("fdmt", &plans::CohFDMTMemoryUsage::fdmt)
+        .def_readonly("workspace", &plans::CohFDMTMemoryUsage::workspace)
+        .def_readonly("output", &plans::CohFDMTMemoryUsage::output)
+        .def_readonly("pinned", &plans::CohFDMTMemoryUsage::pinned)
+        .def_readonly("host_pinned", &plans::CohFDMTMemoryUsage::host_pinned)
+        .def_readonly("host_staging", &plans::CohFDMTMemoryUsage::host_staging)
+        .def_property_readonly("total", &plans::CohFDMTMemoryUsage::total)
+        .def("__eq__",
+             [](const plans::CohFDMTMemoryUsage& a,
+                const plans::CohFDMTMemoryUsage& b) {
+                 return a.spectrum == b.spectrum &&
+                        a.waterfall == b.waterfall && a.fdmt == b.fdmt &&
+                        a.workspace == b.workspace && a.output == b.output &&
+                        a.pinned == b.pinned &&
+                        a.host_pinned == b.host_pinned &&
+                        a.host_staging == b.host_staging;
+             })
+        .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
+            return fmt::format(
+                "CohFDMTMemoryUsage(spectrum={}, waterfall={}, fdmt={}, "
+                "workspace={}, total={}, output={}, pinned={}, "
+                "host_pinned={}, host_staging={})",
+                m.spectrum, m.waterfall, m.fdmt, m.workspace, m.total(),
+                m.output, m.pinned, m.host_pinned, m.host_staging);
+        });
 
     py::class_<LevinConfig>(mod, "LevinConfig",
                             R"doc(

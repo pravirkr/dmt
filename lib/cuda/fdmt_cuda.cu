@@ -1067,11 +1067,12 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
     // The tree levels' history (all levels: the subband search reads
     // them) over the budget.
     using Path = detail::FDMTPath;
+    const SizeType tree_hist_bytes =
+        (m_plan.get_history_size() + m_plan.get_tree_history_size()) *
+        sizeof(float) * top_words();
     const bool big_history =
         m_path == Path::kAuto &&
-        (m_plan.get_history_size() + m_plan.get_tree_history_size()) *
-                sizeof(float) * top_words() >
-            m_max_memory;
+        !detail::fits_memory_budget(tree_hist_bytes, m_max_memory);
     if (m_search_upper && m_nbeams == 1 && m_direct_eligible &&
         (big_history || detail::is_skewed_path(m_path)) &&
         sub_depth + k_direct + 2 <= root) {
@@ -1313,7 +1314,8 @@ GpuPathAttempt try_fdmt_gpu_path(const plans::FDMTPlan& plan,
     auto cfg             = cfg_in;
     cfg.defer_allocation = true;
     const auto fits      = [&](const detail::fdmt_cuda::FDMTCudaEngine& e) {
-        return e.get_memory_usage().total() <= cfg.max_memory_bytes;
+        return detail::fits_memory_budget(e.get_memory_usage().total(),
+                                          cfg.max_memory_bytes);
     };
     auto engine =
         std::make_unique<detail::fdmt_cuda::FDMTCudaEngine>(plan, cfg);
@@ -1393,7 +1395,8 @@ detail::make_fdmt_gpu(const plans::FDMTPlan& plan,
                       const detail::FDMTEngineConfig& cfg) {
     auto res = try_make_fdmt_gpu(plan, cfg);
     if (!res.engine) {
-        throw std::invalid_argument(res.error);
+        detail::throw_memory_budget_error(res.error, res.needed,
+                                          cfg.max_memory_bytes);
     }
     return std::move(res.engine);
 }

@@ -77,6 +77,26 @@ host_staging_pinned_bytes(SizeType output_bytes) noexcept {
     return output_bytes >= need ? need : 0;
 }
 
+[[nodiscard]] constexpr SizeType
+effective_memory_budget(SizeType budget) noexcept {
+    return budget == 0 ? std::numeric_limits<SizeType>::max() : budget;
+}
+
+[[nodiscard]] constexpr bool fits_memory_budget(SizeType required,
+                                                SizeType budget) noexcept {
+    return budget == 0 || required <= budget;
+}
+
+[[nodiscard]] constexpr double bytes_to_gib(SizeType bytes) noexcept {
+    return static_cast<double>(bytes) / static_cast<double>(SizeType{1} << 30U);
+}
+
+[[noreturn]] inline void throw_memory_budget_error(const std::string& message,
+                                                   SizeType required,
+                                                   SizeType budget) {
+    throw MemoryBudgetError(message, required, budget);
+}
+
 // ---------------------------------------------------------------------------
 // FDMT
 // ---------------------------------------------------------------------------
@@ -408,6 +428,10 @@ public:
                          SizeType nsamps,
                          DeviceSpan<float> dmt,
                          Stream stream);
+    virtual void execute_time_major(DeviceSpan<const uint8_t> filterbank_packed,
+                                    SizeType nsamps,
+                                    DeviceSpan<float> dmt,
+                                    Stream stream);
     virtual void save_history(DeviceSpan<float> out, Stream stream) const;
     virtual void load_history(DeviceSpan<const float> in, Stream stream);
 
@@ -537,6 +561,7 @@ public:
                          Stream stream);
     virtual void execute(DeviceSpan<const uint8_t> packed,
                          SizeType nbits,
+                         bool time_major,
                          DeviceSpan<float> dmt,
                          Stream stream);
     virtual void reset(DeviceSpan<const float> waterfall,

@@ -84,7 +84,8 @@ struct DDMTMemoryEstimate {
  *
  * Every trial sums every active channel directly: the cost is
  * nchans x ndm additions per output sample on every backend. SDMT computes
- * the same sums with fewer additions on the CPU.
+ * the same sums with fewer additions via shared partial sums on both CPU and
+ * GPU backends.
  *
  * Runs on the backend chosen by the `Exec` constructor argument. Host memory
  * (`std::span`) works on every backend; a GPU backend streams it through
@@ -419,7 +420,7 @@ public:
 
 protected:
     /// Engine an instance runs: DDMT always sums directly; SDMT (a thin
-    /// subclass) selects the shared-partial-sum CPU engine.
+    /// subclass) selects the shared-partial-sum engine on CPU and GPU.
     enum class EngineKind : uint8_t { kDirect, kSharedSums };
     DDMT(const plans::DDMTPlan& plan,
          Exec exec,

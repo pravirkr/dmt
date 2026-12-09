@@ -58,17 +58,18 @@ as_listof_pyarray(const std::vector<std::vector<T>>& vec_of_vecs) {
     return result;
 }
 
-/// Strict zero-copy host array check: requires exact dtype T and C-contiguous
-/// layout, raising ValueError otherwise (never silently casts or copies).
+/// Strict zero-copy host array check: requires exact native dtype T (raises
+/// TypeError otherwise) and C-contiguous layout (raises ValueError otherwise).
+/// Never silently casts or copies.
 template <typename T>
 inline py::array_t<T, py::array::c_style>
 require_contiguous_array(const py::array& arr,
                          std::string_view context,
                          std::string_view dtype_name) {
-    if (!arr.dtype().is(py::dtype::of<T>())) {
-        throw py::value_error(fmt::format("{}: expected dtype {}, got {}",
-                                          context, dtype_name,
-                                          std::string(py::str(arr.dtype()))));
+    if (!arr.dtype().equal(py::dtype::of<T>())) {
+        throw py::type_error(fmt::format("{}: expected dtype {}, got {}",
+                                         context, dtype_name,
+                                         std::string(py::str(arr.dtype()))));
     }
     if ((arr.flags() & py::array::c_style) == 0) {
         throw py::value_error(
@@ -261,8 +262,12 @@ float_output_buffer(SizeType needed,
             static_cast<py::ssize_t>(needed));
     }
     const auto& arr = *out;
-    if (arr.dtype().kind() != 'f' || arr.itemsize() != 4 ||
-        (arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
+    if (!arr.dtype().equal(py::dtype::of<float>())) {
+        throw py::type_error(
+            fmt::format("{}.execute: out must have dtype float32, got {}", name,
+                        std::string(py::str(arr.dtype()))));
+    }
+    if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(fmt::format(
             "{}.execute: out must be a writeable, C-contiguous float32 array",
             name));
@@ -359,8 +364,13 @@ shaped_output(const std::vector<py::ssize_t>& shape,
         count *= n;
     }
     const auto& arr = *out;
-    if (!arr.dtype().is(py::dtype::of<T>()) ||
-        (arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
+    if (!arr.dtype().equal(py::dtype::of<T>())) {
+        throw py::type_error(
+            fmt::format("{}: out must have dtype {}, got {}", what,
+                        py::str(py::dtype::of<T>()).cast<std::string>(),
+                        py::str(arr.dtype()).cast<std::string>()));
+    }
+    if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(
             fmt::format("{}: out must be a writeable, C-contiguous {} array",
                         what, py::str(py::dtype::of<T>()).cast<std::string>()));
@@ -419,11 +429,11 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
     }
     if (!batched) {
         return py::array_t<float>({ncoords, nsamps}, {nsamps * fsize, fsize},
-                                  buf.data(), buf);
+                                  buf.mutable_data(), buf);
     }
     return py::array_t<float>(
         {static_cast<py::ssize_t>(nbeams), ncoords, nsamps},
-        {buf_size * fsize, nsamps * fsize, fsize}, buf.data(), buf);
+        {buf_size * fsize, nsamps * fsize, fsize}, buf.mutable_data(), buf);
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises

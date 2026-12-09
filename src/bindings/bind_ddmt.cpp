@@ -52,7 +52,7 @@ py::object ddmt_packed_device(DDMT& ddmt,
         std::span<const int64_t>(dl.shape, static_cast<SizeType>(dl.ndim)),
         nsamps, time_major);
     return ddmt_execute_device<uint8_t, int32_t>(
-        ddmt, call, packed.obj, input, nsamps, ddmt.get_nbeams() > 1, out,
+        ddmt, call, packed.obj, input, nsamps, dl.ndim == 3, out,
         [&](DeviceSpan<const uint8_t> in, DeviceSpan<int32_t> dmt, Stream s) {
             run(in, nsamps, dmt, s);
         });
@@ -392,7 +392,7 @@ void bind_ddmt(py::module_& mod) {
                 const auto nbeams     = ddmt.get_nbeams();
 
                 auto dmt = shaped_output<int32_t>(
-                    nbeams > 1
+                    waterfall_packed.ndim() == 3
                         ? std::vector<py::ssize_t>{static_cast<py::ssize_t>(
                                                        nbeams),
                                                    static_cast<py::ssize_t>(
@@ -445,7 +445,7 @@ void bind_ddmt(py::module_& mod) {
                 const auto nbeams     = ddmt.get_nbeams();
 
                 auto dmt = shaped_output<int32_t>(
-                    nbeams > 1
+                    filterbank_packed.ndim() == 3
                         ? std::vector<py::ssize_t>{static_cast<py::ssize_t>(
                                                        nbeams),
                                                    static_cast<py::ssize_t>(
@@ -570,7 +570,8 @@ void bind_ddmt(py::module_& mod) {
             )doc")
         .def_property_readonly("gulp_size", &DDMT::get_gulp_size)
         .def("get_output_nsamps", &DDMT::get_output_nsamps, "input_nsamps"_a)
-        .def("reset_history", &DDMT::reset_history)
+        .def("reset_history", &DDMT::reset_history,
+             py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &DDMT::history_state_size)
         .def("save_history",
              [](const DDMT& ddmt) -> py::object {

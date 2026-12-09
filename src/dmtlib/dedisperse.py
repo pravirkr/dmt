@@ -67,13 +67,16 @@ class Dedispersed:
         Effective DM of each row (pc cm^-3). FDMT engines snap requested DMs
         to their integer delay grid; use these values, not the requested ones.
     f_ref : float
-        Reference frequency of the output times (MHz).
+        Reference frequency of the output times (MHz) for non-negative DMs.
     start : int
         Input sample index of ``data[:, 0]``.
     tsamp : float
         Sampling interval (s).
     engine : str
         Engine that produced the data.
+    f_ref_neg : float or None, optional
+        Reference frequency (MHz) for negative-DM rows when different from
+        :attr:`f_ref` (``f_max`` on ``fdmt`` / ``fdmt_fft``).
     """
 
     data: np.ndarray
@@ -82,21 +85,35 @@ class Dedispersed:
     start: int
     tsamp: float
     engine: str
+    f_ref_neg: float | None = None
 
     def arrival_times(self, f_mhz: float = np.inf) -> np.ndarray:
         """Arrival time at ``f_mhz`` of every output sample, ``(ndms, nout)``.
 
         Seconds from the first input sample. The default, infinite frequency,
-        removes the engine's reference convention; may be negative.
+        removes the engine's reference convention; may be negative. Negative-DM
+        rows on ``fdmt`` and ``fdmt_fft`` are referenced to :attr:`f_ref_neg`
+        (the band's upper edge ``f_max``).
         """
         t_ref = (self.start + np.arange(self.data.shape[-1])) * self.tsamp
-        if f_mhz == self.f_ref:
-            shift = np.zeros_like(self.dms, dtype=np.float64)
-        elif f_mhz > self.f_ref:
-            shift = -dispersion_delay(self.dms, self.f_ref, f_mhz)
+        dms = np.asarray(self.dms, dtype=np.float64)
+        if self.f_ref_neg is not None and np.any(dms < 0.0):
+            row_f_ref = np.where(dms < 0.0, self.f_ref_neg, self.f_ref)
         else:
-            shift = dispersion_delay(self.dms, f_mhz, self.f_ref)
-        return t_ref[None, :] + np.asarray(shift)[:, None]
+            row_f_ref = np.full_like(dms, self.f_ref, dtype=np.float64)
+        if np.isinf(f_mhz):
+            shift = -dispersion_delay(dms, row_f_ref, np.inf)
+        else:
+            shift = np.where(
+                f_mhz == row_f_ref,
+                0.0,
+                np.where(
+                    f_mhz > row_f_ref,
+                    -dispersion_delay(dms, row_f_ref, f_mhz),
+                    dispersion_delay(dms, f_mhz, row_f_ref),
+                ),
+            )
+        return t_ref[None, :] + np.asarray(shift, dtype=np.float64)[:, None]
 
 
 def dedisperse(
@@ -190,6 +207,7 @@ def dedisperse(
             start=skip - latency,
             tsamp=tsamp,
             engine=engine,
+            f_ref_neg=float(f_max),
         )
     if engine in _DIRECT:
         if use_box_smearing:

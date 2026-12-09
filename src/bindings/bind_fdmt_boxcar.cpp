@@ -75,6 +75,30 @@ BoxcarResult boxcar_execute_device(Search& search,
     return own_result(view);
 }
 
+// Host input validation shared by FDMTBoxcar and FDMTFFTBoxcar execute() and
+// drain(): TypeError on wrong dtype, ValueError on non-contiguous or shape.
+template <typename Search>
+void check_boxcar_host_input(const Search& search,
+                             std::string_view what,
+                             std::string_view arg_name,
+                             const py::array& arr) {
+    const auto& plan  = search.get_plan();
+    const auto& cfg   = search.get_config();
+    const bool packed = cfg.input_nbits != 32;
+    if (packed) {
+        static_cast<void>(
+            require_contiguous_array<uint8_t>(arr, what, "uint8"));
+    } else {
+        static_cast<void>(
+            require_contiguous_array<float>(arr, what, "float32"));
+    }
+    const auto row = packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                            : plan.get_nsamps();
+    check_input_shape(what, arg_name, arr, search.get_nbeams(),
+                      plan.get_nchans(), row,
+                      packed ? "nchans, row_bytes" : "nchans, nsamps");
+}
+
 template <typename Search>
 void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
     cls.def("flush",
@@ -117,11 +141,16 @@ void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
             ":meth:`drain`, the whole stream; for ``chan_dm != 0`` this is the "
             "raw count without subtracting "
             ":attr:`FDMTPlan.level0_causal_delay`).")
-        .def("reset_history",
-             [](Search& search) {
-                 py::gil_scoped_release release;
-                 search.reset_history();
-             })
+        .def(
+            "reset_history",
+            [](Search& search, const py::object& stream) {
+                const auto s = stepper_stream(stream);
+                const py::gil_scoped_release release;
+                search.reset_history(s);
+            },
+            py::kw_only(), "stream"_a = py::none(),
+            "Reset the search history and restart the stream at sample 0 "
+            "(keyword-only ``stream`` on a GPU backend).")
         .def_property_readonly("plan", &Search::get_plan,
                                py::return_value_policy::reference_internal)
         .def_property_readonly(
@@ -223,33 +252,39 @@ void bind_fdmt_boxcar(py::module_& mod) {
         )doc")
         .def(py::init([](SizeType max_boxcar, float wtsp, float detect_thresh,
                          float noise_sigma, PeakFindingMode peak_mode,
-                         SizeType max_candidates, SizeType max_cands_per_dm,
+                         SizeType max_candidates,
+                         std::optional<SizeType> max_cands_per_dm,
                          bool skip_cold_prefix, SizeType input_nbits,
                          float input_mean, bool use_trapezoid,
                          OverflowPolicy overflow_policy,
                          BoxcarScreenMode screen_mode, bool per_call_masks,
                          SizeType max_candidates_per_plane) {
-                 return BoxcarConfig{.max_boxcar       = max_boxcar,
-                                     .wtsp             = wtsp,
-                                     .detect_thresh    = detect_thresh,
-                                     .noise_sigma      = noise_sigma,
-                                     .peak_mode        = peak_mode,
-                                     .max_candidates   = max_candidates,
-                                     .max_cands_per_dm = max_cands_per_dm,
-                                     .skip_cold_prefix = skip_cold_prefix,
-                                     .input_nbits      = input_nbits,
-                                     .input_mean       = input_mean,
-                                     .use_trapezoid    = use_trapezoid,
-                                     .overflow_policy  = overflow_policy,
-                                     .max_candidates_per_plane =
-                                         max_candidates_per_plane,
-                                     .screen_mode    = screen_mode,
-                                     .per_call_masks = per_call_masks};
+                 const SizeType default_per_dm =
+                     overflow_policy == OverflowPolicy::kDropNew
+                         ? SizeType{4096}
+                         : SizeType{16};
+                 return BoxcarConfig{
+                     .max_boxcar     = max_boxcar,
+                     .wtsp           = wtsp,
+                     .detect_thresh  = detect_thresh,
+                     .noise_sigma    = noise_sigma,
+                     .peak_mode      = peak_mode,
+                     .max_candidates = max_candidates,
+                     .max_cands_per_dm =
+                         max_cands_per_dm.value_or(default_per_dm),
+                     .skip_cold_prefix         = skip_cold_prefix,
+                     .input_nbits              = input_nbits,
+                     .input_mean               = input_mean,
+                     .use_trapezoid            = use_trapezoid,
+                     .overflow_policy          = overflow_policy,
+                     .max_candidates_per_plane = max_candidates_per_plane,
+                     .screen_mode              = screen_mode,
+                     .per_call_masks           = per_call_masks};
              }),
              "max_boxcar"_a = 4096, py::kw_only(), "wtsp"_a = 2.0F,
              "detect_thresh"_a = 6.0F, "noise_sigma"_a = 1.0F,
              "peak_mode"_a      = PeakFindingMode::kContiguousPeakPerWidth,
-             "max_candidates"_a = 131072, "max_cands_per_dm"_a = 4096,
+             "max_candidates"_a = 131072, "max_cands_per_dm"_a = py::none(),
              "skip_cold_prefix"_a = true, "input_nbits"_a = 32,
              "input_mean"_a = 0.0F, "use_trapezoid"_a = false,
              "overflow_policy"_a = OverflowPolicy::kDropNew,
@@ -511,32 +546,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
             [](FDMTBoxcar& search, const py::array& input,
                const py::object& kill) {
                 const auto mask   = extract_kill_mask(kill);
-                const auto& plan  = search.get_plan();
                 const bool packed = search.get_config().input_nbits != 32;
-                const auto row_size =
-                    packed ? ((plan.get_nsamps() *
-                                   search.get_config().input_nbits +
-                               7) /
-                              8)
-                           : plan.get_nsamps();
-                if (!input.dtype().is(packed ? py::dtype::of<uint8_t>()
-                                             : py::dtype::of<float>()) ||
-                    (input.flags() & py::array::c_style) == 0 ||
-                    !((input.ndim() == 2 && search.get_nbeams() == 1 &&
-                       input.shape(0) ==
-                           static_cast<py::ssize_t>(plan.get_nchans()) &&
-                       input.shape(1) == static_cast<py::ssize_t>(row_size)) ||
-                      (input.ndim() == 3 &&
-                       input.shape(0) ==
-                           static_cast<py::ssize_t>(search.get_nbeams()) &&
-                       input.shape(1) ==
-                           static_cast<py::ssize_t>(plan.get_nchans()) &&
-                       input.shape(2) == static_cast<py::ssize_t>(row_size)))) {
-                    throw std::invalid_argument(
-                        "FDMTBoxcar: expected contiguous float32 samples or "
-                        "packed uint8 bytes, with (channels, row_size) or "
-                        "(beams, channels, row_size) matching plan/config");
-                }
+                check_boxcar_host_input(search, "FDMTBoxcar.execute",
+                                        "waterfall", input);
                 CandidateResultView view;
                 {
                     py::gil_scoped_release release;
@@ -592,24 +604,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
             [](FDMTBoxcar& search, const py::array& tail, SizeType n_tail,
                const py::object& kill) {
                 const auto mask   = extract_kill_mask(kill);
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const auto row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                if (!tail.dtype().is(packed ? py::dtype::of<uint8_t>()
-                                            : py::dtype::of<float>()) ||
-                    (tail.flags() & py::array::c_style) == 0) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTBoxcar.drain: tail must be a C-contiguous {} "
-                        "array",
-                        packed ? "uint8" : "float32"));
-                }
-                check_input_shape("FDMTBoxcar.drain", "tail", tail,
-                                  search.get_nbeams(), plan.get_nchans(), row,
-                                  packed ? "nchans, row_bytes"
-                                         : "nchans, nsamps");
+                const bool packed = search.get_config().input_nbits != 32;
+                check_boxcar_host_input(search, "FDMTBoxcar.drain", "tail",
+                                        tail);
                 CandidateResultView view;
                 {
                     const py::gil_scoped_release release;
@@ -780,28 +777,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def(
             "execute",
             [](FDMTFFTBoxcar& search, const py::array& input) {
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const auto row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                const auto nchans = static_cast<py::ssize_t>(plan.get_nchans());
-                const auto nrow   = static_cast<py::ssize_t>(row);
-                if (!input.dtype().is(packed ? py::dtype::of<uint8_t>()
-                                             : py::dtype::of<float>()) ||
-                    (input.flags() & py::array::c_style) == 0 ||
-                    !((input.ndim() == 2 && search.get_nbeams() == 1 &&
-                       input.shape(0) == nchans && input.shape(1) == nrow) ||
-                      (input.ndim() == 3 &&
-                       input.shape(0) ==
-                           static_cast<py::ssize_t>(search.get_nbeams()) &&
-                       input.shape(1) == nchans && input.shape(2) == nrow))) {
-                    throw std::invalid_argument(
-                        "FDMTFFTBoxcar: expected contiguous float32 samples "
-                        "or packed uint8 bytes, with (channels, row_size) or "
-                        "(beams, channels, row_size) matching plan/config");
-                }
+                const bool packed = search.get_config().input_nbits != 32;
+                check_boxcar_host_input(search, "FDMTFFTBoxcar.execute",
+                                        "waterfall", input);
                 CandidateResultView view;
                 {
                     py::gil_scoped_release release;
@@ -839,24 +817,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def(
             "drain",
             [](FDMTFFTBoxcar& search, const py::array& tail, SizeType n_tail) {
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const auto row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                if (!tail.dtype().is(packed ? py::dtype::of<uint8_t>()
-                                            : py::dtype::of<float>()) ||
-                    (tail.flags() & py::array::c_style) == 0) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTFFTBoxcar.drain: tail must be a C-contiguous {} "
-                        "array",
-                        packed ? "uint8" : "float32"));
-                }
-                check_input_shape("FDMTFFTBoxcar.drain", "tail", tail,
-                                  search.get_nbeams(), plan.get_nchans(), row,
-                                  packed ? "nchans, row_bytes"
-                                         : "nchans, nsamps");
+                const bool packed = search.get_config().input_nbits != 32;
+                check_boxcar_host_input(search, "FDMTFFTBoxcar.drain", "tail",
+                                        tail);
                 CandidateResultView view;
                 {
                     const py::gil_scoped_release release;

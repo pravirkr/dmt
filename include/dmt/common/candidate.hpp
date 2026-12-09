@@ -121,21 +121,22 @@ struct BoxcarConfig {
  *
  * Times: sample indices are absolute stream indices (from the stream's
  * first sample) of the trailing end of the boxcar window, at the pulse's
- * arrival at the lower edge f_low_mhz of the candidate's own plane:
- * FDMTPlan frequencies are channel edges (channel c spans f_min + c * df to
- * f_min + (c + 1) * df), and every plane's delays and DMs are between its
- * subband's edges f_low_mhz and f_high_mhz. A full-band candidate refers to
- * f_min; a subband candidate to its subband's f_low_mhz, i.e.
- * dispersion_delay(dm, f_min, f_low_mhz) / tsamp samples earlier than the
- * full band. For a chan_dm plan (channels coherently dedispersed, each
- * referenced to its centre frequency) FDMTPlan::get_level0_causal_delay()
- * is already subtracted on every plane (saturating at 0).
- * begin/end delimit an inclusive contiguous excursion. Channel extents are
- * half-open in FDMT input order (low frequency first); subband_level is the
- * search depth (0: full band) and subband_idx the subband's index at that
- * level, staggered subbands following the 2^depth tree subbands. A carried
- * peak can
- * refer to a previous execute() block. Parallel output order is unspecified.
+ * arrival at the lower edge f_low_mhz of the candidate's own plane for
+ * non-negative DMs (dt >= 0), or the upper edge f_high_mhz for negative DMs
+ * (dt < 0): FDMTPlan frequencies are channel edges (channel c spans
+ * f_min + c * df to f_min + (c + 1) * df), and every plane's delays and DMs
+ * are between its subband's edges f_low_mhz and f_high_mhz. A full-band
+ * positive-DM candidate refers to f_min; a positive-DM subband candidate to
+ * its subband's f_low_mhz, i.e. dispersion_delay(dm, f_min, f_low_mhz) / tsamp
+ * samples earlier than the full band. For a chan_dm plan (channels coherently
+ * dedispersed, each referenced to its centre frequency)
+ * FDMTPlan::get_level0_causal_delay() is already subtracted on every plane
+ * (saturating at 0). begin/end delimit an inclusive contiguous excursion.
+ * Channel extents are half-open in FDMT input order (low frequency first);
+ * subband_level is the search depth (0: full band) and subband_idx the
+ * subband's index at that level, staggered subbands following the 2^depth tree
+ * subbands. A carried peak can refer to a previous execute() block. Parallel
+ * output order is unspecified.
  */
 /// Bitmask constants for RawCandidate::flags.
 inline constexpr uint32_t kCandidateFlagStaggered      = 1U << 0;

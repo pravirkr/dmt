@@ -185,6 +185,13 @@ void DDMTFFTEngine::execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
                             Stream /*stream*/) {
     throw_no_device_memory("DDMTFFT::execute", backend());
 }
+void DDMTFFTEngine::execute_time_major(
+    DeviceSpan<const uint8_t> /*filterbank_packed*/,
+    SizeType /*nsamps*/,
+    DeviceSpan<float> /*dmt*/,
+    Stream /*stream*/) {
+    throw_no_device_memory("DDMTFFT::execute_time_major", backend());
+}
 void DDMTFFTEngine::save_history(DeviceSpan<float> /*out*/,
                                  Stream /*stream*/) const {
     throw_no_device_memory("DDMTFFT::save_history", backend());
@@ -206,9 +213,12 @@ void FDMTFFTEngine::reset(DeviceSpan<const float> /*waterfall*/,
 }
 void FDMTFFTEngine::execute(DeviceSpan<const uint8_t> /*packed*/,
                             SizeType /*nbits*/,
+                            bool time_major,
                             DeviceSpan<float> /*dmt*/,
                             Stream /*stream*/) {
-    throw_no_device_memory("FDMTFFT::execute", backend());
+    throw_no_device_memory(time_major ? "FDMTFFT::execute_time_major"
+                                      : "FDMTFFT::execute",
+                           backend());
 }
 void FDMTFFTEngine::reset(DeviceSpan<const uint8_t> /*packed*/,
                           SizeType /*nbits*/,

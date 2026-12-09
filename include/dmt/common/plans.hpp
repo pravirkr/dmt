@@ -312,8 +312,9 @@ public:
     /// @brief Maximum frequency in MHz
     [[nodiscard]] float get_f_max() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
-    /// edge of the band. Output sample t is the arrival time at f_min. All
-    /// dmt engines share this reference.
+    /// edge of the band, for non-negative delay trials (dt >= 0). Negative-DM
+    /// rows (dt < 0) in FDMT and FDMTFFT are referenced to the upper band edge
+    /// f_max instead so causality holds for reverse-dispersed sweeps.
     [[nodiscard]] float get_f_ref() const noexcept;
     /// @brief Number of frequency channels
     [[nodiscard]] SizeType get_nchans() const noexcept;

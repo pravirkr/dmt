@@ -261,12 +261,13 @@ public:
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.
      * @param max_memory_bytes Budget for everything the instance allocates
-     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB).
-     * A fast streaming path that fits is taken (close to the fastest). A
-     * valid-mode plan whose tree history does not fit (e.g. 6656 channels at 64
-     * us to DM 2000) runs the skewed-window path instead, with the longest
-     * automatic chunk that fits (on parkes_uwl faster than the tree path on
-     * both backends). Throws std::invalid_argument when no path fits.
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB;
+     * 0 = unlimited). A fast streaming path that fits is taken (close to the
+     * fastest). A valid-mode plan whose tree history does not fit (e.g. 6656
+     * channels at 64 us to DM 2000) runs the skewed-window path instead, with
+     * the longest automatic chunk that fits (on parkes_uwl faster than the
+     * tree path on both backends). Throws MemoryBudgetError (derived from
+     * std::invalid_argument) when no path fits a positive budget.
      *
      * All working memory is allocated here (see get_memory_usage()). The
      * only later allocation is the GPU staging of host-memory calls (the

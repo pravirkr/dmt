@@ -67,7 +67,7 @@ def test_packed_history_and_beams():
     b.load_history(hist)
     wf = _noise((NCHANS, 700), 9)
     np.testing.assert_array_equal(a.execute(wf), b.execute(wf))
-    with pytest.raises(ValueError, match="float32"):
+    with pytest.raises(TypeError, match="float32"):
         b.load_history(hist.astype(np.float64))
 
     multi = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, 20.0, 0.5, nbeams=2)

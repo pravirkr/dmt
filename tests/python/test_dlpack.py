@@ -351,7 +351,7 @@ class TestFDMT:
         wf = xp.asarray(np.zeros((64, 256), dtype=np.float32))
         with pytest.raises(TypeError, match="float32"):
             fdmt.execute(xp.astype(wf, np.float64))
-        with pytest.raises(TypeError, match="C-contiguous"):
+        with pytest.raises(ValueError, match="C-contiguous"):
             fdmt.execute(xp.empty((64, 512), np.float32)[:, ::2])
         with pytest.raises(TypeError, match="nbits"):
             fdmt.execute(xp.astype(wf, np.uint8))
@@ -1151,11 +1151,11 @@ class TestCohFDMTBoxcar:
     ) -> None:
         search = dmtlib.CohFDMTBoxcar(self._config(), backend=cuda)
         before = search.memory_usage
-        assert before.transform["host_staging"] > 0
+        assert before.transform.host_staging > 0
         raw = self._block(search)
         search.execute(xp.asarray(raw))
         after = search.memory_usage
-        assert after.transform["host_staging"] == before.transform["host_staging"]
+        assert after.transform.host_staging == before.transform.host_staging
         assert after.budgeted == before.budgeted
 
 
@@ -1501,9 +1501,9 @@ class TestCudaArrayInterface:
         fdmt = FDMT(*FDMT_ARGS, backend="cuda")
         wf = cp.zeros((64, 256), dtype=cp.float32)
         out = cp.empty(fdmt.plan.dmt_size, dtype=cp.float32)
-        with pytest.raises(TypeError, match="C-contiguous"):
+        with pytest.raises(ValueError, match="C-contiguous"):
             fdmt.execute(CAIOnly(cp.zeros((64, 512), cp.float32)[:, ::2]), out=out)
-        with pytest.raises(TypeError, match="writeable"):
+        with pytest.raises(ValueError, match="writeable"):
             ptr = out.data.ptr
             fdmt.execute(wf, out=CAIOnly(out, data=(ptr, True)))
         with pytest.raises(TypeError, match="masked"):
@@ -1512,6 +1512,13 @@ class TestCudaArrayInterface:
             fdmt.execute(CAIOnly(wf, stream=0), out=out)
         with pytest.raises(TypeError, match="typestr"):
             fdmt.execute(CAIOnly(wf, typestr=">f4"), out=out)
+        for bad_ts in ("<f32", "<f4x", "!f4", "<f+4", "<f0"):
+            with pytest.raises(TypeError, match="typestr"):
+                fdmt.execute(CAIOnly(wf, typestr=bad_ts), out=out)
+        with pytest.raises(TypeError, match="bool"):
+            fdmt.execute(wf, stream=True)
+        with pytest.raises(TypeError, match="bool"):
+            fdmt.execute(wf, stream=False)
         with pytest.raises(TypeError, match="float32"):
             fdmt.execute(CAIOnly(wf, typestr="<i4"), out=out)
         host = np.zeros((64, 256), dtype=np.float32)
@@ -1695,3 +1702,47 @@ def test_kill_mask_dlpack_host_and_error_guards() -> None:
     ):
         with pytest.raises(TypeError, match="1-D bool or integer array"):
             dmtlib.DDMTPlan(1000.0, 1500.0, 16, 0.001, dms, kill_mask=bad)
+
+
+def test_gpu_phase_e_packed_3d_time_major_and_boxcar_reset_stream(
+    cuda: str, xp: Lib
+) -> None:
+    """GPU 3D (1,...) packed shape, FDMTFFT/DDMTFFT device execute_time_major, boxcar reset_history(stream=)."""
+    rng = np.random.default_rng(19)
+    nchans, nsamps = 32, 256
+    dms = np.array([0.0, 5.0, 12.0], dtype=np.float32)
+    packed_cm = rng.integers(0, 256, (1, nchans, nsamps), dtype=np.uint8)
+    packed_tm = np.ascontiguousarray(packed_cm.transpose(0, 2, 1))
+
+    for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
+        eng = cls(1000.0, 1500.0, nchans, 0.001, dms, nbits=8, backend=cuda)
+        got = eng.execute(xp.asarray(packed_cm), nsamps=nsamps)
+        xp.synchronize()
+        assert got.ndim == 3
+        assert got.shape[0] == 1
+        assert got.shape[1] == len(dms)
+        eng_tm_host = cls(1000.0, 1500.0, nchans, 0.001, dms, nbits=8, backend=cuda)
+        want_tm = eng_tm_host.execute_time_major(packed_tm, nsamps=nsamps)
+        eng.reset_history()
+        got_tm = eng.execute_time_major(xp.asarray(packed_tm), nsamps=nsamps)
+        xp.synchronize()
+        assert got_tm.ndim == 3
+        np.testing.assert_array_equal(xp.get(got_tm), want_tm)
+
+    plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, 16)
+    f_host = dmtlib.FDMTFFT(plan, backend=cuda)
+    f_dev = dmtlib.FDMTFFT(plan, backend=cuda)
+    want_f = f_host.execute_time_major(packed_tm, nbits=8)
+    got_f = f_dev.execute_time_major(xp.asarray(packed_tm), nbits=8)
+    xp.synchronize()
+    assert got_f.ndim == 3
+    np.testing.assert_array_equal(xp.get(got_f), want_f)
+
+    # Boxcar reset_history(stream=...) on GPU.
+    s = xp.stream()
+    for bcls in (dmtlib.FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+        search = bcls(plan, dmtlib.BoxcarConfig(8), backend=cuda)
+        search.reset_history(stream=s)
+        xp.synchronize()
+        with pytest.raises(TypeError, match="bool"):
+            search.reset_history(stream=True)

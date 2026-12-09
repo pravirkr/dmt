@@ -102,9 +102,12 @@ inline void check_budget(const Exec& exec) {
             const auto e0 =
                 FDMTFFT::estimate_memory(kFMin, kFMax, 64, kNs, kTsamp, 80, 0,
                                          1, true, mode, exec, 1, frac);
-            const auto open = estimate(mode, frac, kNoCap);
+            const auto open  = estimate(mode, frac, kNoCap);
+            const auto zero0 = estimate(mode, frac, 0);
             CHECK(e0.usage.total() == open.usage.total());
             CHECK(e0.chunk_nsamps == open.chunk_nsamps);
+            CHECK(zero0.usage.total() == open.usage.total());
+            CHECK(zero0.chunk_nsamps == open.chunk_nsamps);
             const SizeType budget = e0.usage.total() - 1;
             const auto e1         = estimate(mode, frac, budget);
             CHECK(e1.usage.total() <= budget);
@@ -112,14 +115,22 @@ inline void check_budget(const Exec& exec) {
             check(e1, FDMTFFT(kFMin, kFMax, 64, kNs, kTsamp, 80, 0, 1, true,
                               mode, exec, 1, frac, {}, budget));
             const SizeType tiny = e0.usage.history + e0.usage.plan;
-            CHECK_THROWS_AS(estimate(mode, frac, tiny), std::invalid_argument);
-            CHECK_THROWS_WITH(
+            CHECK_THROWS_AS(estimate(mode, frac, tiny), MemoryBudgetError);
+            try {
                 FDMTFFT(kFMin, kFMax, 64, kNs, kTsamp, 80, 0, 1, true, mode,
-                        exec, 1, frac, {}, tiny),
-                Catch::Matchers::ContainsSubstring("over max_memory_bytes"));
+                        exec, 1, frac, {}, tiny);
+                FAIL("expected MemoryBudgetError");
+            } catch (const MemoryBudgetError& err) {
+                CHECK(err.budget_bytes() == tiny);
+                CHECK(err.required_bytes() > tiny);
+                CHECK_THAT(err.what(), Catch::Matchers::ContainsSubstring(
+                                           "over max_memory_bytes"));
+            }
         }
     }
     const auto roll = estimate("roll", true, kNoCap);
+    CHECK_THROWS_AS(estimate("roll", true, roll.usage.total() - 1),
+                    MemoryBudgetError);
     CHECK_THROWS_WITH(estimate("roll", true, roll.usage.total() - 1),
                       Catch::Matchers::ContainsSubstring("mode 'roll'"));
 }

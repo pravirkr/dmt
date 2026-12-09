@@ -178,7 +178,7 @@ class TestSkewedInput:
     def test_floor_and_budget(self) -> None:
         plan = CohFDMTPlan(small_config(min_useful_fraction=0.9))
         assert plan.stride_nsamps >= 0.9 * plan.block_nsamps
-        budget = CohFDMTPlan(small_config()).memory_estimate()["total"]
+        budget = CohFDMTPlan(small_config()).memory_estimate().total
         with pytest.raises(ValueError, match=r"min_useful_fraction=0\.9 needs"):
             CohFDMTPlan(small_config(min_useful_fraction=0.9, max_memory_bytes=budget))
         with pytest.raises(ValueError, match="max_memory_bytes"):
@@ -394,7 +394,7 @@ class TestExecute:
         out = coh.execute(raw, out=buf)
         assert out.base is buf or np.shares_memory(out, buf)
         np.testing.assert_array_equal(out, coh.execute(raw.view(np.uint8)))
-        assert coh.memory_usage()["total"] > 0
+        assert coh.memory_usage.total > 0
 
     def test_bad_inputs_raise(self) -> None:
         coh = CohFDMT(small_config())
@@ -459,8 +459,9 @@ class TestMasks:
 def _check_estimate(backend: str) -> None:
     for cfg in (small_config(), small_config(normalize=False)):
         est = CohFDMT.estimate_memory(cfg, 1, backend=backend)
-        assert est == CohFDMT(cfg, 1, backend=backend).memory_usage()
-        assert est["total"] > 0
+        assert isinstance(est, dmtlib.CohFDMTMemoryUsage)
+        assert est == CohFDMT(cfg, 1, backend=backend).memory_usage
+        assert est.total > 0
 
 
 def test_estimate_memory_matches_instance_cpu() -> None:
@@ -508,7 +509,8 @@ def test_estimate_plan_tsamp_remove_dc_and_notch_sliver() -> None:
     eng = CohFDMT(cfg, 1, backend="cpu")
     assert est.plan.block_nsamps == eng.plan.block_nsamps
     assert est.plan.stride_nsamps == eng.plan.stride_nsamps
-    assert est.memory == eng.memory_usage()
+    assert est.memory == eng.memory_usage
+    assert isinstance(est.memory, dmtlib.CohFDMTMemoryUsage)
     assert "CohFDMTPlanEstimate" in repr(est)
     # Double-precision tsamp matches n_p * tbin identically.
     assert est.plan.tsamp == est.plan.n_p * est.plan.tbin
@@ -586,6 +588,6 @@ def test_simulate_baseband_fluence_and_periodic_smear() -> None:
     )
     dm_grid = np.linspace(12.0, 18.0, 121, dtype=np.float64)
     ddmt = dmtlib.DDMT(dmtlib.DDMTPlan(f_min, f_max, nchans, tsamp, dm_arr=dm_grid))
-    dmt = ddmt.execute(wf.view(np.float32))
+    dmt = ddmt.execute(wf)
     best_dm = float(dm_grid[int(np.argmax(np.max(dmt, axis=1)))])
     assert abs(best_dm - dm) <= 2.0 * float(dm_grid[1] - dm_grid[0])

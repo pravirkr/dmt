@@ -10,7 +10,8 @@
  * @file dm_grids.hpp
  * @brief Trial DM grids for searches (convenience generators).
  *
- * Every engine takes any DM grid (FDMTPlan rounds DMs to integer delays);
+ * Every engine takes any DM grid (FDMTPlan rounds DMs to integer delays;
+ * DDMT, SDMT and DDMTFFT require non-negative DMs >= 0);
  * these build common ones from the observation and a sensitivity target:
  *
  * - generate_dm_grid(): dmt's rule. Trials are spaced so a pulse halfway

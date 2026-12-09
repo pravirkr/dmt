@@ -283,6 +283,11 @@ public:
     void execute_time_major(std::span<const uint8_t> filterbank_packed,
                             SizeType nsamps,
                             std::span<float> dmt);
+    /// @brief Device-memory analogue of execute_time_major() (GPU backends).
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> d_dmt,
+                            Stream stream = {});
 
     /// @brief Output samples for a block of @p input_nsamps new samples.
     [[nodiscard]] SizeType

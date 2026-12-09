@@ -658,20 +658,27 @@ public:
 
     void execute(DeviceSpan<const uint8_t> d_packed,
                  SizeType nbits,
+                 bool time_major,
                  DeviceSpan<float> d_dmt,
                  Stream stream) override {
         const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
-        check_nbits(nbits, "execute");
-        if (d_packed.size() != cm_bytes(nbits)) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTFFT::execute: expected {} packed bytes, got {}",
-                cm_bytes(nbits), d_packed.size()));
+        const char* what = time_major ? "execute_time_major" : "execute";
+        check_nbits(nbits, what);
+        const auto bytes = time_major ? tm_bytes(nbits) : cm_bytes(nbits);
+        if (d_packed.size() != bytes) {
+            throw std::invalid_argument(
+                fmt::format("FDMTFFT::{}: expected {} packed bytes, got {}",
+                            what, bytes, d_packed.size()));
         }
-        check_out(d_dmt.size(), "execute");
+        check_out(d_dmt.size(), what);
         const auto s = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_device_work, s);
-        run(packed_input(d_packed.data(), nbits), d_dmt.data(), s);
+        if (time_major) {
+            run(unpack_time_major(d_packed.data(), nbits, s), d_dmt.data(), s);
+        } else {
+            run(packed_input(d_packed.data(), nbits), d_dmt.data(), s);
+        }
         work.mark();
     }
 

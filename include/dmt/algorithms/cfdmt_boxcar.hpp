@@ -130,11 +130,18 @@ namespace dmt::algorithms {
  * before per-DM and block quotas and detection counts run, and open excursions
  * at the end of each block are flushed into the same per-trial quota.
  *
- * **Masks.** Each block may take a CohFDMTMask (channels and notches, as
- * CohFDMT::execute()). Thresholds and S/N use get_effective_variance_grid()
- * of the block's live channels: kept by the constructor kill mask and the
- * call's mask, and not dead in the data (get_block_stats().live). A block
- * whose live channels differ from the constructor's gets its own tables
+ * **Masks & finite-block normalisation.** Each block may take a CohFDMTMask
+ * (channels and notches, as CohFDMT::execute()). Thresholds and S/N use
+ * get_effective_variance_grid() of the block's live channels: kept by the
+ * constructor kill mask and the call's mask, not auto-killed by
+ * `min_notch_bw_frac`, and not dead in the data (get_block_stats().live). When
+ * `normalize` is enabled, each block subtracts its per-channel mean over the
+ * `N` output samples of the block, reducing white-noise boxcar variance by the
+ * exact factor `(1 - w / N)`; CohFDMTBoxcar applies this correction to its
+ * noise tables and rejects `max_boxcar >= N` (note that a real pulse of width
+ * `w` still loses a fraction `w / N` of its amplitude to block-mean
+ * subtraction, so keep `max_boxcar / N <= 0.1`). A block whose live channels
+ * differ from the constructor's gets its own tables
  * (the last three sets are kept), computed when first seen; the notch is
  * not in the tables. Without per_call_masks, the first such block also
  * sets up the per-block tables. A new mask refills the fine FDMT tree's

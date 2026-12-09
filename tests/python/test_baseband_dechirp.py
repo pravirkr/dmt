@@ -309,7 +309,7 @@ def test_errors() -> None:
         dc.execute(np.zeros(dc.input_size() + 4, dtype=np.uint8))
     with pytest.raises(TypeError, match="stream"):
         dc.execute(np.zeros(dc.input_size(), dtype=np.uint8), stream=0)
-    with pytest.raises(ValueError, match="complex64"):
+    with pytest.raises(TypeError, match="complex64"):
         dc.execute(
             np.zeros(dc.input_size(), dtype=np.uint8),
             out=np.empty(dc.output_size, dtype=np.float32),

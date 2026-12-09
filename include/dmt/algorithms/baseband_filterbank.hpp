@@ -130,7 +130,10 @@ namespace dmt::algorithms {
  * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + n_v - hop)`. Advancing
  * consecutive blocks by
  * `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw samples
- * tiles the stream with the same frame overlap across block boundaries.
+ * tiles the stream with the same frame overlap across block boundaries. Note
+ * that because overlapping Hann frames have `hop = n_v / 2` (for `n_v >= 2`),
+ * adjacent output rows share 50% of their raw samples when `tscrunch == 1`,
+ * introducing a positive lag-1 temporal noise correlation.
  *
  * **Threads and streams.** One instance owns one set of working buffers:
  * concurrent execute() calls are serialised, and GPU device calls on different
