@@ -110,6 +110,29 @@ struct Device {
  */
 void stream_wait(Backend backend, int device, Stream consumer, Stream producer);
 
+namespace backend_detail {
+
+/// @brief Records a disable-timing GPU event on @p stream and returns an opaque
+/// handle (nullptr on failure or non-GPU backend).
+[[nodiscard]] void*
+record_stream_event(Backend backend, int device, Stream stream) noexcept;
+
+/// @brief True when @p event has completed (non-blocking query).
+[[nodiscard]] bool
+event_ready(Backend backend, int device, void* event) noexcept;
+
+/// @brief Destroys @p event, optionally synchronizing it first.
+void destroy_stream_event(Backend backend,
+                          int device,
+                          void* event,
+                          bool wait) noexcept;
+
+/// @brief Synchronizes @p stream on @p device (fallback when event creation
+/// fails).
+void stream_synchronize(Backend backend, int device, Stream stream) noexcept;
+
+} // namespace backend_detail
+
 /**
  * @brief Non-owning view of `size` elements of type T in device memory.
  *

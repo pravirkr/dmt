@@ -754,4 +754,75 @@ inline void check_fused_flush_and_lead_quota(const Exec& exec) {
     CHECK(found_core);
 }
 
+// Regression: shrinking block_nsamps under max_memory_bytes must rebuild the
+// (1 - w / msamp) finite-block noise LUTs for the fitted msamp, matching an
+// explicit CohFDMTBoxcar constructed with that fitted block_nsamps bit for bit.
+inline void check_tight_budget_noise_tables(const Exec& exec) {
+    auto cfg_unlim                   = small_search_config();
+    cfg_unlim.cfdmt.block_nsamps     = 0;
+    cfg_unlim.cfdmt.max_memory_bytes = 0;
+    cfg_unlim.boxcar.max_boxcar      = 32;
+    cfg_unlim.boxcar.wtsp            = 2.0F;
+    cfg_unlim.boxcar.detect_thresh   = 5.0F;
+
+    const auto est_unlim = CohFDMTBoxcar::estimate_plan(cfg_unlim, exec);
+    CohFDMTBoxcar s_unlim(cfg_unlim, exec);
+    auto cfg_tight                   = cfg_unlim;
+    cfg_tight.cfdmt.max_memory_bytes = est_unlim.memory.budgeted() - 1;
+
+    const auto est_tight = CohFDMTBoxcar::estimate_plan(cfg_tight, exec);
+    REQUIRE(est_tight.plan.get_msamp() < est_unlim.plan.get_msamp());
+
+    CohFDMTBoxcar s_auto(cfg_tight, exec);
+    REQUIRE(s_auto.get_plan().get_msamp() == est_tight.plan.get_msamp());
+
+    auto cfg_explicit                   = cfg_tight;
+    cfg_explicit.cfdmt.block_nsamps     = s_auto.get_block_nsamps();
+    cfg_explicit.cfdmt.max_memory_bytes = 0;
+    CohFDMTBoxcar s_explicit(cfg_explicit, exec);
+    REQUIRE(s_explicit.get_plan().get_msamp() == s_auto.get_plan().get_msamp());
+
+    const auto& p_unlim    = s_unlim.get_search_plans().front();
+    const auto& p_auto     = s_auto.get_search_plans().front();
+    const auto& p_explicit = s_explicit.get_search_plans().front();
+    CHECK(p_auto.raw_thresh_lut != p_unlim.raw_thresh_lut);
+    CHECK(p_auto.inv_sigma_lut != p_unlim.inv_sigma_lut);
+    CHECK(p_auto.raw_thresh_lut == p_explicit.raw_thresh_lut);
+    CHECK(p_auto.inv_sigma_lut == p_explicit.inv_sigma_lut);
+
+    const SizeType lead = s_auto.get_lead_in_nsamps();
+    const SizeType core =
+        s_auto.get_plan().get_stride_nsamps() / s_auto.get_plan().get_n_p();
+    const SizeType j = lead + (core / 2);
+    const auto v     = stream_of(s_auto.get_plan(), cfg_explicit.cfdmt,
+                                 s_auto.get_block_nsamps(), {j}, {1});
+    const auto bytes = block_bytes(s_auto, v, s_auto.get_block_nsamps(), 0);
+    const auto r_auto =
+        s_auto.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    const auto r_explicit =
+        s_explicit.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    REQUIRE(!r_auto.candidates.empty());
+    // Both engines share the exact same block_nsamps and msamp; the explicit
+    // plan searches an extra lead-in FFT block past nout_auto, so compare the
+    // injected pulse (peak near j) and verify identical S/N and LUTs.
+    const auto best_near = [&](std::span<const RawCandidate> cands) {
+        const RawCandidate* best = nullptr;
+        for (const auto& c : cands) {
+            if (c.peak_sample + 32 >= j && c.peak_sample <= j + 32 &&
+                (best == nullptr || c.snr > best->snr)) {
+                best = &c;
+            }
+        }
+        return best;
+    };
+    const RawCandidate* best_auto     = best_near(r_auto.candidates);
+    const RawCandidate* best_explicit = best_near(r_explicit.candidates);
+    REQUIRE(best_auto != nullptr);
+    REQUIRE(best_explicit != nullptr);
+    CHECK(best_auto->dm_idx == best_explicit->dm_idx);
+    CHECK(best_auto->width == best_explicit->width);
+    CHECK(best_auto->peak_sample == best_explicit->peak_sample);
+    CHECK(best_auto->snr == best_explicit->snr);
+}
+
 } // namespace dmt::test::cfdmt_boxcar

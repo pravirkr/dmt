@@ -402,6 +402,9 @@ winning peak's width.
   whole block and its data length instead: `drain(block, n_tail=n)` searches
   its first `n` samples, then drains. The padding after them reads as zero
   (no candidate depends on it) and the stream ends at its `n`-th sample.
+  `drain()` merges the capped candidate sets from its tail/padding steps and
+  final `flush()`, so under extreme mid-drain `max_candidates` overflow an
+  evicted narrow candidate cannot be recovered after `flush()`.
 - **Flush.** `flush()` only emits the open excursions: repeated flushes
   return no further candidates, it adds no samples and lets the input
   continue, with excursions split at that flush.

@@ -89,13 +89,15 @@ $w(L) \approx 1/L$: the matched filter for a pulse smeared across the channel.
 
 - **Float input.** The weight is dyadic,
   $w(L) = \mathrm{round}(2^b / L)\, 2^{-b}$ with $b = \lceil \log_2 L \rceil + 2$,
-  within 1/8 of $1/L$ (under 0.15% S/N loss). `plan.box_weights` lists the
-  integer weights on the scale $2^{-B}$, $B$ = `plan.box_fraction_bits`.
+  within 1/8 of $1/L$ (S/N loss against the exact mean is typically ~0.15%,
+  worst-case $\le 0.30\%$, reaching $0.295\%$ at $L = 14, 15$).
+  `plan.box_weights` lists the integer weights on the scale $2^{-B}$, $B$ =
+  `plan.box_fraction_bits`.
 - **Packed low-bit input.** The mean is rounded half up to $f(L)$ fractional
   bits, the smallest $f$ with $3 \cdot 4^f \ge 50 L$, on the scale $2^{-F}$,
   $F$ = `plan.box_mean_bits`. For input with $\sigma \ge 0.5$ LSB the rounding
-  noise is at most 2% of the box-mean noise (at most 0.5% S/N loss); the
-  variance formula leaves it out.
+  noise is at most 2% of the box-mean variance (~1% S/N loss, since
+  $1/\sqrt{1.02} \approx 0.990$); the variance formula leaves it out.
 - **Agreement.** Packed results are bit-identical with `int_tree` on or off
   and across backends, and differ from float input with the same values by at
   most $\sum_c 2^{-(f(L_c)+1)}$. Without box smearing they agree exactly.

@@ -23,18 +23,19 @@
 //
 //     w(L) = round(2^b(L) / L) * 2^-b(L),   b(L) = ceil(log2 L) + 2,
 //
-// within 1/8 of 1/L (under 0.15% of S/N against the exact mean). It depends
-// on L alone, so a trial's output does not depend on the rest of its plan.
+// within 1/8 of 1/L (S/N loss against the exact mean is typically ~0.15%,
+// worst-case <= 0.30%, reaching 0.295% at L = 14, 15). It depends on L alone,
+// so a trial's output does not depend on the rest of its plan.
 //
 // Packed low-bit input (exact integers): the same value rounded (half up) to
 // f(L) fractional bits, the smallest f with 3 * 4^f >= 50 L. The rounding
 // noise, 4^-f / 12, is then at most 2% of the box-mean noise sigma^2 / L of
-// any input with sigma >= 0.5 LSB (S/N loss <= 0.5%), while the stored value
-// stays near maxval * 2^f(L) ~ 4 sqrt(L) maxval instead of the sum's
-// maxval * L: narrow integer tree levels (int_tree). Every row is written on
-// the plan's common scale 2^-F, F = f(L_max), so the merges stay plain
-// additions; integer state holds exact integers in units of 2^-F, float
-// state the same values times 2^-F. For packed input int_tree on and off
+// any input with sigma >= 0.5 LSB (~1% S/N loss, since 1 / sqrt(1.02) ~=
+// 0.990), while the stored value stays near maxval * 2^f(L) ~ 4 sqrt(L) maxval
+// instead of the sum's maxval * L: narrow integer tree levels (int_tree). Every
+// row is written on the plan's common scale 2^-F, F = f(L_max), so the merges
+// stay plain additions; integer state holds exact integers in units of 2^-F,
+// float state the same values times 2^-F. For packed input int_tree on and off
 // therefore agree bit for bit, and differ from float input with the same
 // values by the rounding (at most 2^-(f(L) + 1) per channel).
 

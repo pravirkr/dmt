@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -250,6 +251,28 @@ resolve_custom_grid(const py::object& dt_grid,
     return {CustomGridType::kDm, dm_obj};
 }
 
+/// Rejects overlapping byte ranges `[in_ptr, in_ptr + in_bytes)` and
+/// `[out_ptr, out_ptr + out_bytes)` (host pointers or same-device GPU
+/// pointers). Empty ranges never overlap.
+inline void check_disjoint_bytes(const void* in_ptr,
+                                 SizeType in_bytes,
+                                 const void* out_ptr,
+                                 SizeType out_bytes,
+                                 std::string_view name) {
+    if (in_bytes == 0 || out_bytes == 0 || in_ptr == nullptr ||
+        out_ptr == nullptr) {
+        return;
+    }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(in_ptr);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(out_ptr);
+    const bool overlap =
+        (a0 <= b0) ? ((b0 - a0) < in_bytes) : ((a0 - b0) < out_bytes);
+    if (overlap) {
+        throw py::value_error(
+            fmt::format("{}: out must not overlap input", name));
+    }
+}
+
 // An engine's float32 output buffer: the caller's `out` (validated, reused as
 // is) or a fresh array of `needed` floats.
 inline py::array_t<float, py::array::c_style>
@@ -408,6 +431,8 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
                                  bool batched,
                                  SizeType input_size,
                                  SizeType expected_size,
+                                 const void* in_ptr,
+                                 SizeType in_bytes,
                                  const std::optional<py::array>& out,
                                  Run&& run) {
     const auto nbeams   = fdmt.get_nbeams();
@@ -422,6 +447,8 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
                         name, expected_size, input_size));
     }
     auto buf = fdmt_output_buffer(fdmt, name, out);
+    check_disjoint_bytes(in_ptr, in_bytes, buf.data(),
+                         static_cast<SizeType>(buf.nbytes()), name);
     const std::span<float> dmt_span(buf.mutable_data(), buf.size());
     {
         const py::gil_scoped_release release;

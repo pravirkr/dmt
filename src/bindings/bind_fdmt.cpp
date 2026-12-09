@@ -143,6 +143,7 @@ py::object fdmt_execute_device(Engine& eng,
         shape.insert(shape.begin(), eng.get_nbeams());
     }
     auto result = device_output<float>(call, waterfall.obj, out, shape);
+    check_disjoint_device(input, result.tensor, what);
     {
         const py::gil_scoped_release release;
         if (n_tail.has_value()) {
@@ -186,7 +187,8 @@ py::object fdmt_execute_tail_host(Engine& eng,
             eng, name, packed.ndim() == 3, static_cast<SizeType>(packed.size()),
             eng.get_nbeams() * plan.get_nchans() *
                 packed_bytes(plan.get_nsamps(), *nbits),
-            out, [&](std::span<float> dmt) {
+            in_span.data(), in_span.size_bytes(), out,
+            [&](std::span<float> dmt) {
                 eng.execute_tail(in_span, *nbits, n_tail, dmt);
             });
     }
@@ -195,7 +197,8 @@ py::object fdmt_execute_tail_host(Engine& eng,
     return fdmt_execute_to_array(
         eng, name, waterfall.ndim() == 3,
         static_cast<SizeType>(waterfall.size()),
-        eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(), out,
+        eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(),
+        in_span.data(), in_span.size_bytes(), out,
         [&](std::span<float> dmt) { eng.execute_tail(in_span, n_tail, dmt); });
 }
 
@@ -216,6 +219,7 @@ void fdmt_reset_device(const py::object& self,
     auto result = device_output<float>(
         call, waterfall.obj, dmt,
         {eng.get_nbeams() * eng.get_plan().get_dmt_size()});
+    check_disjoint_device(input, result.tensor, what);
     {
         const py::gil_scoped_release release;
         if (nbits.has_value()) {
@@ -776,7 +780,8 @@ void bind_fdmt(py::module_& mod) {
                     static_cast<SizeType>(packed.size()),
                     fdmt.get_nbeams() * fdmt.get_plan().get_nchans() *
                         (((fdmt.get_plan().get_nsamps() * nbits) + 7) / 8),
-                    out, [&](std::span<float> dmt) {
+                    in_span.data(), in_span.size_bytes(), out,
+                    [&](std::span<float> dmt) {
                         fdmt.execute(in_span, nbits, dmt);
                     });
             },
@@ -799,7 +804,7 @@ void bind_fdmt(py::module_& mod) {
                     static_cast<SizeType>(waterfall.size()),
                     fdmt.get_nbeams() * fdmt.get_plan().get_nchans() *
                         fdmt.get_plan().get_nsamps(),
-                    out,
+                    in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) { fdmt.execute(in_span, dmt); });
             },
             py::arg("waterfall").noconvert(), py::kw_only(),
@@ -818,7 +823,8 @@ void bind_fdmt(py::module_& mod) {
                 other ``__dlpack__`` / ``__cuda_array_interface__`` array on
                 this instance's device (DLPack is used when both exist),
                 C-contiguous float32 or packed uint8 with ``nbits``; never
-                converted: another dtype or layout raises ``TypeError``.
+                converted: a wrong dtype raises ``TypeError`` and a
+                non-C-contiguous or read-only layout raises ``ValueError``.
             waterfall_packed : numpy.ndarray or device array, dtype uint8
                 Packed overload, called as ``execute(waterfall_packed, nbits=...)``:
                 C-contiguous ``(nchans, row_bytes)`` or ``(nbeams, nchans,
@@ -864,8 +870,12 @@ void bind_fdmt(py::module_& mod) {
 
             Device input is asynchronous: the work is queued on ``stream``
             after the producers' pending work on the arrays, and the call
-            returns at once. Keep the arrays alive and read the result on
-            that stream, or synchronize it first.
+            returns at once. Keep caller-owned arrays alive and read the result
+            on that stream, or synchronize it first. PyTorch inputs are marked
+            with ``record_stream``; generic or copied DLPack capsules are held
+            until a GPU event on ``stream`` completes (reaped on subsequent
+            device calls and interpreter exit) so capsule-owned temporary
+            buffers are not freed while kernels are queued.
             )doc")
         .def(
             "execute",
@@ -940,6 +950,9 @@ void bind_fdmt(py::module_& mod) {
                 const std::span<const uint8_t> in_span(waterfall_packed.data(),
                                                        waterfall_packed.size());
                 const std::span<float> dmt_span(dmt.mutable_data(), dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     dmt_span.data(), dmt_span.size_bytes(),
+                                     "FDMT.reset");
                 {
                     const py::gil_scoped_release release;
                     fdmt.reset(in_span, nbits, dmt_span);
@@ -966,6 +979,9 @@ void bind_fdmt(py::module_& mod) {
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
                 const std::span<float> dmt_span(dmt.mutable_data(), dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     dmt_span.data(), dmt_span.size_bytes(),
+                                     "FDMT.reset");
                 {
                     const py::gil_scoped_release release;
                     fdmt.reset(in_span, dmt_span);
@@ -1525,7 +1541,8 @@ void bind_fdmt(py::module_& mod) {
                     static_cast<SizeType>(packed.size()),
                     fdmt.get_nbeams() * fdmt.get_plan().get_nchans() *
                         (((fdmt.get_plan().get_nsamps() * nbits) + 7) / 8),
-                    out, [&](std::span<float> dmt) {
+                    in_span.data(), in_span.size_bytes(), out,
+                    [&](std::span<float> dmt) {
                         fdmt.execute(in_span, nbits, dmt);
                     });
             },
@@ -1553,7 +1570,8 @@ void bind_fdmt(py::module_& mod) {
                     static_cast<SizeType>(packed.size()),
                     fdmt.get_nbeams() * fdmt.get_plan().get_nsamps() *
                         (((fdmt.get_plan().get_nchans() * nbits) + 7) / 8),
-                    out, [&](std::span<float> dmt) {
+                    in_span.data(), in_span.size_bytes(), out,
+                    [&](std::span<float> dmt) {
                         fdmt.execute_time_major(in_span, nbits, dmt);
                     });
             },
@@ -1589,6 +1607,8 @@ void bind_fdmt(py::module_& mod) {
                 auto result =
                     device_output<float>(call, filterbank_packed.obj, out,
                                          shape);
+                check_disjoint_device(input, result.tensor,
+                                      "FDMTFFT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
                     fdmt.execute_time_major(call.span<const uint8_t>(input),
@@ -1614,6 +1634,9 @@ void bind_fdmt(py::module_& mod) {
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 const std::span<float> dmt_span(dmt.mutable_data(), dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     dmt_span.data(), dmt_span.size_bytes(),
+                                     "FDMTFFT.reset");
                 {
                     const py::gil_scoped_release release;
                     fdmt.reset(in_span, nbits, dmt_span);
@@ -1641,7 +1664,8 @@ void bind_fdmt(py::module_& mod) {
                                                      waterfall.size());
                 return fdmt_execute_to_array(
                     fdmt, "FDMTFFT", waterfall.ndim() == 3,
-                    static_cast<SizeType>(waterfall.size()), expected, out,
+                    static_cast<SizeType>(waterfall.size()), expected,
+                    in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) { fdmt.execute(in_span, dmt); });
             },
             py::arg("waterfall").noconvert(), py::kw_only(),
@@ -1763,6 +1787,9 @@ void bind_fdmt(py::module_& mod) {
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
                 const std::span<float> dmt_span(dmt.mutable_data(), dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     dmt_span.data(), dmt_span.size_bytes(),
+                                     "FDMTFFT.reset");
                 {
                     const py::gil_scoped_release release;
                     fdmt.reset(in_span, dmt_span);

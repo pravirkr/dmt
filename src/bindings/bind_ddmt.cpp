@@ -357,6 +357,9 @@ void bind_ddmt(py::module_& mod) {
                     nsamps_out > 0
                         ? std::span<float>(dmt.mutable_data(), dmt.size())
                         : std::span<float>{};
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute(in_span, out_span);
@@ -410,6 +413,9 @@ void bind_ddmt(py::module_& mod) {
                     nsamps_out > 0
                         ? std::span<int32_t>(dmt.mutable_data(), dmt.size())
                         : std::span<int32_t>{};
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute(in_span, nsamps, out_span);
@@ -463,6 +469,9 @@ void bind_ddmt(py::module_& mod) {
                     filterbank_packed.data(), filterbank_packed.size());
                 const std::span<int32_t> out_span(dmt.mutable_data(),
                                                   dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute_time_major(in_span, nsamps, out_span);
@@ -508,7 +517,8 @@ void bind_ddmt(py::module_& mod) {
                 C-contiguous float32 PyTorch, CuPy, Numba or other
                 ``__dlpack__`` / ``__cuda_array_interface__`` array on this
                 instance's device, shaped as for NumPy input.
-                Another dtype or layout raises ``TypeError``.
+                A wrong dtype raises ``TypeError`` and a non-C-contiguous
+                layout raises ``ValueError``.
             out : array, optional
                 Writeable C-contiguous device array of at least
                 ``nbeams * n_dm * output_nsamps`` elements (float32; int32

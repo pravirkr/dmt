@@ -68,13 +68,15 @@ older than it, instead of waiting a fixed lag (see the
 
 ## DDMT
 
-`DDMT`, `SDMT` and `DDMTFFT` always stream. The history is the raw input tail,
-the last $\Delta t_{\max}$ samples of every beam and channel.
+`DDMT`, `SDMT` and `DDMTFFT` always stream. For `DDMT` and `SDMT`, the history
+is the raw input tail, the last $\Delta t_{\max}$ samples of every beam and
+channel; `DDMTFFT` keeps overlap-save FFT guard segments instead.
 
 - **Withheld samples.** Incomplete samples are withheld, not written:
   `get_output_nsamps(n)` is `n - max_delay` on a cold start, `n` once warm.
-- **Exact.** Concatenated outputs equal one call on the whole stream, bit for
-  bit.
+- **Exact.** For `DDMT` and `SDMT`, concatenated outputs equal one call on the
+  whole stream, bit for bit (`DDMTFFT` uses FFT guard segments and matches one
+  whole-stream call within floating-point / NUFFT tolerance).
 - **Time reference.** Output sample `k` is the pulse arriving at `plan.f_ref`
   at input sample `k + plan.time_offset`.
 - **One history for every overload.** Float and packed, channel- and

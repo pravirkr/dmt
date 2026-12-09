@@ -11,6 +11,7 @@
 #include "dmt/common/types.hpp"
 
 #include "bindings/bind.hpp"
+#include "dlpack_utils.hpp"
 #include "pybind_utils.hpp"
 
 namespace py = pybind11;
@@ -28,6 +29,8 @@ PYBIND11_MODULE(libdmt, mod) { // NOLINT
     )doc";
 
     dmt::bind_logging(mod);
+    py::module_::import("atexit").attr("register")(
+        py::cpp_function([] { dmt::drain_deferred_dlpack(); }));
 
     static PyObject* mem_budget_exc = PyErr_NewExceptionWithDoc(
         "dmtlib.libdmt.MemoryBudgetError",

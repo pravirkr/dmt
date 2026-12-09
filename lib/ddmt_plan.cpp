@@ -110,21 +110,18 @@ public:
     }
     SizeType get_nchans() const noexcept { return m_nchans; }
     float get_tsamp() const noexcept { return m_tsamp; }
-    std::vector<float> get_dm_arr() const noexcept {
-        return m_container.dm_arr;
-    }
+    std::vector<float> get_dm_arr() const { return m_container.dm_arr; }
     const DDMTPlanContainer& get_container() const noexcept {
         return m_container;
     }
-    [[nodiscard]] std::vector<float> get_dm_grid() const noexcept {
+    [[nodiscard]] std::vector<float> get_dm_grid() const {
         return m_container.dm_arr;
     }
-    [[nodiscard]] std::vector<float>
-    get_fractional_delay_table() const noexcept {
+    [[nodiscard]] std::vector<float> get_fractional_delay_table() const {
         return m_container.fractional_delay_table;
     }
     SizeType get_nbits() const noexcept { return m_nbits; }
-    [[nodiscard]] std::vector<uint8_t> get_kill_mask() const noexcept {
+    [[nodiscard]] std::vector<uint8_t> get_kill_mask() const {
         return m_container.kill_mask;
     }
     void seal() noexcept { m_sealed = true; }
@@ -150,12 +147,11 @@ public:
     [[nodiscard]] float get_effective_sigma() const noexcept {
         return std::sqrt(get_effective_variance());
     }
-    [[nodiscard]] std::vector<float>
-    get_effective_variance_grid() const noexcept {
+    [[nodiscard]] std::vector<float> get_effective_variance_grid() const {
         return std::vector<float>(m_container.dm_arr.size(),
                                   get_effective_variance());
     }
-    [[nodiscard]] std::vector<float> get_effective_sigma_grid() const noexcept {
+    [[nodiscard]] std::vector<float> get_effective_sigma_grid() const {
         return std::vector<float>(m_container.dm_arr.size(),
                                   get_effective_sigma());
     }
@@ -366,23 +362,21 @@ float DDMTPlan::get_f_max() const noexcept { return m_impl->get_f_max(); }
 float DDMTPlan::get_f_ref() const noexcept { return m_impl->get_f_ref(); }
 SizeType DDMTPlan::get_nchans() const noexcept { return m_impl->get_nchans(); }
 float DDMTPlan::get_tsamp() const noexcept { return m_impl->get_tsamp(); }
-std::vector<float> DDMTPlan::get_dm_arr() const noexcept {
-    return m_impl->get_dm_arr();
-}
+std::vector<float> DDMTPlan::get_dm_arr() const { return m_impl->get_dm_arr(); }
 const DDMTPlanContainer& DDMTPlan::get_container() const noexcept {
     return m_impl->get_container();
 }
-std::vector<float> DDMTPlan::get_dm_grid() const noexcept {
+std::vector<float> DDMTPlan::get_dm_grid() const {
     return m_impl->get_dm_grid();
 }
 SizeType DDMTPlan::get_time_offset() const noexcept {
     return m_impl->get_time_offset();
 }
-std::vector<float> DDMTPlan::get_fractional_delay_table() const noexcept {
+std::vector<float> DDMTPlan::get_fractional_delay_table() const {
     return m_impl->get_fractional_delay_table();
 }
 SizeType DDMTPlan::get_nbits() const noexcept { return m_impl->get_nbits(); }
-std::vector<uint8_t> DDMTPlan::get_kill_mask() const noexcept {
+std::vector<uint8_t> DDMTPlan::get_kill_mask() const {
     return m_impl->get_kill_mask();
 }
 std::string DDMTPlan::summary() const {
@@ -418,10 +412,10 @@ float DDMTPlan::get_effective_variance() const noexcept {
 float DDMTPlan::get_effective_sigma() const noexcept {
     return m_impl->get_effective_sigma();
 }
-std::vector<float> DDMTPlan::get_effective_variance_grid() const noexcept {
+std::vector<float> DDMTPlan::get_effective_variance_grid() const {
     return m_impl->get_effective_variance_grid();
 }
-std::vector<float> DDMTPlan::get_effective_sigma_grid() const noexcept {
+std::vector<float> DDMTPlan::get_effective_sigma_grid() const {
     return m_impl->get_effective_sigma_grid();
 }
 namespace {

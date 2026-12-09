@@ -61,6 +61,31 @@ void stream_wait(Backend backend,
                  Stream /*producer*/) {
     algorithms::detail::throw_unavailable("stream_wait", backend);
 }
+
+namespace backend_detail {
+
+void* record_stream_event(Backend /*backend*/,
+                          int /*device*/,
+                          Stream /*stream*/) noexcept {
+    return nullptr;
+}
+
+bool event_ready(Backend /*backend*/,
+                 int /*device*/,
+                 void* /*event*/) noexcept {
+    return true;
+}
+
+void destroy_stream_event(Backend /*backend*/,
+                          int /*device*/,
+                          void* /*event*/,
+                          bool /*wait*/) noexcept {}
+
+void stream_synchronize(Backend /*backend*/,
+                        int /*device*/,
+                        Stream /*stream*/) noexcept {}
+
+} // namespace backend_detail
 #endif
 
 } // namespace dmt

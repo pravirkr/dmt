@@ -563,4 +563,13 @@ TEST_CASE("CohFDMTBoxcar fused flush, lead-in quota and finite-block variance "
     test::cfdmt_boxcar::check_fused_flush_and_lead_quota(test::gpu_exec());
 }
 
+TEST_CASE("CohFDMTBoxcar tight-budget shrink matches explicit block noise LUTs "
+          "(gpu)",
+          "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_tight_budget_noise_tables(test::gpu_exec());
+}
+
 } // namespace dmt

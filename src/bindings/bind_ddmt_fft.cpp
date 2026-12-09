@@ -339,6 +339,9 @@ void bind_ddmt_fft(py::module_& mod) {
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute");
                 {
                     const py::gil_scoped_release release;
                     e.execute(in_span, out_span);
@@ -369,6 +372,9 @@ void bind_ddmt_fft(py::module_& mod) {
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute");
                 {
                     const py::gil_scoped_release release;
                     e.execute(in_span, nsamps, out_span);
@@ -394,6 +400,9 @@ void bind_ddmt_fft(py::module_& mod) {
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
                     e.execute_time_major(in_span, nsamps, out_span);

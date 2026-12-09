@@ -617,7 +617,8 @@ public:
             "CohFDMTBoxcar",
             [&](plans::CohFDMTPlan plan, const SearchPtr* reuse) -> SearchPtr {
                 std::vector<plans::BoxcarPlanePlan> planes;
-                if (reuse != nullptr) {
+                if (reuse != nullptr &&
+                    (*reuse)->plan().get_msamp() == plan.get_msamp()) {
                     const auto src = (*reuse)->planes();
                     planes.assign(src.begin(), src.end());
                 }

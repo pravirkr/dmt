@@ -359,8 +359,60 @@ class TestRecovery:
         signal = np.array([0.0, 1.0, 2.0, 0.5])
         noise = np.array([1.0, 0.5, -1.0, 0.0])
         f = sens.detection_fluence(signal, noise, 5.0)
-        assert np.max(f * signal + noise) == pytest.approx(5.0, abs=1e-9)
+        assert np.max(f * signal + noise) == pytest.approx(5.0, abs=1e-12)
         assert sens.detection_fluence(signal, noise, 0.5) == 0.0
+        assert (
+            sens.detection_fluence(np.array([0.0, -1.0]), np.array([0.0, 1.0]), 5.0)
+            == math.inf
+        )
+        assert (
+            sens.detection_fluence(np.array([1.0, 2.0]), np.array([5.0, 0.0]), 5.0)
+            == 0.0
+        )
+
+    def test_detection_fluence_matches_bisection(self) -> None:
+        rng = np.random.default_rng(20261209)
+        for _ in range(40):
+            signal = rng.normal(0.5, 1.0, size=(8, 32))
+            noise = rng.normal(0.0, 1.0, size=(8, 32))
+            threshold = float(np.max(noise) + rng.uniform(0.1, 8.0))
+            got = sens.detection_fluence(signal, noise, threshold)
+            top = float(np.max(signal))
+            if top <= 0.0:
+                assert got == math.inf
+                continue
+            lo, hi = 0.0, (threshold - float(np.min(noise))) / top
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                if np.max(mid * signal + noise) > threshold:
+                    hi = mid
+                else:
+                    lo = mid
+            assert got == pytest.approx(hi, rel=1e-12, abs=1e-12)
+
+    def test_nearest_grid_indices_matches_bruteforce(self) -> None:
+        # Exact midpoint ties must break toward the lower index (matching argmin).
+        grid = np.array([0.0, 2.0, 6.0, 10.0], dtype=np.float64)
+        draws = np.array([-3.0, 0.0, 1.0, 2.0, 4.0, 8.0, 10.0, 15.0], dtype=np.float64)
+        want = np.abs(grid[None, :] - draws[:, None]).argmin(axis=1)
+        got = sens._nearest_grid_indices(grid, draws)
+        np.testing.assert_array_equal(got, want)
+        np.testing.assert_array_equal(got, [0, 0, 0, 1, 1, 2, 3, 3])
+
+        rng = np.random.default_rng(7)
+        rand_grid = np.cumsum(rng.uniform(0.01, 5.0, size=257))
+        mids = 0.5 * (rand_grid[:-1] + rand_grid[1:])
+        rand_draws = np.concatenate(
+            [
+                [rand_grid[0] - 1.0, rand_grid[-1] + 1.0],
+                rand_grid[::17],
+                mids[::13],
+                rng.uniform(rand_grid[0] - 0.5, rand_grid[-1] + 0.5, size=200),
+            ]
+        )
+        want_rand = np.abs(rand_grid[None, :] - rand_draws[:, None]).argmin(axis=1)
+        got_rand = sens._nearest_grid_indices(rand_grid, rand_draws)
+        np.testing.assert_array_equal(got_rand, want_rand)
 
     def test_select_trials(self) -> None:
         dms = sens.select_trials(CFG, 8, seed=3)

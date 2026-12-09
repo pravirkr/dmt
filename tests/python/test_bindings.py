@@ -768,3 +768,99 @@ class TestPhaseEContracts:
                 s.reset_history(stream=True)
             with pytest.raises(ValueError, match="CPU"):
                 s.reset_history(stream=1)
+
+    def test_overlapping_out_buffers_rejected_host(self) -> None:
+        """Overlapping input and out= views raise ValueError; adjacent slices work."""
+        nchans, nsamps, dt_max = 16, 64, 8
+        plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, dt_max)
+        in_f32 = nchans * nsamps
+        out_f32 = plan.dmt_size
+        backing = np.zeros(in_f32 + out_f32, dtype=np.float32)
+        wf = backing[:in_f32].reshape(nchans, nsamps)
+        out_overlap = backing[in_f32 - 4 : in_f32 - 4 + out_f32]
+        out_disjoint = backing[in_f32 : in_f32 + out_f32]
+
+        for cls in (dmtlib.FDMT, dmtlib.FDMTFFT):
+            eng = cls(plan, nthreads=1)
+            with pytest.raises(ValueError, match="out must not overlap input"):
+                eng.execute(wf, out=out_overlap)
+            with pytest.raises(ValueError, match="out must not overlap input"):
+                eng.execute_tail(wf, nsamps // 2, out=out_overlap)
+            with pytest.raises(ValueError, match="out must not overlap input"):
+                eng.reset(wf, dmt=out_overlap)
+            got = eng.execute(wf, out=out_disjoint)
+            assert got.shape == (plan.dmt_ndms, plan.dmt_nsamps)
+
+        # Packed host view overlapping float32 out= on FDMT / FDMTFFT.
+        raw_bytes = np.zeros(in_f32 + out_f32 * 4, dtype=np.uint8)
+        wf_u8 = raw_bytes[:in_f32].reshape(nchans, nsamps)
+        out_u8_overlap = raw_bytes[in_f32 - 4 : in_f32 - 4 + out_f32 * 4].view(
+            np.float32
+        )
+        out_u8_disjoint = raw_bytes[in_f32 : in_f32 + out_f32 * 4].view(np.float32)
+        ff = dmtlib.FDMTFFT(plan, nthreads=1)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            ff.execute(wf_u8, nbits=8, out=out_u8_overlap)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            ff.execute_time_major(
+                wf_u8.reshape(nsamps, nchans), nbits=8, out=out_u8_overlap
+            )
+        ff.execute(wf_u8, nbits=8, out=out_u8_disjoint)
+
+        # DDMT, SDMT and DDMTFFT host paths.
+        dms = np.array([0.0, 1.0], dtype=np.float32)
+        ddmt_nsamps = 256
+        ddmt_in = nchans * ddmt_nsamps
+        for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
+            eng = cls(1000.0, 1500.0, nchans, 0.001, dms, nthreads=1)
+            nout = eng.get_output_nsamps(ddmt_nsamps)
+            assert nout > 0
+            need = len(dms) * nout
+            buf = np.zeros(ddmt_in + need, dtype=np.float32)
+            x = buf[:ddmt_in].reshape(nchans, ddmt_nsamps)
+            with pytest.raises(ValueError, match="out must not overlap input"):
+                eng.execute(x, out=buf[ddmt_in - 2 : ddmt_in - 2 + need])
+            got = eng.execute(x, out=buf[ddmt_in : ddmt_in + need])
+            assert got.shape == (len(dms), nout)
+
+        # CohFDMT, BasebandFilterbank and BasebandDechirp host paths.
+        coh_cfg = dmtlib.CohFDMTConfig(
+            400.0, 1.0, 4, 4.0e-6, 1.0, 2.0, block_nsamps=1 << 14
+        )
+        coh = dmtlib.CohFDMT(coh_cfg, nthreads=1)
+        in_b = coh.input_size()
+        out_b = coh.dmt_size * 4
+        cbuf = np.zeros(in_b + out_b, dtype=np.uint8)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            coh.execute(
+                cbuf[:in_b], out=cbuf[in_b - 4 : in_b - 4 + out_b].view(np.float32)
+            )
+        coh.execute(cbuf[:in_b], out=cbuf[in_b : in_b + out_b].view(np.float32))
+
+        fb = dmtlib.BasebandFilterbank(
+            dmtlib.BasebandFilterbankConfig(400.0, 1.0, 4, 1 << 14, n_v=16),
+            nthreads=1,
+        )
+        fb_in = fb.input_size()
+        fb_out = fb.output_size * 4
+        fbuf = np.zeros(fb_in + fb_out, dtype=np.uint8)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            fb.execute(
+                fbuf[:fb_in],
+                out=fbuf[fb_in - 4 : fb_in - 4 + fb_out].view(np.float32),
+            )
+        fb.execute(fbuf[:fb_in], out=fbuf[fb_in : fb_in + fb_out].view(np.float32))
+
+        dc = dmtlib.BasebandDechirp(
+            dmtlib.BasebandDechirpConfig(400.0, 1.0, 4, 5.0, block_nsamps=1 << 14),
+            nthreads=1,
+        )
+        dc_in = dc.input_size()
+        dc_out = dc.nsub * dc.output_nsamps * 2 * 8
+        dbuf = np.zeros(dc_in + dc_out, dtype=np.uint8)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            dc.execute(
+                dbuf[:dc_in],
+                out=dbuf[dc_in - 8 : dc_in - 8 + dc_out].view(np.complex64),
+            )
+        dc.execute(dbuf[:dc_in], out=dbuf[dc_in : dc_in + dc_out].view(np.complex64))

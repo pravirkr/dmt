@@ -234,6 +234,9 @@ coh_execute_device(const CohFDMT& coh,
     const auto& plan     = coh.get_plan();
     auto result          = device_output<float>(
         call, items.front(), out, {plan.get_ndm(), plan.get_output_nsamps()});
+    for (const auto& t : g.tensors) {
+        check_disjoint_device(t, result.tensor, c.name);
+    }
     const auto run = [&]<typename T>() {
         std::vector<DeviceSpan<const T>> groups;
         groups.reserve(g.tensors.size());
@@ -270,6 +273,10 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
         out.is_none() ? std::nullopt
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<float> dmt(buf.mutable_data(), buf.size());
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dmt.data(), dmt.size_bytes(), c.name);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());
@@ -429,6 +436,9 @@ py::object fb_execute(const BasebandFilterbank& fb,
                 shape.insert(shape.begin(), SizeType{2});
             }
             auto result = device_output<float>(call, items.front(), out, shape);
+            for (const auto& t : g.tensors) {
+                check_disjoint_device(t, result.tensor, kName);
+            }
             const auto run = [&]<typename T>() {
                 std::vector<DeviceSpan<const T>> groups;
                 groups.reserve(g.tensors.size());
@@ -459,6 +469,10 @@ py::object fb_execute(const BasebandFilterbank& fb,
         out.is_none() ? std::nullopt
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<float> dst(buf.mutable_data(), buf.size());
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dst.data(), dst.size_bytes(), kName);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());
@@ -504,6 +518,9 @@ py::object dc_execute(const BasebandDechirp& dc,
             const DeviceGroups g = consume_groups(call, items, kName);
             auto result          = device_output<std::complex<float>>(
                 call, items.front(), out, {nsub, nout, SizeType{2}});
+            for (const auto& t : g.tensors) {
+                check_disjoint_device(t, result.tensor, kName);
+            }
             const auto run = [&]<typename T>() {
                 std::vector<DeviceSpan<const T>> groups;
                 groups.reserve(g.tensors.size());
@@ -537,6 +554,10 @@ py::object dc_execute(const BasebandDechirp& dc,
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<ComplexType> dst(buf.mutable_data(),
                                      static_cast<SizeType>(buf.size()));
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dst.data(), dst.size_bytes(), kName);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());

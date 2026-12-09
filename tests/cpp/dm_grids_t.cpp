@@ -387,4 +387,35 @@ TEST_CASE("generate_dm_grid and calculate_snr_loss respect box_smearing=false",
           *std::ranges::max_element(l_without));
 }
 
+TEST_CASE("generate_dm_grid: piecewise guards min_run, trial cap and sub-ULP "
+          "steps",
+          "[grid][cpu]") {
+    auto c      = lband();
+    c.piecewise = true;
+
+    c.min_run = 0;
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 0.0, 100.0),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 5.0, 5.0),
+                    std::invalid_argument);
+
+    c.min_run = 20'000'000;
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 0.0, 100.0),
+                    std::invalid_argument);
+
+    // Sub-ULP refinement: at DM ~ 1e14, ULP(double) is 2^-6 = 0.015625,
+    // so (b - a) / min_run = 0.1 / 10000 = 1e-5 < ULP. Emitted DMs must still
+    // be strictly ascending with no duplicates.
+    auto sub      = lband();
+    sub.piecewise = true;
+    sub.min_run   = 10'000;
+    const auto pw = plans::generate_dm_grid(sub, 1.0E14, 1.0E14 + 0.1);
+    REQUIRE(pw.size() >= 2);
+    CHECK(pw.front() == 1.0E14);
+    CHECK(pw.back() >= 1.0E14 + 0.1);
+    for (SizeType i = 1; i < pw.size(); ++i) {
+        REQUIRE(pw[i] > pw[i - 1]);
+    }
+}
+
 } // namespace dmt

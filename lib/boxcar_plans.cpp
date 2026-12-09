@@ -214,11 +214,10 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
         const uint64_t maxval = (uint64_t{1} << config.input_nbits) - 1;
         uint64_t leaf         = 1;
         if (smear) {
-            for (SizeType len = 1; len <= plan.get_box_weights().size();
-                 ++len) {
-                leaf = std::max(
-                    leaf, static_cast<uint64_t>(len) *
-                              box_weight(len, plan.get_box_fraction_bits()));
+            const auto weights = plan.get_box_weights();
+            for (SizeType len = 1; len <= weights.size(); ++len) {
+                leaf = std::max(leaf,
+                                static_cast<uint64_t>(len) * weights[len - 1]);
             }
         }
         const uint64_t prefix_span =
