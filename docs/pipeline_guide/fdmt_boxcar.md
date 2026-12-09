@@ -66,9 +66,13 @@ Correct for it upstream:
   distribution per width: on white input it follows the model at every
   width; red noise shows up as a tail that grows with width.
 
-`OverflowPolicy.KEEP_BRIGHTEST` (below) doesn't help here. It keeps the
-highest S/N, and red-noise candidates at wide widths can have a higher S/N
-than a real burst, so they still take the quota.
+`OverflowPolicy.KEEP_BRIGHTEST` (below) doesn't help here: it keeps the
+highest S/N overall, and red-noise candidates at wide widths can have a higher
+S/N than a real burst, so they still take the quota.
+`OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH` reserves half of both the per-DM-row
+and per-plane/global quotas for narrow widths (`width^2 <= max_boxcar`) so wide
+red noise cannot evict narrow bursts, though upstream detrending is still the
+right fix so wide bursts remain detectable too.
 
 ### Kill mask
 
@@ -495,16 +499,28 @@ What survives an overflow depends on `BoxcarConfig.overflow_policy`:
   burst later in the same block.
 - `OverflowPolicy.KEEP_BRIGHTEST`: exactly the brightest. Each row keeps its
   `max_cands_per_dm` highest-S/N candidates of the call, and the call keeps
-  the `max_candidates` highest of those (ties go to the earlier peak
-  sample, then beam, subband, DM row and width), so the retained set is
-  deterministic. Each row has a store of `max_cands_per_dm` candidates,
-  counted in `memory_usage.candidates` and the memory budget, so the cap
-  must be in 1..1024 and is best small (e.g. 16): the `DROP_NEW` default of
-  4096 per row would be about 27 GiB on the `parkes_uwl` depth-4 search
-  (217 941 rows × 4096 × 32 bytes; on GPUs an entry takes 32 bytes, on the
-  CPU a full candidate). On GPUs the brightest are kept per row inside the scoring
-  kernel; when the stores can exceed `max_candidates`, a radix select on
-  the device picks the global brightest at the end of the call.
+  the `max_candidates` highest of those (or `max_candidates_per_plane` per
+  plane when nonzero; ties go to the earlier peak sample, then beam, subband,
+  DM row and width), so the retained set is deterministic. Each row has a store
+  of `max_cands_per_dm` candidates, counted in `memory_usage.candidates` and
+  the memory budget, so the cap must be in 1..1024 and is best small (e.g. 16,
+  the Python `BoxcarConfig` default when a keep-brightest policy is selected
+  without an explicit `max_cands_per_dm`): the `DROP_NEW` default of 4096 per
+  row would be about 27 GiB on the `parkes_uwl` depth-4 search (217 941 rows ×
+  4096 × 32 bytes; on GPUs an entry takes 32 bytes, on the CPU a full
+  candidate). On GPUs the brightest are kept per row inside the scoring kernel;
+  when the stores can exceed `max_candidates`, a radix select on the device
+  picks the global brightest at the end of the call.
+- `OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH`: the same exact brightest-first
+  selection, split logarithmically at the geometric midpoint
+  (`width^2 <= max_boxcar` narrow vs `width^2 > max_boxcar` wide) with a
+  soft-floor guarantee: at least `ceil(cap / 2)` narrow and `floor(cap / 2)`
+  wide slots are reserved, lending any unused slots from one band to the other.
+  The split applies at both Step 1 (per-DM row, sizing the per-row store to
+  `2 × max_cands_per_dm` entries so narrow and wide bursts keep independent
+  buckets) and Step 2 (per-plane `max_candidates_per_plane` or global
+  `max_candidates`, as well as `drain()` and `CohFDMTBoxcar`). Wide-boxcar red
+  noise therefore cannot evict narrow bursts even under severe flooding.
 
 Independently of the policy, `PeakFindingMode.CONTIGUOUS_PEAK_ACROSS_WIDTHS`
 emits one candidate per excursion instead of one per width, which cuts the

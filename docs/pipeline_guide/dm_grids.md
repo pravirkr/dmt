@@ -1,7 +1,8 @@
 # DM grids
 
 Every engine searches whatever DM trials you give it (`FDMTPlan` rounds
-them to integer delays across the band). `dmt` also generates grids from the
+them to integer delays across the band; `DDMT`, `SDMT` and `DDMTFFT` require
+non-negative DMs `>= 0`). `dmt` also generates grids from the
 observation and a sensitivity target, in C++ (`dmt/common/dm_grids.hpp`) and
 Python:
 
@@ -27,10 +28,12 @@ pulse's own width, and the best boxcar width with the noise it adds. So:
 
 - it holds on very wide bands, where one frequency can't describe the
   band;
-- it supports negative DMs (mirroring the positive trials) and never stops
-  short at high DM;
-- it takes `chan_dm` for coherently dedispersed data (below) and
-  `kill_mask` for dead channels;
+- it supports negative DMs (mirroring the positive trials, for `FDMT` and
+  `FDMTFFT`; `DDMT`, `SDMT` and `DDMTFFT` accept non-negative DMs only) and
+  never stops short at high DM;
+- it takes `chan_dm` for coherently dedispersed data (below), `kill_mask` for
+  dead channels, and `box_smearing=True` (set `box_smearing=False` for `DDMT`,
+  `SDMT`, `DDMTFFT` or `FDMT(..., use_box_smearing=False)`);
 - `tol` (> 1) sets `max_snr_loss = 1 - 1/tol` instead.
 
 **`generate_levin_dm_grid`.** The classic Levin (2012) rule, as in Heimdall,

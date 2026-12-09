@@ -134,13 +134,28 @@ frequency, then `2**k - 1` staggered ones if `subband_depth >= k`.
 
 ## Search results and known limits
 
-- **Subband candidate times.** An `FDMTBoxcar` candidate's `peak_sample`,
+- **Subband candidate times & negative-DM reference.** For `dt >= 0` (`DM >= 0`),
+  an `FDMT` / `FDMTFFT` row and an `FDMTBoxcar` candidate's `peak_sample`,
   `begin_sample` and `end_sample` are arrival times at the lower edge
-  `f_low_mhz` of the candidate's own subband (FDMT times refer to the band
-  edge below them). Full-band candidates refer to `f_min`; to line up
-  candidates of different subbands, shift each by
-  `dispersion_delay(dm, f_min, f_low_mhz)` (`dmtlib.dispersion_delay`,
+  `f_low_mhz` of the candidate's own subband (`f_min` for full-band). For
+  `dt < 0` (`DM < 0`), `FDMT` and `FDMTFFT` reference output sample times to
+  the upper edge (`f_max` / subband `f_high_mhz`) instead, so causality holds in
+  reverse-dispersed sweeps; `Dedispersed.arrival_times()` handles both signs
+  automatically. To line up positive-DM candidates of different subbands, shift
+  each by `dispersion_delay(dm, f_min, f_low_mhz)` (`dmtlib.dispersion_delay`,
   `dmt::dispersion_delay`).
+- **Dispersion constant (`kDispConstMT`) vs PRESTO/DSPSR.** All `dmt` engines
+  use the TEMPO2 constant `kDispConstMT = 1 / 2.41e-4 = 4149.3776`
+  s MHz² cm³ pc⁻¹ (`+0.0138%` above `kDispConstSI = 4148.8064` used by
+  PRESTO/DSPSR/PSRCHIVE). When ingesting DSPSR coherently pre-dedispersed data
+  via `chan_dm` or matching an ephemeris DM in `CohFDMT` / `BasebandDechirp`,
+  convert with `DM_dmt = DM_SI * (kDispConstSI / kDispConstMT)`.
+- **`BasebandFilterbank` lag-1 correlation at `tscrunch=1`.** Because
+  `BasebandFilterbank` uses 50%-overlapping midpoint-Hann frames (`hop = n_v / 2`
+  for `n_v >= 2`), adjacent output rows share half their raw voltage samples
+  when `tscrunch == 1`, introducing a positive lag-1 temporal correlation in
+  noise. Increase `tscrunch` (or account for lag-1 correlation downstream) when
+  uncorrelated time samples are required.
 - **`CohFDMTPlan.dm_grid_final` is piecewise monotonic.** The output is
   `ndm_coh` blocks of `ndm_fine` rows, coarse-major. Each block covers its
   coarse trial's fine window and neighbouring windows overlap, so the DMs

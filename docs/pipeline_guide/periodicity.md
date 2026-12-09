@@ -56,8 +56,12 @@ them once per observation removes it. DDMT withholds these samples itself.
 
 ## Time zero of each engine
 
-Every engine refers output times to `plan.f_ref`, by default `f_min`: a pulse
-is complete when its lowest frequency arrives, which suits real-time triggers.
+For non-negative DMs (`dt >= 0`), every engine refers output times to
+`plan.f_ref`, by default `f_min`: a pulse is complete when its lowest frequency
+arrives, which suits real-time triggers. On `FDMT` and `FDMT-FFT`, negative-DM
+rows (`dt < 0`) refer to the upper band edge `f_max` instead;
+`Dedispersed.arrival_times()` accounts for this sign-dependent reference
+automatically.
 
 | Engine | Output sample `t` is the `f_ref` arrival at input sample | Sample taken from each channel |
 | --- | --- | --- |
