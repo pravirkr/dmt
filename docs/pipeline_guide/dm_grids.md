@@ -13,9 +13,8 @@ Python:
 | `dmtlib.generate_dm_grid`, `dmtlib.generate_levin_dm_grid`, `dmtlib.calculate_snr_loss` | the same, from Python |
 
 All take frequencies in MHz and times (`tsamp`, `pulse_width`) in seconds,
-and return DMs in pc cm⁻³ (float64). Notice the argument order on
-`calculate_snr_loss`: C++ takes `(config, trial_dms, dm_test)` while Python
-takes `(dm_test, trial_dms, ...)`.
+and return DMs in pc cm⁻³ (float64). Both C++ and Python take
+`(trial_dms, dm_test, ...)` on `calculate_snr_loss`.
 
 ## Two rules
 
@@ -138,7 +137,7 @@ plan = dmtlib.FDMTPlan(704.0, 4032.0, 6656, 65536, 64e-6, dm_grid=dms_coh,
                        chan_dm=413.0)
 # What a Levin grid loses at its midpoints, on the same model.
 levin = dmtlib.generate_levin_dm_grid(704.0, 4032.0, 6656, 64e-6, 0.0, 2000.0)
-loss = dmtlib.calculate_snr_loss(0.5 * (levin[1:] + levin[:-1]), levin,
+loss = dmtlib.calculate_snr_loss(levin, 0.5 * (levin[1:] + levin[:-1]),
                                  704.0, 4032.0, 6656, 64e-6)
 ```
 :::

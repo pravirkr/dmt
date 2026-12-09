@@ -72,10 +72,14 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
         zero_vec(m_direct->win_ring);
         zero_vec(m_direct->win_ring_u8);
         zero_vec(m_direct->win_ring_u16);
+        zero_vec(m_direct->nonpacked_flag);
         // An all-zero window is consistent with all-zero tree histories.
         m_direct_filled = static_cast<SizeType>(m_direct->window);
     }
-    m_direct_stale = false;
+    m_direct_stale             = false;
+    m_direct_f32_until         = 0;
+    m_direct_f32_dirty         = false;
+    m_direct_f32_has_nonpacked = false;
     if (m_top) {
         zero_vec(m_top->ring);
         // The windowed top's carried spreads start the next chunk's merges.
@@ -295,6 +299,7 @@ SizeType FDMTCudaEngine::history_state_size() const noexcept {
 
 void FDMTCudaEngine::save_history(DeviceSpan<float> out_d,
                                   Stream stream_in) const {
+    check_previous_block_finished();
     const cuda::std::span<float> out = to_cuda(out_d);
     if (out.size() != history_state_size()) {
         throw std::invalid_argument(
@@ -323,6 +328,7 @@ void FDMTCudaEngine::load_history(DeviceSpan<const float> in_d,
 }
 
 void FDMTCudaEngine::save_history(std::span<float> out) const {
+    check_previous_block_finished();
     if (out.size() != history_state_size()) {
         throw std::invalid_argument(
             fmt::format("FDMT::save_history: Invalid output size. Expected {}, "
@@ -408,14 +414,17 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
         detail::throw_fdmt_history_size(history_state_size(), in.size());
     }
     if (in.empty()) {
-        m_hist_pos_base  = 0;
-        m_chunk_pos      = 0;
-        m_next_pos       = 0;
-        m_is_initialized = false;
-        m_direct_filled  = 0;
-        m_direct_stale   = false;
-        m_top_filled     = 0;
-        m_top_stale      = false;
+        m_hist_pos_base            = 0;
+        m_chunk_pos                = 0;
+        m_next_pos                 = 0;
+        m_is_initialized           = false;
+        m_direct_filled            = 0;
+        m_direct_stale             = false;
+        m_direct_f32_until         = 0;
+        m_direct_f32_dirty         = false;
+        m_direct_f32_has_nonpacked = false;
+        m_top_filled               = 0;
+        m_top_stale                = false;
         return;
     }
     if (skew_history()) {
@@ -431,12 +440,36 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                                       "FDMT::load_history");
             off += b.size;
         }
-        m_chunk_pos      = pos;
-        m_next_pos       = pos;
-        m_is_initialized = false;
-        m_direct_stale   = false;
-        m_top_stale      = false;
-        m_direct_filled  = static_cast<SizeType>(m_direct->window);
+        m_chunk_pos       = pos;
+        m_next_pos        = pos;
+        m_is_initialized  = false;
+        m_direct_stale    = false;
+        m_top_stale       = false;
+        m_direct_filled   = static_cast<SizeType>(m_direct->window);
+        bool all_u16      = true;
+        const SizeType rn = m_direct->win_ring.size();
+        for (SizeType i = 0; i < rn; ++i) {
+            const float v = in[kSkewHistHeader + i];
+            if (!utils::is_finite_bits(v) || v < 0.0F || v > 65535.0F ||
+                v != std::nearbyint(v)) {
+                all_u16 = false;
+                break;
+            }
+        }
+        if (!m_direct->nonpacked_flag.empty()) {
+            const int flag_val = all_u16 ? 0 : 1;
+            gpu_utils::check_gpu_call(
+                cudaMemcpy(
+                    thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()),
+                    &flag_val, sizeof(int), cudaMemcpyHostToDevice),
+                "FDMT::load_history");
+        }
+        m_direct_f32_dirty         = false;
+        m_direct_f32_has_nonpacked = !all_u16;
+        m_direct_f32_until =
+            all_u16 ? 0ULL
+                    : (pos + static_cast<uint64_t>(m_direct->window) +
+                       static_cast<uint64_t>(m_chunk));
         if (m_top) {
             m_top_filled = static_cast<SizeType>(m_top->max_ring);
         }
@@ -473,13 +506,16 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                          m_nbeams, cudaMemcpyHostToDevice),
             "FDMT::load_history");
     }
-    m_chunk_pos      = 0;
-    m_next_pos       = 0;
-    m_is_initialized = false;
-    m_direct_filled  = 0;
-    m_direct_stale   = false;
-    m_top_filled     = 0;
-    m_top_stale      = false;
+    m_chunk_pos                = 0;
+    m_next_pos                 = 0;
+    m_is_initialized           = false;
+    m_direct_filled            = 0;
+    m_direct_stale             = false;
+    m_direct_f32_until         = 0;
+    m_direct_f32_dirty         = false;
+    m_direct_f32_has_nonpacked = false;
+    m_top_filled               = 0;
+    m_top_stale                = false;
 }
 
 const float* FDMTCudaEngine::host_level_snapshot() const {
@@ -542,16 +578,21 @@ uint64_t FDMTCudaEngine::skew_layout_hash() const {
             h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
         }
     };
+    mix(m_hist_hash);
     mix(m_plan.get_nchans());
     if (const double cd = m_plan.get_chan_dm(); cd != 0.0) {
         mix(std::bit_cast<uint64_t>(cd));
     }
+    mix(m_use_box_smearing ? 1ULL : 0ULL);
     mix(m_nbeams);
     mix(m_chunk);
     mix(m_direct->levels);
     mix(static_cast<uint64_t>(m_direct->win_ring_size));
+    mix(m_direct->chan_ring_hash);
     mix(m_top ? m_top->level : 0);
+    mix((m_top && m_top->windowed) ? 1ULL : 0ULL);
     mix(m_top ? static_cast<uint64_t>(m_top->ring_size) : 0);
+    mix(m_top ? m_top->ring_len_hash : 0);
     for (const auto& b : skew_hist_buffers()) {
         mix(b.size);
     }
@@ -621,6 +662,26 @@ void FDMTCudaEngine::load_skew_history_d(const float* src,
     m_direct_stale   = false;
     m_top_stale      = false;
     m_direct_filled  = static_cast<SizeType>(m_direct->window);
+    if (!m_direct->nonpacked_flag.empty() && !m_direct->win_ring.empty()) {
+        int* flag_p = thrust::raw_pointer_cast(m_direct->nonpacked_flag.data());
+        gpu_utils::check_gpu_call(
+            cudaMemsetAsync(flag_p, 0, sizeof(int), stream),
+            "FDMT::load_history");
+        const SizeType rn = m_direct->win_ring.size();
+        const int blocks =
+            static_cast<int>(std::min<SizeType>((rn + 255) / 256, 1024));
+        kernel_scan_u16_ring<<<blocks, 256, 0, stream>>>(
+            thrust::raw_pointer_cast(m_direct->win_ring.data()), rn, flag_p);
+        gpu_utils::check_last_gpu_error("FDMT::load_history");
+        m_direct_f32_dirty         = true;
+        m_direct_f32_has_nonpacked = false;
+        m_direct_f32_until = pos + static_cast<uint64_t>(m_direct->window) +
+                             static_cast<uint64_t>(m_chunk);
+    } else {
+        m_direct_f32_dirty         = false;
+        m_direct_f32_has_nonpacked = false;
+        m_direct_f32_until         = 0;
+    }
     if (m_top) {
         m_top_filled = static_cast<SizeType>(m_top->max_ring);
     }
@@ -726,10 +787,13 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
     m_is_initialized = false;
     // The loaded format holds no input window: execute() runs the tree
     // (from the loaded histories) until the window has refilled.
-    m_direct_filled = 0;
-    m_direct_stale  = false;
-    m_top_filled    = 0;
-    m_top_stale     = false;
+    m_direct_filled            = 0;
+    m_direct_stale             = false;
+    m_direct_f32_until         = 0;
+    m_direct_f32_dirty         = false;
+    m_direct_f32_has_nonpacked = false;
+    m_top_filled               = 0;
+    m_top_stale                = false;
 }
 
 template <typename F> void FDMTCudaEngine::for_each_ring_level(F&& f) const {

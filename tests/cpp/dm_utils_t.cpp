@@ -174,6 +174,35 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
                                                       nchans, 1.25F),
                         std::invalid_argument);
     }
+
+    SECTION("generate_levin_dm_grid terminates and stays strictly ascending "
+            "on sub-ULP steps") {
+        // With tiny tol and high DM, double next_dm - prev < 0.5 ULP_f32
+        // previously looped forever in float32.
+        const auto grid =
+            utils::generate_levin_dm_grid(1000.0F, 1000.005F, 64e-6F, 0.0F,
+                                          1200.0F, 1500.0F, 65536, 1.0000001F);
+        REQUIRE(grid.size() >= 2);
+        CHECK(grid.front() == 1000.0F);
+        CHECK(grid.back() >= 1000.005F);
+        for (SizeType i = 1; i < grid.size(); ++i) {
+            REQUIRE(grid[i] > grid[i - 1]);
+        }
+    }
+
+    SECTION("generate_levin_dm_grid_piecewise never emits duplicate float32 "
+            "DMs under sub-ULP min_run refinement") {
+        // Short high-DM span where (b - a) / min_run < ULP_f32(b).
+        const auto pw = utils::generate_levin_dm_grid_piecewise(
+            1000.0F, 1000.001F, 64e-6F, 0.0F, 1200.0F, 1500.0F, 65536,
+            1.000001F, /*min_run=*/64);
+        REQUIRE(pw.size() >= 2);
+        CHECK(pw.front() == 1000.0F);
+        CHECK(pw.back() >= 1000.001F);
+        for (SizeType i = 1; i < pw.size(); ++i) {
+            REQUIRE(pw[i] > pw[i - 1]);
+        }
+    }
 }
 
 } // namespace dmt

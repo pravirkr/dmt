@@ -13,15 +13,17 @@
 namespace dmt::utils {
 
 float cff(float f_start, float f_end, float f_min, float f_max) {
-    return (std::pow(f_start, kDispCoeff) - std::pow(f_end, kDispCoeff)) /
-           (std::pow(f_min, kDispCoeff) - std::pow(f_max, kDispCoeff));
+    const auto g = [](float f) {
+        return std::pow(static_cast<double>(f), kDispCoeff);
+    };
+    return static_cast<float>((g(f_start) - g(f_end)) / (g(f_min) - g(f_max)));
 }
 
 float get_dmconv(float f_min, float f_max, float tsamp) {
-    const auto dm_conv =
-        static_cast<float>(kDispConst * (std::pow(f_min, kDispCoeff) -
-                                         std::pow(f_max, kDispCoeff)));
-    return tsamp / dm_conv;
+    const double dm_conv =
+        kDispConst * (std::pow(static_cast<double>(f_min), kDispCoeff) -
+                      std::pow(static_cast<double>(f_max), kDispCoeff));
+    return static_cast<float>(static_cast<double>(tsamp) / dm_conv);
 }
 
 template <typename T>
@@ -65,7 +67,7 @@ namespace {
 // Validated band of channel centres f_min + (c + 1/2) df, c < nchans, and
 // reference frequency (finite and positive).
 void check_band(
-    SizeType nchans, float f_min, float df, float tsamp, double f_ref) {
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref) {
     if (nchans == 0) {
         throw std::invalid_argument("nchans must be greater than 0");
     }
@@ -73,7 +75,7 @@ void check_band(
         throw std::invalid_argument("tsamp must be greater than 0");
     }
     if (!is_finite_bits(f_min) || !is_finite_bits(df) || !(f_min > 0.0F) ||
-        !(df > 0.0F)) {
+        !(df > 0.0)) {
         throw std::invalid_argument(
             "Frequencies must be positive and ascending (f_min > 0, df > 0)");
     }
@@ -87,9 +89,9 @@ void check_band(
 // K (f_c^-2 - f_ref^-2) / tsamp, in double. Negative for channels above
 // f_ref.
 double
-delay_rate(SizeType c, float f_min, float df, float tsamp, double f_ref) {
-    const double f = static_cast<double>(f_min) +
-                     (static_cast<double>(df) * (static_cast<double>(c) + 0.5));
+delay_rate(SizeType c, float f_min, double df, float tsamp, double f_ref) {
+    const double f =
+        static_cast<double>(f_min) + (df * (static_cast<double>(c) + 0.5));
     const double inv_ref = 1.0 / (f_ref * f_ref);
     return kDispConst / static_cast<double>(tsamp) *
            ((1.0 / (f * f)) - inv_ref);
@@ -119,7 +121,7 @@ void check_size(double samples, double dm) {
 SizeType generate_delay_offset(std::span<const float> dm_arr,
                                SizeType nchans,
                                float f_min,
-                               float df,
+                               double df,
                                float tsamp,
                                double f_ref) {
     check_band(nchans, f_min, df, tsamp, f_ref);
@@ -141,7 +143,7 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
 std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
                                            SizeType nchans,
                                            float f_min,
-                                           float df,
+                                           double df,
                                            float tsamp,
                                            double f_ref) {
     const auto offset =
@@ -168,7 +170,7 @@ std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
 }
 
 std::vector<float> generate_fractional_delay_table(
-    SizeType nchans, float f_min, float df, float tsamp, double f_ref) {
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref) {
     check_band(nchans, f_min, df, tsamp, f_ref);
     std::vector<float> frac_delays(nchans);
     for (SizeType c = 0; c < nchans; ++c) {
@@ -249,12 +251,24 @@ std::vector<float> generate_levin_dm_grid(float dm_start,
                 "Numerical collapse in generate_levin_dm_grid at DM={}", prev));
         }
         const double next_dm = ((b2 * prev) + std::sqrt(disc)) * denom_inv;
-        if (next_dm <= prev) {
+        if (!is_finite_bits(next_dm) || !(next_dm > prev)) {
             throw std::runtime_error(fmt::format(
                 "Zero step size encountered in generate_levin_dm_grid at DM={}",
                 prev));
         }
-        dm_table.push_back(static_cast<float>(next_dm));
+        float next_f = static_cast<float>(next_dm);
+        if (!(next_f > dm_table.back())) {
+            // Sub-ULP float32 step: advance by 1 ULP so the float32 grid
+            // stays strictly ascending and terminates.
+            next_f = std::nextafter(dm_table.back(),
+                                    std::numeric_limits<float>::max());
+        }
+        if (!is_finite_bits(next_f) || !(next_f > dm_table.back())) {
+            throw std::runtime_error(fmt::format(
+                "Zero step size encountered in generate_levin_dm_grid at DM={}",
+                prev));
+        }
+        dm_table.push_back(next_f);
     }
     return dm_table;
 }
@@ -300,22 +314,40 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
         const double b = std::min(end, static_cast<double>(levin[j + 1]));
         auto count     = static_cast<SizeType>(std::ceil((b - a) / step));
         if (count < min_run) {
-            // Too short for the NUFFT: refine it (never coarser).
-            step  = (b - a) / static_cast<double>(min_run);
-            count = min_run;
+            // Too short for the NUFFT: refine it (never coarser), floored at
+            // a representable float32 step so consecutive trials stay distinct.
+            const auto bf = static_cast<float>(b);
+            const double min_step =
+                static_cast<double>(
+                    std::nextafter(bf, std::numeric_limits<float>::max())) -
+                static_cast<double>(bf);
+            const double refined = (b - a) / static_cast<double>(min_run);
+            if (refined >= min_step) {
+                step  = refined;
+                count = min_run;
+            } else {
+                step  = std::max(step, min_step);
+                count = static_cast<SizeType>(std::ceil((b - a) / step));
+            }
         }
         count = std::max<SizeType>(count, 1);
         while (a + (step * static_cast<double>(count)) < b) {
             ++count;
         }
         for (SizeType q = 0; q < count; ++q) {
-            out.push_back(
-                static_cast<float>(a + (step * static_cast<double>(q))));
+            const auto v =
+                static_cast<float>(a + (step * static_cast<double>(q)));
+            if (out.empty() || v > out.back()) {
+                out.push_back(v);
+            }
         }
         a += step * static_cast<double>(count);
     }
     // The last point closes the final run (exactly one more step).
-    out.push_back(static_cast<float>(a));
+    const auto last = static_cast<float>(a);
+    if (out.empty() || last > out.back()) {
+        out.push_back(last);
+    }
     return out;
 }
 

@@ -256,7 +256,8 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
 #pragma unroll
                     for (int j = 0; j < kPer; ++j) {
                         acc[q][j] +=
-                            lf.w * (p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s]);
+                            lf.w * static_cast<float>(p[(kWarp * j) + 1] -
+                                                      p[(kWarp * j) - lf.s]);
                     }
                 } else {
                     const auto w = static_cast<TOut>(lf.w);
@@ -372,7 +373,8 @@ __global__ void kernel_direct_write_ring(TW* __restrict__ win_ring,
                                          const Input waterfall,
                                          int nchans,
                                          int active,
-                                         uint64_t pos) {
+                                         uint64_t pos,
+                                         int* nonpacked_flag = nullptr) {
     const int t     = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
     const int c     = static_cast<int>(blockIdx.y);
     const auto beam = static_cast<int64_t>(blockIdx.z);
@@ -381,8 +383,14 @@ __global__ void kernel_direct_write_ring(TW* __restrict__ win_ring,
     }
     const int32_t h = ring_len[c];
     const auto slot = direct_ring_slot(static_cast<int64_t>(pos) + t, h);
+    const float v   = waterfall.load((beam * nchans) + c, t);
+    if constexpr (!kFDMTPackedInput<Input> && std::is_same_v<TW, float>) {
+        if (nonpacked_flag != nullptr && !fdmt_cuda::is_u16_integer_f32(v)) {
+            *nonpacked_flag = 1;
+        }
+    }
     win_ring[(beam * ring_beam_stride) + ring_off[c] + slot] =
-        static_cast<TW>(waterfall.load((beam * nchans) + c, t));
+        static_cast<TW>(v);
 }
 
 /**
@@ -540,7 +548,8 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
 #pragma unroll
                     for (int j = 0; j < kPer; ++j) {
                         acc[q][j] +=
-                            lf.w * (p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s]);
+                            lf.w * static_cast<float>(p[(kWarp * j) + 1] -
+                                                      p[(kWarp * j) - lf.s]);
                     }
                 } else {
                     const auto w = static_cast<TOut>(lf.w);

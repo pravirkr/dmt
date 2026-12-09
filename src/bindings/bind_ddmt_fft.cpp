@@ -304,6 +304,15 @@ void bind_ddmt_fft(py::module_& mod) {
             "How the channel sum runs: 'nufft', 'piecewise_nufft' or "
             "'brute'.")
         .def_property_readonly(
+            "dm_grid_final",
+            [](const DDMTFFT& e) { return as_pyarray(e.get_dm_grid_final()); },
+            "float64 trial DMs actually evaluated (uniform arithmetic "
+            "progressions on NUFFT runs; requested plan DMs on brute trials).")
+        .def(
+            "get_dm_grid_final",
+            [](const DDMTFFT& e) { return as_pyarray(e.get_dm_grid_final()); },
+            "Return the float64 trial DMs actually evaluated.")
+        .def_property_readonly(
             "guard", [](const DDMTFFT& e) { return e.get_options().guard; })
         .def_property_readonly(
             "tolerance",

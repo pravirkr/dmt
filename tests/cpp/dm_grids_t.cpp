@@ -365,4 +365,26 @@ TEST_CASE("generate_dm_grid: piecewise end steps stay representable in float32",
     }
 }
 
+TEST_CASE("generate_dm_grid and calculate_snr_loss respect box_smearing=false",
+          "[grid][cpu]") {
+    auto with_box         = lband();
+    with_box.pulse_width  = 0.0;
+    with_box.box_smearing = true;
+    auto no_box           = with_box;
+    no_box.box_smearing   = false;
+    const auto g_box      = plans::generate_dm_grid(with_box, 0.0, 1000.0);
+    const auto g_nobox    = plans::generate_dm_grid(no_box, 0.0, 1000.0);
+    CHECK(g_nobox.size() > g_box.size());
+    const auto mids      = midpoints(g_nobox);
+    const auto l_nobox   = plans::calculate_snr_loss(no_box, g_nobox, mids);
+    const auto mids_box  = midpoints(g_box);
+    const auto l_with    = plans::calculate_snr_loss(with_box, g_box, mids_box);
+    const auto l_without = plans::calculate_snr_loss(no_box, g_box, mids_box);
+    CHECK(*std::ranges::max_element(l_nobox) <= no_box.max_snr_loss * 1.15);
+    CHECK(*std::ranges::max_element(l_without) >
+          *std::ranges::max_element(l_with));
+    CHECK(*std::ranges::max_element(l_nobox) <
+          *std::ranges::max_element(l_without));
+}
+
 } // namespace dmt

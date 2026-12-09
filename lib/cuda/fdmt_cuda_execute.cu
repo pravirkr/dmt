@@ -73,7 +73,8 @@ kernel_init_fdmt(const Input waterfall,
             return waterfall.load(wf_row, t);
         }
         if constexpr (Mode == FDMTMode::kRoll) {
-            return waterfall.load(wf_row, t + nsamps);
+            const int r = t % nsamps;
+            return waterfall.load(wf_row, r < 0 ? r + nsamps : r);
         } else if constexpr (Mode == FDMTMode::kValid) {
             return (hist != nullptr) ? hist[hist_offset + hist_len + t] : 0.0F;
         } else {
@@ -902,11 +903,13 @@ void FDMTCudaEngine::execute_d(cuda::std::span<const uint8_t> waterfall_d,
     const FDMTInputPacked input{.data      = waterfall_d.data(),
                                 .row_bytes = static_cast<int>(row_bytes),
                                 .nbits     = static_cast<int>(nbits)};
-    run_block(input,
-              (m_int_tree && !(m_direct && m_direct->skewed))
-                  ? m_int_levels[nbits]
-                  : m_float_levels,
-              dmt_d, stream);
+    const bool float_hist_in_reach = resolve_direct_nonpacked_f32(stream);
+    run_block(
+        input,
+        (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
+            ? m_int_levels[nbits]
+            : m_float_levels,
+        dmt_d, stream);
 }
 
 void FDMTCudaEngine::execute(DeviceSpan<const float> d_waterfall,
@@ -1267,6 +1270,22 @@ void FDMTCudaEngine::layout_levels(const std::vector<Elem>& types, float* dmt) {
                           .type = Elem::kF32};
 }
 
+void FDMTCudaEngine::check_previous_block_finished() const {
+    // In "valid" mode every block must reach the root before the next
+    // one starts or history is saved: levels a stepper run never executed
+    // would skip this block's history update, leaving torn cross-block state.
+    if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
+        throw std::logic_error(fmt::format(
+            "FDMT (" DMT_GPU_NAME
+            "): the previous block's stepper run stopped at "
+            "level {} of {}. In mode='valid' every block must be finalized "
+            "before the next reset()/execute()/save_history(), or its "
+            "cross-block history is lost. Call finalize(), or reset_history() "
+            "to abandon the stream.",
+            m_current_level, total_levels() - 1));
+    }
+}
+
 template <typename Input>
 void FDMTCudaEngine::start(const Input& input,
                            const std::vector<Elem>& types,
@@ -1275,21 +1294,7 @@ void FDMTCudaEngine::start(const Input& input,
                            cudaStream_t stream,
                            bool fuse) {
     const gpu_utils::ScopedDevice dev(m_device_id);
-    // In "valid" mode every block must reach the root before the next
-    // one starts: levels a stepper run never executed would skip this
-    // block's history update, and the next block would read the
-    // two-blocks-old ping-pong buffer.
-    if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
-        throw std::logic_error(fmt::format(
-            "FDMT (" DMT_GPU_NAME
-            "): the previous block's stepper run stopped at "
-            "level "
-            "{} of {}. In mode='valid' every block must be finalized "
-            "before the next reset()/execute(), or its cross-block "
-            "history is lost. Call finalize(), or reset_history() to "
-            "abandon the stream.",
-            m_current_level, total_levels() - 1));
-    }
+    check_previous_block_finished();
     m_stream           = stream;
     m_active           = active;
     m_current_level    = 0;
@@ -1336,7 +1341,10 @@ void FDMTCudaEngine::start(const Input& input,
             advance_level0_history(input, stream);
         }
         if constexpr (detail::kFDMTPackedInput<Input>) {
-            m_direct_nbits = static_cast<SizeType>(input.nbits);
+            m_direct_nbits =
+                (m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until)
+                    ? 0
+                    : static_cast<SizeType>(input.nbits);
         } else {
             m_direct_nbits = 0;
         }
@@ -1352,6 +1360,15 @@ void FDMTCudaEngine::start(const Input& input,
             initialise_device<Input, T0>(
                 input, reinterpret_cast<T0*>(m_levels_d[0].base), stream);
         });
+    }
+    if (m_mode == FDMTMode::kValid && m_direct) {
+        if constexpr (!detail::kFDMTPackedInput<Input>) {
+            const uint64_t horizon =
+                m_next_pos + static_cast<uint64_t>(m_direct->window) +
+                (m_direct->skewed ? static_cast<uint64_t>(m_chunk) : 0ULL);
+            m_direct_f32_until = std::max(m_direct_f32_until, horizon);
+            m_direct_f32_dirty = true;
+        }
     }
     if (m_direct && !m_direct->skewed) {
         advance_direct_window(input, stream);

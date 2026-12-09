@@ -23,7 +23,7 @@ using ComplexType = std::complex<float>;
 
 // Constants for dispersion calculations, in s MHz^2 cm^3 / pc. All are double:
 // convert explicitly where a float is needed.
-inline constexpr float kDispCoeff = -2.0F;
+inline constexpr double kDispCoeff = -2.0;
 inline constexpr double kDispConstLK =
     4.1488080e3; // L&K Handbook of Pulsar Astronomy
 inline constexpr double kDispConstMT =

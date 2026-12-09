@@ -97,7 +97,9 @@ void validate_range(double dm_min, double dm_max) {
  */
 class LossModel {
 public:
-    explicit LossModel(const DMGridConfig& c) : m_w0(c.pulse_width / c.tsamp) {
+    explicit LossModel(const DMGridConfig& c)
+        : m_w0(c.pulse_width / c.tsamp),
+          m_box_smearing(c.box_smearing) {
         const double df = (c.f_max - c.f_min) / static_cast<double>(c.nchans);
         std::vector<double> r_all;
         std::vector<double> s_all;
@@ -162,9 +164,10 @@ public:
         a.width.resize(m);
         std::array<double, kNumWidths> var{};
         for (SizeType g = 0; g < m; ++g) {
-            const double s = u * m_s[g];
-            const double l = 1.0 + s;
-            a.width[g] = std::sqrt(((m_w0 * m_w0) + 1.0 + (2.0 * s * s)) / 6.0);
+            const double s      = u * m_s[g];
+            const double l      = m_box_smearing ? (1.0 + s) : 1.0;
+            const double s_term = m_box_smearing ? (2.0 * s * s) : (s * s);
+            a.width[g] = std::sqrt(((m_w0 * m_w0) + 1.0 + s_term) / 6.0);
             for (SizeType w = 0; w < kNumWidths; ++w) {
                 const double mn = std::min(l, kWidths[w]);
                 const double mx = std::max(l, kWidths[w]);
@@ -287,6 +290,7 @@ public:
 
 private:
     double m_w0;
+    bool m_box_smearing{true};
     std::vector<double> m_n;
     std::vector<double> m_r;
     std::vector<double> m_s;

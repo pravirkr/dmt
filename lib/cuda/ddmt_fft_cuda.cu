@@ -489,7 +489,7 @@ public:
           m_device_id(cfg.exec.device),
           m_nbeams(cfg.nbeams),
           m_opts(cfg.options),
-          m_model(plan, cfg.options.guard),
+          m_model(plan, cfg.options.guard, cfg.options.method),
           m_nchans(plan.get_nchans()),
           m_ndm(m_model.dm.size()),
           m_nact(m_model.active.size()),
@@ -545,6 +545,10 @@ public:
     }
     [[nodiscard]] std::string_view method_used() const noexcept override {
         return detail::ddmt_fft_method_used(m_nruns_model, m_brute_rows.size());
+    }
+    [[nodiscard]] const std::vector<double>&
+    dm_grid_final() const noexcept override {
+        return m_model.dm;
     }
 
     [[nodiscard]] DDMTFFTMemoryUsage memory_usage() const noexcept override {
@@ -847,7 +851,8 @@ private:
     void add_run(const ddmt_fft::UniformRun& r) {
         auto& p = m_plans[r.count];
         if (!p) {
-            p = std::make_unique<nufft::Type1Plan>(r.count, m_opts.tolerance);
+            p = std::make_unique<nufft::Type1Plan>(r.count, m_opts.tolerance,
+                                                   /*with_cpu_fft=*/false);
         }
         const auto limit = spread_smem_limit();
         if (p->fine_grid() * sizeof(float2) > limit) {

@@ -369,9 +369,10 @@ public:
     void reset_history() noexcept {
         std::fill(m_ring.begin(), m_ring.end(), std::byte{0});
         std::fill(m_ring_f.begin(), m_ring_f.end(), 0.0F);
-        m_stream_pos   = 0;
-        m_nonint_until = 0;
-        m_valid_nsamps = std::numeric_limits<SizeType>::max();
+        m_stream_pos      = 0;
+        m_nonint_until    = 0;
+        m_nonpacked_until = 0;
+        m_valid_nsamps    = std::numeric_limits<SizeType>::max();
     }
 
     // ---- streaming history save/load ------------------------------------
@@ -478,8 +479,8 @@ public:
     reduction(&& : exact)
             for (SizeType i = 0; i < words; ++i) {
                 const float v = ring[i];
-                exact         = exact && v >= 0.0F && v < kHistWordRange &&
-                                v == std::floor(v);
+                exact = exact && utils::is_finite_bits(v) && v >= 0.0F &&
+                        v < kHistWordRange && v == std::floor(v);
             }
             if (!exact) {
                 throw std::invalid_argument(
@@ -494,9 +495,12 @@ public:
     reduction(min : lo) reduction(max : hi) reduction(&& : ints)
             for (SizeType i = 0; i < tot; ++i) {
                 const float v = ring[i];
-                lo            = std::min(lo, v);
-                hi            = std::max(hi, v);
-                ints          = ints && v == std::nearbyint(v);
+                const bool ok = utils::is_finite_bits(v);
+                ints          = ints && ok && v == std::nearbyint(v);
+                if (ok) {
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
             }
             if (ints && lo >= 0.0F && hi <= 255.0F) {
                 need = 1;
@@ -531,6 +535,8 @@ public:
         std::copy_n(ring + words, m_ring_f.size(), m_ring_f.begin());
         m_stream_pos   = pos;
         m_nonint_until = pos + rem;
+        m_nonpacked_until =
+            (elem != sizeof(float) || need <= 2) ? pos : (pos + max_reach());
     }
 
     /// Bytes the engine allocates (the output is the caller's).
@@ -1213,8 +1219,8 @@ private:
                 const auto s_hi = m_win.s_hi[l][row];
                 const auto t    = c.tail_buf_offset / stride_in;
                 Op op{};
-                op.out = static_cast<uint32_t>(l == m_root ? c.buf_offset
-                                                           : m_row_off[l][row]);
+                op.out =
+                    l == m_root ? 0U : static_cast<uint32_t>(m_row_off[l][row]);
                 op.ring_off     = kOpNone;
                 op.spread       = 0;
                 op.local_spread = static_cast<uint32_t>(
@@ -1432,23 +1438,38 @@ private:
     /// Float input takes the exact integer running sums only when the block
     /// and every ring sample a row can still read are integers: non-integer
     /// input stays within reach for max_reach() samples after it ends.
+    /// Packed input into a float ring likewise stays on double sums while
+    /// any negative, fractional or > 65535 float sample remains in reach.
     struct BlockKind {
         bool int_block{false}; ///< float block of exact small integers
+        bool u16_block{false}; ///< float block of exact integers in [0, 65535]
         bool int_sums{false};  ///< ... and no non-integer history in reach
     };
     [[nodiscard]] BlockKind block_kind(const Input& in) const noexcept {
         BlockKind k;
         if (in.f32 != nullptr) {
-            // Zeros are exact integers, as integer_valued() finds them.
-            k.int_block = in.zero || integer_valued(in.f32, std::min(in.n_valid,
-                                                                     m_nsamps));
-            k.int_sums  = k.int_block && m_stream_pos >= m_nonint_until;
+            // Zeros are exact integers, as scan_float_block() finds them.
+            if (in.zero) {
+                k.int_block = true;
+                k.u16_block = true;
+            } else {
+                const auto scan =
+                    scan_float_block(in.f32, std::min(in.n_valid, m_nsamps));
+                k.int_block = scan.signed_int;
+                k.u16_block = scan.unsigned_u16;
+            }
+            k.int_sums = k.int_block && m_stream_pos >= m_nonint_until;
         }
         return k;
     }
     void end_block(const Input& in, const BlockKind& k) noexcept {
-        if (in.f32 != nullptr && !k.int_block) {
-            m_nonint_until = m_stream_pos + max_reach();
+        if (in.f32 != nullptr) {
+            if (!k.int_block) {
+                m_nonint_until = m_stream_pos + max_reach();
+            }
+            if (!k.u16_block) {
+                m_nonpacked_until = m_stream_pos + max_reach();
+            }
         }
     }
 
@@ -1483,9 +1504,9 @@ private:
     void level_k_for(const Input& in, const BlockKind& kind, SizeType n) {
         if (m_ring_elem == sizeof(float)) {
             if constexpr (std::is_same_v<StateT, float>) {
-                if (in.packed != nullptr) {
+                if (in.packed != nullptr && m_stream_pos >= m_nonpacked_until) {
                     level_k<float, uint32_t, true, float>(n);
-                } else if (kind.int_sums) {
+                } else if (in.packed == nullptr && kind.int_sums) {
                     level_k<float, uint32_t, false, float>(n);
                 } else {
                     level_k<float, double, false, float>(n);
@@ -1577,14 +1598,19 @@ private:
         sink.consume(l, in);
     }
 
-    /// True when every valid sample [0, n_valid) of each channel row is a
-    /// finite integer small enough for every level-0 box sum to stay below
-    /// 2^31 (the uint32 running-sum difference is then the exact box sum):
-    /// |x| < 2^31 / L_max, L_max the widest level-0 box.
-    [[nodiscard]] bool integer_valued(const float* wf,
-                                      SizeType n_valid) const noexcept {
+    /// Checks whether every valid sample [0, n_valid) of each channel row is:
+    /// - `signed_int`: a finite integer small enough for every level-0 box sum
+    ///   to stay below 2^31 (|x| < 2^31 / L_max);
+    /// - `unsigned_u16`: a finite integer in [0, 65535] safe for a subsequent
+    ///   packed block's unsigned uint32_t running sums.
+    struct FloatScan {
+        bool signed_int{true};
+        bool unsigned_u16{true};
+    };
+    [[nodiscard]] FloatScan scan_float_block(const float* wf,
+                                             SizeType n_valid) const noexcept {
         if (n_valid == 0) {
-            return true;
+            return {};
         }
         const auto& pc    = m_plan.get_container();
         const auto l_max  = static_cast<float>((pc.level0_boxes.empty()
@@ -1592,31 +1618,38 @@ private:
                                                     : pc.level0_max_box_s) +
                                                1);
         const float bound = 2147483648.0F / l_max;
-        bool ok           = true;
+        bool ok_int       = true;
+        bool ok_u16       = true;
         if (n_valid >= m_nsamps) {
             const SizeType n = m_nchans * m_nsamps;
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)              \
-    reduction(&& : ok)
+    reduction(&& : ok_int) reduction(&& : ok_u16)
             for (SizeType i = 0; i < n; ++i) {
                 const float v = wf[i];
-                ok = ok && utils::is_finite_bits(v) && std::fabs(v) < bound &&
-                     v == std::nearbyint(v);
+                const bool is_it =
+                    utils::is_finite_bits(v) && v == std::nearbyint(v);
+                ok_int = ok_int && is_it && std::fabs(v) < bound;
+                ok_u16 = ok_u16 && is_it && v >= 0.0F && v <= 65535.0F;
             }
-            return ok;
+            return {.signed_int = ok_int, .unsigned_u16 = ok_u16};
         }
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)              \
-    reduction(&& : ok)
+    reduction(&& : ok_int) reduction(&& : ok_u16)
         for (SizeType c = 0; c < m_nchans; ++c) {
             const float* row = wf + (c * m_nsamps);
-            bool row_ok      = true;
+            bool row_int     = true;
+            bool row_u16     = true;
             for (SizeType t = 0; t < n_valid; ++t) {
                 const float v = row[t];
-                row_ok        = row_ok && utils::is_finite_bits(v) &&
-                                std::fabs(v) < bound && v == std::nearbyint(v);
+                const bool is_it =
+                    utils::is_finite_bits(v) && v == std::nearbyint(v);
+                row_int = row_int && is_it && std::fabs(v) < bound;
+                row_u16 = row_u16 && is_it && v >= 0.0F && v <= 65535.0F;
             }
-            ok = ok && row_ok;
+            ok_int = ok_int && row_int;
+            ok_u16 = ok_u16 && row_u16;
         }
-        return ok;
+        return {.signed_int = ok_int, .unsigned_u16 = ok_u16};
     }
 
     template <typename StateT = float>
@@ -2346,9 +2379,10 @@ private:
     template <typename StateT = float>
     void merge_level(SizeType l, SizeType n, StateT* dmt, SizeType t0) {
         const StateT* in      = half<StateT>(l - 1);
-        const bool search_out = (l == m_root && dmt == nullptr);
+        const bool is_root    = (l == m_root);
+        const bool search_out = (is_root && dmt == nullptr);
         StateT* out_half =
-            (l == m_root && dmt != nullptr) ? dmt + t0 : half<StateT>(l);
+            (is_root && dmt != nullptr) ? dmt + t0 : half<StateT>(l);
         const auto& ops = m_ops[l];
 #pragma omp parallel num_threads(m_nthreads)
         {
@@ -2356,8 +2390,9 @@ private:
             for (SizeType k = 0; k < ops.size(); ++k) {
                 const Op& op = ops[k];
                 StateT* __restrict__ out =
-                    search_out
-                        ? (out_half + (static_cast<SizeType>(op.row) * m_chunk))
+                    is_root
+                        ? (out_half + (static_cast<SizeType>(op.row) *
+                                       (dmt != nullptr ? m_nsamps : m_chunk)))
                         : (out_half + op.out);
                 const SizeType m                = n + op.local_spread;
                 const StateT* __restrict__ tail = in + op.tail;
@@ -2397,7 +2432,8 @@ private:
     SizeType m_state_elem{sizeof(float)};
     SizeType m_nbits{32};
     SizeType m_ring_elem{sizeof(float)};
-    SizeType m_nonint_until{0}; ///< stream position (see BlockKind)
+    SizeType m_nonint_until{0};    ///< stream position (see BlockKind)
+    SizeType m_nonpacked_until{0}; ///< stream position (float->packed guard)
     FDMTSkewWindows m_win;
     FDMTSkewWindows m_loc_win;
 

@@ -1,4 +1,6 @@
+#include <bit>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <random>
 #include <span>
@@ -52,15 +54,16 @@ struct SkewRig {
                "valid") {}
 
     [[nodiscard]] std::unique_ptr<algorithms::detail::FDMTEngine>
-    gpu(bool skewed, SizeType ch = 0) const {
+    gpu(bool skewed, SizeType ch = 0, bool smear = true) const {
         algorithms::detail::FDMTEngineConfig cfg{};
-        cfg.exec         = test::gpu_exec();
-        cfg.nbeams       = nbeams;
-        cfg.chunk_nsamps = ch == 0 ? chunk : ch;
-        cfg.fuse_levels  = skewed ? kFDMTAutoFuse : 0;
-        cfg.path         = skewed ? algorithms::detail::FDMTPath::kSkewed
-                                  : algorithms::detail::FDMTPath::kTree;
-        auto e           = algorithms::detail::make_fdmt_gpu(plan, cfg);
+        cfg.use_box_smearing = smear;
+        cfg.exec             = test::gpu_exec();
+        cfg.nbeams           = nbeams;
+        cfg.chunk_nsamps     = ch == 0 ? chunk : ch;
+        cfg.fuse_levels      = skewed ? kFDMTAutoFuse : 0;
+        cfg.path             = skewed ? algorithms::detail::FDMTPath::kSkewed
+                                      : algorithms::detail::FDMTPath::kTree;
+        auto e               = algorithms::detail::make_fdmt_gpu(plan, cfg);
         INFO("path: " << e->search_path());
         REQUIRE(e->path() == cfg.path);
         return e;
@@ -200,6 +203,12 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
         auto inf_hdr = hist;
         inf_hdr[6]   = std::numeric_limits<float>::infinity();
         REQUIRE_THROWS_AS(a->load_history(inf_hdr), std::invalid_argument);
+        // Cross-use_box_smearing history is rejected even when sizes match.
+        auto no_smear = rig.gpu(true, 0, /*smear=*/false);
+        if (no_smear->history_state_size() == hsize) {
+            REQUIRE_THROWS_AS(no_smear->load_history(hist),
+                              std::invalid_argument);
+        }
     }
 
     SECTION("switching input type keeps the stream (matches CPU skew)") {
@@ -217,6 +226,72 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
             CAPTURE(i); // odd blocks are packed
             test::require_exact(rig.run(*gpu, b, packed),
                                 rig.run(*cpu, b, packed));
+        }
+    }
+
+    SECTION("float->packed transition with negative/fractional/large history") {
+        const SkewRig rig(1, 128);
+        auto gpu = rig.gpu(true);
+        auto cpu = rig.cpu(true);
+        std::vector<float> fblk(SkewRig::kChans * SkewRig::kSamps);
+        for (SizeType i = 0; i < fblk.size(); ++i) {
+            if (i % 3 == 0) {
+                fblk[i] = -5.5F;
+            } else if (i % 3 == 1) {
+                fblk[i] = 2.25F;
+            } else {
+                fblk[i] = 70000.0F;
+            }
+        }
+        std::vector<float> g0(rig.dmt_size());
+        std::vector<float> c0(rig.dmt_size());
+        gpu->execute(fblk, g0);
+        cpu->execute(fblk, c0);
+        for (SizeType i = 0; i < g0.size(); ++i) {
+            REQUIRE(std::abs(g0[i] - c0[i]) <=
+                    1e-2F * std::max(1.0F, std::abs(c0[i])));
+        }
+        const auto pblk = rig.block(gen);
+        const auto g1   = rig.run(*gpu, pblk, /*packed=*/true);
+        const auto c1   = rig.run(*cpu, pblk, /*packed=*/true);
+        for (SizeType i = 0; i < g1.size(); ++i) {
+            REQUIRE(std::abs(g1[i] - c1[i]) <=
+                    1e-2F * std::max(1.0F, std::abs(c1[i])));
+        }
+    }
+
+    SECTION("skewed GPU execute_tail ignores NaN padding after n_tail") {
+        const SkewRig rig(1, 128);
+        auto gpu      = rig.gpu(true);
+        auto gpu_ref  = rig.gpu(true);
+        const auto b0 = rig.block(gen);
+        (void)rig.run(*gpu, b0, false);
+        (void)rig.run(*gpu_ref, b0, false);
+
+        const SizeType n_tail = 200;
+        const float nan_f     = std::bit_cast<float>(0x7FC00000U);
+        std::vector<float> tail_nan(SkewRig::kChans * SkewRig::kSamps, nan_f);
+        std::vector<float> tail_zero(SkewRig::kChans * SkewRig::kSamps, 0.0F);
+        for (SizeType c = 0; c < SkewRig::kChans; ++c) {
+            for (SizeType t = 0; t < n_tail; ++t) {
+                const float v = static_cast<float>((c + t) % 7);
+                tail_nan[(c * SkewRig::kSamps) + t]  = v;
+                tail_zero[(c * SkewRig::kSamps) + t] = v;
+            }
+        }
+        std::vector<float> out_nan(rig.dmt_size());
+        std::vector<float> out_zero(rig.dmt_size());
+        gpu->set_valid_nsamps(n_tail);
+        gpu->execute(tail_nan, out_nan);
+        gpu->set_valid_nsamps(std::numeric_limits<SizeType>::max());
+        gpu_ref->execute(tail_zero, out_zero);
+        // Causal outputs [0, n_tail) must be bit-exact and free of NaN.
+        const SizeType ndms = rig.plan.get_dmt_ndms();
+        for (SizeType d = 0; d < ndms; ++d) {
+            for (SizeType t = 0; t < n_tail; ++t) {
+                const SizeType idx = (d * SkewRig::kSamps) + t;
+                REQUIRE(out_nan[idx] == out_zero[idx]);
+            }
         }
     }
 }

@@ -484,7 +484,7 @@ void fit_segments(const Geometry& geom,
                 static_cast<double>(max_memory) / kGiB));
         }
         const SizeType n = std::min(geom.n_fft, hop() + discard + geom.guard);
-        if (n / 2 < n_min) {
+        if (n <= n_min) {
             throw std::invalid_argument(fmt::format(
                 "{}: this configuration needs {:.2f} GiB with the shortest "
                 "overlap-save segments tried ({} samples), over "
@@ -493,7 +493,7 @@ void fit_segments(const Geometry& geom,
                 static_cast<double>(max_memory) / kGiB));
         }
         const SizeType prev = hop();
-        max_segment         = n / 2;
+        max_segment         = std::max(n / 2, n_min);
         rebuild();
         if (bytes() > max_memory && hop() >= prev) {
             throw std::logic_error(fmt::format(

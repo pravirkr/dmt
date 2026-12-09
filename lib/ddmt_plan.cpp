@@ -256,8 +256,10 @@ private:
         canonicalize_mask(m_container.kill_mask);
         // Channel c is centred at f_min + (c + 1/2) df; output times refer
         // to f_ref (get_f_ref(), get_time_offset()).
-        const auto df    = (m_f_max - m_f_min) / static_cast<float>(m_nchans);
-        const auto f_ref = static_cast<double>(m_f_ref);
+        const double df =
+            (static_cast<double>(m_f_max) - static_cast<double>(m_f_min)) /
+            static_cast<double>(m_nchans);
+        const auto f_ref        = static_cast<double>(m_f_ref);
         m_container.time_offset = utils::generate_delay_offset(
             m_container.dm_arr, m_nchans, m_f_min, df, m_tsamp, f_ref);
         m_container.delay_table = utils::generate_delay_table(

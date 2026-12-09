@@ -350,7 +350,7 @@ public:
                              sizeof(ComplexType),
                 .history   = m_deferred.size(m_overlap) * sizeof(float),
                 .workspace = work,
-                .output    = 0};
+                .output    = m_nbeams * m_plan->get_dmt_size() * sizeof(float)};
     }
 
     void reset(std::span<const uint8_t> packed,

@@ -173,15 +173,23 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
     }
     const auto& pc =
         !relaid.state_shape.empty() ? relaid : m_plan.get_container();
-    m_row_len0   = pc.state_shape[0].nsamps;
-    m_half_elems = 0;
+    m_row_len0                      = pc.state_shape[0].nsamps;
+    m_half_elems                    = 0;
+    SizeType max_active_level_elems = 0;
     for (SizeType l = 0; l < niters; ++l) {
         if (m_direct && m_direct->skewed && l < m_direct->levels) {
             continue;
         }
+        const bool is_win_top = m_direct && m_direct->skewed && m_top &&
+                                m_top->skewed && m_top->target == niters &&
+                                m_top->windowed && l == m_top->level;
+        if (is_win_top) {
+            max_active_level_elems =
+                std::max(max_active_level_elems, pc.state_shape[l].nelements);
+            continue;
+        }
         if (m_direct && m_direct->skewed && m_top && m_top->skewed &&
-            m_top->target == niters &&
-            (m_top->windowed ? l == m_top->level : l > m_top->level)) {
+            m_top->target == niters && !m_top->windowed && l > m_top->level) {
             continue;
         }
         const bool skew_level = m_direct && m_direct->skewed && m_top &&
@@ -191,9 +199,10 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
                        : (m_search_upper ? detail::fdmt_regular_coords(pc, l)
                                          : pc.state_shape[l].ncoords) *
                              pc.state_shape[l].nsamps;
-        m_half_elems = std::max(m_half_elems, elems);
+        m_half_elems           = std::max(m_half_elems, elems);
+        max_active_level_elems = std::max(max_active_level_elems, elems);
     }
-    check_int32_extents();
+    check_int32_extents(max_active_level_elems);
     // The two state halves: level l < niters lives in half l % 2; the
     // root is written straight into the caller's dmt buffer.
     m_state_internal_d.resize(((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
@@ -369,7 +378,8 @@ FDMTMemoryUsage FDMTCudaEngine::get_memory_usage() const noexcept {
     };
 }
 
-void FDMTCudaEngine::check_int32_extents() const {
+void FDMTCudaEngine::check_int32_extents(
+    SizeType max_active_level_elems) const {
     constexpr auto kMax =
         static_cast<SizeType>(std::numeric_limits<int32_t>::max());
     const auto check = [&](SizeType value, std::string_view what) {
@@ -382,7 +392,7 @@ void FDMTCudaEngine::check_int32_extents() const {
                 what, value, kMax));
         }
     };
-    check(m_half_elems, "state level");
+    check(std::max(m_half_elems, max_active_level_elems), "state level");
     if (!m_search_only) {
         // The search consumes chunk-sized levels; only a root-writing
         // execute indexes the full-block output plane.
@@ -990,6 +1000,14 @@ bool FDMTCudaEngine::configure_windowed_top(plans::FDMTPlanContainer& relaid,
         }
         t->carry_off = c_off;
         t->carry_len = c_len;
+        uint64_t h   = 1469598103934665603ULL;
+        for (const int32_t len : c_len) {
+            const auto x = static_cast<uint64_t>(len);
+            for (int i = 0; i < 8; ++i) {
+                h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
+            }
+        }
+        t->ring_len_hash = h;
     }
     t->emit_off.resize(root);
     t->emit_lag.resize(root);
@@ -1018,10 +1036,9 @@ SizeType FDMTCudaEngine::windowed_top_bytes() const noexcept {
     if (!m_top || !m_top->windowed) {
         return 0;
     }
-    SizeType b =
-        (m_top->win_top.size() + m_top->trials.size()) * sizeof(float) +
-        m_top->carry_off.size() * sizeof(SizeType) +
-        m_top->carry_len.size() * sizeof(int32_t);
+    SizeType b = (m_top->win_top.size() * sizeof(float)) +
+                 (m_top->carry_off.size() * sizeof(SizeType)) +
+                 (m_top->carry_len.size() * sizeof(int32_t));
     for (SizeType l = 0; l < m_top->emit_off.size(); ++l) {
         b += m_top->emit_off[l].size() * sizeof(SizeType) +
              m_top->emit_lag[l].size() * sizeof(uint64_t);
@@ -1169,6 +1186,16 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
     t->leaves      = plan.leaves;
     t->ring_len    = plan.ring_len;
     t->ring_off    = plan.ring_off;
+    {
+        uint64_t h = 1469598103934665603ULL;
+        for (const int32_t len : plan.ring_len) {
+            const auto x = static_cast<uint64_t>(len);
+            for (int i = 0; i < 8; ++i) {
+                h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
+            }
+        }
+        t->ring_len_hash = h;
+    }
     t->hist_leaves = plan.hist_leaves;
     // uint64_t rings (packed search) take two floats' storage each.
     t->ring.resize(
@@ -1234,7 +1261,9 @@ SizeType FDMTCudaEngine::direct_workspace_bytes() const noexcept {
     for (const auto& hc : d.hist_coords) {
         hist += hc.size() * sizeof(detail::FDMTDirectHistCoord);
     }
-    return (d.prefix.size() * sizeof(float)) +
+    return (d.prefix_f64.size() * sizeof(double)) +
+           (d.prefix_u32.size() * sizeof(uint32_t)) +
+           (d.nonpacked_flag.size() * sizeof(int)) +
            (d.subs.size() * sizeof(detail::FDMTDirectSub)) +
            ((d.leaf_off.size() + d.chan_ring_len.size()) * sizeof(int32_t)) +
            (d.chan_ring_off.size() * sizeof(int64_t)) +

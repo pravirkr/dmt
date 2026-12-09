@@ -419,7 +419,11 @@ public:
     /// "nufft", "piecewise_nufft" or "brute": how the grid's trials are
     /// summed, the same on every backend (a GPU engine transforms a run
     /// too long for shared memory as equal NUFFT sub-runs).
-    [[nodiscard]] virtual std::string_view method_used() const noexcept    = 0;
+    [[nodiscard]] virtual std::string_view method_used() const noexcept = 0;
+    /// Final trial DMs evaluated by this engine (exact arithmetic progression
+    /// on NUFFT runs; requested plan DMs on brute-force trials).
+    [[nodiscard]] virtual const std::vector<double>&
+    dm_grid_final() const noexcept                                         = 0;
     [[nodiscard]] virtual DDMTFFTMemoryUsage memory_usage() const noexcept = 0;
     // Estimate-only engines: sizes what a cold stream of calls of `nsamps`
     // holds once warm, replaying the calls' buffer requests.

@@ -869,4 +869,19 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
     REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
 }
 
+TEST_CASE("FDMTFFT GPU memory_usage().output reports output buffer size",
+          "[fdmt_fft_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const plans::FDMTPlan plan(kFMin, kFMax, 32, 256, kTsamp, 32);
+    const SizeType nbeams = 2;
+    const FDMTFFT f(plan, true, test::gpu_exec(), nbeams);
+    const auto mem = f.get_memory_usage();
+    CHECK(mem.output == nbeams * plan.get_dmt_size() * sizeof(float));
+    const auto est =
+        FDMTFFT::estimate_memory(plan, true, test::gpu_exec(), nbeams);
+    CHECK(est.usage.output == mem.output);
+}
+
 } // namespace dmt

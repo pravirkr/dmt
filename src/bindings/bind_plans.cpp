@@ -911,7 +911,7 @@ void bind_plans(py::module_& mod) {
                       double dm_min, double dm_max, double pulse_width,
                       double max_snr_loss, std::optional<double> tol,
                       double chan_dm, const py::object& kill_mask,
-                      bool piecewise, SizeType min_run) {
+                      bool piecewise, SizeType min_run, bool box_smearing) {
             auto c = grid_config(f_min, f_max, nchans, tsamp, pulse_width);
             c.max_snr_loss = max_snr_loss;
             c.tol          = tol.value_or(0.0);
@@ -919,12 +919,13 @@ void bind_plans(py::module_& mod) {
             c.kill_mask    = extract_kill_mask(kill_mask);
             c.piecewise    = piecewise;
             c.min_run      = min_run;
+            c.box_smearing = box_smearing;
             return as_pyarray(plans::generate_dm_grid(c, dm_min, dm_max));
         },
         "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_min"_a, "dm_max"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "max_snr_loss"_a = 0.05,
         "tol"_a = py::none(), "chan_dm"_a = 0.0, "kill_mask"_a = py::none(),
-        "piecewise"_a = false, "min_run"_a = 32,
+        "piecewise"_a = false, "min_run"_a = 32, "box_smearing"_a = true,
         R"doc(
         Trial DMs (pc cm^-3) from ``dm_min`` to ``dm_max``, ascending, by
         dmt's S/N-loss rule (``dmt::plans::generate_dm_grid``).
@@ -965,6 +966,9 @@ void bind_plans(py::module_& mod) {
             step halves or doubles, never coarser than the plain grid).
         min_run : int, optional
             Shortest uniform segment when ``piecewise`` (default 32).
+        box_smearing : bool, optional
+            Model FDMT's level-0 box smearing (default ``True``). Set
+            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------
@@ -1017,6 +1021,9 @@ void bind_plans(py::module_& mod) {
             Piecewise-uniform segments for :class:`DDMTFFT`.
         min_run : int, optional
             Shortest uniform segment when ``piecewise`` (default 32).
+        box_smearing : bool, optional
+            Model FDMT's level-0 box smearing (default ``True``). Set
+            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------
@@ -1025,13 +1032,15 @@ void bind_plans(py::module_& mod) {
         )doc");
     mod.def(
         "calculate_snr_loss",
-        [grid_config](const py::object& dm_test, const py::object& trial_dms,
+        [grid_config](const py::object& trial_dms, const py::object& dm_test,
                       double f_min, double f_max, SizeType nchans, double tsamp,
                       double pulse_width, double chan_dm,
-                      const py::object& kill_mask) -> py::object {
+                      const py::object& kill_mask,
+                      bool box_smearing) -> py::object {
             auto c      = grid_config(f_min, f_max, nchans, tsamp, pulse_width);
             c.chan_dm   = chan_dm;
             c.kill_mask = extract_kill_mask(kill_mask);
+            c.box_smearing = box_smearing;
             using Arr =
                 py::array_t<double, py::array::c_style | py::array::forcecast>;
             const auto trials = Arr::ensure(trial_dms);
@@ -1053,9 +1062,9 @@ void bind_plans(py::module_& mod) {
             std::ranges::copy(loss, out.mutable_data());
             return out;
         },
-        "dm_test"_a, "trial_dms"_a, "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a,
+        "trial_dms"_a, "dm_test"_a, "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "chan_dm"_a = 0.0,
-        "kill_mask"_a = py::none(),
+        "kill_mask"_a = py::none(), "box_smearing"_a = true,
         R"doc(
         Expected fractional S/N loss of pulses at ``dm_test`` searched with
         the trials ``trial_dms`` (sorted ascending), on the model of
@@ -1064,10 +1073,10 @@ void bind_plans(py::module_& mod) {
 
         Parameters
         ----------
-        dm_test : float or array_like
-            True DM(s) of the pulse (pc cm^-3).
         trial_dms : array_like
             Sorted 1-D trial DMs.
+        dm_test : float or array_like
+            True DM(s) of the pulse (pc cm^-3).
         f_min, f_max, nchans, tsamp
             Band (MHz) and sampling (s), as :func:`generate_dm_grid`.
         pulse_width : float, optional
@@ -1077,6 +1086,9 @@ void bind_plans(py::module_& mod) {
             DM the channels were coherently dedispersed to (default 0).
         kill_mask : array_like, optional
             Channels in use (nonzero keep, 0 dead).
+        box_smearing : bool, optional
+            Model FDMT's level-0 box smearing (default ``True``). Set
+            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------

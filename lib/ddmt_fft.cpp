@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -258,6 +259,9 @@ std::string DDMTFFT::summary() const {
 }
 std::string_view DDMTFFT::method_used() const noexcept {
     return m_impl->m_engine->method_used();
+}
+std::vector<double> DDMTFFT::get_dm_grid_final() const {
+    return m_impl->m_engine->dm_grid_final();
 }
 SizeType DDMTFFT::get_max_delay() const noexcept {
     return m_impl->m_engine->max_delay();

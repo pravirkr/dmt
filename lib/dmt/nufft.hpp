@@ -33,7 +33,9 @@ class Type1Plan {
 public:
     /// @param modes Number of output modes M (>= 1).
     /// @param tol Target relative accuracy (1e-7 .. 1e-2).
-    Type1Plan(SizeType modes, double tol);
+    /// @param with_cpu_fft Construct the CPU FFTWRowPlan (false for GPU or
+    ///        memory-estimate table-only callers).
+    Type1Plan(SizeType modes, double tol, bool with_cpu_fft = true);
     ~Type1Plan();
     Type1Plan(Type1Plan&&) noexcept;
     Type1Plan& operator=(Type1Plan&&) noexcept;

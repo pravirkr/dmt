@@ -105,7 +105,7 @@ public:
           m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_nbeams(cfg.nbeams),
           m_opts(cfg.options),
-          m_model(plan, cfg.options.guard),
+          m_model(plan, cfg.options.guard, cfg.options.method),
           m_nchans(plan.get_nchans()),
           m_ndm(m_model.dm.size()),
           m_nact(m_model.active.size()),
@@ -133,8 +133,8 @@ public:
             }
             auto& plan_r = m_plans[r.count];
             if (!plan_r) {
-                plan_r = std::make_unique<nufft::Type1Plan>(r.count,
-                                                            m_opts.tolerance);
+                plan_r = std::make_unique<nufft::Type1Plan>(
+                    r.count, m_opts.tolerance, !cfg.defer_allocation);
             }
             m_runs.push_back({r, plan_r.get()});
             std::fill_n(by_nufft.begin() + static_cast<std::ptrdiff_t>(r.begin),
@@ -173,6 +173,10 @@ public:
     }
     [[nodiscard]] std::string_view method_used() const noexcept override {
         return detail::ddmt_fft_method_used(m_runs.size(), m_brute_dms.size());
+    }
+    [[nodiscard]] const std::vector<double>&
+    dm_grid_final() const noexcept override {
+        return m_model.dm;
     }
 
     [[nodiscard]] DDMTFFTMemoryUsage memory_usage() const noexcept override {

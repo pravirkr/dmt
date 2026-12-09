@@ -1148,4 +1148,93 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
     REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
 }
 
+TEST_CASE("FDMT GPU direct levels match tree on DC-offset and integer floats",
+          "[fdmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec         = test::gpu_exec();
+    const float f_min       = 1200.0F;
+    const float f_max       = 1600.0F;
+    const SizeType nchans   = 256;
+    const SizeType nsamps   = 4096;
+    const float tsamp       = 64e-6F;
+    const IndexType dt_max  = 256;
+    const SizeType wf_elems = nchans * nsamps;
+
+    std::mt19937 gen(20261208U);
+    std::normal_distribution<float> norm(128.0F, 1.0F);
+    std::vector<float> wf_dc(wf_elems);
+    for (auto& v : wf_dc) {
+        v = norm(gen);
+    }
+    std::uniform_int_distribution<uint32_t> u16(0U, 65535U);
+    std::vector<float> wf_i16(wf_elems);
+    for (auto& v : wf_i16) {
+        v = static_cast<float>(u16(gen));
+    }
+
+    for (const bool smear : {false, true}) {
+        CAPTURE(smear);
+        const plans::FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, dt_max);
+        FDMT tree(plan, smear, exec, 1, /*fuse_levels=*/0);
+        FDMT direct(plan, smear, exec, 1, kFDMTAutoFuse);
+        const SizeType out_n = plan.get_dmt_size();
+        std::vector<float> o_tree(out_n);
+        std::vector<float> o_dir(out_n);
+
+        // 1) noise + 128 DC offset: must stay within float32 association error
+        // (formerly ~0.46 row-sigma with float32 running sums).
+        tree.execute(wf_dc, o_tree);
+        direct.execute(wf_dc, o_dir);
+        float max_dc_err = 0.0F;
+        for (SizeType i = 0; i < out_n; ++i) {
+            max_dc_err = std::max(max_dc_err, std::abs(o_tree[i] - o_dir[i]));
+        }
+        CHECK(max_dc_err < 0.05F);
+
+        // 2) float-held 16-bit integers: bit-exact without box smearing and
+        // within a few float32 ULPs at ~1e7 scale with box smearing.
+        tree.reset_history();
+        direct.reset_history();
+        tree.execute(wf_i16, o_tree);
+        direct.execute(wf_i16, o_dir);
+        float max_i16_err = 0.0F;
+        for (SizeType i = 0; i < out_n; ++i) {
+            max_i16_err = std::max(max_i16_err, std::abs(o_tree[i] - o_dir[i]));
+        }
+        if (!smear) {
+            CHECK(max_i16_err == 0.0F);
+        } else {
+            CHECK(max_i16_err <= 4.0F);
+        }
+    }
+}
+
+TEST_CASE("FDMT GPU save_history rejects unfinished stepper block",
+          "[fdmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec = test::gpu_exec();
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 0.001F, 32);
+    FDMT eng(plan, true, exec, 1, kFDMTAutoFuse, true, 256);
+    const std::vector<float> wf(32 * 256, 1.0F);
+    std::vector<float> dmt(plan.get_dmt_size(), 0.0F);
+    std::vector<float> hist(eng.history_state_size(), 0.0F);
+    thrust::device_vector<float> d_hist(eng.history_state_size(), 0.0F);
+
+    eng.reset(wf, dmt);
+    eng.advance(1);
+    REQUIRE_FALSE(eng.is_finished());
+    const Device dev{exec.backend, exec.device};
+    CHECK_THROWS_AS(eng.save_history(hist), std::logic_error);
+    CHECK_THROWS_AS(
+        eng.save_history(DeviceSpan<float>(
+            thrust::raw_pointer_cast(d_hist.data()), d_hist.size(), dev)),
+        std::logic_error);
+    eng.finalize();
+    CHECK_NOTHROW(eng.save_history(hist));
+}
+
 } // namespace dmt

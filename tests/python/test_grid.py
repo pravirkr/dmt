@@ -49,7 +49,7 @@ class TestGenerateDmGrid:
         grid = generate_dm_grid(
             *LBAND, 0.0, 1000.0, max_snr_loss=max_snr_loss, chan_dm=chan_dm
         )
-        loss = calculate_snr_loss(midpoints(grid)[:-1], grid, *LBAND, chan_dm=chan_dm)
+        loss = calculate_snr_loss(grid, midpoints(grid)[:-1], *LBAND, chan_dm=chan_dm)
         assert loss.max() <= max_snr_loss * 1.03
         assert loss.min() >= max_snr_loss * 0.8
 
@@ -62,6 +62,19 @@ class TestGenerateDmGrid:
         narrow = generate_dm_grid(*LBAND, 0.0, 1000.0)
         wide = generate_dm_grid(*LBAND, 0.0, 1000.0, pulse_width=5e-3)
         assert wide.size < narrow.size
+
+    def test_box_smearing_switch(self) -> None:
+        with_box = generate_dm_grid(*LBAND, 0.0, 1000.0, box_smearing=True)
+        no_box = generate_dm_grid(*LBAND, 0.0, 1000.0, box_smearing=False)
+        assert no_box.size > with_box.size
+        loss = calculate_snr_loss(
+            no_box, midpoints(no_box)[:-1], *LBAND, box_smearing=False
+        )
+        loss_box_on_nobox = calculate_snr_loss(
+            with_box, midpoints(with_box)[:-1], *LBAND, box_smearing=False
+        )
+        assert loss.max() <= 0.05 * 1.15
+        assert loss.max() < loss_box_on_nobox.max()
 
     def test_chan_dm_makes_trials_denser_around_it(self) -> None:
         plain = generate_dm_grid(*UWL, 0.0, 1100.0)
@@ -111,8 +124,8 @@ class TestGenerateDmGrid:
         assert pw[0] == 0.0
         assert pw[-1] >= 2000.0
         # Never coarser than the continuous grid (up to its interpolation).
-        lc = calculate_snr_loss(midpoints(pw), cont, *LBAND, chan_dm=chan_dm)
-        lp = calculate_snr_loss(midpoints(pw), pw, *LBAND, chan_dm=chan_dm)
+        lc = calculate_snr_loss(cont, midpoints(pw), *LBAND, chan_dm=chan_dm)
+        lp = calculate_snr_loss(pw, midpoints(pw), *LBAND, chan_dm=chan_dm)
         assert np.all(lp <= np.maximum(lc, 0.05 * 1.001))
         steps = np.diff(pw)
         segments = np.split(steps, np.nonzero(np.abs(np.diff(steps)) > 1e-9)[0] + 1)
@@ -183,12 +196,12 @@ class TestGenerateLevinDmGrid:
 class TestCalculateSnrLoss:
     def test_scalar_and_array(self) -> None:
         trials = np.array([100.0, 110.0])
-        assert calculate_snr_loss(100.0, trials, *LBAND) == 0.0
-        loss = calculate_snr_loss(105.0, trials, *LBAND)
+        assert calculate_snr_loss(trials, 100.0, *LBAND) == 0.0
+        loss = calculate_snr_loss(trials, 105.0, *LBAND)
         assert isinstance(loss, float)
         assert 0.0 < loss < 1.0
         arr = calculate_snr_loss(
-            np.array([[101.0, 103.0], [105.0, 107.0]]), trials, *LBAND
+            trials, np.array([[101.0, 103.0], [105.0, 107.0]]), *LBAND
         )
         assert arr.shape == (2, 2)
         assert arr[0, 0] < arr[0, 1] < arr[1, 0]
@@ -196,19 +209,19 @@ class TestCalculateSnrLoss:
 
     def test_wider_pulses_lose_less(self) -> None:
         trials = np.array([100.0, 110.0])
-        narrow = calculate_snr_loss(105.0, trials, *LBAND)
-        wide = calculate_snr_loss(105.0, trials, *LBAND, pulse_width=5e-3)
+        narrow = calculate_snr_loss(trials, 105.0, *LBAND)
+        wide = calculate_snr_loss(trials, 105.0, *LBAND, pulse_width=5e-3)
         assert wide < narrow
 
     def test_invalid(self) -> None:
         with pytest.raises(ValueError):
-            calculate_snr_loss(105.0, np.array([110.0, 100.0]), *LBAND)
+            calculate_snr_loss(np.array([110.0, 100.0]), 105.0, *LBAND)
         with pytest.raises(ValueError):
-            calculate_snr_loss(105.0, np.array([100.0]), 1100.0, 1714.0, 1, 455.6e-6)
+            calculate_snr_loss(np.array([100.0]), 105.0, 1100.0, 1714.0, 1, 455.6e-6)
         with pytest.raises(ValueError):
             calculate_snr_loss(
-                105.0,
                 np.array([100.0]),
+                105.0,
                 1100.0,
                 1714.0,
                 4,
@@ -216,7 +229,7 @@ class TestCalculateSnrLoss:
                 kill_mask=[0, 1, 0, 0],
             )
         with pytest.raises(TypeError):
-            calculate_snr_loss(105.0, np.array([100.0]), *LBAND, 1.0)  # keyword-only
+            calculate_snr_loss(np.array([100.0]), 105.0, *LBAND, 1.0)  # keyword-only
 
 
 def test_grid_edge_regressions() -> None:

@@ -126,7 +126,7 @@ TEST_CASE("FDMT packed valid-mode streaming matches FDMT", "[fdmt_gpu][gpu]") {
     // (level 0 from packed samples, tree levels from integer state).
     const SizeType nchans = 64;
     for (const SizeType block : {16, 64}) {
-        for (const SizeType nbits : {1, 2, 8}) {
+        for (const SizeType nbits : {1, 2, 4, 8, 16}) {
             DYNAMIC_SECTION("block=" << block << " nbits=" << nbits) {
                 FDMT gpu(kFMin, kFMax, nchans, block, kTsamp, 48, 0, 1, true,
                          "valid", test::gpu_exec());

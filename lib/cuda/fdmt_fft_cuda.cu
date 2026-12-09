@@ -651,7 +651,7 @@ public:
                          m_step_win.bytes() + m_step_time_d.bytes() +
                          m_step_in_d.bytes() + m_view_spec.bytes() +
                          m_view_time.bytes() + m_view_d.bytes() + fft_work,
-            .output    = 0,
+            .output    = m_nbeams * m_plan->get_dmt_size() * sizeof(float),
             .pinned    = m_host.pinned_bytes(),
         };
     }
@@ -1204,12 +1204,13 @@ private:
             utils::FFTKind::kR2C, n, m_nbeams * m_nchans, m_device_id, n, nb);
     }
 
-    [[nodiscard]] std::unique_ptr<Geo> make_geo(SizeType n) {
+    [[nodiscard]] std::unique_ptr<Geo> make_geo(SizeType n,
+                                                bool want_half = true) {
         auto g    = std::make_unique<Geo>();
         g->n_fft  = n;
         g->n_bins = (n / 2) + 1;
         g->nb     = ((g->n_bins + kTileBins - 1) / kTileBins) * kTileBins;
-        if (n % 2 == 0) {
+        if (want_half && n % 2 == 0) {
             g->half = std::make_unique<utils::CUFFTManager>(
                 utils::FFTKind::kC2CForward, n / 2, m_nbeams * m_nchans,
                 m_device_id, 0, n / 2);
@@ -1604,7 +1605,7 @@ private:
         if (m_geo->n_fft == m_geom.n_fft) {
             m_step_geo = m_geo.get();
         } else {
-            m_step_geo_own = make_geo(m_geom.n_fft);
+            m_step_geo_own = make_geo(m_geom.n_fft, false);
             m_step_geo     = m_step_geo_own.get();
         }
         if (!m_step_geo->r2c) {

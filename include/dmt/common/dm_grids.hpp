@@ -57,6 +57,10 @@ struct DMGridConfig {
     bool piecewise{false};
     /// Shortest uniform segment of a piecewise grid.
     SizeType min_run{32};
+    /// generate_dm_grid() and calculate_snr_loss(): model FDMT's level-0 box
+    /// smearing (true, default). Set false for DDMT, SDMT, DDMTFFT, or FDMT
+    /// with use_box_smearing = false.
+    bool box_smearing{true};
 };
 
 /**

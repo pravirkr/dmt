@@ -200,9 +200,14 @@ def dedisperse(
         if out.shape[-1] == 0:
             msg = f"{engine}: {nsamps} samples do not cover the maximum delay"
             raise ValueError(msg)
+        dms_final = (
+            np.asarray(eng.dm_grid_final, dtype=np.float64)
+            if hasattr(eng, "dm_grid_final")
+            else dm_req.astype(np.float64)
+        )
         return Dedispersed(
             data=out,
-            dms=dm_req.astype(np.float64),
+            dms=dms_final,
             f_ref=float(eng.plan.f_ref),
             start=int(eng.plan.time_offset),
             tsamp=tsamp,

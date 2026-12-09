@@ -262,7 +262,7 @@ inline FDMTDirectPlan build_fdmt_direct_skewed_plan(
         const SizeType g_hi =
             batch_grid_off.size() >= 2 ? batch_grid_off[b + 1] : ngrids;
         d.batch_sub_off.push_back(static_cast<int32_t>(d.subs.size()));
-        int32_t out_off = 0;
+        int64_t out_off = 0;
         for (SizeType g_idx = g_lo; g_idx < g_hi; ++g_idx) {
             const auto& g = pc.grids[levels][g_idx];
             int32_t c0    = INT32_MAX;
@@ -384,12 +384,19 @@ inline FDMTDirectPlan build_fdmt_direct_skewed_plan(
                                     rows[i].end());
                     d.leaf_off.push_back(static_cast<int32_t>(d.leaves.size()));
                 }
-                const int32_t slice_stride =
-                    static_cast<int32_t>(chunk) + s_extra;
+                const int64_t slice_stride =
+                    static_cast<int64_t>(chunk) + static_cast<int64_t>(s_extra);
+                const int64_t next_off =
+                    out_off + (static_cast<int64_t>(nrows) * slice_stride);
+                if (next_off > INT32_MAX) {
+                    throw std::invalid_argument(
+                        "FDMT direct skewed: level-K batch exceeds 32-bit "
+                        "index range");
+                }
                 for (int32_t r = 0; r < nrows; ++r) {
                     const SizeType i = used_i[u0 + static_cast<SizeType>(r)];
-                    d.row_off[g.coord_offset + i] =
-                        out_off + (r * slice_stride);
+                    d.row_off[g.coord_offset + i] = static_cast<int32_t>(
+                        out_off + (static_cast<int64_t>(r) * slice_stride));
                 }
                 FDMTDirectSub sub{.c0      = c0,
                                   .nc      = nc,
@@ -398,19 +405,19 @@ inline FDMTDirectPlan build_fdmt_direct_skewed_plan(
                                   .span    = span,
                                   .c_min   = {},
                                   .extra   = s_extra,
-                                  .out_off = out_off};
+                                  .out_off = static_cast<int32_t>(out_off)};
                 for (int32_t c = 0; c < nc; ++c) {
                     sub.c_min[c] = c_min[static_cast<SizeType>(c)];
                 }
                 d.subs.push_back(sub);
-                out_off += nrows * slice_stride;
+                out_off     = next_off;
                 d.max_span  = std::max(d.max_span, span);
                 d.max_rows  = std::max(d.max_rows, nrows);
                 d.max_extra = std::max(d.max_extra, s_extra);
                 u0          = u1;
             }
         }
-        d.total_elems = std::max(d.total_elems, out_off);
+        d.total_elems = std::max(d.total_elems, static_cast<int32_t>(out_off));
     }
     d.batch_sub_off.push_back(static_cast<int32_t>(d.subs.size()));
     d.chan_ring_len.resize(nchans);
