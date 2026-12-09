@@ -113,50 +113,50 @@ DMT_HD inline uint64_t chirp_turns(uint64_t base,
  */
 inline std::vector<uint64_t> make_delay_ramps(const plans::CohFDMTPlan& plan) {
     const auto& cfg   = plan.get_config();
+    const auto nsub   = plan.get_nsub();
     const auto nchans = plan.get_nchans();
     const auto n_p    = plan.get_n_p();
     const auto ncoh   = plan.get_ndm_coh();
     const auto mbin   = static_cast<double>(plan.get_mbin());
     // The plan's own doubles (lib/cfdmt_plan.cpp, configure()).
-    const double bw =
-        static_cast<double>(cfg.bw_sub) * static_cast<double>(cfg.nsub);
-    const double f_min = static_cast<double>(cfg.f_center) - (bw / 2.0);
-    const double bw_chan =
-        static_cast<double>(cfg.bw_sub) / static_cast<double>(n_p);
-    const double tsamp = static_cast<double>(n_p) * plan.get_tbin();
-    const auto& dms    = plan.get_dm_grid_coh();
-    // D - applied shift = r + the subband's integer skew.
-    std::vector<double> excess(ncoh * nchans);
+    const double bw_sub  = static_cast<double>(cfg.bw_sub);
+    const double bw      = bw_sub * static_cast<double>(nsub);
+    const double f_min   = static_cast<double>(cfg.f_center) - (bw / 2.0);
+    const double bw_chan = bw_sub / static_cast<double>(n_p);
+    const double tsamp   = static_cast<double>(n_p) * plan.get_tbin();
+    const double step =
+        (static_cast<double>(cfg.dm_max) - static_cast<double>(cfg.dm_min)) /
+        static_cast<double>(ncoh);
+    // Exact per-subband integer skew removed by skewed_input (in channel
+    // samples): subband 0 always has d[0] = 0, so read_offsets[bot] = d_top *
+    // n_p and d[s] = (read_offsets[bot] - read_offsets[input_idx(s)]) / n_p.
+    const auto& read_off     = plan.get_subband_read_offsets();
+    const bool descending    = cfg.format.descending;
+    const SizeType bot_in    = descending ? (nsub - 1) : SizeType{0};
+    const SizeType d_top_raw = (cfg.skewed_input && !read_off.empty())
+                                   ? read_off[bot_in]
+                                   : SizeType{0};
+    std::vector<uint64_t> ramp(ncoh * nchans);
     for (SizeType k = 0; k < ncoh; ++k) {
         const auto shifts = plan.get_channel_shifts(k);
-        const auto dm     = static_cast<double>(dms[k]);
+        const double dm   = static_cast<double>(cfg.dm_min) +
+                            ((static_cast<double>(k) + 0.5) * step);
         for (SizeType c = 0; c < nchans; ++c) {
+            const SizeType s = c / n_p;
+            const SizeType m = descending ? (nsub - 1 - s) : s;
+            const double skew =
+                (cfg.skewed_input && !read_off.empty())
+                    ? static_cast<double>(d_top_raw - read_off[m]) /
+                          static_cast<double>(n_p)
+                    : 0.0;
             const double f_c =
                 f_min + ((static_cast<double>(c) + 0.5) * bw_chan);
             const double delay =
                 kDispConst * dm *
                 ((1.0 / (f_min * f_min)) - (1.0 / (f_c * f_c)));
-            excess[(k * nchans) + c] =
-                (delay / tsamp) - static_cast<double>(shifts[c]);
-        }
-    }
-    std::vector<uint64_t> ramp(ncoh * nchans);
-    for (SizeType s = 0; s < nchans / n_p; ++s) {
-        // The skew: the mean of r over the subband's channels and trials
-        // lies well inside (-1/2, 1/2), so it rounds to the integer.
-        double sum = 0.0;
-        for (SizeType k = 0; k < ncoh; ++k) {
-            for (SizeType c = s * n_p; c < (s + 1) * n_p; ++c) {
-                sum += excess[(k * nchans) + c];
-            }
-        }
-        const double skew =
-            std::nearbyint(sum / static_cast<double>(ncoh * n_p));
-        for (SizeType k = 0; k < ncoh; ++k) {
-            for (SizeType c = s * n_p; c < (s + 1) * n_p; ++c) {
-                const double r         = excess[(k * nchans) + c] - skew;
-                ramp[(k * nchans) + c] = fixed_turns(-r / mbin);
-            }
+            const double r =
+                (delay / tsamp) - static_cast<double>(shifts[c]) - skew;
+            ramp[(k * nchans) + c] = fixed_turns(-r / mbin);
         }
     }
     return ramp;
@@ -170,15 +170,19 @@ inline std::vector<uint64_t> make_delay_ramps(const plans::CohFDMTPlan& plan) {
  *   H(f') = exp(-2 pi i * 1e6 * K * d * f'^2 / (f_c^2 (f_c + f'))).
  */
 inline ChirpPhases make_chirp_phases(const plans::CohFDMTPlan& plan) {
+    const auto& cfg      = plan.get_config();
     const auto nchans    = plan.get_nchans();
     const auto mbin      = plan.get_mbin();
-    const double f_min   = plan.get_f_min();
-    const double bw_chan = static_cast<double>(plan.get_bw_sub()) /
-                           static_cast<double>(plan.get_n_p());
-    const double bw_bin  = static_cast<double>(plan.get_bw_sub()) /
-                           static_cast<double>(plan.get_nbin());
-    const double step    = plan.get_dm_step_coh();
-    const double d0 = static_cast<double>(plan.get_dm_min()) + (0.5 * step);
+    const auto ncoh      = plan.get_ndm_coh();
+    const double bw_sub  = static_cast<double>(cfg.bw_sub);
+    const double bw      = bw_sub * static_cast<double>(cfg.nsub);
+    const double f_min   = static_cast<double>(cfg.f_center) - (bw / 2.0);
+    const double bw_chan = bw_sub / static_cast<double>(plan.get_n_p());
+    const double bw_bin  = bw_sub / static_cast<double>(plan.get_nbin());
+    const double step =
+        (static_cast<double>(cfg.dm_max) - static_cast<double>(cfg.dm_min)) /
+        static_cast<double>(ncoh);
+    const double d0 = static_cast<double>(cfg.dm_min) + (0.5 * step);
     ChirpPhases ph;
     ph.base.resize(nchans * mbin);
     ph.inc.resize(nchans * mbin);
@@ -288,10 +292,12 @@ struct NotchInterval {
 inline std::vector<NotchInterval>
 make_notch_intervals(const plans::CohFDMTPlan& plan,
                      std::span<const FreqRange> ranges) {
+    const auto& cfg     = plan.get_config();
     const auto nsub     = plan.get_nsub();
     const auto nbin     = plan.get_nbin();
-    const double bw_sub = plan.get_bw_sub();
-    const double f_min  = plan.get_f_min();
+    const double bw_sub = static_cast<double>(cfg.bw_sub);
+    const double bw     = bw_sub * static_cast<double>(nsub);
+    const double f_min  = static_cast<double>(cfg.f_center) - (bw / 2.0);
     const double df     = bw_sub / static_cast<double>(nbin);
     // Shifted-bin intervals per subband, then merged.
     std::vector<std::vector<std::pair<uint64_t, uint64_t>>> per(nsub);
@@ -352,6 +358,89 @@ make_notch_intervals(const plans::CohFDMTPlan& plan,
             out.size(), kCohFDMTMaxNotchIntervals));
     }
     return out;
+}
+
+/// Auto-kills fine channels whose surviving unnotched filter-power fraction
+/// drops strictly below `plan.get_config().min_notch_bw_frac`, mutating
+/// `keep` in place so sliver channels do not inflate wide-boxcar variance.
+inline void apply_notch_bw_frac(const plans::CohFDMTPlan& plan,
+                                std::span<const NotchInterval> notch,
+                                std::span<uint8_t> keep) {
+    const double min_frac =
+        static_cast<double>(plan.get_config().min_notch_bw_frac);
+    if (notch.empty() || min_frac <= 0.0) {
+        return;
+    }
+    const auto nchans = plan.get_nchans();
+    const auto n_p    = plan.get_n_p();
+    const auto nbin   = plan.get_nbin();
+    const auto mbin   = plan.get_mbin();
+    const auto half   = nbin / 2;
+    const auto& taper = plan.get_channel_taper();
+    std::vector<double> taper_ps(mbin + 1, 0.0);
+    for (SizeType b = 0; b < mbin; ++b) {
+        const double w  = static_cast<double>(taper[b]);
+        taper_ps[b + 1] = taper_ps[b] + (w * w);
+    }
+    const double total_pow = taper_ps[mbin];
+    if (total_pow <= 0.0) {
+        return;
+    }
+    std::vector<double> notched_pow(nchans, 0.0);
+    const auto add_shifted = [&](SizeType isub, uint64_t s_lo, uint64_t s_hi) {
+        if (s_lo >= s_hi) {
+            return;
+        }
+        const SizeType c_lo = static_cast<SizeType>(s_lo / mbin);
+        const SizeType c_hi = static_cast<SizeType>((s_hi - 1) / mbin);
+        for (SizeType ichan = c_lo; ichan <= c_hi; ++ichan) {
+            const uint64_t base = static_cast<uint64_t>(ichan) * mbin;
+            const auto b_lo =
+                static_cast<SizeType>(std::max(s_lo, base) - base);
+            const auto b_hi =
+                static_cast<SizeType>(std::min(s_hi, base + mbin) - base);
+            notched_pow[(isub * n_p) + ichan] +=
+                taper_ps[b_hi] - taper_ps[b_lo];
+        }
+    };
+    for (const auto& iv : notch) {
+        const auto isub = static_cast<SizeType>(iv.isub);
+        if (iv.lo < half) {
+            const uint64_t hi1 = std::min<uint64_t>(iv.hi, half);
+            add_shifted(isub, iv.lo + half, hi1 + half);
+        }
+        if (iv.hi > half) {
+            const uint64_t lo2 = std::max<uint64_t>(iv.lo, half);
+            add_shifted(isub, lo2 - half, iv.hi - half);
+        }
+    }
+    for (SizeType c = 0; c < nchans; ++c) {
+        if (keep[c] == 0 || notched_pow[c] <= 0.0) {
+            continue;
+        }
+        const double surviving =
+            std::max(0.0, total_pow - notched_pow[c]) / total_pow;
+        if (surviving < min_frac) {
+            keep[c] = 0;
+        }
+    }
+}
+
+/// Zero-filled block statistics returned before the first execute() call.
+[[nodiscard]] inline CohFDMTBlockStats
+empty_block_stats(const plans::CohFDMTPlan& plan) {
+    const auto nchans = plan.get_nchans();
+    const auto nsub   = plan.get_nsub();
+    CohFDMTBlockStats st;
+    if (plan.get_config().normalize) {
+        st.channel_power.assign(nchans * 2, 0.0F);
+    }
+    st.live.assign(nchans, 0);
+    st.nlive = 0;
+    st.clip_count.assign(nsub * 2, 0);
+    st.dc_mean.assign(nsub * 2, std::complex<float>{0.0F, 0.0F});
+    st.power.assign(nsub * 2, 0.0F);
+    return st;
 }
 
 /// The block statistics from per-subband raw sums (ascending frequency),

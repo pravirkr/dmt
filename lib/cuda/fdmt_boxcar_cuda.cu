@@ -75,7 +75,8 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
                                     KeepStoreParams keep,
                                     uint64_t* plane_slots,
                                     SizeType plane_cap,
-                                    bool use_trapezoid) {
+                                    bool use_trapezoid,
+                                    uint64_t emit_from) {
     const SizeType index =
         static_cast<SizeType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= tasks) {
@@ -89,28 +90,32 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
         for (SizeType f = 0; f < peak_count; ++f) {
             auto& peak = peaks[index * peak_count + f];
             if (peak.open) {
+                const BoxcarPeak saved = peak;
+                peak.open              = false;
+                if (saved.peak < emit_from) {
+                    continue;
+                }
                 increment(&counts->total_detected);
                 increment(keep.detected + index);
                 const float snr =
                     integer ? static_cast<float>(
-                                  (static_cast<double>(peak.raw_sum) -
-                                   means[row_index * nfilters + peak.filter]) *
-                                  (scales[row_index * nfilters + peak.filter] *
+                                  (static_cast<double>(saved.raw_sum) -
+                                   means[row_index * nfilters + saved.filter]) *
+                                  (scales[row_index * nfilters + saved.filter] *
                                    unit))
-                            : peak.snr;
+                            : saved.snr;
                 const bool wide =
-                    keep.split_filter != 0 && peak.filter >= keep.split_filter;
+                    keep.split_filter != 0 && saved.filter >= keep.split_filter;
                 keep_insert(
                     wide ? (row_store + keep.q) : row_store,
                     wide ? (keep.per_dm_wide + index) : (per_dm + index),
                     keep.q,
-                    {peak.peak, peak.begin, peak.end, snr,
-                     static_cast<uint16_t>(peak.filter),
-                     peak.mask_transition
+                    {saved.peak, saved.begin, saved.end, snr,
+                     static_cast<uint16_t>(saved.filter),
+                     saved.mask_transition
                          ? static_cast<uint16_t>(kCandidateFlagMaskTransition)
                          : uint16_t{0}},
                     counts);
-                peak.open = false;
             }
         }
         open[index] = 0;
@@ -130,6 +135,7 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
     writer.unit          = unit;
     writer.integer       = integer;
     writer.use_trapezoid = use_trapezoid;
+    writer.emit_from     = emit_from;
     for (SizeType f = 0; f < peak_count; ++f) {
         auto& peak = peaks[index * peak_count + f];
         if (peak.open) {
@@ -997,27 +1003,37 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const float> waterfall, Stream queue) {
 }
 
 template <typename Search>
-CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(
-    Stream queue, SizeType n, const Search& search) {
+CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(Stream queue,
+                                                           SizeType n,
+                                                           const Search& search,
+                                                           bool flush_end,
+                                                           uint64_t emit_from) {
     const auto stream = static_cast<cudaStream_t>(queue.native);
     // Before the table uploads, which go to the current device.
     const gpu_utils::ScopedDevice dev(m_device);
     gpu_utils::ScopedDeviceWork work(m_work, stream);
     commit_block_noise(stream);
+    m_emit_from = emit_from;
     try {
         begin_result(n, queue);
         search();
+        if (flush_end &&
+            m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
+            launch_flush_open_peaks(stream, emit_from);
+        }
     } catch (...) {
+        m_emit_from = 0;
         undo_commit();
         throw;
     }
+    m_emit_from = 0;
     m_noise_ring.finish_commit();
     m_position += n;
     finish_keep(stream);
     plane_counts(stream);
     shift_candidate_times(stream);
     release_slots(stream);
-    update_open_begin(stream);
+    update_open_begin(stream, flush_end);
     work.mark();
     return device_view();
 }
@@ -1059,13 +1075,19 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
 }
 
 CandidateResultView FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
-                                                         SizeType n) {
-    (void)execute_driven(first_sample, n, {});
+                                                         SizeType n,
+                                                         bool flush_end,
+                                                         uint64_t emit_from) {
+    (void)execute_driven(first_sample, n, flush_end, emit_from, {});
     return copy_result({});
 }
 
-CandidateDeviceResultView FDMTBoxcarCudaEngine::execute_driven(
-    uint64_t first_sample, SizeType n, Stream queue) {
+CandidateDeviceResultView
+FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
+                                     SizeType n,
+                                     bool flush_end,
+                                     uint64_t emit_from,
+                                     Stream queue) {
     if (n > m_plan.get_nsamps()) {
         throw std::invalid_argument(
             "FDMTBoxcar: driven block longer than the plan's nsamps");
@@ -1076,8 +1098,9 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::execute_driven(
     const uint64_t position = m_position;
     m_position              = first_sample;
     try {
-        return run_search(queue, n,
-                          [&] { m_driver->search_driven(*this, queue); });
+        return run_search(
+            queue, n, [&] { m_driver->search_driven(*this, queue); }, flush_end,
+            emit_from);
     } catch (...) {
         m_position = position;
         throw;
@@ -1131,11 +1154,8 @@ CandidateResultView FDMTBoxcarCudaEngine::flush() {
     return copy_result({});
 }
 
-CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
-    const gpu_utils::ScopedDevice dev(m_device);
-    const auto stream = static_cast<cudaStream_t>(queue.native);
-    gpu_utils::ScopedDeviceWork work(m_work, stream);
-    begin_result(0, queue);
+void FDMTBoxcarCudaEngine::launch_flush_open_peaks(cudaStream_t stream,
+                                                   uint64_t emit_from) {
     const auto tasks = m_rows.size() * m_beams;
     kernel_flush_boxcar<<<(tasks + 127) / 128, 128, 0, stream>>>(
         raw(m_rows_d), m_rows.size(), m_peak_count, raw(m_peaks_d),
@@ -1146,12 +1166,20 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
         m_config.input_nbits != 32 && !m_noise_ring.enabled() &&
             m_config.peak_mode != PeakFindingMode::kContiguousPeakAcrossWidths,
         make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
-        m_config.use_trapezoid);
+        m_config.use_trapezoid, emit_from);
     gpu_utils::check_last_gpu_error("FDMTBoxcar flush failed");
+}
+
+CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
+    begin_result(0, queue);
+    launch_flush_open_peaks(stream, 0);
     finish_keep(stream);
     plane_counts(stream);
     shift_candidate_times(stream);
-    update_open_begin(stream);
+    update_open_begin(stream, true);
     work.mark();
     return device_view();
 }
@@ -1642,10 +1670,12 @@ void FDMTBoxcarCudaEngine::finish_keep(cudaStream_t stream) {
     gpu_utils::check_last_gpu_error("FDMTBoxcar keep-brightest failed");
 }
 
-void FDMTBoxcarCudaEngine::update_open_begin(cudaStream_t stream) {
+void FDMTBoxcarCudaEngine::update_open_begin(cudaStream_t stream,
+                                             bool skip_kernel) {
     gpu_utils::check_gpu_call(
         cudaMemsetAsync(raw(m_oldest_d), 0xFF, sizeof(uint64_t), stream));
-    if (m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
+    if (!skip_kernel &&
+        m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
         const SizeType tasks = m_rows.size() * m_beams;
         const auto blocks    = static_cast<unsigned>(
             std::min<SizeType>((tasks + 255) / 256, 1024));

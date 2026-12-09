@@ -239,7 +239,9 @@ FDMTBoxcarCpuEngine::execute(DeviceSpan<const uint8_t> /*unused*/,
 }
 
 CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
-                                                        SizeType n) {
+                                                        SizeType n,
+                                                        bool flush_end,
+                                                        uint64_t emit_from) {
     if (n > m_plan.get_nsamps()) {
         throw std::invalid_argument(
             "FDMTBoxcar: driven block longer than the plan's nsamps");
@@ -252,21 +254,36 @@ CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
     try {
         m_noise_ring.commit(m_position, m_kill_runs);
         begin_result(n);
+        m_emit_from = emit_from;
         m_driver->search_driven(*this, {});
+        if (flush_end &&
+            m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
+            flush_open_peaks();
+        }
+        m_emit_from = 0;
     } catch (...) {
+        m_emit_from = 0;
         m_noise_ring.undo_commit();
         m_position = position;
         throw;
     }
     m_noise_ring.finish_commit();
     m_position += n;
-    update_open_begin();
+    if (!flush_end) {
+        update_open_begin();
+    } else {
+        m_open_begin = UINT64_MAX;
+    }
     finish_result();
     return view();
 }
 
-CandidateDeviceResultView FDMTBoxcarCpuEngine::execute_driven(
-    uint64_t /*unused*/, SizeType /*unused*/, Stream /*unused*/) {
+CandidateDeviceResultView
+FDMTBoxcarCpuEngine::execute_driven(uint64_t /*unused*/,
+                                    SizeType /*unused*/,
+                                    bool /*unused*/,
+                                    uint64_t /*unused*/,
+                                    Stream /*unused*/) {
     throw_no_device_memory("FDMTBoxcar::execute_driven", Backend::kCPU);
 }
 
@@ -298,8 +315,7 @@ CandidateResultView FDMTBoxcarCpuEngine::copy_result(Stream /*unused*/) {
     return view();
 }
 
-CandidateResultView FDMTBoxcarCpuEngine::flush() {
-    begin_result(0);
+void FDMTBoxcarCpuEngine::flush_open_peaks() {
     for (SizeType b = 0; b < m_beams; ++b) {
         for (SizeType row = 0; row < m_rows.size(); ++row) {
             const SizeType index = (b * m_rows.size()) + row;
@@ -314,6 +330,11 @@ CandidateResultView FDMTBoxcarCpuEngine::flush() {
     }
     std::ranges::fill(m_open, uint8_t{0});
     m_open_begin = UINT64_MAX;
+}
+
+CandidateResultView FDMTBoxcarCpuEngine::flush() {
+    begin_result(0);
+    flush_open_peaks();
     finish_result();
     return view();
 }
@@ -658,6 +679,7 @@ SizeType FDMTBoxcarCpuEngine::fuse_levels() const noexcept {
 
 void FDMTBoxcarCpuEngine::begin_result(SizeType samples) {
     m_counts    = {};
+    m_emit_from = 0;
     m_keep_open = m_keep_q != 0;
     m_next_slot.store(0, std::memory_order_relaxed);
     std::ranges::fill(m_per_dm, 0);
@@ -681,6 +703,9 @@ CandidateResultView FDMTBoxcarCpuEngine::view() const {
 void FDMTBoxcarCpuEngine::emit(SizeType row,
                                SizeType beam,
                                const BoxcarPeak& peak) {
+    if (peak.peak < m_emit_from) {
+        return;
+    }
 #pragma omp atomic
     ++m_counts.total_detected;
     const SizeType index = (beam * m_rows.size()) + row;

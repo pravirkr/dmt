@@ -697,6 +697,13 @@ void bind_cfdmt(py::module_& mod) {
         normalize : bool, optional
             Normalise every channel to zero mean and unit variance
             (default True).
+        remove_dc : bool, optional
+            Zero baseband DC bin 0 of every subband's forward spectrum before
+            channel power statistics and coherent dedispersion (default False).
+        min_notch_bw_frac : float, optional
+            Minimum surviving unnotched filter-power fraction in [0, 1] for a
+            partially notched channel to stay live (default 0.5; 0 disables
+            auto-kill).
         format : BasebandFormat, optional
             Input layout and encoding (default GUPPI FTPRI int8).
         subband_groups : list of int, optional
@@ -720,8 +727,8 @@ void bind_cfdmt(py::module_& mod) {
             py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
                         float dm_min, float dm_max, SizeType block_nsamps,
                         SizeType nbin, float smear_tol, float filter_leakage,
-                        SizeType dt_step, bool normalize,
-                        const BasebandFormat& format,
+                        SizeType dt_step, bool normalize, bool remove_dc,
+                        float min_notch_bw_frac, const BasebandFormat& format,
                         std::vector<SizeType> subband_groups, bool skewed_input,
                         float min_useful_fraction, SizeType max_memory_bytes) {
                 return CohFDMTConfig{.f_center            = f_center,
@@ -736,6 +743,8 @@ void bind_cfdmt(py::module_& mod) {
                                      .filter_leakage      = filter_leakage,
                                      .dt_step             = dt_step,
                                      .normalize           = normalize,
+                                     .remove_dc           = remove_dc,
+                                     .min_notch_bw_frac   = min_notch_bw_frac,
                                      .skewed_input        = skewed_input,
                                      .min_useful_fraction = min_useful_fraction,
                                      .max_memory_bytes    = max_memory_bytes,
@@ -746,7 +755,8 @@ void bind_cfdmt(py::module_& mod) {
             "f_center"_a, "bw_sub"_a, "nsub"_a, "t_p"_a, "dm_min"_a, "dm_max"_a,
             py::kw_only(), "block_nsamps"_a = 0, "nbin"_a = 0,
             "smear_tol"_a = 1.0F, "filter_leakage"_a = 1.0E-4F, "dt_step"_a = 1,
-            "normalize"_a = true, "format"_a = BasebandFormat{},
+            "normalize"_a = true, "remove_dc"_a = false,
+            "min_notch_bw_frac"_a = 0.5F, "format"_a = BasebandFormat{},
             "subband_groups"_a = std::vector<SizeType>{},
             "skewed_input"_a = false, "min_useful_fraction"_a = 0.25F,
             "max_memory_bytes"_a = SizeType{10} << 30)
@@ -762,12 +772,35 @@ void bind_cfdmt(py::module_& mod) {
         .def_readwrite("filter_leakage", &CohFDMTConfig::filter_leakage)
         .def_readwrite("dt_step", &CohFDMTConfig::dt_step)
         .def_readwrite("normalize", &CohFDMTConfig::normalize)
+        .def_readwrite("remove_dc", &CohFDMTConfig::remove_dc)
+        .def_readwrite("min_notch_bw_frac", &CohFDMTConfig::min_notch_bw_frac)
         .def_readwrite("format", &CohFDMTConfig::format)
         .def_readwrite("subband_groups", &CohFDMTConfig::subband_groups)
         .def_readwrite("skewed_input", &CohFDMTConfig::skewed_input)
         .def_readwrite("min_useful_fraction",
                        &CohFDMTConfig::min_useful_fraction)
         .def_readwrite("max_memory_bytes", &CohFDMTConfig::max_memory_bytes);
+
+    py::class_<CohFDMTPlanEstimate>(mod, "CohFDMTPlanEstimate", R"doc(
+        Plan and memory estimate returned by :meth:`CohFDMT.estimate_plan`
+        without allocating any engine buffers.
+        )doc")
+        .def_readonly("plan", &CohFDMTPlanEstimate::plan,
+                      "Resolved :class:`CohFDMTPlan` (including any "
+                      "budget-fitted block length).")
+        .def_property_readonly(
+            "memory",
+            [](const CohFDMTPlanEstimate& p) {
+                return coh_memory_dict(p.memory);
+            },
+            "Exact construction-time memory usage.")
+        .def("__repr__", [](const CohFDMTPlanEstimate& p) {
+            return fmt::format(
+                "CohFDMTPlanEstimate(block_nsamps={}, stride_nsamps={}, "
+                "total={})",
+                p.plan.get_block_nsamps(), p.plan.get_stride_nsamps(),
+                p.memory.total());
+        });
 
     py::class_<CohFDMT>(mod, "CohFDMT",
                         R"doc(
@@ -880,6 +913,21 @@ void bind_cfdmt(py::module_& mod) {
             "What ``CohFDMT(config, nthreads, backend=..., device=...)`` "
             "would allocate, computed without allocating it: equal to that "
             "instance's ``memory_usage()``.")
+        .def_static(
+            "estimate_plan",
+            [](const CohFDMTConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const auto kill = extract_kill_mask(kill_mask);
+                const py::gil_scoped_release release;
+                return CohFDMT::estimate_plan(config, exec, kill);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0, "kill_mask"_a = py::none(),
+            "Plan and memory estimate a ``CohFDMT`` built with the same "
+            "arguments would choose (:class:`CohFDMTPlanEstimate`), computed "
+            "without allocating any engine buffers.")
         .def("execute", &coh_execute, "data"_a, py::kw_only(),
              "out"_a = py::none(), "stream"_a = py::none(),
              "mask"_a = py::none(), "notch"_a = py::none(),
@@ -1221,6 +1269,10 @@ void bind_cfdmt(py::module_& mod) {
                                "Stream output samples searched so far (0 "
                                "after :meth:`reset_history`).")
         .def_property_readonly(
+            "candidate_frontier", &CohFDMTBoxcar::get_candidate_frontier,
+            "Stream output samples whose candidates are complete (equals "
+            ":attr:`searched_nsamps`, as blocks are stateless).")
+        .def_property_readonly(
             "plan", &CohFDMTBoxcar::get_plan,
             py::return_value_policy::reference_internal,
             "The plan, with the lead-in: its ``output_nsamps`` is the core "
@@ -1490,6 +1542,10 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("tscrunch", &BasebandFilterbank::get_tscrunch)
         .def_property_readonly("tbin", &BasebandFilterbank::get_tbin)
         .def_property_readonly("tsamp", &BasebandFilterbank::get_tsamp)
+        .def_property_readonly(
+            "output_time_offset", &BasebandFilterbank::get_output_time_offset,
+            "Seconds from the block's first raw sample to the centroid of "
+            "output row 0: ``((tscrunch - 1) * hop + (n_v - 1)) / 2 * tbin``.")
         .def_property_readonly("block_nsamps",
                                &BasebandFilterbank::get_block_nsamps)
         .def_property_readonly("stride_nsamps",

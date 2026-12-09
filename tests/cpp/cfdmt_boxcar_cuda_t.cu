@@ -554,4 +554,13 @@ TEST_CASE("CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split "
     test::cfdmt_boxcar::check_keep_by_width(test::gpu_exec());
 }
 
+TEST_CASE("CohFDMTBoxcar fused flush, lead-in quota and finite-block variance "
+          "(gpu)",
+          "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_fused_flush_and_lead_quota(test::gpu_exec());
+}
+
 } // namespace dmt

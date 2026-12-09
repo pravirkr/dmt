@@ -197,6 +197,9 @@ public:
     [[nodiscard]] double get_tbin() const noexcept;
     /// @brief Output sampling interval in seconds (tscrunch * hop * tbin).
     [[nodiscard]] double get_tsamp() const noexcept;
+    /// @brief Seconds from the block's first raw sample to the centroid of
+    /// output row 0: `((tscrunch - 1) * hop + (n_v - 1)) / 2 * tbin`.
+    [[nodiscard]] double get_output_time_offset() const noexcept;
     /// @brief Raw samples per subband per execute() block.
     [[nodiscard]] SizeType get_block_nsamps() const noexcept;
     /// @brief Raw samples per subband to advance between consecutive blocks

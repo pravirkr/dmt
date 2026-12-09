@@ -94,12 +94,18 @@ public:
                 m_cs[(r * (m_nout + 1)) + j + 1] = acc;
             }
         }
+        const bool norm    = plan.get_config().normalize;
+        const auto n_block = static_cast<double>(plan.get_msamp());
         for (const auto w : widths) {
             const auto g = plan.get_effective_variance_grid(w, live);
+            const double scale_block =
+                norm ? std::max(0.0, 1.0 - (static_cast<double>(w) / n_block))
+                     : 1.0;
             std::vector<double> inv(m_nfine);
             for (SizeType r = 0; r < m_nfine; ++r) {
-                inv[r] = 1.0 / (static_cast<double>(noise_sigma) *
-                                std::sqrt(static_cast<double>(g[r])));
+                inv[r] =
+                    1.0 / (static_cast<double>(noise_sigma) *
+                           std::sqrt(static_cast<double>(g[r]) * scale_block));
             }
             m_inv.push_back(std::move(inv));
         }
@@ -309,7 +315,7 @@ struct Injected {
     double dm;
     SizeType j;   // stream output sample of the pulse's arrival at f_ref
     double width; // Gaussian sigma in output samples
-    double fluence = 1e4; // simulate_baseband's: a wide pulse needs more
+    double fluence = 1e4;
 };
 
 // Raw stream holding pulses at stream output samples (plan's frame: stream

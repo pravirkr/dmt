@@ -288,6 +288,7 @@ def test_properties_and_refusals() -> None:
     assert search.backend == "cpu"
     assert search.device == -1
     assert search.nthreads == 1
+    assert search.candidate_frontier == 0
     assert search.config.boxcar.max_boxcar == 64
     assert search.block_nsamps == search.plan.block_nsamps
     assert len(search.search_plans) == 1

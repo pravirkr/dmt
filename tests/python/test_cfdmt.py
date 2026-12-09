@@ -500,3 +500,92 @@ def test_descending_and_lower_sideband_subbands(descending: bool, lsb: bool) -> 
     got = CohFDMT(small_config(format=mirrored)).execute(data)
     np.testing.assert_array_equal(got, want)
     assert "descending" in repr(mirrored) or not descending
+
+
+def test_estimate_plan_tsamp_remove_dc_and_notch_sliver() -> None:
+    cfg = small_config()
+    est = CohFDMT.estimate_plan(cfg, 1, backend="cpu")
+    eng = CohFDMT(cfg, 1, backend="cpu")
+    assert est.plan.block_nsamps == eng.plan.block_nsamps
+    assert est.plan.stride_nsamps == eng.plan.stride_nsamps
+    assert est.memory == eng.memory_usage()
+    assert "CohFDMTPlanEstimate" in repr(est)
+    # Double-precision tsamp matches n_p * tbin identically.
+    assert est.plan.tsamp == est.plan.n_p * est.plan.tbin
+
+    # Pre-execute block_stats returns clean zeros.
+    st0 = eng.block_stats()
+    assert st0["nlive"] == 0
+    assert not np.any(st0["live"])
+    assert not np.any(st0["channel_power"])
+
+    # min_notch_bw_frac auto-kills 80%-notched sliver channels by default.
+    raw = dmtlib.pack_baseband(
+        dmtlib.simulate_baseband(
+            cfg.f_center, cfg.bw_sub, cfg.nsub, eng.block_nsamps, [], 12.0, 7, 1
+        ),
+        cfg.format,
+        1.0,
+    )
+    freqs = eng.plan.channel_frequencies
+    bw_c = eng.plan.bw_chan
+    c = eng.plan.nchans // 3
+    eng.execute(raw, notch=[(freqs[c] - 0.4 * bw_c, freqs[c] + 0.4 * bw_c)])
+    assert eng.block_stats()["live"][c] == 0
+
+    relaxed = CohFDMT(small_config(min_notch_bw_frac=0.0), 1, backend="cpu")
+    relaxed.execute(raw, notch=[(freqs[c] - 0.4 * bw_c, freqs[c] + 0.4 * bw_c)])
+    assert relaxed.block_stats()["live"][c] == 1
+
+    # remove_dc suppresses ADC DC bin 0 for odd n_p.
+    dc_cfg = CohFDMTConfig(400.0, 1.0, 16, 3.0e-6, 10.0, 11.0, remove_dc=True)
+    dc_eng = CohFDMT(dc_cfg, 1, backend="cpu")
+    keep_eng = CohFDMT(
+        CohFDMTConfig(400.0, 1.0, 16, 3.0e-6, 10.0, 11.0, remove_dc=False),
+        1,
+        backend="cpu",
+    )
+    v = dmtlib.simulate_baseband(
+        dc_cfg.f_center, dc_cfg.bw_sub, dc_cfg.nsub, dc_eng.block_nsamps, [], 6.0, 9, 1
+    )
+    v_dc = v + np.complex64(30.0 - 20.0j)
+    raw_dc = dmtlib.pack_baseband(v_dc, dc_cfg.format, 1.0)
+    dc_eng.execute(raw_dc)
+    keep_eng.execute(raw_dc)
+    assert keep_eng.block_stats()["channel_power"][1, 0] > (
+        10.0 * dc_eng.block_stats()["channel_power"][1, 0]
+    )
+
+
+def test_simulate_baseband_fluence_and_periodic_smear() -> None:
+    from dmtlib.simulate import generate_dispersed_periodic_signal
+
+    # simulate_baseband conserves fluence for width > 0.
+    v = dmtlib.simulate_baseband(
+        1400.0, 4.0, 2, 16384, [(10.0, 2e-3, 1000.0, 15e-6)], 0.0, 1, 1
+    )
+    energies = np.sum(np.abs(v) ** 2, axis=-1)
+    np.testing.assert_allclose(energies, 1000.0, rtol=1e-4)
+
+    # generate_dispersed_periodic_signal smears backward toward earlier times:
+    # channel 0 peaks strictly BEFORE the un-smeared sine peak at f_min (by
+    # -dt_sub/2), and DDMT recovers the injected DM within one grid step.
+    nchans, nsamps = 32, 1024
+    f_min, f_max, tsamp, dm = 300.0, 400.0, 1e-3, 15.0
+    wf_sine = generate_dispersed_periodic_signal(
+        nchans, 512, f_min, f_max, dm, tsamp, np.array([10.0]), amplitude=1.0
+    )
+    # Un-smeared sin(2*pi*10*t) peaks at sample 125; channel 0 spans ~14.2
+    # samples backward so its peak shifts ~7 samples earlier (to ~118 < 125).
+    ch0_peak = 100 + int(np.argmax(wf_sine[0, 100:150]))
+    assert ch0_peak < 125
+
+    freqs = np.arange(1, 25, dtype=np.float64) * 2.0
+    wf = generate_dispersed_periodic_signal(
+        nchans, nsamps, f_min, f_max, dm, tsamp, freqs, amplitude=1.0
+    )
+    dm_grid = np.linspace(12.0, 18.0, 121, dtype=np.float64)
+    ddmt = dmtlib.DDMT(dmtlib.DDMTPlan(f_min, f_max, nchans, tsamp, dm_arr=dm_grid))
+    dmt = ddmt.execute(wf.view(np.float32))
+    best_dm = float(dm_grid[int(np.argmax(np.max(dmt, axis=1)))])
+    assert abs(best_dm - dm) <= 2.0 * float(dm_grid[1] - dm_grid[0])

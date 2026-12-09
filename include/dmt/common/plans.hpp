@@ -763,7 +763,7 @@ public:
     /// (`f_min + (c + 0.5) * bw_chan`, length `get_nchans()`)
     [[nodiscard]] std::vector<double> get_channel_frequencies() const;
     /// @brief Output (detected) sampling interval in seconds (n_p * tbin)
-    [[nodiscard]] float get_tsamp() const noexcept;
+    [[nodiscard]] double get_tsamp() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
     /// band edge, as for every dmt engine. Channels are shifted from their
     /// centres.

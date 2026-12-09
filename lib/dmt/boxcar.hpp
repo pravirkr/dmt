@@ -660,12 +660,28 @@ public:
     /// `n` (at most the plan's nsamps) searched samples from stream sample
     /// `first_sample`, which becomes the stream position (then advanced by
     /// `n`). No input block and no input kill; noise tables, peaks and
-    /// results as execute(). The device overload's candidates stay on the
-    /// device; the host one returns them on the host.
+    /// results as execute(). When `flush_end` is true, open excursions at the
+    /// end of the block are flushed into the same per-DM/block quotas before
+    /// final selection (skipped for kAllAboveThreshold). Candidates with
+    /// `peak_sample < emit_from` are dropped before quotas and counts.
+    /// The device overload's candidates stay on the device; the host one
+    /// returns them on the host.
+    CandidateResultView execute_driven(uint64_t first_sample, SizeType n) {
+        return execute_driven(first_sample, n, false, 0);
+    }
+    CandidateDeviceResultView
+    execute_driven(uint64_t first_sample, SizeType n, Stream stream) {
+        return execute_driven(first_sample, n, false, 0, stream);
+    }
     virtual CandidateResultView execute_driven(uint64_t first_sample,
-                                               SizeType n) = 0;
-    virtual CandidateDeviceResultView
-    execute_driven(uint64_t first_sample, SizeType n, Stream) = 0;
+                                               SizeType n,
+                                               bool flush_end,
+                                               uint64_t emit_from) = 0;
+    virtual CandidateDeviceResultView execute_driven(uint64_t first_sample,
+                                                     SizeType n,
+                                                     bool flush_end,
+                                                     uint64_t emit_from,
+                                                     Stream)       = 0;
 
     virtual SizeType chunk_nsamps() const noexcept       = 0;
     virtual SizeType fuse_levels() const noexcept        = 0;

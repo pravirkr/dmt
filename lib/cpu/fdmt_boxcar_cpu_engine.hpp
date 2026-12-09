@@ -55,10 +55,16 @@ public:
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
     CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
                                       Stream stream) override;
+    using FDMTBoxcarEngine::execute_driven;
     CandidateResultView execute_driven(uint64_t first_sample,
-                                       SizeType n) override;
-    CandidateDeviceResultView
-    execute_driven(uint64_t first_sample, SizeType n, Stream stream) override;
+                                       SizeType n,
+                                       bool flush_end,
+                                       uint64_t emit_from) override;
+    CandidateDeviceResultView execute_driven(uint64_t first_sample,
+                                             SizeType n,
+                                             bool flush_end,
+                                             uint64_t emit_from,
+                                             Stream stream) override;
     CandidateDeviceResultView flush_device(Stream stream) override;
     CandidateResultView copy_result(Stream stream) override;
     CandidateResultView flush() override;
@@ -149,6 +155,7 @@ private:
     void keep(SizeType index, const RawCandidate& candidate);
     void finish_result();
     void finish_keep_result();
+    void flush_open_peaks();
     const float* tile_tables(const plans::BoxcarPlanePlan& plane,
                              SizeType dm,
                              SizeType row_idx,
@@ -330,6 +337,7 @@ private:
     std::atomic<uint64_t> m_next_slot{0};
     uint64_t m_position       = 0;
     uint64_t m_search_stop    = UINT64_MAX; // drain(): end of stream
+    uint64_t m_emit_from      = 0;          // lead-in emission filter
     uint64_t m_result_begin   = 0;
     SizeType m_result_samples = 0;
     // Per-call kill masks: off until the first one (then the per-block

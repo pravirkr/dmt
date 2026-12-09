@@ -164,6 +164,9 @@ double BasebandFilterbank::get_tbin() const noexcept {
 double BasebandFilterbank::get_tsamp() const noexcept {
     return m_impl->m_geom.tsamp;
 }
+double BasebandFilterbank::get_output_time_offset() const noexcept {
+    return m_impl->m_geom.output_time_offset;
+}
 SizeType BasebandFilterbank::get_block_nsamps() const noexcept {
     return m_impl->m_geom.config.block_nsamps;
 }
@@ -186,6 +189,7 @@ SizeType BasebandFilterbank::get_input_size(SizeType igroup) const {
 }
 BasebandFilterbankMemoryUsage
 BasebandFilterbank::get_memory_usage() const noexcept {
+    const std::scoped_lock lock(m_impl->m_mutex);
     return m_impl->m_engine->memory_usage();
 }
 BasebandFilterbankMemoryUsage

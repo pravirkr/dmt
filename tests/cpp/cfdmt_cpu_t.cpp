@@ -725,4 +725,44 @@ TEST_CASE("CohFDMT estimate_memory equals the constructed instance (cpu)",
     cfdmt_estimate::check_impossible_cpu();
 }
 
+TEST_CASE("CohFDMT notch sliver auto-kill, remove_dc, stats and estimate_plan",
+          "[cfdmt][cpu][mask]") {
+    check_notch_sliver_autokill(Exec::cpu());
+    check_remove_dc(Exec::cpu());
+    check_pre_execute_stats_and_validation(Exec::cpu());
+    check_estimate_plan_and_tsamp(Exec::cpu());
+}
+
+TEST_CASE("simulate_baseband conserves fluence for Gaussian widths > 0",
+          "[cfdmt][cpu][simulate]") {
+    constexpr float kFCenter = 1400.0F;
+    constexpr float kBwSub   = 4.0F;
+    constexpr SizeType kNsub = 2;
+    constexpr SizeType kN    = 16384;
+    for (const double width : {0.0, 10.0E-6, 50.0E-6}) {
+        const double target_fluence = 1234.5;
+        const utils::BasebandPulse p{.dm        = 10.0,
+                                     .t_arrival = 2.0E-3,
+                                     .fluence   = target_fluence,
+                                     .width     = width};
+        const auto v = utils::simulate_baseband(kFCenter, kBwSub, kNsub, kN,
+                                                std::span(&p, 1), 0.0F, 1, 1);
+        for (SizeType pol = 0; pol < 2; ++pol) {
+            for (SizeType s = 0; s < kNsub; ++s) {
+                double energy          = 0.0;
+                const ComplexType* row = v.data() + (((pol * kNsub) + s) * kN);
+                for (SizeType t = 0; t < kN; ++t) {
+                    energy += static_cast<double>(std::norm(row[t]));
+                }
+                CAPTURE(width, pol, s, energy);
+                CHECK(energy == Catch::Approx(target_fluence).epsilon(1.0E-4));
+            }
+        }
+        // Pol 0 and pol 1 are bit-identical when noise_sigma == 0.
+        CHECK(std::equal(v.begin(),
+                         v.begin() + static_cast<std::ptrdiff_t>(kNsub * kN),
+                         v.begin() + static_cast<std::ptrdiff_t>(kNsub * kN)));
+    }
+}
+
 } // namespace dmt

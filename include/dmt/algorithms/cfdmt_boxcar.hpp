@@ -124,11 +124,11 @@ namespace dmt::algorithms {
  * execute() block (so longer blocks hold proportionally fewer candidates per
  * second at the same cap). Each block keeps at most max_candidates (or
  * max_candidates_per_plane if nonzero), the first in trial order (kDropNew)
- * or the brightest of those the trials kept (kKeepBrightest). The scorer
- * applies max_cands_per_dm and the block cap per trial before the lead-in is
- * dropped, so when a block overflows, lead-in candidates can take places of
- * core ones, and lead-in candidates dropped inside the scorer remain in the
- * drop and detection counts.
+ * or the brightest of those the trials kept (kKeepBrightest /
+ * kKeepBrightestByWidth). On blocks after block 0, lead-in candidates
+ * (peak_sample in the repeated lead-in) are filtered out inside the scorer
+ * before per-DM and block quotas and detection counts run, and open excursions
+ * at the end of each block are flushed into the same per-trial quota.
  *
  * **Masks.** Each block may take a CohFDMTMask (channels and notches, as
  * CohFDMT::execute()). Thresholds and S/N use get_effective_variance_grid()
@@ -143,10 +143,14 @@ namespace dmt::algorithms {
  * block's own tables, so a block whose mask changes the noise a lot is
  * screened more slowly (same candidates).
  *
- * **Noise.** The block's channel normalisation
- * removes each channel's block mean, which lowers the noise of a w-sample
- * sum by about w / get_plan().get_msamp(): wide widths on short blocks are
- * searched conservatively.
+ * **Noise.** The block's channel normalisation removes each channel's block
+ * mean over `N = get_plan().get_msamp()` samples, which scales the noise
+ * variance of a `w`-sample sum by `(1 - w / N)`; the boxcar noise tables apply
+ * this finite-block factor directly. For a pulse of width `w`, subtracting the
+ * block mean also removes a fraction `w / N` of the pulse's window sum
+ * (self-subtraction) and shifts the row baseline by `-sum / N`, so wide
+ * boxcars on short blocks lose `~w / N` of S/N (a warning is logged when
+ * `max_boxcar / N > 0.1`).
  *
  * **Threads and streams.** Not thread-safe: an instance tracks stream position
  * and owns its working buffers, so concurrent calls on the same instance are
@@ -288,6 +292,9 @@ public:
     /// @brief Stream output samples searched so far (0 after
     /// reset_history()).
     [[nodiscard]] uint64_t get_searched_nsamps() const noexcept;
+    /// @brief Stream output samples whose candidates are complete (equals
+    /// get_searched_nsamps(), as blocks are stateless).
+    [[nodiscard]] uint64_t get_candidate_frontier() const noexcept;
 
     /// @brief The plan, with the lead-in (see the class notes).
     [[nodiscard]] const plans::CohFDMTPlan& get_plan() const noexcept;

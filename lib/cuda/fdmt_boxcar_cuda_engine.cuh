@@ -113,8 +113,12 @@ struct CandidateWriter {
     double unit         = 1;
     bool integer        = false;
     bool use_trapezoid  = false;
+    uint64_t emit_from  = 0;
 
     DMT_D void operator()(const BoxcarPeak& peak) const {
+        if (peak.peak < emit_from) {
+            return;
+        }
         increment(&counts->total_detected);
         // Every detection counts in its row (per-plane counts); dm_cap is
         // SIZE_MAX when max_cands_per_dm is 0.
@@ -268,8 +272,12 @@ struct KeepWriter {
     const float* scales = nullptr;
     double unit         = 1;
     bool integer        = false;
+    uint64_t emit_from  = 0;
 
     DMT_D void operator()(const BoxcarPeak& peak) const {
+        if (peak.peak < emit_from) {
+            return;
+        }
         increment(&counts->total_detected);
         increment(detected);
         const float snr =
@@ -571,6 +579,7 @@ make_row_writer(const BoxcarRow& row,
                 uint64_t* plane_slots,
                 SizeType plane_cap,
                 bool use_trapezoid,
+                uint64_t emit_from,
                 Pending& pending) {
     const double* row_means =
         means != nullptr ? means + (row_index * nfilters) : nullptr;
@@ -592,7 +601,8 @@ make_row_writer(const BoxcarRow& row,
                           row_means,
                           row_scales,
                           unit,
-                          integer};
+                          integer,
+                          emit_from};
     } else {
         (void)keep;
         (void)pending;
@@ -609,6 +619,7 @@ make_row_writer(const BoxcarRow& row,
         writer.unit          = unit;
         writer.integer       = integer;
         writer.use_trapezoid = use_trapezoid;
+        writer.emit_from     = emit_from;
         return writer;
     }
 }
@@ -1159,10 +1170,16 @@ public:
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
     CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
                                       Stream queue) override;
+    using FDMTBoxcarEngine::execute_driven;
     CandidateResultView execute_driven(uint64_t first_sample,
-                                       SizeType n) override;
-    CandidateDeviceResultView
-    execute_driven(uint64_t first_sample, SizeType n, Stream queue) override;
+                                       SizeType n,
+                                       bool flush_end,
+                                       uint64_t emit_from) override;
+    CandidateDeviceResultView execute_driven(uint64_t first_sample,
+                                             SizeType n,
+                                             bool flush_end,
+                                             uint64_t emit_from,
+                                             Stream queue) override;
     CandidateResultView flush() override;
     [[nodiscard]] bool zero_blocks() const noexcept override;
     CandidateResultView execute_zero() override;
@@ -1451,8 +1468,12 @@ private:
     /// noise commit and the result bookkeeping, on `queue`; the stream
     /// position then advances by `n`.
     template <typename Search>
-    CandidateDeviceResultView
-    run_search(Stream queue, SizeType n, const Search& search);
+    CandidateDeviceResultView run_search(Stream queue,
+                                         SizeType n,
+                                         const Search& search,
+                                         bool flush_end     = false,
+                                         uint64_t emit_from = 0);
+    void launch_flush_open_peaks(cudaStream_t stream, uint64_t emit_from);
     /// Killed rows read as zero by the transform itself (FDMT drivers, or
     /// a zero block): flags set for this block, true. False: the driver
     /// reads a staging copy with the rows zeroed (masked()).
@@ -1468,7 +1489,7 @@ private:
                   bool call_fill = false);
     void finish_keep(cudaStream_t stream);
     void shift_candidate_times(cudaStream_t stream);
-    void update_open_begin(cudaStream_t stream);
+    void update_open_begin(cudaStream_t stream, bool skip_kernel = false);
     [[nodiscard]] SizeType ring_size() const noexcept;
     /// Entries the search latency needs: 1 + ceil(latency / nsamps); over
     /// ring_size() (2) the oldest kept entry takes the catch-all.
@@ -1605,6 +1626,7 @@ private:
     cudaStream_t m_util_stream = nullptr;
     uint64_t m_position        = 0;
     uint64_t m_search_stop     = UINT64_MAX; // drain(): end of stream
+    uint64_t m_emit_from       = 0;          // lead-in emission filter
     uint64_t m_result_begin    = 0;
     SizeType m_result_samples  = 0;
     SizeType m_group_offset    = 0;

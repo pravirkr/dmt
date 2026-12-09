@@ -235,7 +235,7 @@ public:
         }
         return freqs;
     }
-    float tsamp() const noexcept { return m_tsamp; }
+    double tsamp() const noexcept { return m_tsamp; }
     float f_ref() const noexcept { return m_f_min; }
     SizeType nbin() const noexcept { return m_nbin; }
     SizeType mbin() const noexcept { return m_mbin; }
@@ -773,7 +773,7 @@ private:
     SizeType m_n_p{};
     SizeType m_nchans{};
     float m_bw_chan{};
-    float m_tsamp{};
+    double m_tsamp{};
     SizeType m_nbin{};
     SizeType m_mbin{};
     SizeType m_noverlap{};
@@ -870,6 +870,11 @@ private:
             throw std::invalid_argument(
                 "CohFDMT: min_useful_fraction must be in [0, 1)");
         }
+        if (!finite(c.min_notch_bw_frac) || c.min_notch_bw_frac < 0.0F ||
+            c.min_notch_bw_frac > 1.0F) {
+            throw std::invalid_argument(
+                "CohFDMT: min_notch_bw_frac must be in [0, 1]");
+        }
         utils::validate_baseband_format(c.format);
         m_groups     = c.subband_groups.empty() ? std::vector<SizeType>{c.nsub}
                                                 : c.subband_groups;
@@ -918,7 +923,7 @@ private:
             static_cast<double>(c.bw_sub) / static_cast<double>(m_n_p);
         const double tsamp = static_cast<double>(m_n_p) * m_tbin;
         m_bw_chan          = static_cast<float>(bw_chan);
-        m_tsamp            = static_cast<float>(tsamp);
+        m_tsamp            = tsamp;
 
         // Coarse grid: residual intra-channel smearing of the bottom channel
         // at a window edge (half a step from the trial) <= smear_tol * tsamp.
@@ -980,9 +985,7 @@ private:
         // fine FDMT stage uses too.
         const double f_ref = f_min;
         const double max_shift =
-            std::nearbyint(disp_delay(static_cast<double>(m_dm_grid_coh.back()),
-                                      f_ref, f_max) /
-                           tsamp);
+            std::nearbyint(disp_delay(m_dm_coh_d.back(), f_ref, f_max) / tsamp);
         if (!(max_shift < kMaxNp)) {
             throw std::invalid_argument(
                 "CohFDMT: inter-channel dispersion shift overflows the index "
@@ -995,9 +998,7 @@ private:
                     f_min + ((static_cast<double>(ch) + 0.5) * bw_chan);
                 m_shifts[(k * m_nchans) + ch] =
                     static_cast<IndexType>(std::nearbyint(
-                        disp_delay(static_cast<double>(m_dm_grid_coh[k]), f_ref,
-                                   f_c) /
-                        tsamp));
+                        disp_delay(m_dm_coh_d[k], f_ref, f_c) / tsamp));
             }
         }
         // The FDMT window starts m_fdmt_margin samples before any valid
@@ -1030,8 +1031,8 @@ private:
         // the largest coarse DM (its lower edge is the longer side) plus the
         // channel filter's ringing.
         const double f_bot_centre = f_min + (bw_chan / 2.0);
-        const double tau_lo       = disp_delay(
-            static_cast<double>(m_dm_grid_coh.back()), f_min, f_bot_centre);
+        const double tau_lo =
+            disp_delay(m_dm_coh_d.back(), f_min, f_bot_centre);
         const double raw_lo = std::ceil(tau_lo / m_tbin);
         if (!(raw_lo < kMaxNp)) {
             throw std::invalid_argument(
@@ -1085,7 +1086,7 @@ private:
         for (SizeType k = 0; k < ncoh; ++k) {
             for (SizeType r = 0; r < fine_dms.size(); ++r) {
                 m_dm_grid_final[(k * fine_dms.size()) + r] =
-                    m_dm_grid_coh[k] + fine_dms[r];
+                    static_cast<float>(dm(k, r));
             }
         }
         // Seam ownership: trial k owns delay dt when -h < dt <= h, h the
@@ -1379,8 +1380,9 @@ private:
         static_cast<void>(checked_mul(
             checked_mul(m_nchans, fdmt_nsamps(), "waterfall samples"),
             sizeof(float), "waterfall bytes"));
-        m_fdmt_plan.emplace(m_f_min, m_f_max, m_nchans, fdmt_nsamps(), m_tsamp,
-                            delta, -delta, m_cfg.dt_step, "valid");
+        m_fdmt_plan.emplace(m_f_min, m_f_max, m_nchans, fdmt_nsamps(),
+                            static_cast<float>(m_tsamp), delta, -delta,
+                            m_cfg.dt_step, "valid");
     }
 
     // Skewed input: subband s (ascending frequency) is read d_s =
@@ -1517,7 +1519,7 @@ float CohFDMTPlan::get_bw_chan() const noexcept { return m_impl->bw_chan(); }
 std::vector<double> CohFDMTPlan::get_channel_frequencies() const {
     return m_impl->channel_frequencies();
 }
-float CohFDMTPlan::get_tsamp() const noexcept { return m_impl->tsamp(); }
+double CohFDMTPlan::get_tsamp() const noexcept { return m_impl->tsamp(); }
 float CohFDMTPlan::get_f_ref() const noexcept { return m_impl->f_ref(); }
 SizeType CohFDMTPlan::get_nbin() const noexcept { return m_impl->nbin(); }
 SizeType CohFDMTPlan::get_mbin() const noexcept { return m_impl->mbin(); }

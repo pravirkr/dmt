@@ -869,6 +869,15 @@ TEST_CASE("CohFDMT (gpu) block statistics count the raw samples",
     test::cfdmt::check_block_stats_counts(test::gpu_exec());
 }
 
+TEST_CASE("CohFDMT (gpu) notch sliver auto-kill, remove_dc, stats and "
+          "estimate_plan",
+          "[cfdmt][gpu][mask]") {
+    test::cfdmt::check_notch_sliver_autokill(test::gpu_exec());
+    test::cfdmt::check_remove_dc(test::gpu_exec());
+    test::cfdmt::check_pre_execute_stats_and_validation(test::gpu_exec());
+    test::cfdmt::check_estimate_plan_and_tsamp(test::gpu_exec());
+}
+
 // GPU twin of "CohFDMT engine steps equal execute": prepare() of host or
 // device groups, then trial_device(k) in any order, gives execute()'s rows
 // bit for bit.

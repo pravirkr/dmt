@@ -149,10 +149,16 @@ public:
     void prepare(std::span<const std::span<const uint8_t>> groups,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
+        m_unpacker.validate(groups);
+        auto keep =
+            cfdmt::combine_masks(m_plan.get_nchans(), m_kill, mask.channel);
+        const auto notch = cfdmt::make_notch_intervals(m_plan, mask.notch);
+        cfdmt::apply_notch_bw_frac(m_plan, notch, keep);
         m_valid.assign(valid.begin(), valid.end());
         m_prepared = false;
-        front_end(groups, mask, valid);
-        m_prepared = true;
+        front_end(groups, keep, notch, valid);
+        m_has_stats = true;
+        m_prepared  = true;
     }
 
     [[nodiscard]] std::span<const float> trial(SizeType k) override {
@@ -207,6 +213,9 @@ public:
     }
 
     [[nodiscard]] CohFDMTBlockStats block_stats() override {
+        if (!m_has_stats) {
+            return cfdmt::empty_block_stats(m_plan);
+        }
         const auto nsub = m_plan.get_nsub();
         const auto nfft = m_plan.get_nfft();
         std::vector<utils::BasebandRawStats> sub(nsub);
@@ -242,8 +251,9 @@ private:
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
     // The last call's raw samples per subband that are data (empty: all).
     std::vector<SizeType> m_valid;
-    bool m_prepared{false}; // a block's front end ran (trial() may run)
-    bool m_stepwise{false}; // CohFDMTEngineConfig::stepwise: no result
+    bool m_prepared{false};  // a block's front end ran (trial() may run)
+    bool m_has_stats{false}; // at least one block completed front_end()
+    bool m_stepwise{false};  // CohFDMTEngineConfig::stepwise: no result
     // CohFDMTEngineConfig::stepwise: search_row_offsets() / lags.
     std::vector<SizeType> m_search_off;
     std::vector<uint64_t> m_search_lag;
@@ -312,19 +322,18 @@ private:
     // the chirp phase, so shared by all coarse trials); cfdmt::channel_norm
     // turns them into the channel's weights.
     void front_end(std::span<const std::span<const uint8_t>> groups,
-                   const CohFDMTMask& mask,
+                   std::span<const uint8_t> keep,
+                   std::span<const cfdmt::NotchInterval> notch,
                    std::span<const SizeType> valid) {
-        m_unpacker.validate(groups);
-        const auto nchans  = m_plan.get_nchans();
-        const auto n_p     = m_plan.get_n_p();
-        const auto nsub    = m_plan.get_nsub();
-        const auto nfft    = m_plan.get_nfft();
-        const auto nbin    = m_plan.get_nbin();
-        const auto mbin    = m_plan.get_mbin();
-        const auto fstride = m_fstride;
-        const bool norm    = m_plan.get_config().normalize;
-        const auto keep    = cfdmt::combine_masks(nchans, m_kill, mask.channel);
-        const auto notch   = cfdmt::make_notch_intervals(m_plan, mask.notch);
+        const auto nchans    = m_plan.get_nchans();
+        const auto n_p       = m_plan.get_n_p();
+        const auto nsub      = m_plan.get_nsub();
+        const auto nfft      = m_plan.get_nfft();
+        const auto nbin      = m_plan.get_nbin();
+        const auto mbin      = m_plan.get_mbin();
+        const auto fstride   = m_fstride;
+        const bool norm      = m_plan.get_config().normalize;
+        const bool remove_dc = m_plan.get_config().remove_dc;
         // Notch intervals of subband s: [first[s], first[s + 1]).
         std::vector<SizeType> first(nsub + 1, notch.size());
         for (SizeType i = notch.size(); i-- > 0;) {
@@ -347,6 +356,10 @@ private:
                 valid.empty() ? std::numeric_limits<SizeType>::max()
                               : valid[isub]);
             m_fwd.c2c(row0);
+            if (remove_dc) {
+                row0[0] = ComplexType{};
+                row1[0] = ComplexType{};
+            }
             for (SizeType i = first[isub]; i < first[isub + 1]; ++i) {
                 std::fill(row0 + notch[i].lo, row0 + notch[i].hi,
                           ComplexType{});
@@ -398,7 +411,7 @@ private:
             }
         }
         if (!norm) {
-            m_live = keep;
+            m_live.assign(keep.begin(), keep.end());
             return;
         }
         // FFT blocks' worth of data per subband (nfft for a whole block).

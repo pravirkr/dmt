@@ -74,6 +74,9 @@ def test_geometry_and_memory_estimate(backend: str) -> None:
     assert fb.f0 == pytest.approx(fb.f_min + 0.5 * fb.df)
     assert fb.df == pytest.approx(2.9296875 / 32.0)
     assert fb.tsamp == pytest.approx(4 * 16 / (2.9296875e6))
+    assert fb.output_time_offset == pytest.approx(
+        0.5 * ((4 - 1) * 16 + (32 - 1)) * fb.tbin
+    )
 
     freqs = fb.channel_frequencies
     assert freqs.dtype == np.float64

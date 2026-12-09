@@ -235,18 +235,22 @@ def generate_dispersed_periodic_signal(
 
     waterfall = np.zeros((nchans, nsamps), dtype=np.float32)
     foff = (f_max - f_min) / nchans
-    chan_freqs = np.arange(nchans, dtype=np.float32) * foff + f_min + foff / 2
-    freqs_bot = chan_freqs - foff / 2
-    freqs_top = chan_freqs + foff / 2
-    dt_total = int(np.ceil(DM_CONSTANT * (f_min**-2 - f_max**-2) * dm / tsamp_fine))
+    freqs_bot = np.arange(nchans, dtype=np.float64) * foff + f_min
+    freqs_top = freqs_bot + foff
+    dt_total = DM_CONSTANT * (f_min**-2 - f_max**-2) * dm / tsamp_fine
     dt_bot = dt_total * cff(f_min, freqs_bot, f_min, f_max)
-    dt_sub = dt_total * cff(freqs_bot, freqs_top, f_min, f_max)
+    dt_top = dt_total * cff(f_min, freqs_top, f_min, f_max)
+    dt_sub = dt_top - dt_bot
 
     smeared_signal = np.zeros(nsamps_fine, dtype=np.float32)
     for i in range(nchans):
-        smear_width = max(1, int(dt_sub[i]))
-        start_idx = int(dt_bot[i])
-        shifted_signal = np.roll(signal_fine, -start_idx)
+        smear_width = max(1, int(np.round(dt_sub[i])))
+        start_idx = int(np.round(dt_bot[i]))
+        # Channel i spans [f_bot, f_top], arriving across
+        # [t - dt_bot - dt_sub, t - dt_bot] relative to f_min. Rolling earlier
+        # by (start_idx + smear_width - 1) and taking the trailing causal
+        # moving average smears backward across that exact interval.
+        shifted_signal = np.roll(signal_fine, -(start_idx + smear_width - 1))
         if smear_width > 1:
             cumsum = 0.0
             for j in range(smear_width):

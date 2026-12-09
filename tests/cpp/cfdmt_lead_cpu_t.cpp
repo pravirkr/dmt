@@ -12,6 +12,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/utils/simulate.hpp"
 
+#include "dmt/baseband_dechirp_common.hpp"
 #include "dmt/cfdmt_common.hpp"
 #include "dmt/engines.hpp"
 
@@ -227,6 +228,77 @@ TEST_CASE("CohFDMT engine steps equal execute", "[cfdmt][cpu][step]") {
     CHECK(equal);
     CHECK_THROWS_AS(static_cast<void>(engine->trial(p.get_ndm_coh())),
                     std::out_of_range);
+}
+
+TEST_CASE("CohFDMT double-precision notch bins, delay ramps and dechirp top",
+          "[cfdmt][cpu][plan]") {
+    // CB-03: f_min in double avoids 32-bin float32 truncation error at 1400
+    // MHz, bw_sub = 0.1 MHz, nsub = 64, nbin = 65536.
+    const CohFDMTConfig cfg{.f_center     = 1400.0F,
+                            .bw_sub       = 0.1F,
+                            .nsub         = 64,
+                            .t_p          = 20.0E-6F,
+                            .dm_min       = 0.0F,
+                            .dm_max       = 0.1F,
+                            .block_nsamps = 1U << 18U,
+                            .nbin         = 65536};
+    const plans::CohFDMTPlan plan(cfg);
+    const double bw_sub   = static_cast<double>(cfg.bw_sub);
+    const double f_min    = static_cast<double>(cfg.f_center) -
+                            (0.5 * bw_sub * static_cast<double>(cfg.nsub));
+    const double df       = bw_sub / static_cast<double>(plan.get_nbin());
+    const double f_target = f_min + (1000.0 * df);
+    const std::array<FreqRange, 1> r{{{f_target, f_target}}};
+    const auto ivs = cfdmt::make_notch_intervals(plan, r);
+    REQUIRE(ivs.size() == 1);
+    const uint64_t expected_unshifted =
+        (1000ULL + (plan.get_nbin() / 2)) % plan.get_nbin();
+    CHECK(ivs[0].isub == 0);
+    CHECK(ivs[0].lo == expected_unshifted);
+    CHECK(ivs[0].hi == expected_unshifted + 1);
+
+    // CB-09 (CohFDMT): skewed_input with n_p = 1 and ncoh = 1 computes exact
+    // subband skew from read_offsets (no half-integer nearbyint bias).
+    const double f_min_sk = 1400.0 - (0.5 * 4.0 * 4.0);
+    const double f_c1_sk  = f_min_sk + (1.5 * 4.0);
+    const double tbin_sk  = 1.0 / (4.0 * 1.0E6);
+    const double d_per_dm =
+        kDispConst *
+        ((1.0 / (f_min_sk * f_min_sk)) - (1.0 / (f_c1_sk * f_c1_sk))) / tbin_sk;
+    // Pick dm so channel 1 has delay ~5.5 samples (half-integer) and odd d[1].
+    const auto dm_sk = static_cast<float>(5.5 / d_per_dm);
+    const CohFDMTConfig skew_cfg{.f_center     = 1400.0F,
+                                 .bw_sub       = 4.0F,
+                                 .nsub         = 4,
+                                 .t_p          = 0.25E-6F,
+                                 .dm_min       = dm_sk,
+                                 .dm_max       = dm_sk,
+                                 .skewed_input = true};
+    const plans::CohFDMTPlan sp(skew_cfg);
+    REQUIRE(sp.get_n_p() == 1);
+    REQUIRE(sp.get_ndm_coh() == 1);
+    const auto ramps = cfdmt::make_delay_ramps(sp);
+    REQUIRE(ramps.size() == sp.get_nchans());
+    for (const uint64_t rp : ramps) {
+        const double turn = static_cast<double>(cfdmt::turn_of(rp));
+        CHECK(std::abs(turn) <=
+              (0.5 / static_cast<double>(sp.get_mbin())) + 1.0E-7);
+    }
+
+    // CB-09 (BasebandDechirp): top subband read_offset is always 0 even when
+    // d_top_d is an exact half-integer (N + 0.5).
+    const double f_min_dc = 1400.0 - (0.5 * 4.0 * 4.0);
+    const double f_top_c  = f_min_dc + (3.5 * 4.0);
+    const double tbin_dc  = 1.0 / (4.0 * 1.0E6);
+    const double delay_per_dm =
+        kDispConst *
+        ((1.0 / (f_min_dc * f_min_dc)) - (1.0 / (f_top_c * f_top_c))) / tbin_dc;
+    const auto dm_half = static_cast<float>(100.5 / delay_per_dm);
+    const BasebandDechirpConfig dcfg{
+        .f_center = 1400.0F, .bw_sub = 4.0F, .nsub = 4, .dm_ref = dm_half};
+    const auto geom = algorithms::detail::make_dechirp_geometry(dcfg);
+    CHECK(geom.read_offsets.back() == 0);
+    CHECK(std::abs(geom.r_sub.back()) <= 0.5 + 1.0E-9);
 }
 
 } // namespace dmt

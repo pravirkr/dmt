@@ -169,6 +169,25 @@ __global__ void channel_stats_kernel(const float* __restrict__ power,
     chpow[(2 * c) + 1] = static_cast<float>(m[1]);
 }
 
+// Zero baseband DC bin 0 of every FFT block in subbands [sub_begin, sub_begin
+// + nsub_chunk) for both polarisations.
+__global__ void remove_dc_kernel(float2* __restrict__ spec,
+                                 uint64_t sub_begin,
+                                 uint64_t nsub_chunk,
+                                 uint64_t nfft,
+                                 uint64_t nbin) {
+    const uint64_t total = nsub_chunk * nfft;
+    for (uint64_t task =
+             (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+         task < total; task += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+        const uint64_t isub = sub_begin + (task / nfft);
+        const uint64_t j    = task % nfft;
+        float2* row0        = spec + (((isub * nfft) + j) * 2 * nbin);
+        row0[0]             = {0.0F, 0.0F};
+        row0[nbin]          = {0.0F, 0.0F};
+    }
+}
+
 // Zero the notched bins: thread block (x, y) clears interval x of
 // [ilo, ...) in FFT blocks y, y + gridDim.y, ... of its subband (both pols).
 __global__ void notch_kernel(const cfdmt::NotchInterval* __restrict__ notch,
@@ -431,15 +450,19 @@ public:
                  std::span<float> dmt,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
-        const gpu_utils::ScopedDevice dev(m_device_id);
         check_output(dmt.size());
+        validate_host_groups(groups);
+        auto pm = prepare_mask(mask);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
         allocate_host_output();
         cudaStream_t stream = m_host.stream();
-        m_fence.order(stream);
-        upload_mask(mask, stream);
+        gpu_utils::ScopedDeviceWork work(m_fence, stream);
+        upload_mask(std::move(pm), stream);
         upload_valid(valid, stream);
         run(d_groups, groups, m_out.data(), stream);
+        m_has_stats = true;
+        work.mark();
         const gpu_host::ChunkedStager::Segment seg{
             dmt.data(), m_out.data(), m_plan.get_dmt_size() * sizeof(float)};
         m_host.to_host(std::span(&seg, 1)); // synchronises the stream
@@ -448,14 +471,17 @@ public:
     void prepare(std::span<const std::span<const uint8_t>> groups,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
+        validate_host_groups(groups);
+        auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
         cudaStream_t stream = m_host.stream();
         gpu_utils::ScopedDeviceWork work(m_fence, stream);
-        upload_mask(mask, stream);
+        upload_mask(std::move(pm), stream);
         upload_valid(valid, stream);
         m_prepared = false;
         front_end(d_groups, groups, stream);
+        m_has_stats = true;
         work.mark();
         m_prepared = true;
     }
@@ -464,6 +490,8 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid,
                  Stream stream) override {
+        validate_device_groups(groups);
+        auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
@@ -472,10 +500,11 @@ public:
         }
         const cudaStream_t s = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_fence, s);
-        upload_mask(mask, s);
+        upload_mask(std::move(pm), s);
         upload_valid(valid, s);
         m_prepared = false;
         front_end(d_groups, {}, s);
+        m_has_stats = true;
         work.mark();
         m_prepared = true;
     }
@@ -506,18 +535,16 @@ public:
         return m_search_lag.bytes() == 0 ? nullptr : m_search_lag.data();
     }
 
-    // Host groups' bytes in the engine's device copies (allocated by the
-    // first host call), checked against the plan.
-    std::vector<cuda::std::span<const uint8_t>>
-    stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
+    // Validate group count and per-group byte sizes against the plan before
+    // mutating any engine state or staging device buffers.
+    void validate_host_groups(
+        std::span<const std::span<const uint8_t>> groups) const {
         const auto& sizes = m_plan.get_subband_groups();
         if (groups.size() != sizes.size()) {
             throw std::invalid_argument(
                 fmt::format("CohFDMT: expected {} input group(s), got {}",
                             sizes.size(), groups.size()));
         }
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
         for (SizeType g = 0; g < groups.size(); ++g) {
             if (groups[g].size() != m_plan.get_input_size(g)) {
                 throw std::invalid_argument(fmt::format(
@@ -525,6 +552,31 @@ public:
                     groups[g].size(), m_plan.get_input_size(g)));
             }
         }
+    }
+
+    void validate_device_groups(
+        std::span<const DeviceSpan<const uint8_t>> groups) const {
+        const auto& sizes = m_plan.get_subband_groups();
+        if (groups.size() != sizes.size()) {
+            throw std::invalid_argument(
+                fmt::format("CohFDMT: expected {} input group(s), got {}",
+                            sizes.size(), groups.size()));
+        }
+        for (SizeType g = 0; g < groups.size(); ++g) {
+            if (groups[g].size() != m_plan.get_input_size(g)) {
+                throw std::invalid_argument(fmt::format(
+                    "CohFDMT: input group {} has {} bytes, expected {}", g,
+                    groups[g].size(), m_plan.get_input_size(g)));
+            }
+        }
+    }
+
+    // Host groups' bytes in the engine's device copies (allocated by the
+    // first host call); callers validate_host_groups() first.
+    std::vector<cuda::std::span<const uint8_t>>
+    stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
+        std::vector<cuda::std::span<const uint8_t>> d_groups;
+        d_groups.reserve(groups.size());
         allocate_host_staging();
         for (SizeType g = 0; g < groups.size(); ++g) {
             d_groups.emplace_back(m_raw[g].data(), groups[g].size());
@@ -537,8 +589,10 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid,
                  Stream stream) override {
-        const gpu_utils::ScopedDevice dev(m_device_id);
         check_output(dmt.size());
+        validate_device_groups(groups);
+        auto pm = prepare_mask(mask);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
         for (const auto& g : groups) {
@@ -547,9 +601,10 @@ public:
         const cudaStream_t s = to_cuda(stream);
         // Calls on different streams share the engine's buffers.
         gpu_utils::ScopedDeviceWork work(m_fence, s);
-        upload_mask(mask, s);
+        upload_mask(std::move(pm), s);
         upload_valid(valid, s);
         run(d_groups, {}, to_cuda(dmt).data(), s);
+        m_has_stats = true;
         work.mark();
     }
 
@@ -611,6 +666,9 @@ public:
     }
 
     [[nodiscard]] CohFDMTBlockStats block_stats() override {
+        if (!m_has_stats) {
+            return cfdmt::empty_block_stats(m_plan);
+        }
         const gpu_utils::ScopedDevice dev(m_device_id);
         // Host calls return synchronised; device calls marked the fence.
         m_fence.wait();
@@ -710,6 +768,7 @@ private:
     DevBuf<SizeType> m_search_off; // stepwise: search_row_offsets()
     DevBuf<uint64_t> m_search_lag; // stepwise: zeros
     bool m_prepared{false};        // a block's front end ran (trial_device)
+    bool m_has_stats{false};       // at least one block completed front_end()
     bool m_stepwise{false}; // CohFDMTEngineConfig::stepwise: no dense result
     DevBuf<float> m_waterfall;
     DevBuf<float> m_fdmt_out;
@@ -1081,25 +1140,35 @@ private:
         }
     }
 
+    struct PreparedMask {
+        std::vector<uint8_t> keep;
+        std::vector<cfdmt::NotchInterval> notch;
+    };
+
+    PreparedMask prepare_mask(const CohFDMTMask& mask) const {
+        auto keep =
+            cfdmt::combine_masks(m_plan.get_nchans(), m_kill, mask.channel);
+        auto notch = cfdmt::make_notch_intervals(m_plan, mask.notch);
+        cfdmt::apply_notch_bw_frac(m_plan, notch, keep);
+        return {std::move(keep), std::move(notch)};
+    }
+
     // The call's channel masks ANDed, and its notch intervals per front-end
     // chunk, to the device on @p stream, each only when it differs from the
     // last upload (an unmasked call copies nothing; pageable copies are
-    // staged before they return).
-    void upload_mask(const CohFDMTMask& mask, cudaStream_t stream) {
-        auto keep =
-            cfdmt::combine_masks(m_plan.get_nchans(), m_kill, mask.channel);
-        if (keep != m_keep_h) {
-            m_keep_h = std::move(keep);
+    // staged before they return). Validation has already run in prepare_mask().
+    void upload_mask(PreparedMask pm, cudaStream_t stream) {
+        if (pm.keep != m_keep_h) {
+            m_keep_h = std::move(pm.keep);
             gpu_utils::check_gpu_call(
                 cudaMemcpyAsync(m_keep.data(), m_keep_h.data(), m_keep_h.size(),
                                 cudaMemcpyHostToDevice, stream),
                 "CohFDMT: mask upload failed");
         }
-        auto notch = cfdmt::make_notch_intervals(m_plan, mask.notch);
-        if (notch == m_notch_h) {
+        if (pm.notch == m_notch_h) {
             return;
         }
-        m_notch_h = std::move(notch);
+        m_notch_h = std::move(pm.notch);
         if (!m_notch_h.empty()) {
             gpu_utils::check_gpu_call(
                 cudaMemcpyAsync(m_notch.data(), m_notch_h.data(),
@@ -1134,6 +1203,12 @@ private:
         ch.fwd->execute(spec.subspan(ch.sub_begin * rows,
                                      (ch.sub_end - ch.sub_begin) * rows),
                         stream);
+        if (m_plan.get_config().remove_dc) {
+            const auto ntasks = (ch.sub_end - ch.sub_begin) * nfft;
+            remove_dc_kernel<<<grid_for(ntasks), kBlock, 0, stream>>>(
+                reinterpret_cast<float2*>(m_spec.data()), ch.sub_begin,
+                ch.sub_end - ch.sub_begin, nfft, nbin);
+        }
         const auto [ilo, ihi] = m_chunk_notch[ic];
         if (ihi > ilo) {
             const dim3 grid(static_cast<unsigned>(ihi - ilo),

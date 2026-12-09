@@ -124,6 +124,16 @@ struct CohFDMTConfig {
     /// Normalise every channel to zero mean and unit variance before the
     /// FDMT (then get_effective_variance_grid() is the output variance).
     bool normalize{true};
+    /// Zero baseband DC bin 0 of every subband's forward spectrum before
+    /// channel power statistics and coherent dedispersion (suppresses raw
+    /// recorder ADC DC spikes that land in the centre channel for odd n_p).
+    bool remove_dc{false};
+    /// Minimum surviving unnotched filter-power fraction in [0, 1] for a
+    /// partially notched fine channel to stay live (0 disables auto-kill).
+    /// Channels whose unnotched filter power drops strictly below this
+    /// threshold are killed (`live[c] = 0`) so wide-boxcar variance grids
+    /// stay calibrated.
+    float min_notch_bw_frac{0.5F};
     /// Read every subband from its own offset
     /// (CohFDMTPlan::get_subband_read_offsets()): the offsets remove the
     /// dispersion delay at dm_min, so the block covers the sweep of

@@ -55,6 +55,9 @@ struct FDMTSearchInput {
     /// End of stream (drain()): trailing-window endpoints at or after this
     /// stream sample are not searched. UINT64_MAX: no end.
     uint64_t search_stop = UINT64_MAX;
+    /// Lead-in filter (CohFDMTBoxcar): candidates with peak_sample < emit_from
+    /// are ignored before per-DM and block quotas and detection counts.
+    uint64_t emit_from = 0;
 };
 
 /// Clamps `in` (one row's or every row's samples, after lagged_row_input) to

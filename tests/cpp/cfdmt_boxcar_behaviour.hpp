@@ -662,4 +662,96 @@ inline void check_keep_by_width(const Exec& exec) {
     CHECK(cap_wide == 8);
 }
 
+// Phase D regressions on CohFDMTBoxcar:
+// - finite-block (1 - w / msamp) variance correction in search plane LUTs
+// - fused execute_driven + flush_end enforces max_cands_per_dm across closed
+//   and end-of-block-open excursions
+// - lead-in emit_from prevents lead-in pulses from consuming core per-DM quota
+// - get_candidate_frontier() matches get_searched_nsamps()
+// - nthreads() returns 1 on GPU backends
+inline void check_fused_flush_and_lead_quota(const Exec& exec) {
+    auto cfg                    = small_search_config();
+    cfg.boxcar.max_boxcar       = 32;
+    cfg.boxcar.wtsp             = 2.0F;
+    cfg.boxcar.detect_thresh    = 5.0F;
+    cfg.boxcar.peak_mode        = PeakFindingMode::kContiguousPeakPerWidth;
+    cfg.boxcar.overflow_policy  = OverflowPolicy::kKeepBrightest;
+    cfg.boxcar.max_cands_per_dm = 2;
+
+    Exec exec_multi     = exec;
+    exec_multi.nthreads = 4;
+    CohFDMTBoxcar search(cfg, exec_multi);
+    if (exec.backend == Backend::kCPU) {
+        CHECK(search.nthreads() == 4);
+    } else {
+        CHECK(search.nthreads() == 1);
+    }
+    CHECK(search.get_candidate_frontier() == 0);
+
+    // Verify finite-block (1 - w / msamp) variance factor in inv_sigma_lut.
+    const auto& plan   = search.get_plan();
+    const auto& plane  = search.get_search_plans().front();
+    const double msamp = static_cast<double>(plan.get_msamp());
+    const SizeType nw  = plane.widths.size();
+    for (SizeType f = 0; f < nw; ++f) {
+        const auto w   = plane.widths[f];
+        const auto var = plan.get_effective_variance_grid(w);
+        const double ex =
+            1.0 / (static_cast<double>(cfg.boxcar.noise_sigma) *
+                   std::sqrt(static_cast<double>(var[0]) *
+                             (1.0 - (static_cast<double>(w) / msamp))));
+        CHECK(plane.inv_sigma_lut[f] == Catch::Approx(ex).epsilon(1.0E-5));
+    }
+
+    // Block 0: inject 3 pulses in the core including one right at the end of
+    // block 0 so it stays open and gets flushed at end-of-block. Every DM row
+    // must still emit at most max_cands_per_dm (2), never up to 2x cap.
+    const SizeType lead = search.get_lead_in_nsamps();
+    const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
+    const SizeType nout = plan.get_output_nsamps();
+    const SizeType total =
+        search.get_block_nsamps() + search.get_stride_nsamps();
+    const std::vector<SizeType> samples{
+        lead + 20,        // block 0 core
+        lead + 80,        // block 0 core
+        nout - 2,         // end of block 0 (open at flush) AND block 1 lead-in
+        core + lead + 40, // block 1 core
+    };
+    const std::vector<SizeType> widths_in{1, 1, 4, 1};
+    const auto v  = stream_of(plan, cfg.cfdmt, total, samples, widths_in);
+    const auto b0 = block_bytes(search, v, total, 0);
+    const auto b1 = block_bytes(search, v, total, 1);
+
+    const auto r0 = search.execute<uint8_t>(std::span<const uint8_t>(b0));
+    CHECK(search.get_candidate_frontier() == search.get_searched_nsamps());
+    CHECK(search.get_candidate_frontier() == nout);
+    std::vector<SizeType> per_row(plan.get_ndm(), 0);
+    for (const auto& c : r0.candidates) {
+        ++per_row[c.dm_idx];
+    }
+    for (const SizeType cnt : per_row) {
+        CHECK(cnt <= cfg.boxcar.max_cands_per_dm);
+    }
+
+    // Block 1 with max_cands_per_dm = 1: a bright pulse sits inside block 1's
+    // lead-in (core + lead - 2) while another pulse sits in block 1's core
+    // (core + lead + 40). Lead-in filtering inside the scorer must let the
+    // core pulse survive without losing its per-DM slot to the lead-in.
+    auto lead_cfg                    = cfg;
+    lead_cfg.boxcar.max_cands_per_dm = 1;
+    CohFDMTBoxcar s1(lead_cfg, exec);
+    static_cast<void>(s1.execute<uint8_t>(std::span<const uint8_t>(b0)));
+    const auto r1 = s1.execute<uint8_t>(std::span<const uint8_t>(b1));
+    CHECK(s1.get_candidate_frontier() == s1.get_searched_nsamps());
+    bool found_core = false;
+    for (const auto& c : r1.candidates) {
+        CHECK(c.peak_sample >= core + lead);
+        if (c.peak_sample + 8 >= core + lead + 40 &&
+            c.peak_sample <= core + lead + 48) {
+            found_core = true;
+        }
+    }
+    CHECK(found_core);
+}
+
 } // namespace dmt::test::cfdmt_boxcar

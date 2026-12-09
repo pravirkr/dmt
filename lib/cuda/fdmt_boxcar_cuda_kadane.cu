@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     const auto out = make_row_writer<T, kBlockNoise, kKeep>(
         row, beam, row_index, index, nfilters, widths, inv_sigma, means, unit,
         mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep,
-        plane_slots, plane_cap, use_trapezoid, pending);
+        plane_slots, plane_cap, use_trapezoid, input.emit_from, pending);
 
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(
@@ -699,6 +699,7 @@ void FDMTBoxcarCudaEngine::launch_score_kadane(const FDMTSearchInput& input,
     const auto stream       = static_cast<cudaStream_t>(input.stream.native);
     FDMTSearchInput stopped = input;
     stopped.search_stop     = m_search_stop;
+    stopped.emit_from       = m_emit_from;
     const auto gate         = make_kadane_view();
     const bool root         = g.level == m_plan.get_niters();
 
