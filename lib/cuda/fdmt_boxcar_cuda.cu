@@ -482,7 +482,7 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
       m_carry32(
           config.input_nbits != 32 &&
           int_search_fits_u32(plan, cfg.use_box_smearing, config.input_nbits)) {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     // Deferred: the device buffers below are sized, not allocated, until
     // allocate().
     const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
@@ -638,7 +638,7 @@ void FDMTBoxcarCudaEngine::allocate(SizeType extra_budgeted) {
     if (m_allocated) {
         return;
     }
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const auto planned  = memory_usage();
     const auto budgeted = planned.budgeted() + extra_budgeted;
     const auto before   = gpu_utils::device_memory_info();
@@ -685,7 +685,8 @@ void FDMTBoxcarCudaEngine::allocate(SizeType extra_budgeted) {
 FDMTBoxcarCudaEngine::~FDMTBoxcarCudaEngine() {
     // Destruction must not release search buffers while queued work
     // still references them, including on a nondefault stream.
-    (void)cudaSetDevice(m_device);
+    const gpu_utils::ScopedDevice dev(m_device,
+                                      gpu_utils::ScopedDevice::kNoThrow);
     try {
         m_work.wait();
     } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -698,6 +699,9 @@ FDMTBoxcarCudaEngine::~FDMTBoxcarCudaEngine() {
             (void)cudaEventDestroy(slot->released);
         }
     }
+    if (m_util_stream != nullptr) {
+        (void)cudaStreamDestroy(m_util_stream);
+    }
 }
 
 CandidateResultView
@@ -706,7 +710,7 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
         throw std::invalid_argument("FDMTBoxcar: expected packed uint8 input");
     }
     validate_input(waterfall.size());
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     if (m_driver->stages_host_input()) {
         // The transform copies each chunk into its own reserved buffer.
@@ -749,8 +753,8 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(
     Stream queue, SizeType n, const Search& search) {
     const auto stream = static_cast<cudaStream_t>(queue.native);
     // Before the table uploads, which go to the current device.
-    gpu_utils::set_device(m_device);
-    m_work.order(stream);
+    const gpu_utils::ScopedDevice dev(m_device);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
     commit_block_noise(stream);
     try {
         begin_result(n, queue);
@@ -766,7 +770,7 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(
     shift_candidate_times(stream);
     release_slots(stream);
     update_open_begin(stream);
-    m_work.mark(stream);
+    work.mark();
     return device_view();
 }
 
@@ -778,7 +782,7 @@ FDMTBoxcarCudaEngine::execute(std::span<const uint8_t> waterfall) {
             "FDMTBoxcar (" DMT_GPU_NAME
             "): packed host input requires a staging driver");
     }
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     (void)run_search({}, m_plan.get_nsamps(), [&] {
         if (!keep_rows({})) {
@@ -842,7 +846,7 @@ CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
         throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                "): no zero-block execute");
     }
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     // Any valid device address: every row is killed, so the transform reads
     // no sample of the block (FDMTInputF32/FDMTInputPacked::load).
@@ -873,16 +877,16 @@ CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
 }
 
 CandidateResultView FDMTBoxcarCudaEngine::flush() {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     (void)flush_device({});
     return copy_result({});
 }
 
 CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
-    m_work.order(stream);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
     begin_result(0, queue);
     const auto tasks = m_rows.size() * m_beams;
     kernel_flush_boxcar<<<(tasks + 127) / 128, 128, 0, stream>>>(
@@ -900,12 +904,12 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
     plane_counts(stream);
     shift_candidate_times(stream);
     update_open_begin(stream);
-    m_work.mark(stream);
+    work.mark();
     return device_view();
 }
 
 CandidateResultView FDMTBoxcarCudaEngine::copy_result(Stream queue) {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
     m_work.order(stream);
     gpu_utils::check_gpu_call(cudaMemcpyAsync(&m_counts_h, raw(m_counts_d),
@@ -989,7 +993,7 @@ void FDMTBoxcarCudaEngine::enable_block_noise(
                                "): per-call kill masks on "
                                "packed input need a driver with kept rows");
     }
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const SizeType full = m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
     if (!m_keep_in_transform && m_input_d.size() < full) {
         if (!m_allocated) {
@@ -1048,9 +1052,9 @@ void FDMTBoxcarCudaEngine::drop_block_noise() noexcept {
 }
 
 void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
-    m_work.order(stream);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
     if (m_noise_ring.enabled()) {
         reset_block_noise();
     }
@@ -1078,7 +1082,7 @@ void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
     m_position = 0;
     begin_result(0, queue);
     update_open_begin(stream);
-    m_work.mark(stream);
+    work.mark();
 }
 
 void FDMTBoxcarCudaEngine::consume(SizeType level,
@@ -1426,18 +1430,29 @@ SizeType FDMTBoxcarCudaEngine::table_floats() const noexcept {
     return m_rows.size() * m_filters;
 }
 
+cudaStream_t FDMTBoxcarCudaEngine::util_stream() {
+    if (m_util_stream == nullptr) {
+        gpu_utils::check_gpu_call(
+            cudaStreamCreateWithFlags(&m_util_stream, cudaStreamNonBlocking),
+            "FDMTBoxcar: utility stream creation failed");
+    }
+    return m_util_stream;
+}
+
 void FDMTBoxcarCudaEngine::sync_peak_snr() {
+    const gpu_utils::ScopedDevice dev(m_device);
     // Queued calls may still update the peaks: after them, before the next.
     m_work.wait();
     const SizeType count = m_peaks_d.size();
     if (count == 0) {
         return;
     }
-    kernel_sync_peak_snr<<<(count + 255) / 256, 256>>>(
+    const cudaStream_t s = util_stream();
+    kernel_sync_peak_snr<<<(count + 255) / 256, 256, 0, s>>>(
         raw(m_peaks_d), count, m_peak_count, m_rows.size(), m_filters,
         raw(m_integer_means), raw(m_scales_d), m_integer_unit);
     gpu_utils::check_last_gpu_error("FDMTBoxcar: peak S/N sync failed");
-    gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                               "FDMTBoxcar: peak S/N sync failed");
 }
 
@@ -1583,7 +1598,7 @@ void FDMTBoxcarCudaEngine::validate_input(SizeType size) const {
 }
 
 void FDMTBoxcarCudaEngine::begin_result(SizeType samples, Stream queue) {
-    gpu_utils::set_device(m_device);
+    const gpu_utils::ScopedDevice dev(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
     gpu_utils::check_gpu_call(
         cudaMemsetAsync(raw(m_counts_d), 0, sizeof(CandidateCounts), stream));

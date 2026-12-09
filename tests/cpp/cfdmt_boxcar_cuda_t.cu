@@ -10,15 +10,16 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
-#include <cuda_runtime.h>
 #include <thrust/device_vector.h>
 
+#include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_planned_vector.cuh"
 #include "dmt/gpu_utils.cuh"
 
 #include "cfdmt_boxcar_behaviour.hpp"
 #include "cfdmt_boxcar_cases.hpp"
 #include "cfdmt_estimate_cases.hpp"
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -27,111 +28,177 @@ using namespace test::cfdmt_boxcar_cases;
 
 TEST_CASE("CohFDMT block search equals thresholding the dense output (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_dense_agreement(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_dense_agreement(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search: a later block with a kill mask (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_later_masked_block(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_later_masked_block(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search: per-call masks at either edge (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_per_call_masks(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_per_call_masks(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search: masks and dead channels agree (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_mask_equivalence(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_mask_equivalence(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search false alarms under changing masks (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_masked_false_alarms(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_masked_false_alarms(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search memory is flat under changing masks (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_mask_memory_flat(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_mask_memory_flat(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search: a tail block equals the dense tail (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_tail_dense(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_tail_dense(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search keeps at most max_candidates (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_overflow(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_overflow(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search tiles the stream like one long block (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_tiling_exact(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_tiling_exact(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search tiles noisy blocks within 3 percent (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_tiling_noisy(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_tiling_noisy(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search: ownership leaves one copy of a seam DM (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_seam_ownership(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_seam_ownership(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search false alarms follow the Gamma tail (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_gamma_false_alarms(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_gamma_false_alarms(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMT block search refuses what it does not support (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    check_refusals(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    check_refusals(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar finds each pulse of a stream once (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_stream(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_stream(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar complex float input equals int8 input (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_complex_input(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_complex_input(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar per-call masks equal constructor masks (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_masks(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_masks(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar estimate_memory equals the instance (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_memory(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_memory(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar execute_tail ends a stream (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_tail(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_tail(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar execute_tail with skewed input (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_tail_skewed(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_tail_skewed(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar suppresses cold partial windows on later blocks (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_block_cold_prefix(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_block_cold_prefix(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar refuses unsupported settings (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
-    test::cfdmt_boxcar::check_refusals(Exec::cuda());
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_refusals(test::gpu_exec());
 }
 
 TEST_CASE("CohFDMTBoxcar device input equals host input (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
     // Three blocks of a stream: host input on one instance, device input
     // (one span on a created stream, then groups on the default stream) on
     // another; the same backend gives the same candidates.
@@ -139,8 +206,8 @@ TEST_CASE("CohFDMTBoxcar device input equals host input (gpu)",
     using test::cfdmt_boxcar::small_search_config;
     using test::cfdmt_boxcar::stream_of;
     const auto cfg = small_search_config();
-    algorithms::CohFDMTBoxcar host(cfg, Exec::cuda());
-    algorithms::CohFDMTBoxcar dev(cfg, Exec::cuda());
+    algorithms::CohFDMTBoxcar host(cfg, test::gpu_exec());
+    algorithms::CohFDMTBoxcar dev(cfg, test::gpu_exec());
     const auto& plan    = host.get_plan();
     const SizeType lead = host.get_lead_in_nsamps();
     const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
@@ -253,7 +320,8 @@ TEST_CASE("CohFDMTBoxcar device input equals host input (gpu)",
     const DeviceSpan<const uint8_t> zero(
         thrust::raw_pointer_cast(d_zero.data()), d_zero.size());
     const DeviceSpan<const uint8_t> elsewhere(
-        zero.data(), zero.size(), Device{.backend = Backend::kCUDA, .id = 7});
+        zero.data(), zero.size(),
+        Device{.backend = test::gpu_exec().backend, .id = 7});
     CHECK_THROWS_AS(dev.execute<uint8_t>(elsewhere), std::invalid_argument);
     const DeviceSpan<const std::complex<float>> as_float(
         reinterpret_cast<const std::complex<float>*>(zero.data()),
@@ -273,6 +341,9 @@ TEST_CASE("CohFDMTBoxcar device input equals host input (gpu)",
 TEST_CASE("CohFDMTBoxcar (gpu) estimates beyond the device without "
           "allocating",
           "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
     // Deferred device buffers register in this outer list instead of
     // allocating: none may.
     gpu_utils::PendingList stray;
@@ -282,10 +353,10 @@ TEST_CASE("CohFDMTBoxcar (gpu) estimates beyond the device without "
         e = algorithms::CohFDMTBoxcar::estimate_memory(
             {.cfdmt  = cfdmt_estimate::beyond_device_config(),
              .boxcar = {.max_boxcar = 64}},
-            Exec::cuda());
+            test::gpu_exec());
     }
     CHECK(stray.registered() == 0);
-    const auto& props = gpu_utils::device_properties(Exec::cuda().device);
+    const auto& props = gpu_utils::device_properties(test::gpu_exec().device);
     if (e.budgeted() <= props.totalGlobalMem) {
         SKIP("device larger than the probe (" << props.totalGlobalMem
                                               << " bytes)");
@@ -295,6 +366,9 @@ TEST_CASE("CohFDMTBoxcar (gpu) estimates beyond the device without "
 
 TEST_CASE("CohFDMT block search: GPU candidates equal CPU candidates",
           "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
     // Same set away from the threshold (the backends round differently),
     // S/N to 1e-4, across 8/4/2-bit encodings, three layouts, descending/LSB,
     // and constructor + per-call masks, over two blocks of a stream.
@@ -348,7 +422,7 @@ TEST_CASE("CohFDMT block search: GPU candidates equal CPU candidates",
                                                              pulses, noise, 4);
         algorithms::detail::CohFDMTBlockSearch cpu(plan, bc, Exec::cpu(),
                                                    ctor_kill);
-        algorithms::detail::CohFDMTBlockSearch gpu(plan, bc, Exec::cuda(),
+        algorithms::detail::CohFDMTBlockSearch gpu(plan, bc, test::gpu_exec(),
                                                    ctor_kill);
         for (SizeType b = 0; b < 2; ++b) {
             CAPTURE(b);
@@ -399,11 +473,14 @@ TEST_CASE("CohFDMT block search: GPU candidates equal CPU candidates",
 
 TEST_CASE("CohFDMTBoxcar runs two engines on two streams (gpu)",
           "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
     using test::cfdmt_boxcar::block_bytes;
     using test::cfdmt_boxcar::small_search_config;
     using test::cfdmt_boxcar::stream_of;
     const auto cfg = small_search_config();
-    algorithms::CohFDMTBoxcar ref(cfg, Exec::cuda());
+    algorithms::CohFDMTBoxcar ref(cfg, test::gpu_exec());
     const auto& plan    = ref.get_plan();
     const SizeType lead = ref.get_lead_in_nsamps();
     const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
@@ -441,7 +518,7 @@ TEST_CASE("CohFDMTBoxcar runs two engines on two streams (gpu)",
     std::array<std::thread, 2> workers;
     for (SizeType t = 0; t < 2; ++t) {
         workers[t] = std::thread([&, t]() {
-            algorithms::CohFDMTBoxcar eng(cfg, Exec::cuda());
+            algorithms::CohFDMTBoxcar eng(cfg, test::gpu_exec());
             for (SizeType b = 0; b < nb; ++b) {
                 const DeviceSpan<const uint8_t> span(
                     thrust::raw_pointer_cast(d_blocks[b].data()),

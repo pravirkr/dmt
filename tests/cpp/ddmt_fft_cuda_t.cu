@@ -339,4 +339,78 @@ TEST_CASE("DDMTFFT geometry cache evicts one LRU entry (gpu)",
     }
 }
 
+TEST_CASE("DDMTFFT async DeviceSpan LRU eviction across >4 lengths (gpu)",
+          "[ddmt_fft_cuda][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const Device dev      = {.backend = exec.backend, .id = exec.device};
+    const SizeType nchans = 32;
+    const auto dms        = plans::DDMTPlan::generate_levin_dm_grid_piecewise(
+        0.0F, 30.0F, 0.001F, 0.001F, 1100.0F, 1500.0F, nchans, 1.1F);
+    const plans::DDMTPlan plan(1100.0F, 1500.0F, nchans, 0.001F, dms);
+    const SizeType ndm = dms.size();
+
+    cudaStream_t s = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    const std::array<SizeType, 6> lens{192, 256, 320, 384, 512, 640};
+    std::vector<std::vector<float>> h_in(lens.size());
+    std::vector<thrust::device_vector<float>> d_in(lens.size());
+    std::vector<thrust::device_vector<float>> d_out(lens.size());
+    std::vector<std::vector<float>> ref_out(lens.size());
+
+    DDMTFFT cpu(plan, Exec::cpu());
+    for (SizeType i = 0; i < lens.size(); ++i) {
+        h_in[i].resize(nchans * lens[i]);
+        for (SizeType j = 0; j < h_in[i].size(); ++j) {
+            h_in[i][j] = static_cast<float>(((j + i) % 9) + 1) * 0.5F;
+        }
+        d_in[i].assign(h_in[i].begin(), h_in[i].end());
+        ref_out[i].resize(ndm * cpu.get_output_nsamps(lens[i]));
+        cpu.execute(h_in[i], ref_out[i]);
+    }
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    DDMTFFT gpu(plan, exec);
+    // Queue 6 distinct transform lengths asynchronously with no host sync.
+    for (SizeType i = 0; i < lens.size(); ++i) {
+        const SizeType out_n = ndm * gpu.get_output_nsamps(lens[i]);
+        d_out[i].resize(out_n);
+        gpu.execute(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[i].data()),
+                                    d_in[i].size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out[i].data()),
+                              d_out[i].size(), dev),
+            Stream{s});
+    }
+    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(s) == cudaSuccess);
+
+    for (SizeType i = 0; i < lens.size(); ++i) {
+        std::vector<float> got(d_out[i].size());
+        thrust::copy(d_out[i].begin(), d_out[i].end(), got.begin());
+        REQUIRE(got.size() == ref_out[i].size());
+        float max_err = 0.0F;
+        for (SizeType k = 0; k < got.size(); ++k) {
+            max_err = std::max(max_err, std::abs(got[k] - ref_out[i][k]));
+        }
+        CHECK(max_err < 5e-3F);
+    }
+}
+
+TEST_CASE("DDMTFFT execute_time_major handles zero samples (gpu)",
+          "[ddmt_fft_cuda][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 20.0F, 5.0F, 0.0F,
+                               /*nbits=*/8);
+    DDMTFFT gpu(plan, test::gpu_exec());
+    CHECK_NOTHROW(gpu.execute_time_major(std::span<const uint8_t>{}, 0,
+                                         std::span<float>{}));
+}
+
 } // namespace dmt

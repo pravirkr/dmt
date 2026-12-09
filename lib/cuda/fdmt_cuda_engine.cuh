@@ -152,10 +152,14 @@ public:
     void init_device_structures(SizeType fuse_levels);
 
     ~FDMTCudaEngine() override {
-        (void)cudaSetDevice(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
             m_device_work.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+        if (m_util_stream != nullptr) {
+            (void)cudaStreamDestroy(m_util_stream);
         }
     }
     FDMTCudaEngine(const FDMTCudaEngine&)            = delete;
@@ -637,6 +641,7 @@ private:
     SizeType m_current_level{0};
     std::vector<LevelBufD> m_levels_d;
     cudaStream_t m_stream{nullptr};
+    cudaStream_t m_util_stream{nullptr};
     // End of the latest device-memory call; host-memory calls wait for it.
     mutable gpu_utils::DeviceWorkFence m_device_work;
     std::vector<int> m_coords_sum_offsets;

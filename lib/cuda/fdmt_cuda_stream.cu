@@ -1,4 +1,5 @@
 #include <bit>
+#include <optional>
 
 #include "fdmt_cuda_engine.cuh"
 
@@ -41,10 +42,11 @@ __global__ void kernel_tree_ring_to_fifo(const float* __restrict__ ring,
 } // namespace
 
 void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
+    std::optional<gpu_utils::ScopedDevice> dev;
     if (throw_on_error) {
-        gpu_utils::set_device(m_device_id);
+        dev.emplace(m_device_id);
     } else {
-        (void)cudaSetDevice(m_device_id);
+        dev.emplace(m_device_id, gpu_utils::ScopedDevice::kNoThrow);
     }
     const auto zero_vec = [&](auto& v) {
         using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
@@ -90,9 +92,11 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
 }
 
 void FDMTCudaEngine::reset_search_history(Stream queue) {
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const auto stream = to_cuda(queue);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     zero_history(stream, true);
-    m_device_work.mark(stream);
+    work.mark();
 }
 
 void FDMTCudaEngine::advance(SizeType levels, Stream stream_in) {
@@ -101,18 +105,19 @@ void FDMTCudaEngine::advance(SizeType levels, Stream stream_in) {
             "FDMT (" DMT_GPU_NAME
             "): Stepper is not initialized. Call reset() first.");
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_host_level_valid         = false;
     cudaStream_t stream        = to_cuda(stream_in);
     cudaStream_t active_stream = stream ? stream : m_stream;
-    const auto total_lvl       = total_levels();
+    gpu_utils::ScopedDeviceWork work(m_device_work, active_stream);
+    const auto total_lvl    = total_levels();
     const auto target_level = std::min(m_current_level + levels, total_lvl - 1);
 
     while (m_current_level < target_level) {
         execute_iter_device(m_current_level + 1, active_stream);
         m_current_level++;
     }
-    m_device_work.mark(active_stream);
+    work.mark();
 }
 
 void FDMTCudaEngine::advance_until_remaining(SizeType remaining_levels,
@@ -226,13 +231,15 @@ void FDMTCudaEngine::finalize(Stream stream_in) {
             "FDMT (" DMT_GPU_NAME
             "): Stepper is not initialized. Call reset() first.");
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     cudaStream_t stream        = to_cuda(stream_in);
     cudaStream_t active_stream = stream ? stream : m_stream;
-    advance_until_remaining(0, Stream{active_stream});
-
-    // The root is written straight into dmt: nothing to copy.
-    m_device_work.mark(active_stream);
+    {
+        gpu_utils::ScopedDeviceWork work(m_device_work, active_stream);
+        advance_until_remaining(0, Stream{active_stream});
+        // The root is written straight into dmt: nothing to copy.
+        work.mark();
+    }
     if (!m_host_dmt.empty()) {
         // Host-memory stepper: the result goes back to the caller's
         // buffer (through the staging stream).
@@ -245,17 +252,25 @@ void FDMTCudaEngine::finalize(Stream stream_in) {
 }
 
 // Synchronous, as before zero_history() was shared: device work of earlier
-// calls (on any stream) ends before the zeroing, and the zeroing (on the
-// default stream) ends before this returns, so a following call on a
-// non-blocking stream reads zeros. noexcept: an error stays sticky in the
-// context and surfaces at the next call.
+// calls (on any stream) ends before the zeroing, and the zeroing (on an
+// engine-owned non-blocking stream) ends before this returns, so a following
+// call on any stream reads zeros without stalling unrelated GPU streams.
+// noexcept: an error stays sticky in the context and surfaces at the next call.
 void FDMTCudaEngine::reset_history() noexcept {
+    const gpu_utils::ScopedDevice dev(m_device_id,
+                                      gpu_utils::ScopedDevice::kNoThrow);
     try {
         m_device_work.wait();
     } catch (...) { // NOLINT(bugprone-empty-catch)
     }
-    zero_history(nullptr, false);
-    (void)cudaStreamSynchronize(nullptr);
+    cudaStream_t s = m_util_stream;
+    if (s == nullptr &&
+        cudaStreamCreateWithFlags(&m_util_stream, cudaStreamNonBlocking) ==
+            cudaSuccess) {
+        s = m_util_stream;
+    }
+    zero_history(s, false);
+    (void)cudaStreamSynchronize(s);
 }
 
 SizeType FDMTCudaEngine::history_state_size() const noexcept {
@@ -287,9 +302,11 @@ void FDMTCudaEngine::save_history(DeviceSpan<float> out_d,
                         "got {}",
                         history_state_size(), out.size()));
     }
-    gpu_utils::set_device(m_device_id);
-    save_history_d(out.data(), to_cuda(stream_in));
-    m_device_work.mark(to_cuda(stream_in));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto stream = to_cuda(stream_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
+    save_history_d(out.data(), stream);
+    work.mark();
 }
 
 void FDMTCudaEngine::load_history(DeviceSpan<const float> in_d,
@@ -298,9 +315,11 @@ void FDMTCudaEngine::load_history(DeviceSpan<const float> in_d,
     if (in.size() != history_state_size()) {
         detail::throw_fdmt_history_size(history_state_size(), in.size());
     }
-    gpu_utils::set_device(m_device_id);
-    load_history_d(in.data(), to_cuda(stream_in));
-    m_device_work.mark(to_cuda(stream_in));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto stream = to_cuda(stream_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
+    load_history_d(in.data(), stream);
+    work.mark();
 }
 
 void FDMTCudaEngine::save_history(std::span<float> out) const {
@@ -313,7 +332,7 @@ void FDMTCudaEngine::save_history(std::span<float> out) const {
     if (out.empty()) {
         return;
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     if (skew_history()) {
         std::array<float, kSkewHistHeader> hdr{};
@@ -402,7 +421,7 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     if (skew_history()) {
         const uint64_t pos =
             check_skew_history_header(in.subspan(0, kSkewHistHeader));
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
         SizeType off = kSkewHistHeader;
         for (const auto& b : skew_hist_buffers()) {
@@ -425,7 +444,7 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     }
     const uint64_t pos_base =
         detail::check_fdmt_tree_history_header(in, m_hist_hash);
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     m_hist_pos_base  = pos_base;
     const float* src = in.data() + detail::kFDMTHistHeader;
@@ -474,7 +493,7 @@ const float* FDMTCudaEngine::host_level_snapshot() const {
         const auto nelements =
             m_plan.get_container().state_shape[m_current_level].nelements;
         m_host_level.resize(nelements);
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
         cudaMemcpy(m_host_level.data(), level_d, nelements * sizeof(float),
                    cudaMemcpyDeviceToHost);

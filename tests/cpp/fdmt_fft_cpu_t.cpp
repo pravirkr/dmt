@@ -872,6 +872,11 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         const auto after_view = f.get_memory_usage();
         CHECK(after_view.workspace > after_step.workspace);
     }
+    SECTION("nbeams == 0 is rejected on CPU") {
+        const plans::FDMTPlan plan(1000.0F, 1500.0F, 16, 64, 0.001F, 8);
+        CHECK_THROWS_AS(FDMTFFT(plan, true, Exec::cpu(), 0),
+                        std::invalid_argument);
+    }
 }
 
 } // namespace dmt

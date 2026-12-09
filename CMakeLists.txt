@@ -136,14 +136,12 @@ message(STATUS "CPU target (Release): ${DMT_MARCH_FLAG}")
 # Compiler flags (Interface target to hold global compile options)
 set(DMT_COMPILE_OPTIONS ${PROJECT_NAME}_COMPILE_OPTIONS)
 add_library(${DMT_COMPILE_OPTIONS} INTERFACE)
-# Host-compiler flags; HIP sources get their own (dmt_gpu_options in
-# cmake/dmtGPU.cmake), so host -march=native does not reach device code.
-set(_dmt_not_hip "$<NOT:$<COMPILE_LANGUAGE:HIP>>")
-# No -Wpedantic on CUDA: nvcc forwards it to the host compiler, which then
-# flags the line directives in nvcc's own generated code.
+# Host-compiler flags; CUDA and HIP sources get their own (dmt_gpu_options in
+# cmake/dmtGPU.cmake), so host flags such as -march=native or -ffast-math do
+# not leak into GPU compilations.
+set(_dmt_cxx "$<COMPILE_LANGUAGE:CXX>")
 target_compile_options(
-  ${DMT_COMPILE_OPTIONS} INTERFACE $<${_dmt_not_hip}:-Wall;-Wextra>
-                                   $<$<NOT:$<COMPILE_LANGUAGE:CUDA,HIP>>:-Wpedantic>
+  ${DMT_COMPILE_OPTIONS} INTERFACE $<${_dmt_cxx}:-Wall;-Wextra;-Wpedantic>
 )
 include(CheckCXXCompilerFlag)
 check_cxx_compiler_flag(
@@ -152,7 +150,7 @@ check_cxx_compiler_flag(
 if(DMT_HAS_WNO_MISSING_DESIGNATED_FIELD_INITIALIZERS)
   target_compile_options(
     ${DMT_COMPILE_OPTIONS}
-    INTERFACE $<$<NOT:$<COMPILE_LANGUAGE:CUDA,HIP>>:-Wno-missing-designated-field-initializers>
+    INTERFACE $<${_dmt_cxx}:-Wno-missing-designated-field-initializers>
   )
 endif()
 # Debug builds (also the asan and coverage presets) keep assertions at -O1,
@@ -171,11 +169,12 @@ set(DMT_CXX_CONFIG_FLAGS_MINSIZEREL -Os -DNDEBUG)
 target_compile_options(
   ${DMT_COMPILE_OPTIONS}
   INTERFACE
-    $<${_dmt_not_hip}:$<$<CONFIG:Debug>:${DMT_CXX_CONFIG_FLAGS_DEBUG}>>
-    $<${_dmt_not_hip}:$<$<CONFIG:Release>:${DMT_CXX_CONFIG_FLAGS_RELEASE}>>
-    $<${_dmt_not_hip}:$<$<CONFIG:RelWithDebInfo>:${DMT_CXX_CONFIG_FLAGS_RELWITHDEBINFO}>>
-    $<${_dmt_not_hip}:$<$<CONFIG:MinSizeRel>:${DMT_CXX_CONFIG_FLAGS_MINSIZEREL}>>
+    $<${_dmt_cxx}:$<$<CONFIG:Debug>:${DMT_CXX_CONFIG_FLAGS_DEBUG}>>
+    $<${_dmt_cxx}:$<$<CONFIG:Release>:${DMT_CXX_CONFIG_FLAGS_RELEASE}>>
+    $<${_dmt_cxx}:$<$<CONFIG:RelWithDebInfo>:${DMT_CXX_CONFIG_FLAGS_RELWITHDEBINFO}>>
+    $<${_dmt_cxx}:$<$<CONFIG:MinSizeRel>:${DMT_CXX_CONFIG_FLAGS_MINSIZEREL}>>
 )
+unset(_dmt_cxx)
 
 # OpenMP detection
 find_package(OpenMP REQUIRED COMPONENTS CXX)
@@ -243,62 +242,65 @@ if(DMT_BUILD_DOCS)
 endif()
 
 # Install / export: find_package(dmt) + target dmt::dmt
-include(CMakePackageConfigHelpers)
+# Python wheel builds (scikit-build-core) only install the Python extension.
+if(NOT DEFINED SKBUILD)
+  include(CMakePackageConfigHelpers)
 
-set(DMT_BUILT_GPU "${DMT_GPU_BACKEND}")
-set(DMT_BUILT_WITH_LIBHIPCXX OFF)
-if(DMT_GPU_BACKEND STREQUAL "HIP" AND libhipcxx_FOUND)
-  set(DMT_BUILT_WITH_LIBHIPCXX ON)
+  set(DMT_BUILT_GPU "${DMT_GPU_BACKEND}")
+  set(DMT_BUILT_WITH_LIBHIPCXX OFF)
+  if(DMT_GPU_BACKEND STREQUAL "HIP" AND libhipcxx_FOUND)
+    set(DMT_BUILT_WITH_LIBHIPCXX ON)
+  endif()
+
+  set(DMT_BUILT_AS_SHARED OFF)
+  if(BUILD_SHARED_LIBS)
+    set(DMT_BUILT_AS_SHARED ON)
+  endif()
+
+  # Install targets
+  install(
+    TARGETS ${DMT_LIBRARY_NAME}
+    EXPORT dmtTargets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    INCLUDES
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+  )
+
+  # Install headers
+  install(
+    DIRECTORY ${PROJECT_SOURCE_DIR}/include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PATTERN ".DS_Store" EXCLUDE
+  )
+  # dmtConfig.cmake's find_dependency(FFTW) (static builds) needs the finder.
+  install(FILES ${PROJECT_SOURCE_DIR}/cmake/FindFFTW.cmake DESTINATION ${DMT_CMAKE_PACKAGE_DIR})
+
+  # Generate and install export file
+  install(
+    EXPORT dmtTargets
+    FILE dmtTargets.cmake
+    NAMESPACE ${PROJECT_NAME}::
+    DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
+  )
+
+  configure_package_config_file(
+    ${PROJECT_SOURCE_DIR}/cmake/dmtConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/dmtConfig.cmake
+    INSTALL_DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
+  )
+
+  write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/dmtConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+  )
+
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/dmtConfig.cmake
+                ${CMAKE_CURRENT_BINARY_DIR}/dmtConfigVersion.cmake
+          DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
+  )
 endif()
-
-set(DMT_BUILT_AS_SHARED OFF)
-if(BUILD_SHARED_LIBS)
-  set(DMT_BUILT_AS_SHARED ON)
-endif()
-
-# Install targets
-install(
-  TARGETS ${DMT_LIBRARY_NAME}
-  EXPORT dmtTargets
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  INCLUDES
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
-
-# Install headers
-install(
-  DIRECTORY ${PROJECT_SOURCE_DIR}/include/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  PATTERN ".DS_Store" EXCLUDE
-)
-# dmtConfig.cmake's find_dependency(FFTW) (static builds) needs the finder.
-install(FILES ${PROJECT_SOURCE_DIR}/cmake/FindFFTW.cmake DESTINATION ${DMT_CMAKE_PACKAGE_DIR})
-
-# Generate and install export file
-install(
-  EXPORT dmtTargets
-  FILE dmtTargets.cmake
-  NAMESPACE ${PROJECT_NAME}::
-  DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
-)
-
-configure_package_config_file(
-  ${PROJECT_SOURCE_DIR}/cmake/dmtConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/dmtConfig.cmake
-  INSTALL_DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
-)
-
-write_basic_package_version_file(
-  ${CMAKE_CURRENT_BINARY_DIR}/dmtConfigVersion.cmake
-  VERSION ${PROJECT_VERSION}
-  COMPATIBILITY SameMajorVersion
-)
-
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/dmtConfig.cmake
-              ${CMAKE_CURRENT_BINARY_DIR}/dmtConfigVersion.cmake
-        DESTINATION ${DMT_CMAKE_PACKAGE_DIR}
-)
 
 # Print feature summary
 include(FeatureSummary)

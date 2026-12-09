@@ -61,7 +61,7 @@ void FDMTCudaEngine::allocate() {
     if (m_allocated) {
         return;
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const auto planned = get_memory_usage();
     const auto before  = gpu_utils::device_memory_info();
     gpu_utils::check_free_memory("FDMT (" DMT_GPU_NAME ")", planned.total(),
@@ -98,7 +98,7 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
         chunked ? detail::fdmt_relayout_container(m_plan.get_container(),
                                                   niters, m_chunk)
                 : plans::FDMTPlanContainer{};
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     {
         // chan_dm plans: the level-0 boxes and their sweep order.
         const auto& pc = m_plan.get_container();
@@ -482,7 +482,7 @@ void FDMTCudaEngine::configure_fusion(const plans::FDMTPlanContainer& pc,
 void FDMTCudaEngine::adopt_fused_plan(const detail::FDMTFusedTilePlan& plan,
                                       int tile,
                                       SizeType elem_bytes) {
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     auto fused           = std::make_unique<FusedLevelsD>();
     fused->group_info    = plan.group_info;
     fused->coords        = plan.coords;

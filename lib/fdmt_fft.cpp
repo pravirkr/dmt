@@ -29,6 +29,13 @@ namespace dmt::algorithms {
 
 namespace {
 
+SizeType checked_nbeams(SizeType nbeams) {
+    if (nbeams == 0) {
+        throw std::invalid_argument("FDMTFFT: nbeams must be positive");
+    }
+    return nbeams;
+}
+
 std::vector<uint8_t> checked_kill_mask(std::span<const uint8_t> mask,
                                        SizeType nchans) {
     if (!mask.empty() && mask.size() != nchans) {
@@ -74,7 +81,7 @@ public:
           m_cfg{
               .use_box_smearing  = use_box_smearing,
               .mode              = parse_fdmt_mode(mode),
-              .nbeams            = nbeams,
+              .nbeams            = checked_nbeams(nbeams),
               .exec              = exec,
               .fractional_delays = fractional_delays,
               .kill_mask = checked_kill_mask(kill_mask, m_plan.get_nchans()),

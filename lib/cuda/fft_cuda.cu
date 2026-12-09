@@ -70,13 +70,13 @@ public:
         }
         check_extent(howmany, m_real_dist, "real distance");
         check_extent(howmany, m_freq_dist, "spectrum distance");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         try {
             create_plan();
         } catch (...) {
-            if (m_plan != 0) {
+            if (m_has_plan) {
                 cufftDestroy(m_plan);
-                m_plan = 0;
+                m_has_plan = false;
             }
             if (m_workspace != nullptr) {
                 cudaFree(m_workspace);
@@ -95,13 +95,11 @@ public:
             m_list->replace(this, nullptr);
             m_list = nullptr;
         }
-        try {
-            gpu_utils::set_device(m_device_id);
-        } catch (...) {
-        }
-        if (m_plan != 0) {
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
+        if (m_has_plan) {
             cufftDestroy(m_plan);
-            m_plan = 0;
+            m_has_plan = false;
         }
         if (m_workspace != nullptr) {
             cudaFree(m_workspace);
@@ -126,7 +124,7 @@ public:
                 fmt::format("CUFFTManager: complex span size {} != {}",
                             data.size(), expected));
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cufftSetStream(m_plan, stream),
                                   "CUFFTManager: cufftSetStream");
         auto* ptr = reinterpret_cast<cufftComplex*>(data.data());
@@ -152,7 +150,7 @@ public:
                 "CUFFTManager: span sizes real={} freq={} != {} and {}",
                 real.size(), freq.size(), n_real, n_complex));
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cufftSetStream(m_plan, stream),
                                   "CUFFTManager: cufftSetStream");
         auto* real_ptr = real.data();
@@ -202,6 +200,7 @@ private:
 
         gpu_utils::check_gpu_call(cufftCreate(&m_plan),
                                   "CUFFTManager: cufftCreate");
+        m_has_plan = true;
         gpu_utils::check_gpu_call(cufftSetAutoAllocation(m_plan, 0),
                                   "CUFFTManager: cufftSetAutoAllocation");
         gpu_utils::check_gpu_call(
@@ -219,7 +218,7 @@ private:
     }
 
     void allocate_workspace() {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_allocation(cudaMalloc(&m_workspace, m_workspace_size),
                                     m_workspace_size,
                                     "cuFFT work area allocation");
@@ -264,6 +263,7 @@ private:
     SizeType m_freq_stride{1};
     int m_device_id;
     cufftHandle m_plan{0};
+    bool m_has_plan{false};
     void* m_workspace{nullptr};
     size_t m_workspace_size{0};
     planned::PendingList* m_list{nullptr};

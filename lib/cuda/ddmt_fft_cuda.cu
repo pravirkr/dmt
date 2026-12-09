@@ -495,7 +495,7 @@ public:
           m_nact(m_model.active.size()),
           m_ctx(m_model.context()),
           m_host(cfg.exec.device) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         // Estimate-only: every buffer is sized, none allocated.
         const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
                                                                : nullptr);
@@ -515,8 +515,9 @@ public:
     }
 
     ~DDMTFFTCudaEngine() override {
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
-            gpu_utils::set_device(m_device_id);
             m_device_work.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
@@ -573,6 +574,7 @@ public:
     }
 
     [[nodiscard]] DDMTFFTMemoryEstimate estimate(SizeType nsamps) override {
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const gpu_utils::DeferScope defer(&m_deferred);
         // A cold stream (reset_history()) of calls of nsamps samples, until
         // and including its first warm call: later calls repeat that one.
@@ -616,7 +618,7 @@ public:
     void save_history(std::span<float> out) const override {
         check_warm();
         check_size(out.size(), history_state_size(), "save_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
         gpu_utils::check_gpu_call(cudaMemcpy(out.data(), hist(),
                                              out.size() * sizeof(float),
@@ -625,7 +627,7 @@ public:
     }
     void load_history(std::span<const float> in) override {
         check_size(in.size(), history_state_size(), "load_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
         gpu_utils::check_gpu_call(cudaMemcpy(hist(), in.data(),
                                              in.size() * sizeof(float),
@@ -639,25 +641,25 @@ public:
     void save_history(DeviceSpan<float> out, Stream stream) const override {
         check_warm();
         check_size(out.size(), history_state_size(), "save_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = to_cuda(stream);
-        m_device_work.order(st);
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         gpu_utils::check_gpu_call(cudaMemcpyAsync(out.data(), hist(),
                                                   out.size() * sizeof(float),
                                                   cudaMemcpyDeviceToDevice, st),
                                   "DDMTFFT::save_history (device)");
-        m_device_work.mark(st);
+        work.mark();
     }
     void load_history(DeviceSpan<const float> in, Stream stream) override {
         check_size(in.size(), history_state_size(), "load_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = to_cuda(stream);
-        m_device_work.order(st);
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         gpu_utils::check_gpu_call(cudaMemcpyAsync(hist(), in.data(),
                                                   in.size() * sizeof(float),
                                                   cudaMemcpyDeviceToDevice, st),
                                   "DDMTFFT::load_history (device)");
-        m_device_work.mark(st);
+        work.mark();
         m_hist_len  = m_ctx;
         m_hist_zero = false;
     }
@@ -669,7 +671,7 @@ public:
         check_float("execute(float)");
         const auto nsamps = rows_nsamps(waterfall.size());
         check_size(dmt.size(), out_size(nsamps), "execute (output)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = host_begin();
         m_in_d.reserve(waterfall.size());
         m_host.to_device(m_in_d.data(), waterfall.data(),
@@ -711,11 +713,11 @@ public:
         check_float("execute(device float)");
         const auto nsamps = rows_nsamps(waterfall.size());
         check_size(dmt.size(), out_size(nsamps), "execute (output)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = to_cuda(stream);
-        m_device_work.order(st);
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         core(waterfall.data(), nsamps, dmt.data(), st);
-        m_device_work.mark(st);
+        work.mark();
     }
 
     void execute(DeviceSpan<const uint8_t> waterfall_packed,
@@ -729,14 +731,14 @@ public:
         check_size(waterfall_packed.size(), rows * row_bytes,
                    "execute (packed input)");
         check_size(dmt.size(), out_size(nsamps), "execute (output)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = to_cuda(stream);
-        m_device_work.order(st);
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         m_unpacked_d.reserve(rows * nsamps);
         unpack_channel_major(waterfall_packed.data(), m_unpacked_d.data(),
                              nbits, row_bytes, nsamps, rows, st);
         core(m_unpacked_d.data(), nsamps, dmt.data(), st);
-        m_device_work.mark(st);
+        work.mark();
     }
 
 protected:
@@ -1007,6 +1009,9 @@ private:
             }
         } else {
             if (m_geos.size() >= kMaxGeometries && !m_geo_lru.empty()) {
+                if (planned::active_pending() == nullptr) {
+                    m_device_work.wait();
+                }
                 m_geos.erase(m_geo_lru.front());
                 m_geo_lru.erase(m_geo_lru.begin());
             }
@@ -1110,7 +1115,7 @@ private:
                      SizeType nsamps,
                      bool time_major,
                      std::span<float> dmt) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st   = host_begin();
         const auto rows = m_nbeams * m_nchans;
         m_packed_d.reserve(packed.size());

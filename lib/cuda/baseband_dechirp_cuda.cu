@@ -205,14 +205,15 @@ public:
           m_device_id(cfg.exec.device),
           m_host(cfg.exec.device),
           m_allocated(!cfg.defer_allocation) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
                                                                : nullptr);
         initialise();
     }
 
     ~BasebandDechirpCudaEngine() override {
-        (void)cudaSetDevice(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
             m_fence.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -228,7 +229,7 @@ public:
         if (m_allocated) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
         gpu_utils::check_free_memory("BasebandDechirp (" DMT_GPU_NAME ")",
@@ -247,7 +248,7 @@ public:
                  std::span<ComplexType> out) override {
         detail::validate_dechirp_groups(m_geom, groups);
         detail::validate_dechirp_output(m_geom, out.size());
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         allocate_host_staging();
         cudaStream_t stream = m_host.stream();
         m_fence.order(stream);
@@ -273,7 +274,7 @@ public:
                  Stream stream) override {
         detail::validate_dechirp_groups(m_geom, groups);
         detail::validate_dechirp_output(m_geom, out.size());
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
 
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
@@ -282,10 +283,10 @@ public:
         }
 
         const cudaStream_t s = to_cuda(stream);
-        m_fence.order(s);
+        gpu_utils::ScopedDeviceWork work(m_fence, s);
         run(d_groups, reinterpret_cast<ComplexTypeGPU*>(to_cuda(out).data()),
             s);
-        m_fence.mark(s);
+        work.mark();
     }
 
     [[nodiscard]] BasebandDechirpMemoryUsage

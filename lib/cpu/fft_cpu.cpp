@@ -177,13 +177,9 @@ void check_extent(SizeType count, SizeType stride, std::string_view what) {
     }
 }
 
-// FFTWManager executes on caller slices of any alignment. ESTIMATE plans
-// keep their historical flags; timed plans are made alignment-agnostic.
-unsigned manager_flags() {
-    const unsigned flags = fftw_planner_flags();
-    return (flags & FFTW_ESTIMATE) != 0U ? FFTW_ESTIMATE
-                                         : (flags | FFTW_UNALIGNED);
-}
+// FFTWManager executes on caller slices and OpenMP worker sub-batches of any
+// alignment, so every plan (including ESTIMATE) must be alignment-agnostic.
+unsigned manager_flags() { return fftw_planner_flags() | FFTW_UNALIGNED; }
 
 FFTWPlan make_c2c_plan(SizeType length, SizeType howmany, int sign) {
     const int n         = to_fftw_int(length, "length");

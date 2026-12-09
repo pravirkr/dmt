@@ -352,7 +352,7 @@ public:
           m_device_id(cfg.exec.device),
           m_kill(cfg.kill_mask),
           m_host(cfg.exec.device) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         {
             // Deferred: every device buffer, table upload and cuFFT work
             // area, and the fine FDMT, wait for allocate().
@@ -375,7 +375,7 @@ public:
         if (m_fdmt) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
         gpu_utils::check_free_memory("CohFDMT (" DMT_GPU_NAME ")",
@@ -404,7 +404,8 @@ public:
     }
 
     ~CohFDMTCudaEngine() override {
-        (void)cudaSetDevice(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
             m_fence.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -430,7 +431,7 @@ public:
                  std::span<float> dmt,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_output(dmt.size());
         const auto d_groups = stage_host_groups(groups);
         allocate_host_output();
@@ -447,15 +448,15 @@ public:
     void prepare(std::span<const std::span<const uint8_t>> groups,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
         cudaStream_t stream = m_host.stream();
-        m_fence.order(stream);
+        gpu_utils::ScopedDeviceWork work(m_fence, stream);
         upload_mask(mask, stream);
         upload_valid(valid, stream);
         m_prepared = false;
         front_end(d_groups, groups, stream);
-        m_fence.mark(stream);
+        work.mark();
         m_prepared = true;
     }
 
@@ -463,19 +464,19 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid,
                  Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
         for (const auto& g : groups) {
             d_groups.push_back(to_cuda(g));
         }
         const cudaStream_t s = to_cuda(stream);
-        m_fence.order(s);
+        gpu_utils::ScopedDeviceWork work(m_fence, s);
         upload_mask(mask, s);
         upload_valid(valid, s);
         m_prepared = false;
         front_end(d_groups, {}, s);
-        m_fence.mark(s);
+        work.mark();
         m_prepared = true;
     }
 
@@ -489,11 +490,11 @@ public:
                 fmt::format("CohFDMT: coarse trial {} out of range [0, {})", k,
                             m_plan.get_ndm_coh()));
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const cudaStream_t s = to_cuda(stream);
-        m_fence.order(s);
+        gpu_utils::ScopedDeviceWork work(m_fence, s);
         trial_run(k, s);
-        m_fence.mark(s);
+        work.mark();
         return {m_fdmt_out.data(), fdmt_plan().get_dmt_size(),
                 Device{.backend = detail::kGPUBackend, .id = m_device_id}};
     }
@@ -536,7 +537,7 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid,
                  Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_output(dmt.size());
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
@@ -545,11 +546,11 @@ public:
         }
         const cudaStream_t s = to_cuda(stream);
         // Calls on different streams share the engine's buffers.
-        m_fence.order(s);
+        gpu_utils::ScopedDeviceWork work(m_fence, s);
         upload_mask(mask, s);
         upload_valid(valid, s);
         run(d_groups, {}, to_cuda(dmt).data(), s);
-        m_fence.mark(s);
+        work.mark();
     }
 
     [[nodiscard]] plans::CohFDMTMemoryUsage
@@ -598,7 +599,7 @@ public:
                 fmt::format("CohFDMT: block_live() takes {} entries, got {}",
                             nchans, live.size()));
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const cudaStream_t s = to_cuda(stream);
         m_fence.order(s);
         gpu_utils::check_gpu_call(cudaMemcpyAsync(live.data(), live_flags(),
@@ -610,7 +611,7 @@ public:
     }
 
     [[nodiscard]] CohFDMTBlockStats block_stats() override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         // Host calls return synchronised; device calls marked the fence.
         m_fence.wait();
         const auto nchans = m_plan.get_nchans();
@@ -747,7 +748,7 @@ private:
     }
 
     void initialise(const detail::CohFDMTEngineConfig& cfg) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nchans = m_plan.get_nchans();
         const auto nsub   = m_plan.get_nsub();
         const auto nfft   = m_plan.get_nfft();

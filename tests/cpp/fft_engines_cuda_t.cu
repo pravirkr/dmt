@@ -754,4 +754,119 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
     }
 }
 
+TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
+          "[fdmt_fft_cuda][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const Device dev      = {.backend = exec.backend, .id = exec.device};
+    const SizeType nchans = 32;
+    const SizeType nsamps = 256;
+    const IndexType dt    = 32;
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt);
+
+    cudaStream_t s_a = nullptr;
+    cudaStream_t s_b = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&s_a, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    REQUIRE(cudaStreamCreateWithFlags(&s_b, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    std::vector<float> wf0(nchans * nsamps);
+    std::vector<float> wf1(nchans * nsamps);
+    for (SizeType i = 0; i < wf0.size(); ++i) {
+        wf0[i] = static_cast<float>((i % 11) + 1) * 0.25F;
+        wf1[i] = static_cast<float>(((i * 3) % 13) + 1) * 0.25F;
+    }
+    const SizeType out_n = plan.get_dmt_size();
+    std::vector<float> ref0(out_n);
+    std::vector<float> ref1(out_n);
+    {
+        FDMTFFT ref(plan, true, exec);
+        ref.execute(wf0, ref0);
+        ref.execute(wf1, ref1);
+    }
+
+    const thrust::device_vector<float> d_wf0(wf0.begin(), wf0.end());
+    const thrust::device_vector<float> d_wf1(wf1.begin(), wf1.end());
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    // Device stepper across two non-blocking streams + view + follow-up block.
+    {
+        FDMTFFT eng(plan, true, exec);
+        thrust::device_vector<float> d_out0(out_n);
+        thrust::device_vector<float> d_out1(out_n);
+        eng.reset(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf0.data()),
+                                    d_wf0.size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out0.data()),
+                              d_out0.size(), dev),
+            Stream{s_a});
+        eng.advance(1, Stream{s_b});
+        const auto view = eng.view_level_data();
+        CHECK(!view.empty());
+        eng.advance(1, Stream{s_a});
+        eng.finalize(Stream{s_b});
+        // Immediate execute on s_a depends on finalize's update_history on s_b.
+        eng.execute(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf1.data()),
+                                    d_wf1.size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out1.data()),
+                              d_out1.size(), dev),
+            Stream{s_a});
+        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+
+        std::vector<float> got0(out_n);
+        std::vector<float> got1(out_n);
+        thrust::copy(d_out0.begin(), d_out0.end(), got0.begin());
+        thrust::copy(d_out1.begin(), d_out1.end(), got1.begin());
+        for (SizeType i = 0; i < out_n; ++i) {
+            CHECK(got0[i] == Catch::Approx(ref0[i]).margin(1e-4F));
+            CHECK(got1[i] == Catch::Approx(ref1[i]).margin(1e-4F));
+        }
+
+        // Deferred reset_history() produces zero saved history and cold output.
+        eng.reset_history();
+        std::vector<float> h_zero(eng.history_state_size(), 1.0F);
+        eng.save_history(std::span<float>(h_zero));
+        CHECK(std::ranges::all_of(h_zero, [](float v) { return v == 0.0F; }));
+        thrust::device_vector<float> d_hist(eng.history_state_size(), 1.0F);
+        eng.save_history(
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_hist.data()),
+                              d_hist.size(), dev),
+            Stream{s_b});
+        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+        std::vector<float> h_dev_zero(eng.history_state_size());
+        thrust::copy(d_hist.begin(), d_hist.end(), h_dev_zero.begin());
+        CHECK(
+            std::ranges::all_of(h_dev_zero, [](float v) { return v == 0.0F; }));
+
+        std::vector<float> cold(out_n);
+        eng.execute(wf0, cold);
+        for (SizeType i = 0; i < out_n; ++i) {
+            CHECK(cold[i] == Catch::Approx(ref0[i]).margin(1e-4F));
+        }
+    }
+
+    // Host stepper finalized on a custom non-blocking stream.
+    {
+        FDMTFFT eng(plan, true, exec);
+        std::vector<float> got0(out_n, 0.0F);
+        std::vector<float> got1(out_n, 0.0F);
+        eng.reset(wf0, got0);
+        eng.advance(1, Stream{s_a});
+        eng.finalize(Stream{s_b});
+        eng.execute(wf1, got1);
+        for (SizeType i = 0; i < out_n; ++i) {
+            CHECK(got0[i] == Catch::Approx(ref0[i]).margin(1e-4F));
+            CHECK(got1[i] == Catch::Approx(ref1[i]).margin(1e-4F));
+        }
+    }
+
+    REQUIRE(cudaStreamDestroy(s_a) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
+}
+
 } // namespace dmt

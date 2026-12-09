@@ -19,24 +19,6 @@ void check_gpu_backend(Backend backend, std::string_view what) {
     }
 }
 
-// Restores the calling thread's current device on scope exit.
-class CurrentDevice {
-public:
-    explicit CurrentDevice(int device) {
-        gpu_utils::check_gpu_call(cudaGetDevice(&m_previous),
-                                  "Failed to get device");
-        if (device != m_previous) {
-            gpu_utils::set_device(device);
-        }
-    }
-    CurrentDevice(const CurrentDevice&)            = delete;
-    CurrentDevice& operator=(const CurrentDevice&) = delete;
-    ~CurrentDevice() { (void)cudaSetDevice(m_previous); }
-
-private:
-    int m_previous = 0;
-};
-
 } // namespace
 
 int pointer_device(Backend backend, const void* ptr) {
@@ -68,7 +50,7 @@ void stream_wait(Backend backend,
     if (consumer.native == producer.native) {
         return;
     }
-    const CurrentDevice guard(device);
+    const gpu_utils::ScopedDevice guard(device);
     cudaEvent_t event = nullptr;
     gpu_utils::check_gpu_call(
         cudaEventCreateWithFlags(&event, cudaEventDisableTiming),

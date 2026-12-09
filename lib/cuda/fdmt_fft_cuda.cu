@@ -458,7 +458,7 @@ public:
         if (m_nbeams == 0) {
             throw std::invalid_argument("FDMTFFT: nbeams must be positive");
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         {
             // Deferred: every device buffer, table upload, level-0 window
             // and cuFFT work area waits for allocate().
@@ -487,7 +487,7 @@ public:
         if (m_allocated) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
         gpu_utils::check_free_memory("FDMTFFT (" DMT_GPU_NAME ")",
@@ -517,10 +517,14 @@ public:
     }
 
     ~FDMTFFTCudaEngine() override {
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
-            gpu_utils::set_device(m_device_id);
             m_device_work.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+        if (m_util_stream != nullptr) {
+            (void)cudaStreamDestroy(m_util_stream);
         }
     }
 
@@ -533,7 +537,7 @@ public:
 
     void execute(std::span<const float> waterfall,
                  std::span<float> dmt) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_sizes(waterfall.size(), dmt.size(), "execute");
         const auto s = host_begin();
@@ -549,7 +553,7 @@ public:
                  SizeType nbits,
                  bool time_major,
                  std::span<float> dmt) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_nbits(nbits, time_major ? "execute_time_major" : "execute");
         const auto bytes = time_major ? tm_bytes(nbits) : cm_bytes(nbits);
@@ -574,20 +578,20 @@ public:
     void execute(DeviceSpan<const float> d_waterfall,
                  DeviceSpan<float> d_dmt,
                  Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_sizes(d_waterfall.size(), d_dmt.size(), "execute");
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         run(Input{.data = d_waterfall.data(), .row_len = m_nsamps, .nbits = 32},
             d_dmt.data(), s);
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void execute_search(DeviceSpan<const float> d_waterfall,
                         detail::FDMTSearchSink& sink,
                         Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         if (m_mode != FDMTMode::kValid) {
             throw std::logic_error("FDMTFFT: search requires valid mode");
         }
@@ -597,24 +601,25 @@ public:
                 m_nbeams * m_nchans * m_nsamps, d_waterfall.size()));
         }
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         run(Input{.data = d_waterfall.data(), .row_len = m_nsamps, .nbits = 32},
             nullptr, s, &sink);
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void reset_search_history(Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (m_hist_len > 0) {
             gpu_utils::check_gpu_call(
                 cudaMemsetAsync(m_hist[m_hist_cur].data(), 0,
                                 history_state_size() * sizeof(float), s),
                 "FDMTFFT: reset search history");
+            m_hist_zero = false;
         }
         m_search_pos = 0;
-        m_device_work.mark(s);
+        work.mark();
     }
 
     [[nodiscard]] SizeType segment_nsamps() const noexcept override {
@@ -655,7 +660,7 @@ public:
                  SizeType nbits,
                  DeviceSpan<float> d_dmt,
                  Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_nbits(nbits, "execute");
         if (d_packed.size() != cm_bytes(nbits)) {
@@ -665,26 +670,27 @@ public:
         }
         check_out(d_dmt.size(), "execute");
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         run(packed_input(d_packed.data(), nbits), d_dmt.data(), s);
-        m_device_work.mark(s);
+        work.mark();
     }
 
     // ---- stepper ----
 
     void reset(std::span<const float> waterfall,
                std::span<float> dmt) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_sizes(waterfall.size(), dmt.size(), "reset");
         const auto s = host_begin();
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         m_step_in_d.reserve(waterfall.size());
         m_host.to_device(m_step_in_d.data(), waterfall.data(),
                          waterfall.size_bytes());
         start_stepper(
             Input{.data = m_step_in_d.data(), .row_len = m_nsamps, .nbits = 32},
             out_stage(), s);
-        m_device_work.mark(s);
+        work.mark();
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                                   "FDMTFFT (" DMT_GPU_NAME "): reset");
         m_host_dmt = dmt;
@@ -693,7 +699,7 @@ public:
     void reset(std::span<const uint8_t> packed,
                SizeType nbits,
                std::span<float> dmt) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_nbits(nbits, "reset");
         if (packed.size() != cm_bytes(nbits)) {
@@ -703,10 +709,11 @@ public:
         }
         check_out(dmt.size(), "reset");
         const auto s = host_begin();
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         m_step_in_d.reserve((packed.size() + 3) / 4);
         m_host.to_device(m_step_in_d.data(), packed.data(), packed.size());
         start_stepper(packed_input(m_step_in_d.data(), nbits), out_stage(), s);
-        m_device_work.mark(s);
+        work.mark();
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                                   "FDMTFFT (" DMT_GPU_NAME "): reset");
         m_host_dmt = dmt;
@@ -715,23 +722,23 @@ public:
     void reset(DeviceSpan<const float> d_waterfall,
                DeviceSpan<float> d_dmt,
                Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_sizes(d_waterfall.size(), d_dmt.size(), "reset");
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         start_stepper(
             Input{.data = d_waterfall.data(), .row_len = m_nsamps, .nbits = 32},
             d_dmt.data(), s);
         m_host_dmt = {};
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void reset(DeviceSpan<const uint8_t> d_packed,
                SizeType nbits,
                DeviceSpan<float> d_dmt,
                Stream stream) override {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_nbits(nbits, "reset");
         if (d_packed.size() != cm_bytes(nbits)) {
@@ -741,16 +748,17 @@ public:
         }
         check_out(d_dmt.size(), "reset");
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         start_stepper(packed_input(d_packed.data(), nbits), d_dmt.data(), s);
         m_host_dmt = {};
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void advance(SizeType levels, Stream stream) override {
         require_stepper();
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = active(stream);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         while (levels > 0 && m_level < total_levels() - 1) {
             const auto& st = m_step_stages.stages[m_level];
             launch_stage(m_step_stages, st, *m_step_geo, m_step_in, m_step_out,
@@ -762,7 +770,7 @@ public:
             --levels;
         }
         gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): advance");
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void advance_until_remaining(SizeType remaining_levels,
@@ -780,34 +788,39 @@ public:
 
     void finalize(Stream stream) override {
         require_stepper();
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = active(stream);
-        if (!is_finished()) {
-            advance_until_remaining(0, stream);
-        }
-        auto& g = *m_step_geo;
-        // Root rows of every beam -> out_spec layout, then C2R.
         {
-            const dim3 grid(blocks_for(static_cast<int64_t>(g.nb)),
-                            grid_y(static_cast<int64_t>(m_ndms)));
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                kernel_copy_rows<<<grid, kBlock, 0, s>>>(
-                    m_step_in + (b * m_max_coords * g.nb),
-                    m_step_out + (b * m_ndms * g.nb),
-                    static_cast<int64_t>(m_ndms), static_cast<int64_t>(g.nb));
+            gpu_utils::ScopedDeviceWork work(m_device_work, s);
+            if (!is_finished()) {
+                advance_until_remaining(0, Stream{s});
             }
+            auto& g = *m_step_geo;
+            // Root rows of every beam -> out_spec layout, then C2R.
+            {
+                const dim3 grid(blocks_for(static_cast<int64_t>(g.nb)),
+                                grid_y(static_cast<int64_t>(m_ndms)));
+                for (SizeType b = 0; b < m_nbeams; ++b) {
+                    kernel_copy_rows<<<grid, kBlock, 0, s>>>(
+                        m_step_in + (b * m_max_coords * g.nb),
+                        m_step_out + (b * m_ndms * g.nb),
+                        static_cast<int64_t>(m_ndms),
+                        static_cast<int64_t>(g.nb));
+                }
+            }
+            inverse(g, m_step_out, m_step_time_d.data(), m_step_dmt,
+                    m_geom.skip, 0, m_nsamps_out, s);
+            if (m_mode == FDMTMode::kValid) {
+                update_history(m_step_src, s);
+            }
+            gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME
+                                            "): finalize");
+            work.mark();
         }
-        inverse(g, m_step_out, m_step_time_d.data(), m_step_dmt, m_geom.skip, 0,
-                m_nsamps_out, s);
-        if (m_mode == FDMTMode::kValid) {
-            update_history(m_step_src, s);
-        }
-        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): finalize");
         if (!m_host_dmt.empty()) {
+            m_device_work.order(m_host.stream());
             host_finish(m_host_dmt);
             m_host_dmt = {};
-        } else {
-            m_device_work.mark(s);
         }
         m_initialized = false;
         m_view_valid  = false;
@@ -897,14 +910,10 @@ public:
         m_initialized  = false;
         m_view_valid   = false;
         m_view_h_valid = false;
-        try {
-            gpu_utils::set_device(m_device_id);
-            m_device_work.wait();
-            if (m_hist_len > 0) {
-                cudaMemset(m_hist[m_hist_cur].data(), 0,
-                           history_state_size() * sizeof(float));
-            }
-        } catch (...) { // NOLINT(bugprone-empty-catch)
+        // Zeroing is deferred to the next call's stream (checked, off stream
+        // 0).
+        if (m_hist_len > 0) {
+            m_hist_zero = true;
         }
     }
 
@@ -915,19 +924,24 @@ public:
     void save_history(std::span<float> out) const override {
         check_previous_block_finished();
         check_history(out.size(), "save_history");
-        gpu_utils::set_device(m_device_id);
-        m_device_work.wait();
-        if (!out.empty()) {
-            gpu_utils::check_gpu_call(
-                cudaMemcpy(out.data(), m_hist[m_hist_cur].data(),
-                           out.size_bytes(), cudaMemcpyDeviceToHost),
-                "FDMTFFT::save_history");
+        if (out.empty()) {
+            return;
         }
+        if (m_hist_zero) {
+            std::ranges::fill(out, 0.0F);
+            return;
+        }
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        m_device_work.wait();
+        gpu_utils::check_gpu_call(
+            cudaMemcpy(out.data(), m_hist[m_hist_cur].data(), out.size_bytes(),
+                       cudaMemcpyDeviceToHost),
+            "FDMTFFT::save_history");
     }
 
     void load_history(std::span<const float> in) override {
         check_history(in.size(), "load_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
         if (!in.empty()) {
             gpu_utils::check_gpu_call(cudaMemcpy(m_hist[m_hist_cur].data(),
@@ -935,6 +949,7 @@ public:
                                                  cudaMemcpyHostToDevice),
                                       "FDMTFFT::load_history");
         }
+        m_hist_zero    = false;
         m_host_dmt     = {};
         m_initialized  = false;
         m_view_valid   = false;
@@ -944,24 +959,31 @@ public:
     void save_history(DeviceSpan<float> out, Stream stream) const override {
         check_previous_block_finished();
         check_history(out.size(), "save_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (out.size() > 0) {
-            gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(out.data(), m_hist[m_hist_cur].data(),
-                                out.size() * sizeof(float),
-                                cudaMemcpyDeviceToDevice, s),
-                "FDMTFFT::save_history");
+            if (m_hist_zero) {
+                gpu_utils::check_gpu_call(
+                    cudaMemsetAsync(out.data(), 0, out.size() * sizeof(float),
+                                    s),
+                    "FDMTFFT::save_history");
+            } else {
+                gpu_utils::check_gpu_call(
+                    cudaMemcpyAsync(out.data(), m_hist[m_hist_cur].data(),
+                                    out.size() * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, s),
+                    "FDMTFFT::save_history");
+            }
         }
-        m_device_work.mark(s);
+        work.mark();
     }
 
     void load_history(DeviceSpan<const float> in, Stream stream) override {
         check_history(in.size(), "load_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = to_cuda(stream);
-        m_device_work.order(s);
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (in.size() > 0) {
             gpu_utils::check_gpu_call(
                 cudaMemcpyAsync(m_hist[m_hist_cur].data(), in.data(),
@@ -969,7 +991,8 @@ public:
                                 cudaMemcpyDeviceToDevice, s),
                 "FDMTFFT::load_history");
         }
-        m_device_work.mark(s);
+        work.mark();
+        m_hist_zero    = false;
         m_host_dmt     = {};
         m_initialized  = false;
         m_view_valid   = false;
@@ -1032,9 +1055,11 @@ private:
     SizeType m_hist_len{0};
     DevBuf<float> m_hist[2];
     int m_hist_cur{0};
+    mutable bool m_hist_zero{false};
 
     // Host-memory calls.
     gpu_host::ChunkedStager m_host;
+    cudaStream_t m_util_stream{nullptr};
     DevBuf<float> m_in_d;
     DevBuf<uint8_t> m_packed_d;
     DevBuf<float> m_unpacked_d; // time-major input, channel-major float
@@ -1227,30 +1252,33 @@ private:
         // inputs uploaded to temporaries): at once, or after allocate().
         auto fill_w0 = [this, w0 = &g->w0, nb = g->nb, n, s0 = std::move(s0),
                         box_wf = std::move(box_wf), win = std::move(win)] {
+            const cudaStream_t s = util_stream();
             DevBuf<unsigned long long> s0_d;
-            s0_d.upload(s0);
+            s0_d.upload_async(s0, s);
             DevBuf<float> box_wf_d;
             if (m_use_box_smearing) {
-                box_wf_d.upload(box_wf);
+                box_wf_d.upload_async(box_wf, s);
             }
             if (!win.empty()) {
                 DevBuf<int> win_d;
-                win_d.upload(win);
+                win_d.upload_async(win, s);
                 kernel_level0_windows_lag<<<
-                    blocks_for(static_cast<int64_t>(nb)), kBlock>>>(
+                    blocks_for(static_cast<int64_t>(nb)), kBlock, 0, s>>>(
                     s0_d.data(), w0->data(), win_d.data(),
                     static_cast<int>(win.size() / 2), static_cast<int>(nb),
                     m_use_box_smearing ? box_wf_d.data() : nullptr,
                     1.0F / static_cast<float>(n));
             } else {
                 kernel_level0_windows<<<blocks_for(static_cast<int64_t>(nb)),
-                                        kBlock>>>(
+                                        kBlock, 0, s>>>(
                     s0_d.data(), w0->data(), static_cast<int>(m_dag.dt0_max),
                     static_cast<int>(nb),
                     m_use_box_smearing ? box_wf_d.data() : nullptr,
                     1.0F / static_cast<float>(n));
             }
-            gpu_utils::check_gpu_call(cudaDeviceSynchronize(),
+            gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME
+                                            "): level-0 windows");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                                       "FDMTFFT (" DMT_GPU_NAME
                                       "): level-0 windows");
         };
@@ -1510,6 +1538,7 @@ private:
              float* dmt,
              cudaStream_t s,
              detail::FDMTSearchSink* sink = nullptr) {
+        flush_hist_zero(s);
         const auto& g   = *m_geo;
         const auto& sts = m_stages.stages;
         const bool half = g.half != nullptr;
@@ -1591,7 +1620,28 @@ private:
         m_step_time_d.reserve(m_nbeams * m_ndms * g.n_fft);
     }
 
+    cudaStream_t util_stream() {
+        if (m_util_stream == nullptr) {
+            gpu_utils::check_gpu_call(
+                cudaStreamCreateWithFlags(&m_util_stream,
+                                          cudaStreamNonBlocking),
+                "FDMTFFT (" DMT_GPU_NAME "): utility stream creation failed");
+        }
+        return m_util_stream;
+    }
+
+    void flush_hist_zero(cudaStream_t s) const {
+        if (m_hist_zero && m_hist_len > 0) {
+            gpu_utils::check_gpu_call(
+                cudaMemsetAsync(m_hist[m_hist_cur].data(), 0,
+                                history_state_size() * sizeof(float), s),
+                "FDMTFFT (" DMT_GPU_NAME "): reset history");
+            m_hist_zero = false;
+        }
+    }
+
     void start_stepper(const Input& in, float* dmt, cudaStream_t s) {
+        flush_hist_zero(s);
         ensure_stepper();
         const auto& g = *m_step_geo;
         forward(in, g, m_step_win.data(), m_step_spec.data(), 0, 0, s);
@@ -1632,9 +1682,10 @@ private:
         if (m_view_valid) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
-        const auto& g    = *m_step_geo;
-        const auto s     = m_step_stream;
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        const auto& g = *m_step_geo;
+        const auto s  = m_step_stream;
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         const auto rows  = m_plan->get_container().state_shape[m_level].ncoords;
         const auto nsv   = view_nsamps();
         const auto batch = std::min(kViewBatch, m_max_coords);
@@ -1677,6 +1728,7 @@ private:
         }
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                                   "FDMTFFT (" DMT_GPU_NAME "): view");
+        work.mark();
         m_view_valid   = true;
         m_view_h_valid = false;
     }
@@ -1737,13 +1789,14 @@ public:
             throw std::invalid_argument(
                 "FDMTFFTBoxcar: input_nbits must be 1, 2, 4, 8 or 16");
         }
-        gpu_utils::set_device(m_device);
+        const gpu_utils::ScopedDevice dev(m_device);
         const gpu_utils::DeferScope scope(defer ? &m_deferred : nullptr);
         m_packed.reserve(m_rows * m_row_bytes);
     }
     ~PackedFloatBlockCuda() override {
+        const gpu_utils::ScopedDevice dev(m_device,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
-            gpu_utils::set_device(m_device);
             m_reads.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
         }
@@ -1757,7 +1810,7 @@ public:
         return m_packed.bytes();
     }
     void allocate() override {
-        gpu_utils::set_device(m_device);
+        const gpu_utils::ScopedDevice dev(m_device);
         const auto before = gpu_utils::device_memory_info();
         try {
             m_deferred.materialize();
@@ -1776,7 +1829,7 @@ public:
                 fmt::format("FDMTFFTBoxcar: expected {} packed bytes, got {}",
                             m_rows * m_row_bytes, packed.size()));
         }
-        gpu_utils::set_device(m_device);
+        const gpu_utils::ScopedDevice dev(m_device);
         const auto s = to_cuda(stream);
         m_reads.order(s);
         run(packed.data(), n_valid, dst, s);
@@ -1790,7 +1843,7 @@ public:
                 fmt::format("FDMTFFTBoxcar: expected {} packed bytes, got {}",
                             m_rows * m_row_bytes, packed.size()));
         }
-        gpu_utils::set_device(m_device);
+        const gpu_utils::ScopedDevice dev(m_device);
         m_reads.wait();
         gpu_utils::check_gpu_call(
             cudaMemcpy(m_packed.data(), packed.data(), packed.size_bytes(),
@@ -1800,7 +1853,7 @@ public:
         return {dst, m_rows * m_nsamps, {detail::kGPUBackend, m_device}};
     }
     void release(Stream stream) override {
-        gpu_utils::set_device(m_device);
+        const gpu_utils::ScopedDevice dev(m_device);
         m_reads.mark(to_cuda(stream));
     }
 

@@ -1483,12 +1483,15 @@ private:
         return m_plane_scratch_d.size() > 0 ? raw(m_plane_scratch_d)
                                             : raw(m_candidates_d);
     }
+    cudaStream_t util_stream();
+
     gpu_utils::DeviceWorkFence m_work;
-    uint64_t m_position       = 0;
-    uint64_t m_search_stop    = UINT64_MAX; // drain(): end of stream
-    uint64_t m_result_begin   = 0;
-    SizeType m_result_samples = 0;
-    SizeType m_group_offset   = 0;
+    cudaStream_t m_util_stream = nullptr;
+    uint64_t m_position        = 0;
+    uint64_t m_search_stop     = UINT64_MAX; // drain(): end of stream
+    uint64_t m_result_begin    = 0;
+    SizeType m_result_samples  = 0;
+    SizeType m_group_offset    = 0;
     gpu_utils::PlannedVector<uint64_t> m_oldest_d; ///< candidate frontier
     gpu_host::PinnedBuffer<uint64_t> m_oldest_h;
     // Per-call kill masks: off until the first one.
