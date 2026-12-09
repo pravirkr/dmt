@@ -545,4 +545,13 @@ TEST_CASE("CohFDMTBoxcar runs two engines on two streams (gpu)",
     }
 }
 
+TEST_CASE("CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split "
+          "(gpu)",
+          "[cfdmt][gpu][cfdmt_boxcar]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    test::cfdmt_boxcar::check_keep_by_width(test::gpu_exec());
+}
+
 } // namespace dmt

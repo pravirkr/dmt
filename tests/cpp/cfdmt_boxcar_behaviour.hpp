@@ -602,4 +602,64 @@ inline void check_refusals(const Exec& exec) {
     CHECK(s.get_input_size() == s.get_plan().get_input_size());
 }
 
+// kKeepBrightestByWidth Step-2 cap_candidates() preserves narrow/wide balance
+// across coarse trials on CohFDMTBoxcar.
+inline void check_keep_by_width(const Exec& exec) {
+    auto open                    = small_search_config();
+    open.boxcar.max_boxcar       = 64;
+    open.boxcar.wtsp             = 2.0F;
+    open.boxcar.detect_thresh    = 2.5F;
+    open.boxcar.overflow_policy  = OverflowPolicy::kKeepBrightestByWidth;
+    open.boxcar.max_cands_per_dm = 8;
+    open.boxcar.max_candidates   = 1U << 18;
+
+    CohFDMTBoxcar s_open(open, exec);
+    const auto& plan    = s_open.get_plan();
+    const SizeType lead = s_open.get_lead_in_nsamps();
+    const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
+    const SizeType j    = lead + (core / 2);
+    const auto v =
+        stream_of(plan, open.cfdmt, s_open.get_block_nsamps(), {j}, {1});
+    const auto bytes = block_bytes(s_open, v, s_open.get_block_nsamps(), 0);
+    const auto r_open =
+        s_open.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    SizeType open_narrow = 0;
+    SizeType open_wide   = 0;
+    for (const auto& c : r_open.candidates) {
+        CHECK(c.flags == 0U);
+        if (static_cast<uint64_t>(c.width) * c.width <=
+            open.boxcar.max_boxcar) {
+            ++open_narrow;
+        } else {
+            ++open_wide;
+        }
+    }
+    REQUIRE(open_narrow >= 10);
+    REQUIRE(open_wide >= 10);
+
+    auto capped                  = open;
+    capped.boxcar.max_candidates = 16;
+    CohFDMTBoxcar s_cap(capped, exec);
+    const auto r_cap = s_cap.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    REQUIRE(r_cap.overflowed());
+    REQUIRE(r_cap.candidates.size() == 16);
+    CHECK(r_cap.emitted_count == 16);
+    CHECK(r_cap.total_detected == r_open.total_detected);
+    CHECK(r_cap.dropped_per_dm == r_open.dropped_per_dm);
+    CHECK(r_cap.dropped_global == r_open.candidates.size() - 16);
+    SizeType cap_narrow = 0;
+    SizeType cap_wide   = 0;
+    for (const auto& c : r_cap.candidates) {
+        CHECK(c.flags == 0U);
+        if (static_cast<uint64_t>(c.width) * c.width <=
+            capped.boxcar.max_boxcar) {
+            ++cap_narrow;
+        } else {
+            ++cap_wide;
+        }
+    }
+    CHECK(cap_narrow == 8);
+    CHECK(cap_wide == 8);
+}
+
 } // namespace dmt::test::cfdmt_boxcar

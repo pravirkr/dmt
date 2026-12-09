@@ -420,3 +420,27 @@ def test_gpu_host_staging_lazy_allocation(gpu_backend: str) -> None:
     after = search.memory_usage
     assert after.transform["host_staging"] == 0
     assert after.budgeted == before.budgeted + est.transform["host_staging"]
+
+
+def test_keep_brightest_by_width_step2_cpu() -> None:
+    cfdmt = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, block_nsamps=1 << 17)
+    cfg = CohFDMTBoxcarConfig(
+        cfdmt,
+        BoxcarConfig(
+            max_boxcar=64,
+            wtsp=2.0,
+            detect_thresh=2.5,
+            overflow_policy=dmtlib.OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
+            max_cands_per_dm=8,
+            max_candidates=16,
+        ),
+    )
+    search = CohFDMTBoxcar(cfg, backend="cpu")
+    v, _, _ = three_blocks(search)
+    res = search.execute(block(search, v, 0))
+    assert res.overflowed
+    assert res.emitted_count == 16
+    w = res.candidates["width"].astype(np.uint64)
+    assert np.sum(w * w <= 64) == 8
+    assert np.sum(w * w > 64) == 8
+    assert np.all(res.candidates["flags"] == 0)

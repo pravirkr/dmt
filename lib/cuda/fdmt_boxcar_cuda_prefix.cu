@@ -290,9 +290,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                        SizeType screen_offset,
                        BlockTables block_tables,
                        SizeType group_offset,
-                       BoxcarKeepEntry* keep_all,
-                       SizeType keep_q,
-                       uint64_t* detected_all,
+                       KeepStoreParams keep,
                        uint64_t* plane_slots,
                        SizeType plane_cap,
                        T* ring_global,
@@ -319,8 +317,8 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
     const auto out = make_row_writer<T, kBlockNoise, kKeep>(
         row, beam, row_index, index, nfilters, widths, inv_sigma, means, unit,
-        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep_all,
-        keep_q, detected_all, plane_slots, plane_cap, pending);
+        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep,
+        plane_slots, plane_cap, use_trapezoid, pending);
     const int tid       = static_cast<int>(threadIdx.x);
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(
@@ -470,7 +468,7 @@ void FDMTBoxcarCudaEngine::init_prefix_screen() {
         for (SizeType d = 0; d < p.dm_grid.size(); ++d) {
             const SizeType base = d * m_filters;
             for (const auto& g : groups) {
-                double th = std::numeric_limits<double>::infinity();
+                double th = std::numeric_limits<double>::max();
                 for (uint32_t f = g.f_lo; f < g.f_hi; ++f) {
                     th = std::min(th,
                                   packed ? static_cast<double>(
@@ -481,8 +479,8 @@ void FDMTBoxcarCudaEngine::init_prefix_screen() {
                 }
                 auto thf = static_cast<float>(th);
                 if (static_cast<double>(thf) > th) {
-                    thf = std::nextafter(
-                        thf, -std::numeric_limits<float>::infinity());
+                    thf =
+                        std::nextafter(thf, -std::numeric_limits<float>::max());
                 }
                 group_thr.push_back(thf);
             }
@@ -658,8 +656,7 @@ void FDMTBoxcarCudaEngine::launch_score_args(const FDMTSearchInput& stopped,
             raw(m_screen_groups_d), static_cast<int>(m_screen_groups_d.size()),
             raw(m_screen_thresholds_d), raw(m_screen_m1_d), m_screen_offset,
             kBlockNoise ? m_block_tables : BlockTables{}, m_group_offset,
-            raw(m_bright_d), m_bright_q, raw(m_row_detected_d),
-            raw(m_plane_slots_d), m_plane_cap,
+            make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
             kGlobalRing ? reinterpret_cast<T*>(raw(m_ring_d)) : nullptr,
             task_base, m_config.screen_mode == BoxcarScreenMode::kNone);
 }

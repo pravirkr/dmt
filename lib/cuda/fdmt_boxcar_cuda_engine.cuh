@@ -48,9 +48,19 @@ inline constexpr int kKeepKeyBytes = 18;
 struct KeepSelect {
     uint64_t n        = 0; ///< entries in the stores
     uint64_t k        = 0; ///< still to select within the prefix
-    uint32_t resolved = 0; ///< selection fixed by prefix[0, depth)
+    uint32_t resolved = 0; ///< 0: active, 1: fixed by prefix, 2: emit none
     uint32_t depth    = 0;
     uint8_t prefix[kKeepKeyBytes]{};
+};
+
+/// One GPU block's contiguous row slice of a selection bucket (all planes when
+/// max_candidates_per_plane == 0, else one plane).
+struct KeepBlockTask {
+    uint32_t bucket    = 0;
+    uint32_t row_begin = 0;
+    uint32_t row_count = 0;
+    uint32_t sub_block = 0;
+    uint32_t sub_grid  = 1;
 };
 
 // Fixed part of the block's shared memory. The dynamic part follows it:
@@ -102,6 +112,7 @@ struct CandidateWriter {
     const float* scales = nullptr;
     double unit         = 1;
     bool integer        = false;
+    bool use_trapezoid  = false;
 
     DMT_D void operator()(const BoxcarPeak& peak) const {
         increment(&counts->total_detected);
@@ -125,8 +136,14 @@ struct CandidateWriter {
                                           means[peak.filter]) *
                                          (scales[peak.filter] * unit))
                     : peak.snr;
-        candidate.filter_idx    = peak.filter;
-        candidate.width         = widths[peak.filter];
+        candidate.filter_idx = peak.filter;
+        candidate.width      = widths[peak.filter];
+        if (peak.mask_transition) {
+            candidate.flags |= kCandidateFlagMaskTransition;
+        }
+        if (use_trapezoid && trapezoid_edge_width(candidate.width) > 0) {
+            candidate.flags |= kCandidateFlagTrapezoid;
+        }
         candidates[base + slot] = candidate;
         increment(&counts->emitted_count);
     }
@@ -193,6 +210,41 @@ DMT_D inline void keep_insert(BoxcarKeepEntry* store,
     }
 }
 
+// Pop the dimmest entry (root) from a row's min-heap of size *n >= 1.
+DMT_D inline void keep_pop_dimmest(BoxcarKeepEntry* store, uint64_t& n) {
+    --n;
+    if (n == 0) {
+        return;
+    }
+    store[0]   = store[n];
+    uint64_t i = 0;
+    for (;;) {
+        const uint64_t l = (2 * i) + 1;
+        if (l >= n) {
+            break;
+        }
+        const uint64_t r = l + 1;
+        const uint64_t c = (r < n && keep_brighter(store[l], store[r])) ? r : l;
+        if (!keep_brighter(store[i], store[c])) {
+            break;
+        }
+        const BoxcarKeepEntry t = store[c];
+        store[c]                = store[i];
+        store[i]                = t;
+        i                       = c;
+    }
+}
+
+// Per-kernel parameters for kKeepBrightest / kKeepBrightestByWidth stores.
+struct KeepStoreParams {
+    BoxcarKeepEntry* entries = nullptr;
+    uint64_t* per_dm_wide    = nullptr;
+    uint64_t* detected       = nullptr;
+    SizeType q               = 0;
+    SizeType stride          = 0;
+    uint32_t split_filter    = 0;
+};
+
 // A thread's candidates since the last keep_drain(): at most one per
 // sample of its kItems (one width at a time, or one run end per sample).
 struct KeepPending {
@@ -200,15 +252,17 @@ struct KeepPending {
     int n = 0;
 };
 
-// kKeepBrightest emission in the scoring kernel: the S/N is final here;
-// a candidate dimmer than a full store's dimmest is dropped at once, the
-// rest wait in the thread's KeepPending for keep_drain().
+// kKeepBrightest / kKeepBrightestByWidth emission in the scoring kernel: the
+// S/N is final here; a candidate dimmer than its band's full store root is
+// dropped at once, the rest wait in KeepPending for keep_drain().
 struct KeepWriter {
     CandidateCounts* counts;
-    BoxcarKeepEntry* store; // this row's q entries
-    uint64_t* count;        // entries in the store
+    BoxcarKeepEntry* store; // this row's narrow (and optional wide at +q) store
+    uint64_t* count;        // entries in the narrow (or single) store
+    uint64_t* count_wide;   // entries in the wide store (nullptr if unsplit)
     uint64_t* detected;     // the row's detections (per-plane counts)
     SizeType q;
+    uint32_t split_filter; // 0: single band; >0: narrow iff filter < split
     KeepPending* pending;
     const double* means = nullptr;
     const float* scales = nullptr;
@@ -223,12 +277,22 @@ struct KeepWriter {
                                           means[peak.filter]) *
                                          (scales[peak.filter] * unit))
                     : peak.snr;
-        if (*count >= q && snr < store[0].snr) {
+        const bool wide = split_filter != 0 && peak.filter >= split_filter;
+        const BoxcarKeepEntry* band_store = wide ? (store + q) : store;
+        const uint64_t* band_count        = wide ? count_wide : count;
+        if (*band_count >= q && snr < band_store[0].snr) {
             increment(&counts->dropped_per_dm);
             return;
         }
-        pending->entry[pending->n++] = {peak.peak, peak.begin, peak.end, snr,
-                                        peak.filter};
+        pending->entry[pending->n++] = {
+            peak.peak,
+            peak.begin,
+            peak.end,
+            snr,
+            static_cast<uint16_t>(peak.filter),
+            peak.mask_transition
+                ? static_cast<uint16_t>(kCandidateFlagMaskTransition)
+                : uint16_t{0}};
     }
 };
 
@@ -250,15 +314,25 @@ DMT_D inline void keep_drain(BoxcarShared<T, kBlockThreads>& shared,
             slot.end                 = e.end;
             slot.snr                 = e.snr;
             slot.filter              = e.filter;
+            slot.mask_transition =
+                (e.flags & kCandidateFlagMaskTransition) != 0U;
         }
         __syncthreads();
         if (tid == 0) {
             for (int i = 0; i < kBlockThreads; ++i) {
                 const BoxcarPeak& s = shared.runs[i].trailing;
                 if (s.open) {
-                    keep_insert(writer.store, writer.count, writer.q,
-                                {s.peak, s.begin, s.end, s.snr, s.filter},
-                                writer.counts);
+                    const bool wide = writer.split_filter != 0 &&
+                                      s.filter >= writer.split_filter;
+                    keep_insert(
+                        wide ? (writer.store + writer.q) : writer.store,
+                        wide ? writer.count_wide : writer.count, writer.q,
+                        {s.peak, s.begin, s.end, s.snr,
+                         static_cast<uint16_t>(s.filter),
+                         s.mask_transition ? static_cast<uint16_t>(
+                                                 kCandidateFlagMaskTransition)
+                                           : uint16_t{0}},
+                        writer.counts);
                 }
             }
         }
@@ -336,6 +410,7 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
                               const bool (&above)[kItems],
                               const float (&snr)[kItems],
                               const uint32_t (&filters)[kItems],
+                              const bool (&mask_tr)[kItems],
                               uint64_t start,
                               int n,
                               BoxcarPeak* persistent,
@@ -354,13 +429,15 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
             if (integer == 2) {
                 boxcar_integer_snr_peak_step(summary.trailing, true, snr[j],
                                              raw_sum[j], start + first + j,
-                                             filters[j], ignore);
+                                             filters[j], ignore, mask_tr[j]);
             } else if (integer == 1) {
                 boxcar_integer_peak_step(summary.trailing, true, raw_sum[j],
-                                         start + first + j, filters[j], ignore);
+                                         start + first + j, filters[j], ignore,
+                                         mask_tr[j]);
             } else {
                 boxcar_peak_step(summary.trailing, true, snr[j],
-                                 start + first + j, filters[j], ignore);
+                                 start + first + j, filters[j], ignore,
+                                 mask_tr[j]);
             }
         }
     }
@@ -383,13 +460,15 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
     for (int j = 0; j < kItems && first + j < n; ++j) {
         if (integer == 2) {
             boxcar_integer_snr_peak_step(incoming, above[j], snr[j], raw_sum[j],
-                                         start + first + j, filters[j], writer);
+                                         start + first + j, filters[j], writer,
+                                         mask_tr[j]);
         } else if (integer == 1) {
             boxcar_integer_peak_step(incoming, above[j], raw_sum[j],
-                                     start + first + j, filters[j], writer);
+                                     start + first + j, filters[j], writer,
+                                     mask_tr[j]);
         } else {
             boxcar_peak_step(incoming, above[j], snr[j], start + first + j,
-                             filters[j], writer);
+                             filters[j], writer, mask_tr[j]);
         }
     }
     // All threads have read persistent and shared summaries before writing
@@ -488,11 +567,10 @@ make_row_writer(const BoxcarRow& row,
                 uint64_t* per_dm_all,
                 SizeType capacity,
                 SizeType dm_cap,
-                BoxcarKeepEntry* keep_all,
-                SizeType keep_q,
-                uint64_t* detected_all,
+                const KeepStoreParams& keep,
                 uint64_t* plane_slots,
                 SizeType plane_cap,
+                bool use_trapezoid,
                 Pending& pending) {
     const double* row_means =
         means != nullptr ? means + (row_index * nfilters) : nullptr;
@@ -501,20 +579,22 @@ make_row_writer(const BoxcarRow& row,
     const bool integer = std::is_integral_v<T> && !kBlockNoise &&
                          mode != PeakFindingMode::kContiguousPeakAcrossWidths;
     if constexpr (kKeep) {
+        (void)use_trapezoid;
         return KeepWriter{counts,
-                          keep_all + (index * keep_q),
+                          keep.entries + (index * keep.stride),
                           per_dm_all + index,
-                          detected_all + index,
-                          keep_q,
+                          keep.per_dm_wide != nullptr ? keep.per_dm_wide + index
+                                                      : nullptr,
+                          keep.detected + index,
+                          keep.q,
+                          keep.split_filter,
                           &pending,
                           row_means,
                           row_scales,
                           unit,
                           integer};
     } else {
-        (void)keep_all;
-        (void)keep_q;
-        (void)detected_all;
+        (void)keep;
         (void)pending;
         RawCandidate prototype = row.candidate;
         prototype.beam_idx     = static_cast<uint32_t>(beam);
@@ -523,11 +603,12 @@ make_row_writer(const BoxcarRow& row,
         CandidateWriter writer{candidates,         counts, share.slots,
                                per_dm_all + index, widths, prototype,
                                share.capacity,     dm_cap};
-        writer.base    = share.base;
-        writer.means   = row_means;
-        writer.scales  = row_scales;
-        writer.unit    = unit;
-        writer.integer = integer;
+        writer.base          = share.base;
+        writer.means         = row_means;
+        writer.scales        = row_scales;
+        writer.unit          = unit;
+        writer.integer       = integer;
+        writer.use_trapezoid = use_trapezoid;
         return writer;
     }
 }
@@ -543,6 +624,7 @@ template <typename T, bool kBlockNoise> struct RowNoise {
     uint8_t active_mask        = 0;
     bool mixed                 = false;
     bool custom                = false;
+    bool has_transition        = false;
 
     DMT_D __forceinline__ bool is_mixed() const {
         if constexpr (kBlockNoise) {
@@ -707,6 +789,7 @@ resolve_row_noise(const FDMTSearchInput& input,
                 // max_width - 1), steady [0] from widths[0] - 1 onward.
                 if (lo < first + noise.row_support + max_width - 1) {
                     add(e, 1);
+                    noise.has_transition = true;
                 }
                 if (hi + 1 >= first + noise.row_support + widths[0]) {
                     add(e, 0);
@@ -861,8 +944,10 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
         best[j]        = -1.0F;
         best_filter[j] = 0;
     }
+    constexpr uint32_t kAcrossTrBit = 1U << 31;
     for (SizeType f = 0; f < nfilters; ++f) {
         bool above[kItems];
+        bool mask_tr[kItems];
         float snr[kItems];
         uint32_t filters[kItems];
         const uint32_t width = wtab[f];
@@ -874,11 +959,13 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
         for (int j = 0; j < kItems; ++j) {
             const uint32_t local  = (tid * kItems) + j;
             const uint64_t sample = start + local;
+            bool is_tr            = false;
             if constexpr (kBlockNoise) {
                 if (noise.is_mixed()) {
                     const int e    = block_entry(block_tables, sample);
                     const int k    = block_table(block_tables, e, sample, width,
                                                  noise.support());
+                    is_tr          = (k == 1);
                     const float* v = block_pick(block_tables.inv, e, k);
                     if constexpr (std::is_integral_v<T>) {
                         const uint64_t* it =
@@ -904,8 +991,16 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
             above[j] = local < static_cast<uint32_t>(n) &&
                        (!skip_cold || sample >= row.warmup + width - 1) &&
                        sum >= threshold;
-            f_hit    = f_hit || above[j];
-            snr[j]   = 0;
+            if constexpr (kBlockNoise) {
+                if (above[j] && !noise.is_mixed() && noise.has_transition) {
+                    const int e = block_entry(block_tables, sample);
+                    is_tr       = block_table(block_tables, e, sample, width,
+                                              noise.support()) == 1;
+                }
+            }
+            mask_tr[j] = above[j] && is_tr;
+            f_hit      = f_hit || above[j];
+            snr[j]     = 0;
             if constexpr (std::is_integral_v<T>) {
                 // In per-width and all modes, integer threshold crossings stay
                 // integer until a candidate is emitted. Across-width comparison
@@ -925,13 +1020,14 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
             filters[j] = static_cast<uint32_t>(f);
             if (mode == PeakFindingMode::kContiguousPeakAcrossWidths) {
                 if (above[j] && snr[j] > best[j]) {
-                    best[j]        = snr[j];
-                    best_filter[j] = filters[j];
+                    best[j] = snr[j];
+                    best_filter[j] =
+                        filters[j] | (mask_tr[j] ? kAcrossTrBit : 0U);
                 }
             } else if (mode == PeakFindingMode::kAllAboveThreshold &&
                        above[j]) {
-                BoxcarPeak peak{sample, sample,     sample,
-                                snr[j], filters[j], true};
+                BoxcarPeak peak{sample,     sample, sample,    snr[j],
+                                filters[j], true,   mask_tr[j]};
                 if constexpr (std::is_integral_v<T>) {
                     peak.raw_sum = sum;
                 }
@@ -941,8 +1037,8 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
         if (mode == PeakFindingMode::kContiguousPeakPerWidth &&
             __syncthreads_or(f_hit || peaks[f].open) != 0) {
             reduce_runs<T, kBlockThreads>(
-                shared, above, snr, filters, start, n, peaks + f, out, raw_sums,
-                std::is_integral_v<T> ? (kBlockNoise ? 2 : 1) : 0);
+                shared, above, snr, filters, mask_tr, start, n, peaks + f, out,
+                raw_sums, std::is_integral_v<T> ? (kBlockNoise ? 2 : 1) : 0);
             // Only reduce_runs() emits in this mode: drain behind the same
             // block vote, not once per width.
             if constexpr (kKeep) {
@@ -958,11 +1054,16 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
     }
     if (mode == PeakFindingMode::kContiguousPeakAcrossWidths) {
         bool above[kItems];
+        bool mask_tr[kItems];
+        uint32_t clean_filter[kItems];
         for (int j = 0; j < kItems; ++j) {
-            above[j] = best[j] >= 0;
+            above[j]        = best[j] >= 0;
+            mask_tr[j]      = (best_filter[j] & kAcrossTrBit) != 0U;
+            clean_filter[j] = best_filter[j] & ~kAcrossTrBit;
         }
-        reduce_runs<T, kBlockThreads>(shared, above, best, best_filter, start,
-                                      n, peaks, out, raw_sums, false);
+        reduce_runs<T, kBlockThreads>(shared, above, best, clean_filter,
+                                      mask_tr, start, n, peaks, out, raw_sums,
+                                      false);
         if constexpr (kKeep) {
             keep_drain(shared, pending, out);
         }
@@ -1414,14 +1515,29 @@ private:
     /// zeroed in m_input_d.
     std::vector<std::pair<SizeType, SizeType>> m_kill_runs;
     bool m_keep_in_transform = false;
-    /// kKeepBrightest: max_cands_per_dm entries per (beam, row), the rows'
-    /// brighter() ranks, the selection state and histogram (0: kDropNew).
-    SizeType m_bright_q  = 0;
-    bool m_bright_select = false;
+    /// kKeepBrightest / kKeepBrightestByWidth: max_cands_per_dm entries per
+    /// (beam, row) (2 * q when split by width), the rows' brighter() ranks,
+    /// the selection state and histogram (0: kDropNew).
+    SizeType m_bright_q            = 0;
+    SizeType m_bright_stride       = 0;
+    uint32_t m_bright_split_filter = 0;
+    uint32_t m_bright_step2_split  = 0;
+    SizeType m_bright_groups       = 0;
+    bool m_bright_select           = false;
     gpu_utils::PlannedVector<BoxcarKeepEntry> m_bright_d;
+    gpu_utils::PlannedVector<uint64_t> m_per_dm_wide_d;
     gpu_utils::PlannedVector<uint32_t> m_bright_rank_d;
     gpu_utils::PlannedVector<KeepSelect> m_bright_sel_d;
     gpu_utils::PlannedVector<uint64_t> m_bright_hist_d;
+    gpu_utils::PlannedVector<KeepBlockTask> m_bright_tasks_d;
+    [[nodiscard]] KeepStoreParams make_keep_params() {
+        return {raw(m_bright_d),
+                m_per_dm_wide_d.size() > 0 ? raw(m_per_dm_wide_d) : nullptr,
+                raw(m_row_detected_d),
+                m_bright_q,
+                m_bright_stride,
+                m_bright_split_filter};
+    }
     /// One byte per input row (beam, channel), for m_keep_runs.
     gpu_utils::PlannedVector<uint8_t> m_keep_d;
     std::vector<uint8_t> m_keep_h;

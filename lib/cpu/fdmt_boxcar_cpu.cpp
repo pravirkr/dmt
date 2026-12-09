@@ -97,28 +97,28 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     if (m_plane_cap != 0) {
         check_plane_share(config, planes.size());
         m_plane_next.resize(planes.size());
-        if (config.overflow_policy != OverflowPolicy::kKeepBrightest) {
+        if (!is_keep_brightest(config.overflow_policy)) {
             m_deferred.resize(m_plane_scratch, planes.size() * m_plane_cap);
         }
     }
-    if (config.overflow_policy == OverflowPolicy::kKeepBrightest) {
-        // Each row's brightest max_cands_per_dm of the call (a heap).
+    if (is_keep_brightest(config.overflow_policy)) {
+        // Each row's brightest max_cands_per_dm of the call (one heap, or two
+        // heaps of capacity q when kKeepBrightestByWidth splits narrow/wide).
         m_keep_q = config.max_cands_per_dm;
-        if (m_keep_q > 0 && rows > SIZE_MAX / m_keep_q) {
+        m_keep_split_filter =
+            keep_width_split_point(config.overflow_policy, m_keep_q,
+                                   planes.front().widths, config.max_boxcar);
+        m_keep_stride = m_keep_split_filter != 0 ? (2 * m_keep_q) : m_keep_q;
+        if (m_keep_stride > 0 && rows > SIZE_MAX / m_keep_stride) {
             throw std::invalid_argument("FDMTBoxcar: keep-store size overflow");
         }
-        m_deferred.resize(m_keep, rows * m_keep_q);
+        m_deferred.resize(m_keep, rows * m_keep_stride);
         m_deferred.resize(m_row_detected, rows);
+        if (m_keep_split_filter != 0) {
+            m_deferred.resize(m_per_dm_wide, rows);
+        }
     }
-    m_kadane_exact_prefix_cap = std::min<SizeType>(
-        SizeType{1} << 18,
-        std::max(kKadaneExactPrefixCap, m_driver->chunk_nsamps()));
-    const SizeType pref_tile =
-        (config.screen_mode == BoxcarScreenMode::kKadane &&
-         config.input_nbits == 32)
-            ? m_kadane_exact_prefix_cap
-            : m_tile;
-    m_prefix_stride = m_width + pref_tile + 1;
+    m_prefix_stride = m_width + scoring_tile(m_width) + 1;
     if (config.input_nbits == 32) {
         m_deferred.resize(m_prefix,
                           static_cast<SizeType>(m_threads) * m_prefix_stride);
@@ -625,6 +625,7 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCpuEngine::memory_usage() const noexcept {
                      (m_deferred.size(m_best) * sizeof(float)) +
                      (m_deferred.size(m_best_filter) * sizeof(uint32_t)) +
                      (m_deferred.size(m_per_dm) * sizeof(uint64_t)) +
+                     (m_deferred.size(m_per_dm_wide) * sizeof(uint64_t)) +
                      (m_deferred.size(m_row_detected) * sizeof(uint64_t)) +
                      (m_plane_counts.size() * sizeof(CandidateCounts)) +
                      (m_plane_next.size() * sizeof(uint64_t)) +
@@ -660,6 +661,7 @@ void FDMTBoxcarCpuEngine::begin_result(SizeType samples) {
     m_keep_open = m_keep_q != 0;
     m_next_slot.store(0, std::memory_order_relaxed);
     std::ranges::fill(m_per_dm, 0);
+    std::ranges::fill(m_per_dm_wide, 0);
     std::ranges::fill(m_row_detected, 0);
     std::ranges::fill(m_plane_counts, CandidateCounts{});
     std::ranges::fill(m_plane_next, 0);
@@ -681,13 +683,13 @@ void FDMTBoxcarCpuEngine::emit(SizeType row,
                                const BoxcarPeak& peak) {
 #pragma omp atomic
     ++m_counts.total_detected;
-    auto& count = m_per_dm[(beam * m_rows.size()) + row];
+    const SizeType index = (beam * m_rows.size()) + row;
     if (m_keep_q != 0) {
-        ++m_row_detected[(beam * m_rows.size()) + row];
-        keep((beam * m_rows.size()) + row, count,
-             candidate_of(row, beam, peak));
+        ++m_row_detected[index];
+        keep(index, candidate_of(row, beam, peak));
         return;
     }
+    auto& count = m_per_dm[index];
     // Every detection counts in its row (per-plane counts).
     if (count++ >= m_dm_cap) {
 #pragma omp atomic
@@ -744,13 +746,21 @@ RawCandidate FDMTBoxcarCpuEngine::candidate_of(SizeType row,
     }
     candidate.filter_idx = peak.filter;
     candidate.width      = m_planes.front().widths[peak.filter];
+    if (peak.mask_transition) {
+        candidate.flags |= kCandidateFlagMaskTransition;
+    }
+    if (m_config.use_trapezoid && trapezoid_edge_width(candidate.width) > 0) {
+        candidate.flags |= kCandidateFlagTrapezoid;
+    }
     return candidate;
 }
 
-void FDMTBoxcarCpuEngine::keep(SizeType index,
-                               uint64_t& count,
-                               const RawCandidate& candidate) {
-    auto* store       = m_keep.data() + (index * m_keep_q);
+void FDMTBoxcarCpuEngine::keep(SizeType index, const RawCandidate& candidate) {
+    const bool wide =
+        m_keep_split_filter != 0 && candidate.filter_idx >= m_keep_split_filter;
+    auto* store       = m_keep.data() + (index * m_keep_stride) +
+                        (wide ? m_keep_q : SizeType{0});
+    uint64_t& count   = wide ? m_per_dm_wide[index] : m_per_dm[index];
     const auto dimmer = [](const RawCandidate& a, const RawCandidate& b) {
         return brighter(a, b);
     };
@@ -836,30 +846,72 @@ void FDMTBoxcarCpuEngine::finish_keep_result() {
     }
     m_keep_open = false;
     // Compact the rows' entries to the front of the store (in place).
+    // When split by width, enforce the soft-floor budget per row first.
     SizeType n = 0;
-    for (SizeType index = 0; index < m_per_dm.size(); ++index) {
-        const auto* store = m_keep.data() + (index * m_keep_q);
-        const auto count  = static_cast<SizeType>(m_per_dm[index]);
-        if (n != index * m_keep_q) { // not already in place
-            std::move(store, store + count,
-                      m_keep.begin() + static_cast<std::ptrdiff_t>(n));
+    if (m_keep_split_filter == 0) {
+        for (SizeType index = 0; index < m_per_dm.size(); ++index) {
+            const auto* store = m_keep.data() + (index * m_keep_q);
+            const auto count  = static_cast<SizeType>(m_per_dm[index]);
+            if (n != index * m_keep_q) { // not already in place
+                std::move(store, store + count,
+                          m_keep.begin() + static_cast<std::ptrdiff_t>(n));
+            }
+            n += count;
         }
-        n += count;
+    } else {
+        const auto dimmer = [](const RawCandidate& a, const RawCandidate& b) {
+            return brighter(a, b);
+        };
+        for (SizeType index = 0; index < m_per_dm.size(); ++index) {
+            uint64_t n_narrow = m_per_dm[index];
+            uint64_t n_wide   = m_per_dm_wide[index];
+            if (n_narrow == 0 && n_wide == 0) {
+                continue;
+            }
+            const auto [keep_n, keep_w] =
+                soft_floor_split(n_narrow, n_wide, m_keep_q);
+            const uint64_t discarded = (n_narrow - keep_n) + (n_wide - keep_w);
+            auto* narrow             = m_keep.data() + (index * m_keep_stride);
+            auto* wide               = narrow + m_keep_q;
+            while (n_narrow > keep_n) {
+                std::pop_heap(narrow, narrow + n_narrow, dimmer);
+                --n_narrow;
+            }
+            while (n_wide > keep_w) {
+                std::pop_heap(wide, wide + n_wide, dimmer);
+                --n_wide;
+            }
+            if (n != index * m_keep_stride) {
+                std::move(narrow, narrow + keep_n,
+                          m_keep.begin() + static_cast<std::ptrdiff_t>(n));
+            }
+            n += static_cast<SizeType>(keep_n);
+            std::move(wide, wide + keep_w,
+                      m_keep.begin() + static_cast<std::ptrdiff_t>(n));
+            n += static_cast<SizeType>(keep_w);
+            m_per_dm[index] = keep_n + keep_w;
+            m_counts.dropped_per_dm += discarded;
+        }
     }
     const auto first = m_keep.begin();
     if (m_plane_cap == 0) {
-        const SizeType kept = std::min(n, m_candidates.size());
-        if (kept < n) {
-            std::nth_element(first, first + static_cast<std::ptrdiff_t>(kept),
-                             first + static_cast<std::ptrdiff_t>(n), brighter);
-        }
+        const uint32_t split = keep_width_split_point(
+            m_config.overflow_policy, m_candidates.size(),
+            m_planes.front().widths, m_config.max_boxcar);
+        const SizeType kept =
+            select_keep_brightest(first, first + static_cast<std::ptrdiff_t>(n),
+                                  m_candidates.size(), split);
         std::copy_n(first, kept, m_candidates.begin());
         m_counts.emitted_count  = kept;
         m_counts.dropped_global = n - kept;
         return;
     }
     // Each plane's brightest share: group the entries by plane, then
-    // select within each group.
+    // select within each group (with soft-floor split under
+    // kKeepBrightestByWidth).
+    const uint32_t plane_split =
+        keep_width_split_point(m_config.overflow_policy, m_plane_cap,
+                               m_planes.front().widths, m_config.max_boxcar);
     const auto plane_of = [&](const RawCandidate& c) {
         return m_level_offsets[c.subband_level] + c.subband_idx;
     };
@@ -873,12 +925,10 @@ void FDMTBoxcarCpuEngine::finish_keep_result() {
         while (e < n && plane_of(m_keep[e]) == plane_of(m_keep[b])) {
             ++e;
         }
-        const SizeType take = std::min(e - b, m_plane_cap);
-        const auto lo       = first + static_cast<std::ptrdiff_t>(b);
-        if (take < e - b) {
-            std::nth_element(lo, lo + static_cast<std::ptrdiff_t>(take),
-                             first + static_cast<std::ptrdiff_t>(e), brighter);
-        }
+        const auto lo = first + static_cast<std::ptrdiff_t>(b);
+        const SizeType take =
+            select_keep_brightest(lo, first + static_cast<std::ptrdiff_t>(e),
+                                  m_plane_cap, plane_split);
         std::copy_n(lo, take,
                     m_candidates.begin() + static_cast<std::ptrdiff_t>(kept));
         kept += take;
@@ -908,9 +958,10 @@ FDMTBoxcarCpuEngine::tile_tables(const plans::BoxcarPlanePlan& plane,
         }
         in_play[count++] = t;
     };
-    const auto ring   = m_noise_ring.entries();
-    const SizeType i0 = m_noise_ring.index_for(start);
-    const SizeType i1 = m_noise_ring.index_for(last);
+    const auto ring     = m_noise_ring.entries();
+    const SizeType i0   = m_noise_ring.index_for(start);
+    const SizeType i1   = m_noise_ring.index_for(last);
+    bool any_transition = false;
     for (SizeType i = i0; i <= i1; ++i) {
         const auto& e     = ring[i];
         const uint64_t lo = i == i0 ? start : e.first_sample;
@@ -921,6 +972,7 @@ FDMTBoxcarCpuEngine::tile_tables(const plans::BoxcarPlanePlan& plane,
         }
         if (lo < e.first_sample + support + m_width - 1) {
             add(e.transition_tables.get());
+            any_transition = true;
         }
         if (hi + 1 >= e.first_sample + support + m_planes.front().widths[0]) {
             add(e.steady.get());
@@ -931,6 +983,8 @@ FDMTBoxcarCpuEngine::tile_tables(const plans::BoxcarPlanePlan& plane,
     const bool packed      = m_config.input_nbits != 32;
     const uint64_t* plane_ithr =
         packed ? plane.integer_thresh_lut.data() + (dm * m_filters) : nullptr;
+    tables.support        = support;
+    tables.any_transition = any_transition;
     if (count == 1) {
         tables.thr   = table_thr(in_play[0], plane_thr, row_idx, m_filters);
         tables.inv   = table_inv(in_play[0], plane_inv, row_idx, m_filters);
@@ -942,10 +996,9 @@ FDMTBoxcarCpuEngine::tile_tables(const plans::BoxcarPlanePlan& plane,
         }
         return tables.thr;
     }
-    tables.thr     = plane_thr;
-    tables.inv     = plane_inv;
-    tables.mixed   = true;
-    tables.support = support;
+    tables.thr   = plane_thr;
+    tables.inv   = plane_inv;
+    tables.mixed = true;
     if (packed) {
         tables.ithr       = plane_ithr;
         uint64_t* iscreen = m_screen_ithr.data() + (tid * m_filters);
@@ -981,10 +1034,10 @@ FDMTBoxcarCpuEngine::SampleTable FDMTBoxcarCpuEngine::sample_table(
     if (e.transition) {
         const uint64_t end = e.first_sample + support + width - 1;
         if (sample < end) {
-            return {e.transition_tables.get(), std::min(end, next)};
+            return {e.transition_tables.get(), std::min(end, next), true};
         }
     }
-    return {e.steady.get(), next};
+    return {e.steady.get(), next, false};
 }
 
 template <typename T>

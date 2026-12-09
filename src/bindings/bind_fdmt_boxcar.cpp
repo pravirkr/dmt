@@ -152,7 +152,10 @@ void bind_fdmt_boxcar(py::module_& mod) {
     PYBIND11_NUMPY_DTYPE(RawCandidate, peak_sample, begin_sample, end_sample,
                          snr, dm, dm_idx, filter_idx, width, beam_idx,
                          subband_level, subband_idx, chan_begin, chan_end,
-                         f_low_mhz, f_high_mhz, staggered);
+                         f_low_mhz, f_high_mhz, flags);
+    mod.attr("CANDIDATE_FLAG_STAGGERED")       = kCandidateFlagStaggered;
+    mod.attr("CANDIDATE_FLAG_MASK_TRANSITION") = kCandidateFlagMaskTransition;
+    mod.attr("CANDIDATE_FLAG_TRAPEZOID")       = kCandidateFlagTrapezoid;
     PYBIND11_NUMPY_DTYPE(CandidateCounts, emitted_count, total_detected,
                          dropped_global, dropped_per_dm);
     py::enum_<PeakFindingMode>(mod, "PeakFindingMode")
@@ -168,11 +171,18 @@ void bind_fdmt_boxcar(py::module_& mod) {
         overflow is unspecified. ``KEEP_BRIGHTEST``: exactly the brightest:
         each DM row keeps its ``max_cands_per_dm`` highest-S/N candidates of
         the call, and the call the ``max_candidates`` highest of those (ties
-        to the earlier peak sample). Needs ``max_cands_per_dm`` in 1..1024,
-        e.g. 16 (a per-row store counted in the memory budget).
+        to the earlier peak sample). ``KEEP_BRIGHTEST_BY_WIDTH``: same, with a
+        soft-floor logarithmic split between narrow (``width^2 <= max_boxcar``)
+        and wide (``width^2 > max_boxcar``) detections at both the per-DM-row
+        and per-plane/global call caps so wide-boxcar red noise cannot evict
+        narrow bursts. Both keep-brightest modes need
+        ``max_cands_per_dm`` in 1..1024, e.g. 16 (a per-row store counted in
+        the memory budget).
         )doc")
         .value("DROP_NEW", OverflowPolicy::kDropNew)
-        .value("KEEP_BRIGHTEST", OverflowPolicy::kKeepBrightest);
+        .value("KEEP_BRIGHTEST", OverflowPolicy::kKeepBrightest)
+        .value("KEEP_BRIGHTEST_BY_WIDTH",
+               OverflowPolicy::kKeepBrightestByWidth);
     py::enum_<BoxcarScreenMode>(
         mod, "BoxcarScreenMode",
         "Stage-1 tile screening mode for analytical boxcar search.")
@@ -378,7 +388,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``2**k`` equal subbands and the ``2**k - 1`` staggered subbands of
         the same width centred on their boundaries. Candidates carry
         ``subband_level`` (the depth), ``subband_idx``, the channel extent
-        and ``staggered``. A subband candidate's times (``peak_sample``,
+        and ``flags`` (bitmask of ``CANDIDATE_FLAG_STAGGERED``,
+        ``CANDIDATE_FLAG_MASK_TRANSITION``, ``CANDIDATE_FLAG_TRAPEZOID``). A
+        subband candidate's times (``peak_sample``,
         ``begin_sample``, ``end_sample``) are arrival times at its own
         subband's lower edge ``f_low_mhz``, not at the full band's
         ``f_min``: shift them by ``dispersion_delay(dm, f_min, f_low_mhz)``

@@ -764,10 +764,10 @@ void require_same_before(std::vector<RawCandidate> actual,
     SizeType stag = 0;
     for (const auto& e : expected) {
         sub += e.subband_level > 0 ? 1 : 0;
-        stag += e.staggered;
+        stag += (e.flags & kCandidateFlagStaggered) != 0 ? 1 : 0;
     }
     const auto same = [&](const RawCandidate& a, const RawCandidate& e) {
-        return cand_key(a) == cand_key(e) && a.staggered == e.staggered &&
+        return cand_key(a) == cand_key(e) && a.flags == e.flags &&
                (snr_rtol == 0.0F
                     ? a.snr == e.snr
                     : Catch::Matchers::WithinRel(e.snr, snr_rtol).match(a.snr));
@@ -783,7 +783,7 @@ void require_same_before(std::vector<RawCandidate> actual,
                           << e.filter_idx << " [" << e.begin_sample << ", "
                           << e.end_sample << "] snr " << e.snr);
         REQUIRE(cand_key(a) == cand_key(e));
-        REQUIRE(a.staggered == e.staggered);
+        REQUIRE(a.flags == e.flags);
         if (snr_rtol == 0.0F) {
             REQUIRE(a.snr == e.snr);
         } else {

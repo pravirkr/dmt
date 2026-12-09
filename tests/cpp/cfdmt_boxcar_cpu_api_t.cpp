@@ -50,6 +50,11 @@ TEST_CASE("CohFDMTBoxcar refuses unsupported settings",
     check_refusals(Exec::cpu());
 }
 
+TEST_CASE("CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_keep_by_width(Exec::cpu());
+}
+
 TEST_CASE("CohFDMTBoxcar on the CPU refuses device memory",
           "[cfdmt][cpu][cfdmt_boxcar]") {
     algorithms::CohFDMTBoxcar search(small_search_config(), Exec::cpu());

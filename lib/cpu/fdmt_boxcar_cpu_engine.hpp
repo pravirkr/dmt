@@ -27,8 +27,7 @@ namespace dmt::algorithms::detail::fdmt_boxcar_cpu {
 
 using kadane::LagWindow;
 
-inline constexpr SizeType kGateTile             = 256;
-inline constexpr SizeType kKadaneExactPrefixCap = 4096;
+inline constexpr SizeType kGateTile = 256;
 
 /// Scoring tile: each tile rebuilds its running sums and screen minima over
 /// the max_width - 1 lookback samples before it, so wide boxcars take longer
@@ -92,10 +91,11 @@ private:
     /// sample and width chosen from the block ring (support: the row's
     /// support with every channel active).
     struct TileTables {
-        const float* thr = nullptr;
-        const float* inv = nullptr;
-        bool mixed       = false;
-        uint64_t support = 0;
+        const float* thr    = nullptr;
+        const float* inv    = nullptr;
+        bool mixed          = false;
+        bool any_transition = false;
+        uint64_t support    = 0;
         /// Packed input: integer cutoffs of the row (one table), and the
         /// screen's per-width minimum over the tile's tables (equal to
         /// `ithr` unless `mixed`).
@@ -104,10 +104,20 @@ private:
     };
 
     /// Under mixed tables: the table of endpoint `sample` for width
-    /// `width` and the first sample after it that may use another.
+    /// `width`, the first sample after it that may use another, and whether
+    /// it is a conservative mask-transition table.
     struct SampleTable {
         const NoiseTables* table;
         uint64_t until;
+        bool is_transition;
+    };
+
+    /// Incremental per-row prefix state within one consume_kadane() chunk.
+    struct RowPrefixState {
+        SizeType buf_base = 0; ///< chunk sample at prefix[lookback]
+        SizeType valid_to =
+            0; ///< prefix computed through chunk sample valid_to
+        bool initialized = false;
     };
 
     [[nodiscard]] static const float* table_thr(const NoiseTables* t,
@@ -136,7 +146,7 @@ private:
     void emit(SizeType row, SizeType beam, const BoxcarPeak& peak);
     [[nodiscard]] RawCandidate
     candidate_of(SizeType row, SizeType beam, const BoxcarPeak& peak) const;
-    void keep(SizeType index, uint64_t& count, const RawCandidate& candidate);
+    void keep(SizeType index, const RawCandidate& candidate);
     void finish_result();
     void finish_keep_result();
     const float* tile_tables(const plans::BoxcarPlanePlan& plane,
@@ -241,7 +251,7 @@ private:
                          const FDMTSearchInput& in,
                          SizeType t0,
                          SizeType n,
-                         const TileTables* precomputed_tables);
+                         RowPrefixState& st);
     void consume_kadane(SizeType row_lo,
                         SizeType row_hi,
                         SizeType first_beam,
@@ -293,11 +303,16 @@ private:
     std::vector<RawCandidate> m_plane_scratch;
     /// kDropNew with plane shares: `candidate` into its plane's share.
     void emit_to_plane(SizeType row, const RawCandidate& candidate);
-    /// kKeepBrightest: per row, a heap of max_cands_per_dm candidates
-    /// (m_per_dm entries used); m_keep_q 0 under kDropNew.
+    /// kKeepBrightest / kKeepBrightestByWidth: per row, a heap of
+    /// max_cands_per_dm candidates (or two heaps of max_cands_per_dm when
+    /// split by width: narrow in [0, q) counted by m_per_dm, wide in [q, 2q)
+    /// counted by m_per_dm_wide); m_keep_q 0 under kDropNew.
     std::vector<RawCandidate> m_keep;
-    SizeType m_keep_q = 0;
-    bool m_keep_open  = false;
+    std::vector<uint64_t> m_per_dm_wide;
+    SizeType m_keep_q            = 0;
+    SizeType m_keep_stride       = 0;
+    uint32_t m_keep_split_filter = 0;
+    bool m_keep_open             = false;
     std::vector<RawCandidate> m_candidates;
     std::vector<double> m_prefix;
     std::vector<uint64_t> m_integer_prefix, m_integer_carry;
@@ -324,8 +339,7 @@ private:
     BlockNoiseRing m_noise_ring;
     std::vector<float> m_screen_thr; ///< per thread: min thresholds of a tile
     std::vector<uint64_t> m_screen_ithr; ///< packed: min integer cutoffs
-    SizeType m_kadane_exact_prefix_cap = kKadaneExactPrefixCap;
-    SizeType m_prefix_stride           = 0;
+    SizeType m_prefix_stride = 0;
     kadane::KadaneGatePlan m_kadane_plan;
     bool m_kadane_int32 = false;
     bool m_any_edge_lag = false;

@@ -412,7 +412,7 @@ TEST_CASE("FDMTBoxcar detects a band-limited pulse in its matching subband",
         }
     }
     REQUIRE(best != nullptr);
-    CHECK(best->staggered == 1);
+    CHECK((best->flags & kCandidateFlagStaggered) != 0);
     CHECK(best->subband_level == 2);
     CHECK(best->subband_idx == 5);
     CHECK(best->chan_begin == 3);

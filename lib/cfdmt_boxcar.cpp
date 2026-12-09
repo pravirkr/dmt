@@ -293,8 +293,7 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
                            m_config.max_candidates_per_plane)
                 : m_config.max_candidates;
     m_cands_cap =
-        (m_config.overflow_policy == OverflowPolicy::kKeepBrightest ? 2 : 1) *
-        m_cap;
+        (detail::is_keep_brightest(m_config.overflow_policy) ? 2 : 1) * m_cap;
     if (!defer) {
         allocate();
     }
@@ -390,12 +389,11 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
                                  SizeType k,
                                  uint64_t first,
                                  uint64_t local_keep) {
-    const auto nfine   = m_plan.get_ndm_fine();
-    const auto& dms    = m_plan.get_dm_grid_final();
-    const SizeType cap = m_cap;
-    const bool brightest =
-        m_config.overflow_policy == OverflowPolicy::kKeepBrightest;
-    uint64_t lead_out = 0;
+    const auto nfine     = m_plan.get_ndm_fine();
+    const auto& dms      = m_plan.get_dm_grid_final();
+    const SizeType cap   = m_cap;
+    const bool brightest = detail::is_keep_brightest(m_config.overflow_policy);
+    uint64_t lead_out    = 0;
     m_counts.emitted_count += view.emitted_count;
     m_counts.total_detected += view.total_detected;
     m_counts.dropped_global += view.dropped_global;
@@ -425,20 +423,22 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
     m_counts.total_detected -= lead_out;
 }
 
-// The brightest m_cap of the store (kKeepBrightest; under kDropNew the
-// store never exceeds the cap).
+// The brightest m_cap of the store (kKeepBrightest / kKeepBrightestByWidth;
+// under kDropNew the store never exceeds the cap).
 void CohFDMTBlockSearch::cap_candidates() {
     const SizeType cap = m_cap;
     if (m_cands.size() <= cap) {
         return;
     }
-    std::ranges::nth_element(m_cands,
-                             m_cands.begin() + static_cast<std::ptrdiff_t>(cap),
-                             [](const RawCandidate& a, const RawCandidate& b) {
-                                 return brighter(a, b); // dmt/boxcar.hpp
-                             });
-    const auto excess = static_cast<uint64_t>(m_cands.size() - cap);
-    m_cands.resize(cap);
+    const uint32_t split_filter =
+        m_planes.empty() ? 0U
+                         : keep_width_split_point(m_config.overflow_policy, cap,
+                                                  m_planes.front().widths,
+                                                  m_config.max_boxcar);
+    const SizeType kept = select_keep_brightest(m_cands.begin(), m_cands.end(),
+                                                cap, split_filter);
+    const auto excess   = static_cast<uint64_t>(m_cands.size() - kept);
+    m_cands.resize(kept);
     m_counts.emitted_count -= excess;
     m_counts.dropped_global += excess;
 }

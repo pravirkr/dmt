@@ -198,10 +198,10 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
         std::vector<float> junk(hsize, 0.5F);
         REQUIRE_THROWS_AS(a->load_history(junk), std::invalid_argument);
         auto nan_hdr = hist;
-        nan_hdr[6]   = std::numeric_limits<float>::quiet_NaN();
+        test::set_float_bits(nan_hdr[6], 0x7FC00000U);
         REQUIRE_THROWS_AS(a->load_history(nan_hdr), std::invalid_argument);
         auto inf_hdr = hist;
-        inf_hdr[6]   = std::numeric_limits<float>::infinity();
+        test::set_float_bits(inf_hdr[6], 0x7F800000U);
         REQUIRE_THROWS_AS(a->load_history(inf_hdr), std::invalid_argument);
         // Cross-use_box_smearing history is rejected even when sizes match.
         auto no_smear = rig.gpu(true, 0, /*smear=*/false);

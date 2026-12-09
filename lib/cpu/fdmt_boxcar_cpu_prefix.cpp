@@ -350,7 +350,15 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
             open = any_open();
         }
         // Slide the last lookback prefixes in front of the next tile.
-        std::copy(prefix + n, prefix + n + lookback + 1, prefix);
+        // Rebase integer prefixes so long chunks never wrap uint64_t.
+        if constexpr (std::is_integral_v<T>) {
+            const uint64_t base = prefix[n];
+            for (SizeType j = 0; j <= lookback; ++j) {
+                prefix[j] = prefix[n + j] - base;
+            }
+        } else {
+            std::copy(prefix + n, prefix + n + lookback + 1, prefix);
+        }
     }
     // Carry the last max_width - 1 samples (at most) to the next call.
     const SizeType keep = std::min(input.nsamps, lookback);
@@ -506,22 +514,25 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
         const float* inv_row =
             kInt && !Noise ? plane.inv_sigma_lut.data() + (dm * m_filters)
                            : tables.inv;
-        const bool mixed = (!kInt || Noise) && tables.mixed;
+        const bool mixed                = (!kInt || Noise) && tables.mixed;
+        constexpr uint32_t kAcrossTrBit = 1U << 31;
         for (SizeType t_run = 0; t_run < n;) {
             SizeType t_end      = n;
             float threshold     = thr_row[f];
             float inv_sigma     = inv_row[f];
             uint64_t ithreshold = 0;
+            bool run_transition = false;
             if constexpr (kInt) {
                 ithreshold = tables.ithr[f];
             }
             if (mixed) {
-                const auto [table, until] =
+                const auto [table, until, is_tr] =
                     sample_table(start + t_run, width, tables.support);
                 t_end = until - start < n ? static_cast<SizeType>(until - start)
                                           : n;
                 threshold = table_thr(table, tables.thr, row_idx, m_filters)[f];
                 inv_sigma = table_inv(table, tables.inv, row_idx, m_filters)[f];
+                run_transition = is_tr;
                 if constexpr (Noise) {
                     ithreshold =
                         table_ithr(table, tables.ithr, row_idx, m_filters)[f];
@@ -553,11 +564,18 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                     above = valid && sum >= threshold;
                     snr   = above ? static_cast<float>(sum * inv_sigma) : 0.0F;
                 }
+                const bool is_tr =
+                    above &&
+                    (mixed ? run_transition
+                           : (tables.any_transition &&
+                              sample_table(sample, width, tables.support)
+                                  .is_transition));
                 if (m_config.peak_mode ==
                     PeakFindingMode::kContiguousPeakAcrossWidths) {
                     if (above && snr > best[t]) {
                         best[t]        = snr;
-                        best_filter[t] = static_cast<uint32_t>(f);
+                        best_filter[t] = static_cast<uint32_t>(f) |
+                                         (is_tr ? kAcrossTrBit : 0U);
                     }
                 } else if (m_config.peak_mode ==
                            PeakFindingMode::kAllAboveThreshold) {
@@ -567,7 +585,8 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                                         sample,
                                         snr,
                                         static_cast<uint32_t>(f),
-                                        true};
+                                        true,
+                                        is_tr};
                         if constexpr (std::is_integral_v<T>) {
                             peak.raw_sum = sum;
                         }
@@ -577,14 +596,15 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                     if constexpr (Noise) {
                         boxcar_integer_snr_peak_step(
                             peaks[f], above, snr, sum, sample,
-                            static_cast<uint32_t>(f), emit_peak);
+                            static_cast<uint32_t>(f), emit_peak, is_tr);
                     } else if constexpr (kInt) {
                         boxcar_integer_peak_step(peaks[f], above, sum, sample,
                                                  static_cast<uint32_t>(f),
-                                                 emit_peak);
+                                                 emit_peak, is_tr);
                     } else {
                         boxcar_peak_step(peaks[f], above, snr, sample,
-                                         static_cast<uint32_t>(f), emit_peak);
+                                         static_cast<uint32_t>(f), emit_peak,
+                                         is_tr);
                     }
                 }
             }
@@ -592,9 +612,12 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
         }
     }
     if (m_config.peak_mode == PeakFindingMode::kContiguousPeakAcrossWidths) {
+        constexpr uint32_t kAcrossTrBit = 1U << 31;
         for (SizeType t = 0; t < n; ++t) {
+            const uint32_t bf = best_filter[t];
             boxcar_peak_step(peaks[0], best[t] >= 0, best[t], start + t,
-                             best_filter[t], emit_peak);
+                             bf & ~kAcrossTrBit, emit_peak,
+                             (bf & kAcrossTrBit) != 0U);
         }
     }
 }

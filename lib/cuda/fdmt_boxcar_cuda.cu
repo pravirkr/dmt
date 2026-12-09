@@ -72,24 +72,25 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
                                     SizeType nfilters,
                                     double unit,
                                     bool integer,
-                                    BoxcarKeepEntry* keep_all,
-                                    SizeType keep_q,
-                                    uint64_t* detected_all,
+                                    KeepStoreParams keep,
                                     uint64_t* plane_slots,
-                                    SizeType plane_cap) {
+                                    SizeType plane_cap,
+                                    bool use_trapezoid) {
     const SizeType index =
         static_cast<SizeType>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= tasks) {
         return;
     }
-    if (keep_q != 0) {
-        // kKeepBrightest: this thread owns the row's store.
-        const SizeType row_index = index % nrows;
+    if (keep.q != 0) {
+        // kKeepBrightest / kKeepBrightestByWidth: this thread owns the row's
+        // store.
+        const SizeType row_index   = index % nrows;
+        BoxcarKeepEntry* row_store = keep.entries + (index * keep.stride);
         for (SizeType f = 0; f < peak_count; ++f) {
             auto& peak = peaks[index * peak_count + f];
             if (peak.open) {
                 increment(&counts->total_detected);
-                increment(detected_all + index);
+                increment(keep.detected + index);
                 const float snr =
                     integer ? static_cast<float>(
                                   (static_cast<double>(peak.raw_sum) -
@@ -97,9 +98,18 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
                                   (scales[row_index * nfilters + peak.filter] *
                                    unit))
                             : peak.snr;
-                keep_insert(keep_all + index * keep_q, per_dm + index, keep_q,
-                            {peak.peak, peak.begin, peak.end, snr, peak.filter},
-                            counts);
+                const bool wide =
+                    keep.split_filter != 0 && peak.filter >= keep.split_filter;
+                keep_insert(
+                    wide ? (row_store + keep.q) : row_store,
+                    wide ? (keep.per_dm_wide + index) : (per_dm + index),
+                    keep.q,
+                    {peak.peak, peak.begin, peak.end, snr,
+                     static_cast<uint16_t>(peak.filter),
+                     peak.mask_transition
+                         ? static_cast<uint16_t>(kCandidateFlagMaskTransition)
+                         : uint16_t{0}},
+                    counts);
                 peak.open = false;
             }
         }
@@ -114,11 +124,12 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
     CandidateWriter writer{candidates,     counts, share.slots,
                            per_dm + index, widths, prototype,
                            share.capacity, dm_cap};
-    writer.base    = share.base;
-    writer.means   = means ? means + row_index * nfilters : nullptr;
-    writer.scales  = scales + row_index * nfilters;
-    writer.unit    = unit;
-    writer.integer = integer;
+    writer.base          = share.base;
+    writer.means         = means ? means + row_index * nfilters : nullptr;
+    writer.scales        = scales + row_index * nfilters;
+    writer.unit          = unit;
+    writer.integer       = integer;
+    writer.use_trapezoid = use_trapezoid;
     for (SizeType f = 0; f < peak_count; ++f) {
         auto& peak = peaks[index * peak_count + f];
         if (peak.open) {
@@ -167,33 +178,57 @@ keep_selected(const BoxcarKeepEntry& e, uint32_t rank, const KeepSelect& sel) {
     return true;
 }
 
-// Rows of one plane (BoxcarConfig::max_candidates_per_plane), or all.
-constexpr uint32_t kAllPlanes = UINT32_MAX;
-DMT_D inline bool in_plane(const BoxcarRow* rows,
-                           SizeType nrows,
-                           SizeType index,
-                           uint32_t plane) {
-    return plane == kAllPlanes || rows[index % nrows].plane == plane;
-}
-
-// After kernel_keep_init: the entries in the stores (of `plane`).
-__global__ void kernel_keep_count(const uint64_t* per_dm,
-                                  SizeType tasks,
-                                  KeepSelect* sel,
-                                  const BoxcarRow* rows,
+// After kernel_keep_init: count entries per selection group across each
+// bucket's contiguous row range (O(tasks) total across all planes).
+__global__ void kernel_keep_count(const BoxcarKeepEntry* keep_all,
+                                  const uint64_t* per_dm,
                                   SizeType nrows,
-                                  uint32_t plane) {
-    uint64_t local = 0;
-    for (SizeType i =
-             static_cast<SizeType>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < tasks; i += static_cast<SizeType>(gridDim.x) * blockDim.x) {
-        if (in_plane(rows, nrows, i, plane)) {
-            local += per_dm[i];
+                                  SizeType beams,
+                                  SizeType stride,
+                                  uint32_t step2_split,
+                                  const KeepBlockTask* tasks,
+                                  KeepSelect* sel) {
+    const KeepBlockTask bt = tasks[blockIdx.x];
+    const SizeType p_tasks = beams * bt.row_count;
+    const SizeType first =
+        (static_cast<SizeType>(bt.sub_block) * blockDim.x) + threadIdx.x;
+    const SizeType step = static_cast<SizeType>(bt.sub_grid) * blockDim.x;
+    if (step2_split == 0U) {
+        uint64_t local = 0;
+        for (SizeType u = first; u < p_tasks; u += step) {
+            const SizeType index = ((u / bt.row_count) * nrows) + bt.row_begin +
+                                   (u % bt.row_count);
+            local += per_dm[index];
+        }
+        if (local != 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&sel[bt.bucket].n),
+                      static_cast<unsigned long long>(local));
+        }
+        return;
+    }
+    uint64_t local_n = 0;
+    uint64_t local_w = 0;
+    for (SizeType u = first; u < p_tasks; u += step) {
+        const SizeType index =
+            ((u / bt.row_count) * nrows) + bt.row_begin + (u % bt.row_count);
+        const uint64_t cnt               = per_dm[index];
+        const BoxcarKeepEntry* row_store = keep_all + (index * stride);
+        for (uint64_t r = 0; r < cnt; ++r) {
+            if (row_store[r].filter < step2_split) {
+                ++local_n;
+            } else {
+                ++local_w;
+            }
         }
     }
-    if (local != 0) {
-        atomicAdd(reinterpret_cast<unsigned long long*>(&sel->n),
-                  static_cast<unsigned long long>(local));
+    const SizeType g0 = SizeType{2} * bt.bucket;
+    if (local_n != 0) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sel[g0].n),
+                  static_cast<unsigned long long>(local_n));
+    }
+    if (local_w != 0) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(&sel[g0 + 1].n),
+                  static_cast<unsigned long long>(local_w));
     }
 }
 
@@ -214,137 +249,232 @@ __global__ void kernel_shift_candidate_times(RawCandidate* candidates,
     }
 }
 
-__global__ void kernel_keep_init(KeepSelect* sel, SizeType capacity) {
-    *sel   = KeepSelect{};
-    sel->k = capacity;
-}
-
-__global__ void kernel_keep_resolve_all(KeepSelect* sel) {
-    if (sel->n <= sel->k) {
-        sel->resolved = 1; // depth 0: every entry
+__global__ void kernel_keep_init(KeepSelect* sel, SizeType num_groups) {
+    const SizeType g =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (g < num_groups) {
+        sel[g] = KeepSelect{};
     }
 }
 
-// Histogram of byte `d` of the keys that match the prefix so far.
+__global__ void kernel_keep_resolve_all(KeepSelect* sel,
+                                        SizeType nbuckets,
+                                        SizeType cap,
+                                        uint32_t step2_split) {
+    const SizeType b =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (b >= nbuckets) {
+        return;
+    }
+    if (step2_split == 0U) {
+        sel[b].k = cap;
+        if (cap == 0) {
+            sel[b].resolved = 2;
+        } else if (sel[b].n <= sel[b].k) {
+            sel[b].resolved = 1; // depth 0: every entry
+        }
+        return;
+    }
+    const SizeType g0 = SizeType{2} * b;
+    const auto sp     = soft_floor_split(sel[g0].n, sel[g0 + 1].n, cap);
+    sel[g0].k         = sp.keep_narrow;
+    sel[g0 + 1].k     = sp.keep_wide;
+    if (sp.keep_narrow == 0) {
+        sel[g0].resolved = 2;
+    } else if (sel[g0].n <= sp.keep_narrow) {
+        sel[g0].resolved = 1;
+    }
+    if (sp.keep_wide == 0) {
+        sel[g0 + 1].resolved = 2;
+    } else if (sel[g0 + 1].n <= sp.keep_wide) {
+        sel[g0 + 1].resolved = 1;
+    }
+}
+
+// Histogram of byte `d` of keys matching each group's prefix so far, batched
+// across all planes (and narrow/wide bands) in one launch.
 __global__ void kernel_keep_hist(const BoxcarKeepEntry* keep_all,
                                  const uint64_t* per_dm,
                                  const uint32_t* rank,
                                  SizeType nrows,
-                                 SizeType tasks,
+                                 SizeType beams,
                                  SizeType q,
+                                 SizeType stride,
+                                 uint32_t step2_split,
+                                 const KeepBlockTask* tasks,
                                  const KeepSelect* sel,
                                  uint64_t* hist,
-                                 int d,
-                                 const BoxcarRow* rows,
-                                 uint32_t plane) {
-    __shared__ uint32_t local[256];
-    if (sel->resolved != 0) {
+                                 int d) {
+    __shared__ uint32_t local[2][256];
+    const KeepBlockTask bt = tasks[blockIdx.x];
+    const SizeType g0 =
+        step2_split != 0U ? (SizeType{2} * bt.bucket) : SizeType{bt.bucket};
+    const bool r0 = sel[g0].resolved != 0;
+    const bool r1 = step2_split == 0U || sel[g0 + 1].resolved != 0;
+    if (r0 && r1) {
         return;
     }
     for (int b = static_cast<int>(threadIdx.x); b < 256;
          b += static_cast<int>(blockDim.x)) {
-        local[b] = 0;
+        if (!r0) {
+            local[0][b] = 0;
+        }
+        if (!r1) {
+            local[1][b] = 0;
+        }
     }
     __syncthreads();
-    const SizeType total = tasks * q;
-    for (SizeType s =
-             static_cast<SizeType>(blockIdx.x) * blockDim.x + threadIdx.x;
-         s < total; s += static_cast<SizeType>(gridDim.x) * blockDim.x) {
-        const SizeType index = s / q;
+    const SizeType total = beams * bt.row_count * q;
+    const SizeType first =
+        (static_cast<SizeType>(bt.sub_block) * blockDim.x) + threadIdx.x;
+    const SizeType step = static_cast<SizeType>(bt.sub_grid) * blockDim.x;
+    for (SizeType s = first; s < total; s += step) {
+        const SizeType u     = s / q;
         const SizeType rem   = s % q;
-        if (rem >= per_dm[index] || !in_plane(rows, nrows, index, plane)) {
+        const SizeType beam  = u / bt.row_count;
+        const SizeType row_i = bt.row_begin + (u % bt.row_count);
+        const SizeType index = (beam * nrows) + row_i;
+        if (rem >= per_dm[index]) {
             continue;
         }
-        const BoxcarKeepEntry& e = keep_all[s];
-        const auto r = static_cast<uint32_t>((index / nrows) * nrows +
-                                             rank[index % nrows]);
+        const BoxcarKeepEntry& e = keep_all[(index * stride) + rem];
+        const int band = (step2_split != 0U && e.filter >= step2_split) ? 1 : 0;
+        if ((band == 0 && r0) || (band == 1 && r1)) {
+            continue;
+        }
+        const KeepSelect& sg = sel[g0 + band];
+        const auto r = static_cast<uint32_t>((beam * nrows) + rank[row_i]);
         bool match   = true;
         for (int j = 0; j < d && match; ++j) {
-            match = keep_key_byte(e, r, j) == sel->prefix[j];
+            match = keep_key_byte(e, r, j) == sg.prefix[j];
         }
         if (match) {
-            atomicAdd(&local[keep_key_byte(e, r, d)], 1U);
+            atomicAdd(&local[band][keep_key_byte(e, r, d)], 1U);
         }
     }
     __syncthreads();
     for (int b = static_cast<int>(threadIdx.x); b < 256;
          b += static_cast<int>(blockDim.x)) {
-        if (local[b] != 0) {
-            atomicAdd(reinterpret_cast<unsigned long long*>(&hist[b]),
-                      static_cast<unsigned long long>(local[b]));
+        if (!r0 && local[0][b] != 0) {
+            atomicAdd(
+                reinterpret_cast<unsigned long long*>(&hist[(g0 * 256) + b]),
+                static_cast<unsigned long long>(local[0][b]));
+        }
+        if (!r1 && local[1][b] != 0) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                          &hist[((g0 + 1) * 256) + b]),
+                      static_cast<unsigned long long>(local[1][b]));
         }
     }
 }
 
-// Byte `d` of the k-th key; clears the histogram for the next byte.
-__global__ void kernel_keep_pick(KeepSelect* sel, uint64_t* hist, int d) {
-    if (sel->resolved == 0) {
+// Byte `d` of the k-th key for every selection group; clears histograms.
+__global__ void
+kernel_keep_pick(KeepSelect* sel, uint64_t* hist, SizeType num_groups, int d) {
+    const SizeType g =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (g >= num_groups) {
+        return;
+    }
+    KeepSelect& s = sel[g];
+    uint64_t* h   = hist + (g * 256);
+    if (s.resolved == 0) {
         uint64_t below = 0;
         for (int b = 0; b < 256; ++b) {
-            if (below + hist[b] >= sel->k) {
-                sel->prefix[d] = static_cast<uint8_t>(b);
-                sel->k -= below;
-                sel->depth = static_cast<uint32_t>(d) + 1;
+            if (below + h[b] >= s.k) {
+                s.prefix[d] = static_cast<uint8_t>(b);
+                s.k -= below;
+                s.depth = static_cast<uint32_t>(d) + 1;
                 // The whole bin is selected: no later byte matters.
-                if (hist[b] == sel->k || d + 1 == kKeepKeyBytes) {
-                    sel->resolved = 1;
+                if (h[b] == s.k || d + 1 == kKeepKeyBytes) {
+                    s.resolved = 1;
                 }
                 break;
             }
-            below += hist[b];
+            below += h[b];
         }
     }
     for (int b = 0; b < 256; ++b) {
-        hist[b] = 0;
+        h[b] = 0;
     }
 }
 
-// The selected entries as candidates; counts follow.
+// The selected entries as candidates across all planes and bands; counts
+// follow.
 __global__ void kernel_keep_emit(const BoxcarKeepEntry* keep_all,
                                  const uint64_t* per_dm,
                                  const uint32_t* rank,
                                  const BoxcarRow* rows,
                                  const uint32_t* widths,
                                  SizeType nrows,
-                                 SizeType tasks,
+                                 SizeType beams,
                                  SizeType q,
+                                 SizeType stride,
+                                 uint32_t step2_split,
+                                 bool use_trapezoid,
+                                 const KeepBlockTask* tasks,
                                  const KeepSelect* sel,
                                  RawCandidate* candidates,
                                  CandidateCounts* counts,
-                                 uint64_t* slots,
-                                 uint32_t plane) {
-    const SizeType total = tasks * q;
-    for (SizeType s =
-             static_cast<SizeType>(blockIdx.x) * blockDim.x + threadIdx.x;
-         s < total; s += static_cast<SizeType>(gridDim.x) * blockDim.x) {
-        const SizeType index = s / q;
+                                 uint64_t* slots) {
+    const KeepBlockTask bt = tasks[blockIdx.x];
+    const SizeType g0 =
+        step2_split != 0U ? (SizeType{2} * bt.bucket) : SizeType{bt.bucket};
+    const bool e0 = sel[g0].n == 0 || sel[g0].resolved == 2;
+    const bool e1 =
+        step2_split == 0U || sel[g0 + 1].n == 0 || sel[g0 + 1].resolved == 2;
+    if (e0 && e1) {
+        return;
+    }
+    const SizeType total = beams * bt.row_count * q;
+    const SizeType first =
+        (static_cast<SizeType>(bt.sub_block) * blockDim.x) + threadIdx.x;
+    const SizeType step = static_cast<SizeType>(bt.sub_grid) * blockDim.x;
+    for (SizeType s = first; s < total; s += step) {
+        const SizeType u     = s / q;
         const SizeType rem   = s % q;
-        if (rem >= per_dm[index] || !in_plane(rows, nrows, index, plane)) {
+        const SizeType beam  = u / bt.row_count;
+        const SizeType row_i = bt.row_begin + (u % bt.row_count);
+        const SizeType index = (beam * nrows) + row_i;
+        if (rem >= per_dm[index]) {
             continue;
         }
-        const BoxcarKeepEntry& e = keep_all[s];
-        const SizeType row_index = index % nrows;
-        const auto r =
-            static_cast<uint32_t>((index / nrows) * nrows + rank[row_index]);
-        if (!keep_selected(e, r, *sel)) {
+        const BoxcarKeepEntry& e = keep_all[(index * stride) + rem];
+        const SizeType g =
+            g0 + ((step2_split != 0U && e.filter >= step2_split) ? 1 : 0);
+        const KeepSelect& sg = sel[g];
+        if (sg.resolved == 2) {
             continue;
         }
-        RawCandidate c               = rows[row_index].candidate;
-        c.beam_idx                   = static_cast<uint32_t>(index / nrows);
-        c.peak_sample                = e.peak;
-        c.begin_sample               = e.begin;
-        c.end_sample                 = e.end;
-        c.snr                        = e.snr;
-        c.filter_idx                 = e.filter;
-        c.width                      = widths[e.filter];
+        const auto r = static_cast<uint32_t>((beam * nrows) + rank[row_i]);
+        if (!keep_selected(e, r, sg)) {
+            continue;
+        }
+        RawCandidate c = rows[row_i].candidate;
+        c.beam_idx     = static_cast<uint32_t>(beam);
+        c.peak_sample  = e.peak;
+        c.begin_sample = e.begin;
+        c.end_sample   = e.end;
+        c.snr          = e.snr;
+        c.filter_idx   = e.filter;
+        c.width        = widths[e.filter];
+        c.flags |= e.flags;
+        if (use_trapezoid && trapezoid_edge_width(c.width) > 0) {
+            c.flags |= kCandidateFlagTrapezoid;
+        }
         candidates[increment(slots)] = c;
         increment(&counts->emitted_count);
     }
 }
 
 __global__ void kernel_keep_finish(const KeepSelect* sel,
+                                   SizeType num_groups,
                                    CandidateCounts* counts) {
-    counts->dropped_global = sel->n - counts->emitted_count;
+    uint64_t total = 0;
+    for (SizeType g = 0; g < num_groups; ++g) {
+        total += sel[g].n;
+    }
+    counts->dropped_global = total - counts->emitted_count;
 }
 
 // BoxcarConfig::max_candidates_per_plane, kDropNew: the planes' shares of
@@ -378,6 +508,48 @@ DMT_D inline void add_count(uint64_t* to, uint64_t v) {
     if (v != 0) {
         atomicAdd(reinterpret_cast<unsigned long long*>(to),
                   static_cast<unsigned long long>(v));
+    }
+}
+
+// kKeepBrightestByWidth, end of a call: compact each row's narrow ([0, q))
+// and wide ([q, 2q)) min-heaps into at most q entries at [0, keep_n + keep_w),
+// enforcing the soft-floor budget and crediting discarded entries to
+// dropped_per_dm.
+__global__ void kernel_keep_compact_bands(BoxcarKeepEntry* keep_all,
+                                          uint64_t* per_dm,
+                                          const uint64_t* per_dm_wide,
+                                          SizeType tasks,
+                                          SizeType q,
+                                          SizeType stride,
+                                          CandidateCounts* counts) {
+    const SizeType first =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const SizeType step = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType index = first; index < tasks; index += step) {
+        uint64_t n_narrow = per_dm[index];
+        uint64_t n_wide   = per_dm_wide[index];
+        if (n_narrow == 0 && n_wide == 0) {
+            continue;
+        }
+        const auto sp            = soft_floor_split(n_narrow, n_wide, q);
+        const uint64_t keep_n    = sp.keep_narrow;
+        const uint64_t keep_w    = sp.keep_wide;
+        const uint64_t discarded = (n_narrow - keep_n) + (n_wide - keep_w);
+        BoxcarKeepEntry* narrow  = keep_all + (index * stride);
+        BoxcarKeepEntry* wide    = narrow + q;
+        while (n_narrow > keep_n) {
+            keep_pop_dimmest(narrow, n_narrow);
+        }
+        while (n_wide > keep_w) {
+            keep_pop_dimmest(wide, n_wide);
+        }
+        for (uint64_t j = 0; j < keep_w; ++j) {
+            narrow[keep_n + j] = wide[j];
+        }
+        per_dm[index] = keep_n + keep_w;
+        if (discarded != 0) {
+            add_count(&counts->dropped_per_dm, discarded);
+        }
     }
 }
 
@@ -498,9 +670,10 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     // FDMT reads killed rows as zero itself (one byte per row); other
     // drivers read a staging copy with the rows zeroed.
     m_keep_in_transform = m_driver->set_search_keep(nullptr, 0.0F);
-    // A subband search may have a search latency, so drain() may pad the
-    // stream: its zero blocks are read as killed rows (execute_zero()).
-    if ((!m_kill_runs.empty() || plan.get_subband_depth() > 0) &&
+    // A subband search or chan_dm plan may pad the stream on drain(): its
+    // zero blocks are read as killed rows (execute_zero()).
+    if ((!m_kill_runs.empty() || plan.get_subband_depth() > 0 ||
+         plan.get_level0_causal_delay() > 0) &&
         m_keep_in_transform) {
         // The transform's row flags (one byte per beam and channel), filled
         // by the first call that needs them.
@@ -562,17 +735,29 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     if (m_plane_cap != 0) {
         check_plane_share(config, planes.size());
         m_plane_slots_d.resize(planes.size(), 0);
-        if (config.overflow_policy != OverflowPolicy::kKeepBrightest) {
+        if (!is_keep_brightest(config.overflow_policy)) {
             m_plane_scratch_d.resize(planes.size() * m_plane_cap);
         }
     }
 
-    // Initialize kKeepBrightest state BEFORE kernel shared-memory configuration
-    // so configure_variants / configure_kadane_variants opt in the kKeep=true
-    // kernel instances as well.
-    if (config.overflow_policy == OverflowPolicy::kKeepBrightest) {
+    // Initialize kKeepBrightest / kKeepBrightestByWidth state BEFORE kernel
+    // shared-memory configuration so configure_variants /
+    // configure_kadane_variants opt in the kKeep=true kernel instances as well.
+    if (is_keep_brightest(config.overflow_policy)) {
         m_bright_q = config.max_cands_per_dm;
-        m_bright_d.resize(tasks * m_bright_q);
+        m_bright_split_filter =
+            keep_width_split_point(config.overflow_policy, m_bright_q,
+                                   planes.front().widths, config.max_boxcar);
+        m_bright_stride =
+            m_bright_split_filter != 0 ? (2 * m_bright_q) : m_bright_q;
+        if (m_bright_stride > 0 && tasks > SIZE_MAX / m_bright_stride) {
+            throw std::invalid_argument(
+                "FDMTBoxcar: GPU keep-store size overflow");
+        }
+        m_bright_d.resize(tasks * m_bright_stride);
+        if (m_bright_split_filter != 0) {
+            m_per_dm_wide_d.resize(tasks, 0);
+        }
         m_row_detected_d.resize(tasks, 0);
         // Each row's place in brighter() order among the rows (equal
         // S/N, sample and beam): the key's row rank.
@@ -586,11 +771,74 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
             rank[order[i]] = static_cast<uint32_t>(i);
         }
         m_bright_rank_d = rank;
-        m_bright_sel_d.resize(m_plane_cap != 0 ? 2 : 1);
-        m_bright_hist_d.resize(256, 0);
-        // A selection is needed only when the stores can exceed it.
-        m_bright_select =
-            tasks * m_bright_q > config.max_candidates || m_plane_cap != 0;
+        const SizeType step2_cap =
+            m_plane_cap != 0 ? m_plane_cap : config.max_candidates;
+        m_bright_step2_split =
+            keep_width_split_point(config.overflow_policy, step2_cap,
+                                   planes.front().widths, config.max_boxcar);
+        const SizeType nbuckets = m_plane_cap != 0 ? planes.size() : 1;
+        m_bright_groups =
+            m_bright_step2_split != 0U ? (SizeType{2} * nbuckets) : nbuckets;
+        m_bright_sel_d.resize(m_bright_groups);
+        m_bright_hist_d.resize(m_bright_groups * 256, 0);
+        // Partition GPU selection blocks over each bucket's contiguous row
+        // range (O(P) across planes, bounded total grid).
+        constexpr SizeType kThreads   = 256;
+        constexpr SizeType kMaxBlocks = 4096;
+        struct BucketRange {
+            uint32_t bucket;
+            uint32_t row_begin;
+            uint32_t row_count;
+            SizeType ideal;
+        };
+        std::vector<BucketRange> ranges;
+        SizeType ideal_sum = 0;
+        m_bright_select    = false;
+        if (m_plane_cap == 0) {
+            if (!m_rows.empty()) {
+                const SizeType b_slots = tasks * m_bright_q;
+                const SizeType ideal =
+                    std::max<SizeType>(1, (b_slots + kThreads - 1) / kThreads);
+                ranges.push_back(
+                    {0U, 0U, static_cast<uint32_t>(m_rows.size()), ideal});
+                ideal_sum       = ideal;
+                m_bright_select = b_slots > config.max_candidates;
+            }
+        } else {
+            SizeType off = 0;
+            for (SizeType p = 0; p < planes.size(); ++p) {
+                const SizeType rc = planes[p].dm_grid.size();
+                if (rc > 0) {
+                    const SizeType b_slots = m_beams * rc * m_bright_q;
+                    const SizeType ideal   = std::max<SizeType>(
+                        1, (b_slots + kThreads - 1) / kThreads);
+                    ranges.push_back({static_cast<uint32_t>(p),
+                                      static_cast<uint32_t>(off),
+                                      static_cast<uint32_t>(rc), ideal});
+                    ideal_sum += ideal;
+                    if (b_slots > m_plane_cap) {
+                        m_bright_select = true;
+                    }
+                }
+                off += rc;
+            }
+        }
+        std::vector<KeepBlockTask> block_tasks;
+        const SizeType budget =
+            kMaxBlocks > ranges.size() ? kMaxBlocks - ranges.size() : 0;
+        for (const auto& br : ranges) {
+            SizeType nb = br.ideal;
+            if (ideal_sum > kMaxBlocks) {
+                nb = 1 + (budget * br.ideal) / ideal_sum;
+            }
+            nb = std::max<SizeType>(1, std::min(nb, br.ideal));
+            for (SizeType sb = 0; sb < nb; ++sb) {
+                block_tasks.push_back({br.bucket, br.row_begin, br.row_count,
+                                       static_cast<uint32_t>(sb),
+                                       static_cast<uint32_t>(nb)});
+            }
+        }
+        m_bright_tasks_d = block_tasks;
     }
 
     if (config.input_nbits == 32) {
@@ -897,8 +1145,8 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::flush_device(Stream queue) {
         // Packed peaks under per-call masks carry their own S/N.
         m_config.input_nbits != 32 && !m_noise_ring.enabled() &&
             m_config.peak_mode != PeakFindingMode::kContiguousPeakAcrossWidths,
-        raw(m_bright_d), m_bright_q, raw(m_row_detected_d),
-        raw(m_plane_slots_d), m_plane_cap);
+        make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
+        m_config.use_trapezoid);
     gpu_utils::check_last_gpu_error("FDMTBoxcar flush failed");
     finish_keep(stream);
     plane_counts(stream);
@@ -1167,6 +1415,7 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
         .peaks   = (m_peaks_d.size() * sizeof(BoxcarPeak)) + m_open_d.size(),
         .workspace =
             fdmt.workspace + (m_per_dm_d.size() * sizeof(uint64_t)) +
+            (m_per_dm_wide_d.size() * sizeof(uint64_t)) +
             (m_ring_d.size() * sizeof(uint64_t)) + sizeof(CandidateCounts) +
             (m_row_detected_d.size() * sizeof(uint64_t)) +
             (m_plane_counts_d.size() * sizeof(CandidateCounts)) +
@@ -1179,7 +1428,8 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
                       (m_bright_d.size() * sizeof(BoxcarKeepEntry)) +
                       (m_bright_rank_d.size() * sizeof(uint32_t)) +
                       (sizeof(KeepSelect) * m_bright_sel_d.size()) +
-                      (m_bright_hist_d.size() * sizeof(uint64_t)),
+                      (m_bright_hist_d.size() * sizeof(uint64_t)) +
+                      (m_bright_tasks_d.size() * sizeof(KeepBlockTask)),
         .staging    = (m_input_d.size() * sizeof(float)) + m_keep_d.size(),
         .host = host_plan + (m_slots.size() * slot_floats() * sizeof(float)) +
                 (m_candidates_h.size() * sizeof(RawCandidate)) +
@@ -1343,48 +1593,52 @@ void FDMTBoxcarCudaEngine::finish_keep(cudaStream_t stream) {
     }
     const SizeType tasks   = m_rows.size() * m_beams;
     constexpr int kThreads = 256;
-    const auto grid        = static_cast<unsigned>(std::min<SizeType>(
-        (tasks * m_bright_q + kThreads - 1) / kThreads, 4096));
-    KeepSelect* sel        = raw(m_bright_sel_d);
     const auto count_blocks =
         static_cast<unsigned>(std::min<SizeType>((tasks + 255) / 256, 1024));
-    // The brightest `k` entries of `plane`'s stores (kAllPlanes: all).
-    const auto select = [&](KeepSelect* s, SizeType k, uint32_t plane) {
-        kernel_keep_init<<<1, 1, 0, stream>>>(s, k);
-        kernel_keep_count<<<count_blocks, 256, 0, stream>>>(
-            raw(m_per_dm_d), tasks, s, raw(m_rows_d), m_rows.size(), plane);
-        kernel_keep_resolve_all<<<1, 1, 0, stream>>>(s);
-        if (m_bright_select) {
-            for (int d = 0; d < kKeepKeyBytes; ++d) {
-                kernel_keep_hist<<<grid, kThreads, 0, stream>>>(
-                    raw(m_bright_d), raw(m_per_dm_d), raw(m_bright_rank_d),
-                    m_rows.size(), tasks, m_bright_q, s, raw(m_bright_hist_d),
-                    d, raw(m_rows_d), plane);
-                kernel_keep_pick<<<1, 1, 0, stream>>>(s, raw(m_bright_hist_d),
-                                                      d);
-            }
-        }
-        kernel_keep_emit<<<grid, kThreads, 0, stream>>>(
-            raw(m_bright_d), raw(m_per_dm_d), raw(m_bright_rank_d),
-            raw(m_rows_d), raw(m_widths_d), m_rows.size(), tasks, m_bright_q, s,
-            raw(m_candidates_d), raw(m_counts_d), raw(m_slots_d), plane);
-    };
-    if (m_plane_cap == 0) {
-        select(sel, m_config.max_candidates, kAllPlanes);
-        kernel_keep_finish<<<1, 1, 0, stream>>>(sel, raw(m_counts_d));
-    } else {
-        // Each plane's brightest share; the second selector counts all
-        // stored entries for dropped_global.
-        KeepSelect* all = sel + 1;
-        kernel_keep_init<<<1, 1, 0, stream>>>(all, 0);
-        kernel_keep_count<<<count_blocks, 256, 0, stream>>>(
-            raw(m_per_dm_d), tasks, all, raw(m_rows_d), m_rows.size(),
-            kAllPlanes);
-        for (SizeType p = 0; p < m_planes.size(); ++p) {
-            select(sel, m_plane_cap, static_cast<uint32_t>(p));
-        }
-        kernel_keep_finish<<<1, 1, 0, stream>>>(all, raw(m_counts_d));
+    if (m_bright_split_filter != 0) {
+        kernel_keep_compact_bands<<<count_blocks, 256, 0, stream>>>(
+            raw(m_bright_d), raw(m_per_dm_d), raw(m_per_dm_wide_d), tasks,
+            m_bright_q, m_bright_stride, raw(m_counts_d));
     }
+    const SizeType nbuckets = m_plane_cap != 0 ? m_planes.size() : 1;
+    const SizeType cap =
+        m_plane_cap != 0 ? m_plane_cap : m_config.max_candidates;
+    const auto group_blocks =
+        static_cast<unsigned>((m_bright_groups + kThreads - 1) / kThreads);
+    const auto bucket_blocks =
+        static_cast<unsigned>((nbuckets + kThreads - 1) / kThreads);
+    KeepSelect* sel = raw(m_bright_sel_d);
+    kernel_keep_init<<<group_blocks, kThreads, 0, stream>>>(sel,
+                                                            m_bright_groups);
+    const auto task_grid = static_cast<unsigned>(m_bright_tasks_d.size());
+    if (task_grid > 0) {
+        kernel_keep_count<<<task_grid, kThreads, 0, stream>>>(
+            raw(m_bright_d), raw(m_per_dm_d), m_rows.size(), m_beams,
+            m_bright_stride, m_bright_step2_split, raw(m_bright_tasks_d), sel);
+    }
+    kernel_keep_resolve_all<<<bucket_blocks, kThreads, 0, stream>>>(
+        sel, nbuckets, cap, m_bright_step2_split);
+    if (task_grid > 0 && m_bright_select) {
+        for (int d = 0; d < kKeepKeyBytes; ++d) {
+            kernel_keep_hist<<<task_grid, kThreads, 0, stream>>>(
+                raw(m_bright_d), raw(m_per_dm_d), raw(m_bright_rank_d),
+                m_rows.size(), m_beams, m_bright_q, m_bright_stride,
+                m_bright_step2_split, raw(m_bright_tasks_d), sel,
+                raw(m_bright_hist_d), d);
+            kernel_keep_pick<<<group_blocks, kThreads, 0, stream>>>(
+                sel, raw(m_bright_hist_d), m_bright_groups, d);
+        }
+    }
+    if (task_grid > 0) {
+        kernel_keep_emit<<<task_grid, kThreads, 0, stream>>>(
+            raw(m_bright_d), raw(m_per_dm_d), raw(m_bright_rank_d),
+            raw(m_rows_d), raw(m_widths_d), m_rows.size(), m_beams, m_bright_q,
+            m_bright_stride, m_bright_step2_split, m_config.use_trapezoid,
+            raw(m_bright_tasks_d), sel, raw(m_candidates_d), raw(m_counts_d),
+            raw(m_slots_d));
+    }
+    kernel_keep_finish<<<1, 1, 0, stream>>>(sel, m_bright_groups,
+                                            raw(m_counts_d));
     gpu_utils::check_last_gpu_error("FDMTBoxcar keep-brightest failed");
 }
 
@@ -1606,6 +1860,11 @@ void FDMTBoxcarCudaEngine::begin_result(SizeType samples, Stream queue) {
         cudaMemsetAsync(raw(m_slots_d), 0, sizeof(uint64_t), stream));
     gpu_utils::check_gpu_call(cudaMemsetAsync(
         raw(m_per_dm_d), 0, m_per_dm_d.size() * sizeof(uint64_t), stream));
+    if (m_per_dm_wide_d.size() > 0) {
+        gpu_utils::check_gpu_call(
+            cudaMemsetAsync(raw(m_per_dm_wide_d), 0,
+                            m_per_dm_wide_d.size() * sizeof(uint64_t), stream));
+    }
     if (m_row_detected_d.size() > 0) {
         gpu_utils::check_gpu_call(cudaMemsetAsync(
             raw(m_row_detected_d), 0,

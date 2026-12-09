@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -218,13 +219,14 @@ DMT_HD inline float boxcar_sample(const FDMTSearchInput& input,
 }
 
 struct BoxcarPeak {
-    uint64_t begin   = 0;
-    uint64_t end     = 0;
-    uint64_t peak    = 0;
-    float snr        = 0.0F;
-    uint32_t filter  = 0;
-    bool open        = false;
-    uint64_t raw_sum = 0;
+    uint64_t begin       = 0;
+    uint64_t end         = 0;
+    uint64_t peak        = 0;
+    float snr            = 0.0F;
+    uint32_t filter      = 0;
+    bool open            = false;
+    bool mask_transition = false;
+    uint64_t raw_sum     = 0;
 };
 
 DMT_HD inline bool boxcar_better(float snr,
@@ -243,7 +245,8 @@ DMT_HD void boxcar_peak_step(BoxcarPeak& peak,
                              float snr,
                              uint64_t sample,
                              uint32_t filter,
-                             Emit emit) {
+                             Emit emit,
+                             bool mask_transition = false) {
     if (!above) {
         if (peak.open) {
             emit(peak);
@@ -257,9 +260,10 @@ DMT_HD void boxcar_peak_step(BoxcarPeak& peak,
     }
     peak.end = sample;
     if (better) {
-        peak.snr    = snr;
-        peak.peak   = sample;
-        peak.filter = filter;
+        peak.snr             = snr;
+        peak.peak            = sample;
+        peak.filter          = filter;
+        peak.mask_transition = mask_transition;
     }
     peak.open = true;
 }
@@ -328,7 +332,8 @@ DMT_HD void boxcar_integer_peak_step(BoxcarPeak& peak,
                                      uint64_t sum,
                                      uint64_t sample,
                                      uint32_t filter,
-                                     Emit emit) {
+                                     Emit emit,
+                                     bool mask_transition = false) {
     if (!above) {
         if (peak.open) {
             emit(peak);
@@ -342,9 +347,10 @@ DMT_HD void boxcar_integer_peak_step(BoxcarPeak& peak,
     }
     peak.end = sample;
     if (better) {
-        peak.raw_sum = sum;
-        peak.peak    = sample;
-        peak.filter  = filter;
+        peak.raw_sum         = sum;
+        peak.peak            = sample;
+        peak.filter          = filter;
+        peak.mask_transition = mask_transition;
     }
     peak.open = true;
 }
@@ -372,7 +378,8 @@ DMT_HD void boxcar_integer_snr_peak_step(BoxcarPeak& peak,
                                          uint64_t sum,
                                          uint64_t sample,
                                          uint32_t filter,
-                                         Emit emit) {
+                                         Emit emit,
+                                         bool mask_transition = false) {
     if (!above) {
         if (peak.open) {
             emit(peak);
@@ -387,10 +394,11 @@ DMT_HD void boxcar_integer_snr_peak_step(BoxcarPeak& peak,
     }
     peak.end = sample;
     if (better) {
-        peak.snr     = snr;
-        peak.raw_sum = sum;
-        peak.peak    = sample;
-        peak.filter  = filter;
+        peak.snr             = snr;
+        peak.raw_sum         = sum;
+        peak.peak            = sample;
+        peak.filter          = filter;
+        peak.mask_transition = mask_transition;
     }
     peak.open = true;
 }
@@ -402,7 +410,8 @@ struct BoxcarKeepEntry {
     uint64_t begin  = 0;
     uint64_t end    = 0;
     float snr       = 0.0F;
-    uint32_t filter = 0;
+    uint16_t filter = 0;
+    uint16_t flags  = 0;
 };
 
 /// OverflowPolicy::kKeepBrightest order: higher S/N first; ties to the
@@ -425,8 +434,10 @@ DMT_HD inline bool brighter(const RawCandidate& a, const RawCandidate& b) {
     if (a.subband_idx != b.subband_idx) {
         return a.subband_idx < b.subband_idx;
     }
-    if (a.staggered != b.staggered) {
-        return a.staggered < b.staggered;
+    const uint32_t a_stag = a.flags & kCandidateFlagStaggered;
+    const uint32_t b_stag = b.flags & kCandidateFlagStaggered;
+    if (a_stag != b_stag) {
+        return a_stag < b_stag;
     }
     if (a.dm_idx != b.dm_idx) {
         return a.dm_idx < b.dm_idx;
@@ -435,6 +446,106 @@ DMT_HD inline bool brighter(const RawCandidate& a, const RawCandidate& b) {
         return a.filter_idx < b.filter_idx;
     }
     return a.begin_sample < b.begin_sample;
+}
+
+/// True for any keep-brightest overflow policy (single-band or width-split).
+[[nodiscard]] constexpr bool is_keep_brightest(OverflowPolicy policy) noexcept {
+    return policy == OverflowPolicy::kKeepBrightest ||
+           policy == OverflowPolicy::kKeepBrightestByWidth;
+}
+
+/// First filter index in `widths` whose width lies in the wide band
+/// (width * width > max_boxcar), or `widths.size()` when all widths are narrow.
+[[nodiscard]] inline SizeType
+keep_width_split_filter(std::span<const uint32_t> widths,
+                        SizeType max_boxcar) noexcept {
+    const auto limit = static_cast<uint64_t>(max_boxcar);
+    SizeType split   = 0;
+    while (split < widths.size()) {
+        const auto w = static_cast<uint64_t>(widths[split]);
+        if (w * w > limit) {
+            break;
+        }
+        ++split;
+    }
+    return split;
+}
+
+/// First filter index of the wide band when kKeepBrightestByWidth splits a
+/// stage's quota into narrow/wide bands, or 0 when the policy degenerates to
+/// single-band kKeepBrightest (cap < 2 or all widths on one side of the split).
+[[nodiscard]] inline uint32_t
+keep_width_split_point(OverflowPolicy policy,
+                       SizeType cap,
+                       std::span<const uint32_t> widths,
+                       SizeType max_boxcar) noexcept {
+    if (policy != OverflowPolicy::kKeepBrightestByWidth || cap < 2) {
+        return 0;
+    }
+    const SizeType split = keep_width_split_filter(widths, max_boxcar);
+    return (split > 0 && split < widths.size()) ? static_cast<uint32_t>(split)
+                                                : 0U;
+}
+
+/// Soft-floor two-band allocation of `cap` slots between `n_narrow` narrow
+/// and `n_wide` wide candidates: guarantees at least ceil(cap / 2) narrow and
+/// floor(cap / 2) wide slots, lending unused slots in either band to the other.
+struct SoftFloorSplit {
+    uint64_t keep_narrow = 0;
+    uint64_t keep_wide   = 0;
+};
+
+[[nodiscard]] DMT_HD inline SoftFloorSplit
+soft_floor_split(uint64_t n_narrow, uint64_t n_wide, uint64_t cap) noexcept {
+    const uint64_t avail_n = n_narrow < cap ? n_narrow : cap;
+    const uint64_t avail_w = n_wide < cap ? n_wide : cap;
+    const uint64_t floor_n = (cap + 1) / 2;
+    const uint64_t rem_n   = cap - avail_w;
+    const uint64_t cap_n   = floor_n > rem_n ? floor_n : rem_n;
+    const uint64_t keep_n  = avail_n < cap_n ? avail_n : cap_n;
+    const uint64_t rem_w   = cap - keep_n;
+    const uint64_t keep_w  = avail_w < rem_w ? avail_w : rem_w;
+    return {keep_n, keep_w};
+}
+
+/// Partitions `[first, last)` so the `min(last - first, cap)` surviving
+/// elements under kKeepBrightest (`split_filter == 0`) or
+/// kKeepBrightestByWidth (`split_filter > 0`) occupy `[first, first + kept)`,
+/// and the dropped elements occupy `[first + kept, last)`. Returns `kept`.
+template <typename It, typename Proj = std::identity>
+[[nodiscard]] inline SizeType select_keep_brightest(
+    It first, It last, SizeType cap, uint32_t split_filter, Proj proj = {}) {
+    const auto n = static_cast<SizeType>(last - first);
+    if (n <= cap) {
+        return n;
+    }
+    const auto cmp = [&](const auto& a, const auto& b) {
+        return brighter(proj(a), proj(b));
+    };
+    if (split_filter == 0 || cap < 2) {
+        std::nth_element(first, first + static_cast<std::ptrdiff_t>(cap), last,
+                         cmp);
+        return cap;
+    }
+    const auto mid      = std::partition(first, last, [&](const auto& x) {
+        return proj(x).filter_idx < split_filter;
+    });
+    const auto n_narrow = static_cast<SizeType>(mid - first);
+    const auto n_wide   = static_cast<SizeType>(last - mid);
+    const auto [keep_n, keep_w] = soft_floor_split(n_narrow, n_wide, cap);
+    if (keep_n < n_narrow) {
+        std::nth_element(first, first + static_cast<std::ptrdiff_t>(keep_n),
+                         mid, cmp);
+    }
+    if (keep_w < n_wide) {
+        std::nth_element(mid, mid + static_cast<std::ptrdiff_t>(keep_w), last,
+                         cmp);
+    }
+    if (keep_n < n_narrow && keep_w > 0) {
+        std::rotate(first + static_cast<std::ptrdiff_t>(keep_n), mid,
+                    mid + static_cast<std::ptrdiff_t>(keep_w));
+    }
+    return static_cast<SizeType>(keep_n + keep_w);
 }
 
 /// The transform feeding a boxcar engine: FDMT (merged root rows) or

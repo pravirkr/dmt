@@ -44,7 +44,7 @@ struct alignas(16) KadaneBlockShared {
                                     int32_t,
                                     float>;
     SegT warp_segs[kadane::kMaxGateBuckets][kBlockThreads / kWarp];
-    float row_cuts[kadane::kMaxGateBuckets];
+    LagV row_cuts[kadane::kMaxGateBuckets];
     // Edge-lag windows of the leader thread: one per block in shared memory
     // (per-thread arrays were zero-filled in local memory by every thread of
     // every block, ~0.5 KB each, costing more than the whole gate).
@@ -91,9 +91,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                               bool use_trapezoid,
                               kadane::KadaneGateDeviceView gate,
                               BlockTables block_tables,
-                              BoxcarKeepEntry* keep_all,
-                              SizeType keep_q,
-                              uint64_t* detected_all,
+                              KeepStoreParams keep,
                               uint64_t* plane_slots,
                               SizeType plane_cap) {
     constexpr int kBlockTile  = kBlockThreads * kItems;
@@ -134,8 +132,8 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
     const auto out = make_row_writer<T, kBlockNoise, kKeep>(
         row, beam, row_index, index, nfilters, widths, inv_sigma, means, unit,
-        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep_all,
-        keep_q, detected_all, plane_slots, plane_cap, pending);
+        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep,
+        plane_slots, plane_cap, use_trapezoid, pending);
 
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(
@@ -197,11 +195,11 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                             : kadane::compute_bucket_icut_hd(
                                   gate.buckets[k], widths, use_trapezoid,
                                   gate.int_shift, row_ibias[k], min_ithr_at);
-                    kshared.row_cuts[k] = __int_as_float(c);
+                    kshared.row_cuts[k] = c;
                 }
                 __syncthreads();
                 for (SizeType k = 0; k < nb; ++k) {
-                    row_icut[k] = __float_as_int(kshared.row_cuts[k]);
+                    row_icut[k] = kshared.row_cuts[k];
                 }
                 __syncthreads();
             }
@@ -723,8 +721,7 @@ void FDMTBoxcarCudaEngine::launch_score_kadane(const FDMTSearchInput& input,
                 m_config.peak_mode, m_config.skip_cold_prefix, root,
                 raw(m_integer_thresholds), raw(m_integer_means), m_integer_unit,
                 m_mask, m_shared_tables, m_config.use_trapezoid, gate, bt,
-                raw(m_bright_d), m_bright_q, raw(m_row_detected_d),
-                raw(m_plane_slots_d), m_plane_cap);
+                make_keep_params(), raw(m_plane_slots_d), m_plane_cap);
         };
         if constexpr (std::is_integral_v<T>) {
             launch(std::integral_constant<int, kKadaneThreads>{});

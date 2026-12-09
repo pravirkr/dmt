@@ -379,8 +379,12 @@ FDMTFFTBoxcar::execute(DeviceSpan<const uint8_t> waterfall, Stream stream) {
     return m_impl->run_packed_device(
         waterfall, std::numeric_limits<SizeType>::max(), stream);
 }
-CandidateResultView FDMTFFTBoxcar::flush() { return m_impl->engine->flush(); }
+CandidateResultView FDMTFFTBoxcar::flush() {
+    m_impl->drain_state.check_open("FDMTFFTBoxcar::flush");
+    return m_impl->engine->flush();
+}
 CandidateDeviceResultView FDMTFFTBoxcar::flush_device(Stream stream) {
+    m_impl->drain_state.check_open("FDMTFFTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
 }

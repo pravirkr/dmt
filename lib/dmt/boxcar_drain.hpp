@@ -37,7 +37,8 @@ struct DrainState {
         candidates.clear();
         plane_counts.clear();
     }
-    /// execute() and drain() after drain() are rejected until reset_history().
+    /// execute(), flush() and drain() after drain() are rejected until
+    /// reset_history().
     void check_open(const char* what) const {
         if (drained) {
             throw std::logic_error(std::string(what) +
@@ -73,7 +74,14 @@ inline void reduce_drained(std::vector<RawCandidate>& candidates,
                            std::vector<CandidateCounts>& plane_counts,
                            const BoxcarConfig& config,
                            std::span<const plans::BoxcarPlanePlan> planes) {
-    const bool keep  = config.overflow_policy == OverflowPolicy::kKeepBrightest;
+    const bool keep      = is_keep_brightest(config.overflow_policy);
+    const auto split_for = [&](SizeType cap) -> uint32_t {
+        if (planes.empty()) {
+            return 0U;
+        }
+        return keep_width_split_point(config.overflow_policy, cap,
+                                      planes.front().widths, config.max_boxcar);
+    };
     const SizeType n = candidates.size();
     std::map<std::tuple<uint32_t, uint32_t, bool>, SizeType> plane_of;
     for (SizeType p = 0; p < planes.size(); ++p) {
@@ -84,17 +92,20 @@ inline void reduce_drained(std::vector<RawCandidate>& candidates,
     for (SizeType i = 0; i < n; ++i) {
         const auto& c = candidates[i];
         const auto it =
-            plane_of.find({c.subband_level, c.subband_idx, c.staggered != 0});
+            plane_of.find({c.subband_level, c.subband_idx,
+                           (c.flags & kCandidateFlagStaggered) != 0});
         plane[i] = it != plane_of.end() ? it->second : 0;
     }
     std::vector<bool> kept(n, true);
     // Keeps at most `cap` of the kept members of each group (the first ones,
-    // or the brightest under kKeepBrightest); returns the indices dropped.
+    // or the brightest under kKeepBrightest / kKeepBrightestByWidth); returns
+    // the indices dropped.
     const auto limit = [&](const auto& key_of, SizeType cap) {
         std::vector<SizeType> dropped;
         if (cap == 0) {
             return dropped;
         }
+        const uint32_t split_filter = split_for(cap);
         std::map<decltype(key_of(SizeType{0})), std::vector<SizeType>> groups;
         for (SizeType i = 0; i < n; ++i) {
             if (kept[i]) {
@@ -105,12 +116,14 @@ inline void reduce_drained(std::vector<RawCandidate>& candidates,
             if (members.size() <= cap) {
                 continue;
             }
-            if (keep) {
-                std::ranges::stable_sort(members, [&](SizeType a, SizeType b) {
-                    return brighter(candidates[a], candidates[b]);
-                });
-            }
-            for (SizeType j = cap; j < members.size(); ++j) {
+            const SizeType take =
+                keep ? select_keep_brightest(
+                           members.begin(), members.end(), cap, split_filter,
+                           [&](SizeType idx) -> const RawCandidate& {
+                               return candidates[idx];
+                           })
+                     : cap;
+            for (SizeType j = take; j < members.size(); ++j) {
                 kept[members[j]] = false;
                 dropped.push_back(members[j]);
             }
@@ -175,8 +188,12 @@ drain_stream(FDMTBoxcarEngine& engine,
     const SizeType nbits = config.input_nbits;
     state.check_open("drain");
     // A short last block (`tail`, a whole block of which the first n_tail
-    // samples are data) moves the end n_tail samples on.
-    const uint64_t end = engine.stream_position() + (tail ? n_tail : 0);
+    // samples are data) moves the end n_tail samples on. On chan_dm != 0
+    // plans, raw FDMT outputs lag arrivals by level0_causal_delay, so we
+    // search raw endpoints through end + lag (for non-empty streams).
+    const uint64_t end  = engine.stream_position() + (tail ? n_tail : 0);
+    const uint64_t lag  = plan.get_level0_causal_delay();
+    const uint64_t stop = end > 0 ? end + lag : 0;
     state.candidates.clear();
     state.plane_counts.clear();
     CandidateCounts counts{};
@@ -223,17 +240,17 @@ drain_stream(FDMTBoxcarEngine& engine,
         ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
         ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
     };
-    engine.set_search_stop(end);
+    engine.set_search_stop(stop);
     SearchStopGuard stop_guard{engine};
     if (tail) {
         const ValidSamplesGuard valid_guard(engine,
                                             static_cast<SizeType>(n_tail));
         append(tail());
     }
-    if (end > 0 && latency > 0) {
+    if (end > 0 && (latency > 0 || lag > 0)) {
         // Rows have searched up to the stream position less the latency.
         const SizeType nsamps = plan.get_nsamps();
-        const uint64_t need   = end + latency;
+        const uint64_t need   = stop + latency;
         const uint64_t pos    = engine.stream_position();
         const uint64_t blocks =
             need > pos ? (need - pos + nsamps - 1) / nsamps : 0;
@@ -262,7 +279,7 @@ drain_stream(FDMTBoxcarEngine& engine,
     reduce_drained(state.candidates, counts, state.plane_counts, config,
                    planes);
     state.drained        = true;
-    state.end            = end;
+    state.end            = stop;
     stop_guard.committed = true;
     CandidateResultView view;
     static_cast<CandidateCounts&>(view) = counts;

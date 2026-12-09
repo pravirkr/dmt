@@ -10,9 +10,9 @@ namespace dmt {
 
 /// Reduction of contiguous threshold crossings; no gap bridging or clustering.
 enum class PeakFindingMode : uint8_t {
-    kContiguousPeakPerWidth,
-    kContiguousPeakAcrossWidths,
-    kAllAboveThreshold,
+    kContiguousPeakPerWidth     = 0,
+    kContiguousPeakAcrossWidths = 1,
+    kAllAboveThreshold          = 2,
 };
 
 /// What a call keeps when more candidates cross the threshold than fit
@@ -21,7 +21,7 @@ enum class OverflowPolicy : uint8_t {
     /// First come (default): once a row has max_cands_per_dm candidates in
     /// the call, or the call max_candidates, later ones are dropped. Which
     /// candidates survive an overflow is unspecified.
-    kDropNew,
+    kDropNew = 0,
     /// The brightest, exactly: each row (plane, beam, DM) keeps its
     /// max_cands_per_dm highest-S/N candidates of the call, and of those
     /// the call keeps the max_candidates highest. Ties go to the earlier
@@ -31,23 +31,36 @@ enum class OverflowPolicy : uint8_t {
     /// 16). The surviving set is deterministic. With
     /// BoxcarConfig::max_candidates_per_plane, each plane keeps its own
     /// brightest share instead of competing for max_candidates.
-    kKeepBrightest,
+    kKeepBrightest = 1,
+    /// Brightest with a soft-floor logarithmic width split at both stages:
+    /// widths are split at the geometric midpoint (narrow: width * width <=
+    /// max_boxcar; wide: width * width > max_boxcar). Each row keeps at most
+    /// max_cands_per_dm candidates, and each plane (max_candidates_per_plane)
+    /// or call (max_candidates) applies the same soft-floor split:
+    /// guaranteeing at least ceil(cap / 2) slots for narrow detections and
+    /// floor(cap / 2) for wide detections while lending any unused slots in
+    /// one band to the other so no slots are wasted. Within each band,
+    /// candidates are ranked in the same order as kKeepBrightest. Degenerates
+    /// to kKeepBrightest at a stage when its cap < 2 or all widths lie in one
+    /// band; when per-row split is active, the working store holds
+    /// 2 * max_cands_per_dm entries per row.
+    kKeepBrightestByWidth = 2,
 };
 
 /// Stage-1 tile screening mode for boxcar search.
 enum class BoxcarScreenMode : uint8_t {
     /// Prefix-sum / range-minimum tile screen (max_boxcar 1..2^20).
-    kPrefix,
+    kPrefix = 0,
     /// Lossless multi-bucket Kadane gate + Stage-2 scoring (max_boxcar
     /// 1..2^20).
-    kKadane,
+    kKadane = 1,
     /// Disable Stage-1 screening; score every tile directly (max_boxcar
     /// 1..2^20).
-    kNone,
+    kNone = 2,
     /// Default: the fastest exact mode of the backend, chosen when the
     /// engine is built (kKadane on the CPU, kPrefix on a GPU). Candidates
     /// are those of kPrefix / kKadane / kNone.
-    kAuto,
+    kAuto = 3,
 };
 
 /// Analytical search of independent input noise of known common mean/sigma.
@@ -124,6 +137,11 @@ struct BoxcarConfig {
  * peak can
  * refer to a previous execute() block. Parallel output order is unspecified.
  */
+/// Bitmask constants for RawCandidate::flags.
+inline constexpr uint32_t kCandidateFlagStaggered      = 1U << 0;
+inline constexpr uint32_t kCandidateFlagMaskTransition = 1U << 1;
+inline constexpr uint32_t kCandidateFlagTrapezoid      = 1U << 2;
+
 struct RawCandidate {
     uint64_t peak_sample   = 0;
     uint64_t begin_sample  = 0;
@@ -140,7 +158,9 @@ struct RawCandidate {
     uint32_t chan_end      = 0;
     float f_low_mhz        = 0.0F;
     float f_high_mhz       = 0.0F;
-    uint32_t staggered     = 0; ///< 1: overlap subband straddling a boundary
+    /// Bitmask of kCandidateFlag* values: bit 0 staggered subband,
+    /// bit 1 mask-transition conservative S/N, bit 2 trapezoid kernel.
+    uint32_t flags = 0;
 };
 
 /// Counters describe closed excursions (or individual points in all mode).

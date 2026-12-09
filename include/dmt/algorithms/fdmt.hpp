@@ -19,15 +19,15 @@ namespace dmt::algorithms {
  */
 struct FDMTSubbandView {
     std::span<const float> data; ///< Contiguous DM-time data (ndt * nsamps)
-    SizeType subband_idx;        ///< (0 <= subband_idx < num_subbands)
-    SizeType ndt;                ///< Number of DM delay trials
-    SizeType nsamps;             ///< Number of time samples per delay trial
-    float f_start;               ///< Start frequency of this sub-band (MHz)
-    float f_end;                 ///< End frequency of this sub-band (MHz)
+    SizeType subband_idx = 0;    ///< (0 <= subband_idx < num_subbands)
+    SizeType ndt         = 0;    ///< Number of DM delay trials
+    SizeType nsamps      = 0;    ///< Number of time samples per delay trial
+    float f_start        = 0.0F; ///< Start frequency of this sub-band (MHz)
+    float f_end          = 0.0F; ///< End frequency of this sub-band (MHz)
     std::span<const IndexType> dt_grid; ///< Delay trials in samples
-    SizeType chan_begin;                ///< First input channel
-    SizeType chan_end;                  ///< One past the last input channel
-    bool staggered; ///< Overlap subband straddling a tree boundary
+    SizeType chan_begin = 0;            ///< First input channel
+    SizeType chan_end   = 0;            ///< One past the last input channel
+    bool staggered      = false; ///< Overlap subband straddling a tree boundary
 };
 
 /**
@@ -37,15 +37,15 @@ struct FDMTSubbandView {
  */
 struct FDMTSubbandDeviceView {
     DeviceSpan<const float> data; ///< Contiguous DM-time data (ndt * nsamps)
-    SizeType subband_idx;         ///< (0 <= subband_idx < num_subbands)
-    SizeType ndt;                 ///< Number of DM delay trials
-    SizeType nsamps;              ///< Number of time samples per delay trial
-    float f_start;                ///< Start frequency of this sub-band (MHz)
-    float f_end;                  ///< End frequency of this sub-band (MHz)
+    SizeType subband_idx = 0;     ///< (0 <= subband_idx < num_subbands)
+    SizeType ndt         = 0;     ///< Number of DM delay trials
+    SizeType nsamps      = 0;     ///< Number of time samples per delay trial
+    float f_start        = 0.0F;  ///< Start frequency of this sub-band (MHz)
+    float f_end          = 0.0F;  ///< End frequency of this sub-band (MHz)
     std::span<const IndexType> dt_grid; ///< Delay trials in samples
-    SizeType chan_begin;                ///< First input channel
-    SizeType chan_end;                  ///< One past the last input channel
-    bool staggered; ///< Overlap subband straddling a tree boundary
+    SizeType chan_begin = 0;            ///< First input channel
+    SizeType chan_end   = 0;            ///< One past the last input channel
+    bool staggered      = false; ///< Overlap subband straddling a tree boundary
 };
 
 /**

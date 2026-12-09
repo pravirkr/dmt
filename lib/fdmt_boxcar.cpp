@@ -861,8 +861,12 @@ FDMTBoxcar::execute(DeviceSpan<const uint8_t> waterfall,
         return m_impl->engine->execute(waterfall, stream);
     });
 }
-CandidateResultView FDMTBoxcar::flush() { return m_impl->engine->flush(); }
+CandidateResultView FDMTBoxcar::flush() {
+    m_impl->drain_state.check_open("FDMTBoxcar::flush");
+    return m_impl->engine->flush();
+}
 CandidateDeviceResultView FDMTBoxcar::flush_device(Stream stream) {
+    m_impl->drain_state.check_open("FDMTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
 }
