@@ -213,7 +213,7 @@ public:
         check_float("save_history(float)");
         check_warm();
         check_size(out.size(), history_state_size(), "save_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
         gpu_utils::check_gpu_call(cudaMemcpy(out.data(), hist_cur(),
                                              out.size() * sizeof(float),
@@ -224,7 +224,7 @@ public:
         check_packed("save_history(uint8_t)");
         check_warm();
         check_size(out.size(), history_state_size(), "save_history");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
         gpu_utils::check_gpu_call(cudaMemcpy(out.data(), hist_cur(), out.size(),
                                              cudaMemcpyDeviceToHost),
@@ -278,7 +278,7 @@ public:
                  DeviceSpan<float> d_dmt,
                  Stream stream) override {
         check_float("execute(device float)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto rows = m_nbeams * m_plan.get_nchans();
         if (rows == 0 || d_waterfall.size() % rows != 0) {
             throw std::invalid_argument(fmt::format(
@@ -299,7 +299,7 @@ public:
                  DeviceSpan<int32_t> d_dmt,
                  Stream stream) override {
         check_packed("execute(device packed)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nbits     = m_plan.get_nbits();
         const auto rows      = m_nbeams * m_plan.get_nchans();
         const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
@@ -321,7 +321,7 @@ public:
                             DeviceSpan<int32_t> d_dmt,
                             Stream stream) override {
         check_packed("execute_time_major(device)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nbits      = m_plan.get_nbits();
         const auto nchans     = m_plan.get_nchans();
         const auto samp_bytes = bit_pack_utils::packed_row_bytes(nchans, nbits);
@@ -352,7 +352,7 @@ public:
     void execute(std::span<const float> waterfall,
                  std::span<float> dmt) override {
         check_float("execute(float)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto rows = m_nbeams * m_plan.get_nchans();
         if (rows == 0 || waterfall.size() % rows != 0) {
             throw std::invalid_argument(fmt::format(
@@ -380,7 +380,7 @@ public:
                  SizeType nsamps,
                  std::span<int32_t> dmt) override {
         check_packed("execute(packed)");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nbits     = m_plan.get_nbits();
         const auto rows      = m_nbeams * m_plan.get_nchans();
         const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
@@ -415,7 +415,7 @@ public:
                             SizeType nsamps,
                             std::span<int32_t> dmt) override {
         check_packed("execute_time_major");
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nbits      = m_plan.get_nbits();
         const auto nchans     = m_plan.get_nchans();
         const auto samp_bytes = bit_pack_utils::packed_row_bytes(nchans, nbits);
@@ -639,7 +639,7 @@ private:
     void save_history_bytes(uint8_t* d_dst,
                             SizeType bytes,
                             cudaStream_t stream) const {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cudaStreamWaitEvent(stream, m_hist_ready, 0));
         gpu_utils::check_gpu_call(cudaMemcpyAsync(d_dst, hist_cur(), bytes,
                                                   cudaMemcpyDeviceToDevice,
@@ -654,7 +654,7 @@ private:
                             SizeType bytes,
                             cudaMemcpyKind kind,
                             cudaStream_t stream) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cudaStreamWaitEvent(stream, m_hist_ready, 0));
         const int next = 1 - m_hist_idx;
         gpu_utils::check_gpu_call(
@@ -668,7 +668,7 @@ private:
     // ---- Setup -------------------------------------------------------------
 
     void init() {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto& pc    = m_plan.get_container();
         m_ndm             = pc.dm_arr.size();
         m_max_delay       = pc.delay_table.empty()
@@ -736,6 +736,8 @@ private:
     }
 
     void destroy_streams() noexcept {
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         for (int i = 0; i < 2; ++i) {
             for (auto* e : {m_htod_done[i], m_exec_done[i], m_dtoh_done[i]}) {
                 if (e != nullptr) {

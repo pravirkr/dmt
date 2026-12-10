@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -58,17 +59,18 @@ as_listof_pyarray(const std::vector<std::vector<T>>& vec_of_vecs) {
     return result;
 }
 
-/// Strict zero-copy host array check: requires exact dtype T and C-contiguous
-/// layout, raising ValueError otherwise (never silently casts or copies).
+/// Strict zero-copy host array check: requires exact native dtype T (raises
+/// TypeError otherwise) and C-contiguous layout (raises ValueError otherwise).
+/// Never silently casts or copies.
 template <typename T>
 inline py::array_t<T, py::array::c_style>
 require_contiguous_array(const py::array& arr,
                          std::string_view context,
                          std::string_view dtype_name) {
-    if (!arr.dtype().is(py::dtype::of<T>())) {
-        throw py::value_error(fmt::format("{}: expected dtype {}, got {}",
-                                          context, dtype_name,
-                                          std::string(py::str(arr.dtype()))));
+    if (!arr.dtype().equal(py::dtype::of<T>())) {
+        throw py::type_error(fmt::format("{}: expected dtype {}, got {}",
+                                         context, dtype_name,
+                                         std::string(py::str(arr.dtype()))));
     }
     if ((arr.flags() & py::array::c_style) == 0) {
         throw py::value_error(
@@ -249,6 +251,28 @@ resolve_custom_grid(const py::object& dt_grid,
     return {CustomGridType::kDm, dm_obj};
 }
 
+/// Rejects overlapping byte ranges `[in_ptr, in_ptr + in_bytes)` and
+/// `[out_ptr, out_ptr + out_bytes)` (host pointers or same-device GPU
+/// pointers). Empty ranges never overlap.
+inline void check_disjoint_bytes(const void* in_ptr,
+                                 SizeType in_bytes,
+                                 const void* out_ptr,
+                                 SizeType out_bytes,
+                                 std::string_view name) {
+    if (in_bytes == 0 || out_bytes == 0 || in_ptr == nullptr ||
+        out_ptr == nullptr) {
+        return;
+    }
+    const auto a0 = reinterpret_cast<std::uintptr_t>(in_ptr);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(out_ptr);
+    const bool overlap =
+        (a0 <= b0) ? ((b0 - a0) < in_bytes) : ((a0 - b0) < out_bytes);
+    if (overlap) {
+        throw py::value_error(
+            fmt::format("{}: out must not overlap input", name));
+    }
+}
+
 // An engine's float32 output buffer: the caller's `out` (validated, reused as
 // is) or a fresh array of `needed` floats.
 inline py::array_t<float, py::array::c_style>
@@ -261,8 +285,12 @@ float_output_buffer(SizeType needed,
             static_cast<py::ssize_t>(needed));
     }
     const auto& arr = *out;
-    if (arr.dtype().kind() != 'f' || arr.itemsize() != 4 ||
-        (arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
+    if (!arr.dtype().equal(py::dtype::of<float>())) {
+        throw py::type_error(
+            fmt::format("{}.execute: out must have dtype float32, got {}", name,
+                        std::string(py::str(arr.dtype()))));
+    }
+    if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(fmt::format(
             "{}.execute: out must be a writeable, C-contiguous float32 array",
             name));
@@ -359,8 +387,13 @@ shaped_output(const std::vector<py::ssize_t>& shape,
         count *= n;
     }
     const auto& arr = *out;
-    if (!arr.dtype().is(py::dtype::of<T>()) ||
-        (arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
+    if (!arr.dtype().equal(py::dtype::of<T>())) {
+        throw py::type_error(
+            fmt::format("{}: out must have dtype {}, got {}", what,
+                        py::str(py::dtype::of<T>()).cast<std::string>(),
+                        py::str(arr.dtype()).cast<std::string>()));
+    }
+    if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(
             fmt::format("{}: out must be a writeable, C-contiguous {} array",
                         what, py::str(py::dtype::of<T>()).cast<std::string>()));
@@ -398,6 +431,8 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
                                  bool batched,
                                  SizeType input_size,
                                  SizeType expected_size,
+                                 const void* in_ptr,
+                                 SizeType in_bytes,
                                  const std::optional<py::array>& out,
                                  Run&& run) {
     const auto nbeams   = fdmt.get_nbeams();
@@ -412,6 +447,8 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
                         name, expected_size, input_size));
     }
     auto buf = fdmt_output_buffer(fdmt, name, out);
+    check_disjoint_bytes(in_ptr, in_bytes, buf.data(),
+                         static_cast<SizeType>(buf.nbytes()), name);
     const std::span<float> dmt_span(buf.mutable_data(), buf.size());
     {
         const py::gil_scoped_release release;
@@ -419,11 +456,11 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
     }
     if (!batched) {
         return py::array_t<float>({ncoords, nsamps}, {nsamps * fsize, fsize},
-                                  buf.data(), buf);
+                                  buf.mutable_data(), buf);
     }
     return py::array_t<float>(
         {static_cast<py::ssize_t>(nbeams), ncoords, nsamps},
-        {buf_size * fsize, nsamps * fsize, fsize}, buf.data(), buf);
+        {buf_size * fsize, nsamps * fsize, fsize}, buf.mutable_data(), buf);
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises

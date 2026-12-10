@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <numbers>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include "dmt/common/fft_config.hpp"
 
 #include "dmt/fdmt_fft_common.hpp"
+#include "dmt/fdmt_fft_tree.hpp"
 #include "dmt/fft.hpp"
 
 #include "fdmt_fft_stepper_cases.hpp"
@@ -564,7 +566,8 @@ TEST_CASE("FDMTFFT fractional delays: stepper matches execute",
     }
     const auto e = rel_max_err(a, b, a.size());
     CHECK(e > 1e-6);
-    CHECK(e < 0.5); // sub-sample shifts decorrelate white noise
+    CHECK(e < 0.75); // sub-sample shifts (incl. low-DM dt==0 merges)
+                     // decorrelate white noise
 }
 
 TEST_CASE("FDMTFFT fractional delays stream like one long block",
@@ -872,6 +875,139 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         const auto after_view = f.get_memory_usage();
         CHECK(after_view.workspace > after_step.workspace);
     }
+    SECTION("nbeams == 0 is rejected on CPU") {
+        const plans::FDMTPlan plan(1000.0F, 1500.0F, 16, 64, 0.001F, 8);
+        CHECK_THROWS_AS(FDMTFFT(plan, true, Exec::cpu(), 0),
+                        std::invalid_argument);
+    }
+    SECTION("memory_usage().output reports full output bytes on CPU") {
+        const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 0.001F, 32);
+        const SizeType nbeams = 2;
+        const FDMTFFT f(plan, true, Exec::cpu(), nbeams);
+        const auto mem = f.get_memory_usage();
+        CHECK(mem.output == nbeams * plan.get_dmt_size() * sizeof(float));
+        const auto est =
+            FDMTFFT::estimate_memory(plan, true, Exec::cpu(), nbeams);
+        CHECK(est.usage.output == mem.output);
+    }
+}
+
+TEST_CASE("FDMTFFT low-DM fractional delays keep unbiased alignment on dt==0 "
+          "merges",
+          "[fdmt_fft][cpu]") {
+    // 400-800 MHz, 64 ch, low positive root dt = 1..10: upper subbands have
+    // dt == 0 merges that feed dt > 0 parents; fractional_delays must propagate
+    // dk on dt == 0 merges so head centroids h.k stay exact (FD-04).
+    const float f_min     = 400.0F;
+    const float f_max     = 800.0F;
+    const SizeType nchans = 64;
+    const SizeType nsamps = 256;
+    const float tsamp     = 0.001F;
+    const plans::FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, 10);
+    const auto fd  = algorithms::fdmt_fft::fractional_delays(plan, true);
+    const auto& pc = plan.get_container();
+    const auto g   = [](double f) { return 1.0 / (f * f); };
+
+    // Verify at the root merge of dt = 1 that the head child's true mean
+    // g-distance (non-zero across all 32 upper channels) was propagated through
+    // its dt == 0 merges: the root shift must exceed what a dropped-dk (h.k=0)
+    // merge would produce.
+    const SizeType root = plan.get_niters();
+    const auto& sums    = pc.coordinates_sum[root];
+    bool checked_dt1    = false;
+    for (SizeType i = 0; i < sums.size(); ++i) {
+        const auto& c  = sums[i];
+        const auto& gp = pc.grids[root][c.i_sub];
+        if (gp.dt_grid[c.i_dt] == 1) {
+            const double fs   = gp.f_start;
+            const double fmid = pc.grids[root - 1][gp.i_sub_tail].f_end;
+            const double dk   = g(fs) - g(fmid);
+            const double dmg  = 1.0 / (g(fs) - g(gp.f_end));
+            // With h.k > 0 (propagated through dt == 0 merges), eh = -h.k * dmg
+            // is strictly negative, pushing shift > dk * dmg + et.
+            CHECK(fd.shift[root][i] > dk * dmg);
+            checked_dt1 = true;
+        }
+    }
+    REQUIRE(checked_dt1);
+
+    // End-to-end: on a sub-sample dispersed pulse at dt = 5 and 10, fractional
+    // FDMTFFT recovers higher peak amplitude than integer FDMTFFT.
+    const auto dms = plan.get_dm_grid_final();
+    FDMTFFT frac_eng(plan, /*use_box_smearing=*/false, Exec::cpu(), 1,
+                     /*fractional_delays=*/true);
+    FDMTFFT int_eng(plan, /*use_box_smearing=*/false, Exec::cpu(), 1,
+                    /*fractional_delays=*/false);
+    const double df =
+        (static_cast<double>(f_max) - static_cast<double>(f_min)) /
+        static_cast<double>(nchans);
+    for (const IndexType dt_target : {IndexType{5}, IndexType{10}}) {
+        const auto& dts = plan.get_dt_grid_final();
+        const auto it   = std::ranges::find(dts, dt_target);
+        REQUIRE(it != dts.end());
+        const auto row  = static_cast<SizeType>(std::distance(dts.begin(), it));
+        const double dm = static_cast<double>(dms[row]);
+        std::vector<float> wf(nchans * nsamps, 0.0F);
+        const double t0 = 120.0;
+        for (SizeType c = 0; c < nchans; ++c) {
+            // Without box smearing, channel c's sample refers to its upper
+            // edge.
+            const double f_hi =
+                static_cast<double>(f_min) + (df * static_cast<double>(c + 1));
+            const double delay =
+                dispersion_delay(dm, f_hi, static_cast<double>(f_min)) /
+                static_cast<double>(tsamp);
+            const double t_arr = t0 + delay;
+            for (SizeType t = 0; t < nsamps; ++t) {
+                const double x       = static_cast<double>(t) - t_arr;
+                const double w       = std::abs(x) < 1e-12
+                                           ? 1.0
+                                           : std::sin(std::numbers::pi * x) /
+                                                 (std::numbers::pi * x);
+                wf[(c * nsamps) + t] = static_cast<float>(w);
+            }
+        }
+        std::vector<float> out_f(plan.get_dmt_size(), 0.0F);
+        std::vector<float> out_i(plan.get_dmt_size(), 0.0F);
+        frac_eng.reset_history();
+        int_eng.reset_history();
+        frac_eng.execute(wf, out_f);
+        int_eng.execute(wf, out_i);
+        const float peak_f = *std::max_element(
+            out_f.begin() + static_cast<std::ptrdiff_t>(row * nsamps),
+            out_f.begin() + static_cast<std::ptrdiff_t>((row + 1) * nsamps));
+        const float peak_i = *std::max_element(
+            out_i.begin() + static_cast<std::ptrdiff_t>(row * nsamps),
+            out_i.begin() + static_cast<std::ptrdiff_t>((row + 1) * nsamps));
+        CHECK(peak_f > peak_i);
+        CHECK(peak_f > 0.72F * static_cast<float>(nchans));
+    }
+}
+
+TEST_CASE("FDMTFFT fit_segments tries min_segment_length when n_min < n < "
+          "2*n_min",
+          "[fdmt_fft][cpu]") {
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 64, 2048, 0.001F, 64);
+    const auto geom = algorithms::fdmt_fft::make_geometry(
+        plan, FDMTMode::kValid, /*fractional=*/true, /*smear=*/true);
+    const auto n_min       = algorithms::fdmt_fft::min_segment_length(geom);
+    const SizeType start_n = (n_min * 3) / 2;
+    REQUIRE(start_n > n_min);
+    REQUIRE(start_n / 2 < n_min);
+    const SizeType discard = std::max(geom.skip, geom.support);
+    SizeType cur_n         = start_n;
+    SizeType max_seg       = 0;
+    bool tried_n_min       = false;
+    algorithms::fdmt_fft::fit_segments(
+        geom, FDMTMode::kValid, /*max_memory=*/100, "test", max_seg,
+        [&]() {
+            cur_n       = max_seg;
+            tried_n_min = tried_n_min || (cur_n == n_min);
+        },
+        [&]() -> SizeType { return cur_n > n_min ? 200 : 50; },
+        [&]() -> SizeType { return cur_n - discard - geom.guard; });
+    CHECK(tried_n_min);
+    CHECK(cur_n == n_min);
 }
 
 } // namespace dmt

@@ -167,3 +167,49 @@ def test_bad_reference_is_rejected() -> None:
             DDMTPlan(
                 F_MIN, F_MAX, NCHANS, TSAMP, np.array([1.0], np.float32), f_ref=bad
             )
+
+
+@pytest.mark.parametrize("engine", ["fdmt", "fdmt_fft"])
+def test_negative_dm_arrival_times_sign_aware(engine: str) -> None:
+    """Negative-DM rows on FDMT/FDMTFFT refer to f_max; arrival_times() is sign-aware."""
+    f_min, f_max, nchans, nsamps, tsamp = 1200.0, 1600.0, 128, 512, 1.0e-3
+    t_fmax_idx = 250.0
+    dt_neg = -30.0
+    dm_neg = float(dt_neg * tsamp / (DM_CONSTANT * (1.0 / f_min**2 - 1.0 / f_max**2)))
+    dm_pos = -dm_neg
+    # Build inverted chirp arriving at f_max at sample 250, f_min at sample 220.
+    wf = np.zeros((nchans, nsamps), dtype=np.float32)
+    edges = np.linspace(f_min, f_max, nchans + 1)
+    f_centres = 0.5 * (edges[:-1] + edges[1:])
+    for c, fc in enumerate(f_centres):
+        t_c = t_fmax_idx + float(dispersion_delay(dm_neg, fc, f_max)) / tsamp
+        wf[c, round(t_c)] = 10.0
+
+    r = dedisperse(wf, f_min, f_max, tsamp, [dm_neg, 0.0, dm_pos], engine=engine)
+    assert r.f_ref == f_min
+    assert r.f_ref_neg == f_max
+    neg_row = int(np.argmin(r.dms))
+    assert r.dms[neg_row] < 0.0
+    peak_col = int(np.argmax(r.data[neg_row]))
+
+    t_fmax = r.arrival_times(f_max)[neg_row, peak_col]
+    t_fmin = r.arrival_times(f_min)[neg_row, peak_col]
+    t_inf = r.arrival_times(np.inf)[neg_row, peak_col]
+    expected_fmax = t_fmax_idx * tsamp
+    expected_fmin = expected_fmax + float(
+        dispersion_delay(r.dms[neg_row], f_min, f_max)
+    )
+    expected_inf = expected_fmax - float(
+        dispersion_delay(r.dms[neg_row], f_max, np.inf)
+    )
+    assert abs(t_fmax - expected_fmax) <= 1.5 * tsamp
+    assert abs(t_fmin - expected_fmin) <= 1.5 * tsamp
+    assert abs(t_inf - expected_inf) <= 1.5 * tsamp
+
+    # Positive DM row still references f_min.
+    pos_row = int(np.argmax(r.dms))
+    assert r.dms[pos_row] > 0.0
+    np.testing.assert_allclose(
+        r.arrival_times(f_min)[pos_row],
+        (r.start + np.arange(r.data.shape[-1])) * tsamp,
+    )

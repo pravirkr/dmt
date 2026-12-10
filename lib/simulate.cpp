@@ -128,12 +128,37 @@ simulate_baseband(float f_center,
     if (!pulses.empty()) {
         const auto n        = static_cast<double>(nsamps);
         const double k_disp = kDispConst;
+        // Precompute each pulse's spectral normalisation so Parseval yields
+        // sum_t |x[t]|^2 = n * sum_k |X[k]|^2 = fluence per pol and subband.
+        std::vector<double> pulse_scale(pulses.size(), 0.0);
+        for (SizeType ip = 0; ip < pulses.size(); ++ip) {
+            const auto& p = pulses[ip];
+            if (p.width > 0.0) {
+                const double w_coeff = -2.0 * std::numbers::pi *
+                                       std::numbers::pi * p.width * p.width;
+                double sum_env2      = 0.0;
+                for (SizeType k = 0; k < nsamps; ++k) {
+                    const double kk = (k < (nsamps + 1) / 2)
+                                          ? static_cast<double>(k)
+                                          : static_cast<double>(k) - n;
+                    const double f_hz =
+                        kk * static_cast<double>(bw_sub) * 1.0E6 / n;
+                    const double env = std::exp(w_coeff * f_hz * f_hz);
+                    sum_env2 += env * env;
+                }
+                pulse_scale[ip] = std::sqrt(p.fluence / (n * sum_env2));
+            } else {
+                pulse_scale[ip] = std::sqrt(p.fluence) / n;
+            }
+        }
+        // Deterministic pulse spectrum is identical across both polarisations:
+        // transform pol 0 once and copy to pol 1 before adding independent
+        // noise.
 #pragma omp parallel for num_threads(std::max(1, nthreads)) schedule(static)
-        for (SizeType row = 0; row < nrows; ++row) {
-            const SizeType isub = row % nsub;
-            const double f_sub  = f_min + ((static_cast<double>(isub) + 0.5) *
-                                           static_cast<double>(bw_sub));
-            ComplexType* x      = v.data() + (row * nsamps);
+        for (SizeType isub = 0; isub < nsub; ++isub) {
+            const double f_sub = f_min + ((static_cast<double>(isub) + 0.5) *
+                                          static_cast<double>(bw_sub));
+            ComplexType* x     = v.data() + (isub * nsamps);
             for (SizeType k = 0; k < nsamps; ++k) {
                 const double kk   = (k < (nsamps + 1) / 2)
                                         ? static_cast<double>(k)
@@ -141,7 +166,8 @@ simulate_baseband(float f_center,
                 const double f_bb = kk * static_cast<double>(bw_sub) / n; // MHz
                 const double f_rf = f_sub + f_bb;
                 std::complex<double> acc{0.0, 0.0};
-                for (const auto& p : pulses) {
+                for (SizeType ip = 0; ip < pulses.size(); ++ip) {
+                    const auto& p = pulses[ip];
                     // Delay t_arrival at every frequency plus the dispersion
                     // delay K DM / f^2: phase (turns) -f t + 1e6 K DM / f.
                     // The carrier term f_sub * t is a constant per subband.
@@ -154,7 +180,7 @@ simulate_baseband(float f_center,
                                        std::numbers::pi * p.width * p.width *
                                        (f_bb * 1.0E6) * (f_bb * 1.0E6))
                             : 1.0;
-                    const double amp = std::sqrt(p.fluence) / n * env;
+                    const double amp = pulse_scale[ip] * env;
                     const double ang = 2.0 * std::numbers::pi * turns;
                     acc += amp *
                            std::complex<double>(std::cos(ang), std::sin(ang));
@@ -164,11 +190,10 @@ simulate_baseband(float f_center,
             }
         }
         // Unnormalised inverse transform: sum_t |x|^2 = n * sum_k |X|^2.
-        FFTWManager inv(FFTKind::kC2CBackward, nsamps, nrows,
+        FFTWManager inv(FFTKind::kC2CBackward, nsamps, nsub,
                         std::max(1, nthreads));
-        inv.execute(v);
-        // Scale so that each pulse has its fluence: n * (sqrt(E) / n)^2 * n
-        // = E after the n-point sum; nothing more to do.
+        inv.execute(std::span<ComplexType>(v.data(), nsub * nsamps));
+        std::copy_n(v.data(), nsub * nsamps, v.data() + (nsub * nsamps));
     }
     if (noise_sigma > 0.0F) {
         std::mt19937_64 rng(seed);

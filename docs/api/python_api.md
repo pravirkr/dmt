@@ -134,7 +134,8 @@ dmt = fdmt.execute(waterfall, out=out, stream=cp.cuda.Stream())
 
 - **Dtypes.** Device arrays must be C-contiguous and have the exact dtype:
   float32, packed uint8 with `nbits`, or uint8/int8 (or complex64 for `nbits=32`) baseband for `CohFDMT`, `BasebandDechirp` and `BasebandFilterbank`.
-  Anything else raises `TypeError`; nothing is converted.
+  Nothing is converted: a wrong dtype raises `TypeError`, and a non-C-contiguous
+  or read-only layout raises `ValueError`.
 - **Output.** Without `out=`, the result is a new array from the input's own
   library (PyTorch, CuPy or Numba), allocated on the call's stream from that
   library's memory pool (a Numba result is bound to the call's stream). With
@@ -159,12 +160,17 @@ dmt = fdmt.execute(waterfall, out=out, stream=cp.cuda.Stream())
   that stream or synchronize it first. A CAI array that states a `stream`
   is ordered with an event the call's stream waits for (no host wait);
   `NUMBA_CUDA_ARRAY_INTERFACE_SYNC=0` turns that off, as it does in Numba.
-- **Lifetime.** Keep the inputs alive until the call's stream has consumed
-  them. PyTorch inputs are exempt: the call marks them in use on its stream
-  (`Tensor.record_stream`), so PyTorch's allocator does not reuse their
+- **Lifetime.** Keep caller-owned inputs alive until the call's stream has
+  consumed them. PyTorch inputs are exempt: the call marks them in use on its
+  stream (`Tensor.record_stream`), so PyTorch's allocator does not reuse their
   memory early even if they are dropped at once. CuPy and Numba have no such
-  hook; dropping an input allocated on another stream before the call's
-  stream has run is unsafe.
+  hook; dropping a caller-owned input allocated on another stream before the
+  call's stream has run is unsafe. For generic DLPack producers (outside
+  PyTorch and CuPy) and any copied export (`DLPACK_FLAG_BITMASK_IS_COPIED`),
+  capsule release is deferred behind a GPU event on the consuming stream
+  (reaped on subsequent device calls and interpreter exit), keeping
+  capsule-owned temporary GPU buffers alive until the queued kernels finish
+  without blocking the host.
 - **Stepper.** After a device `reset()`, `advance()`,
   `advance_until_remaining()` and `finalize()` keep using the reset's stream
   unless they get `stream=`, and `finalize()` returns a device view. The

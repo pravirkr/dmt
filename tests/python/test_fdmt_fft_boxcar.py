@@ -152,7 +152,7 @@ def test_contract_and_validation() -> None:
     )
     with pytest.raises(TypeError, match="bool or integer"):
         FDMTFFTBoxcar(plan, BoxcarConfig(8), kill_mask=np.ones(8, dtype=np.float32))
-    with pytest.raises(ValueError, match="float32"):
+    with pytest.raises(TypeError, match="float32"):
         search.execute(np.zeros((8, 256), dtype=np.float64))
     assert search.memory_usage.total > 0
     assert search.chunk_nsamps > 0
@@ -198,9 +198,9 @@ def test_packed_input_is_code_minus_mean(backend: str, nbits: int) -> None:
     want_all, got_all = sorted_candidates(want), sorted_candidates(got)
     assert len(want_all) > 4
     np.testing.assert_array_equal(got_all, want_all)
-    with pytest.raises(ValueError, match="float32"):
+    with pytest.raises(TypeError, match="uint8"):
         FDMTFFTBoxcar(plan, pcfg, backend=backend).execute(floats[0])
-    with pytest.raises(ValueError, match="uint8"):
+    with pytest.raises(TypeError, match="float32"):
         FDMTFFTBoxcar(plan, fcfg, backend=backend).execute(
             pack_lsb_first(codes[0], nbits)
         )

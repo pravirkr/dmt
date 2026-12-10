@@ -19,15 +19,15 @@ namespace dmt::algorithms {
  */
 struct FDMTSubbandView {
     std::span<const float> data; ///< Contiguous DM-time data (ndt * nsamps)
-    SizeType subband_idx;        ///< (0 <= subband_idx < num_subbands)
-    SizeType ndt;                ///< Number of DM delay trials
-    SizeType nsamps;             ///< Number of time samples per delay trial
-    float f_start;               ///< Start frequency of this sub-band (MHz)
-    float f_end;                 ///< End frequency of this sub-band (MHz)
+    SizeType subband_idx = 0;    ///< (0 <= subband_idx < num_subbands)
+    SizeType ndt         = 0;    ///< Number of DM delay trials
+    SizeType nsamps      = 0;    ///< Number of time samples per delay trial
+    float f_start        = 0.0F; ///< Start frequency of this sub-band (MHz)
+    float f_end          = 0.0F; ///< End frequency of this sub-band (MHz)
     std::span<const IndexType> dt_grid; ///< Delay trials in samples
-    SizeType chan_begin;                ///< First input channel
-    SizeType chan_end;                  ///< One past the last input channel
-    bool staggered; ///< Overlap subband straddling a tree boundary
+    SizeType chan_begin = 0;            ///< First input channel
+    SizeType chan_end   = 0;            ///< One past the last input channel
+    bool staggered      = false; ///< Overlap subband straddling a tree boundary
 };
 
 /**
@@ -37,15 +37,15 @@ struct FDMTSubbandView {
  */
 struct FDMTSubbandDeviceView {
     DeviceSpan<const float> data; ///< Contiguous DM-time data (ndt * nsamps)
-    SizeType subband_idx;         ///< (0 <= subband_idx < num_subbands)
-    SizeType ndt;                 ///< Number of DM delay trials
-    SizeType nsamps;              ///< Number of time samples per delay trial
-    float f_start;                ///< Start frequency of this sub-band (MHz)
-    float f_end;                  ///< End frequency of this sub-band (MHz)
+    SizeType subband_idx = 0;     ///< (0 <= subband_idx < num_subbands)
+    SizeType ndt         = 0;     ///< Number of DM delay trials
+    SizeType nsamps      = 0;     ///< Number of time samples per delay trial
+    float f_start        = 0.0F;  ///< Start frequency of this sub-band (MHz)
+    float f_end          = 0.0F;  ///< End frequency of this sub-band (MHz)
     std::span<const IndexType> dt_grid; ///< Delay trials in samples
-    SizeType chan_begin;                ///< First input channel
-    SizeType chan_end;                  ///< One past the last input channel
-    bool staggered; ///< Overlap subband straddling a tree boundary
+    SizeType chan_begin = 0;            ///< First input channel
+    SizeType chan_end   = 0;            ///< One past the last input channel
+    bool staggered      = false; ///< Overlap subband straddling a tree boundary
 };
 
 /**
@@ -105,7 +105,7 @@ struct FDMTMemoryEstimate {
     SizeType chunk_nsamps{0};
     /// GPU backends: device bytes the first host-memory execute() or reset()
     /// adds (float32 input block and output plane), outside the budget;
-    /// device-memory calls never allocate them (packed host input stages
+    /// device-memory calls do not allocate them (packed host input stages
     /// its packed bytes instead of the float block). 0 on the CPU.
     SizeType host_staging{0};
     /// GPU backends: pinned host bytes the first host-memory execute() or
@@ -113,6 +113,10 @@ struct FDMTMemoryEstimate {
     /// (16 MiB); 0 for smaller outputs,
     /// device-memory calls, and the CPU.
     SizeType host_pinned{0};
+    /// GPU FDMTFFT: device bytes the first device-memory
+    /// execute_time_major() on packed input adds (its float32 block), outside
+    /// the budget. 0 for FDMT and on the CPU.
+    SizeType device_staging{0};
 };
 
 /**
@@ -261,12 +265,13 @@ public:
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.
      * @param max_memory_bytes Budget for everything the instance allocates
-     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB).
-     * A fast streaming path that fits is taken (close to the fastest). A
-     * valid-mode plan whose tree history does not fit (e.g. 6656 channels at 64
-     * us to DM 2000) runs the skewed-window path instead, with the longest
-     * automatic chunk that fits (on parkes_uwl faster than the tree path on
-     * both backends). Throws std::invalid_argument when no path fits.
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB;
+     * 0 = unlimited). A fast streaming path that fits is taken (close to the
+     * fastest). A valid-mode plan whose tree history does not fit (e.g. 6656
+     * channels at 64 us to DM 2000) runs the skewed-window path instead, with
+     * the longest automatic chunk that fits (on parkes_uwl faster than the
+     * tree path on both backends). Throws MemoryBudgetError (derived from
+     * std::invalid_argument) when no path fits a positive budget.
      *
      * All working memory is allocated here (see get_memory_usage()). The
      * only later allocation is the GPU staging of host-memory calls (the

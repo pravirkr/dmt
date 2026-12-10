@@ -304,6 +304,15 @@ void bind_ddmt_fft(py::module_& mod) {
             "How the channel sum runs: 'nufft', 'piecewise_nufft' or "
             "'brute'.")
         .def_property_readonly(
+            "dm_grid_final",
+            [](const DDMTFFT& e) { return as_pyarray(e.get_dm_grid_final()); },
+            "float64 trial DMs actually evaluated (uniform arithmetic "
+            "progressions on NUFFT runs; requested plan DMs on brute trials).")
+        .def(
+            "get_dm_grid_final",
+            [](const DDMTFFT& e) { return as_pyarray(e.get_dm_grid_final()); },
+            "Return the float64 trial DMs actually evaluated.")
+        .def_property_readonly(
             "guard", [](const DDMTFFT& e) { return e.get_options().guard; })
         .def_property_readonly(
             "tolerance",
@@ -330,6 +339,9 @@ void bind_ddmt_fft(py::module_& mod) {
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute");
                 {
                     const py::gil_scoped_release release;
                     e.execute(in_span, out_span);
@@ -355,11 +367,14 @@ void bind_ddmt_fft(py::module_& mod) {
                     std::span<const py::ssize_t>(
                         packed.shape(), static_cast<SizeType>(packed.ndim())),
                     nsamps, false);
-                auto out = output_array(e, nsamps, e.get_nbeams() > 1,
+                auto out = output_array(e, nsamps, packed.ndim() == 3,
                                         "DDMTFFT.execute", out_arr);
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute");
                 {
                     const py::gil_scoped_release release;
                     e.execute(in_span, nsamps, out_span);
@@ -380,11 +395,14 @@ void bind_ddmt_fft(py::module_& mod) {
                     std::span<const py::ssize_t>(
                         packed.shape(), static_cast<SizeType>(packed.ndim())),
                     nsamps, true);
-                auto out = output_array(e, nsamps, e.get_nbeams() > 1,
+                auto out = output_array(e, nsamps, packed.ndim() == 3,
                                         "DDMTFFT.execute_time_major", out_arr);
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 const std::span<float> out_span(out.mutable_data(), out.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMTFFT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
                     e.execute_time_major(in_span, nsamps, out_span);
@@ -429,7 +447,7 @@ void bind_ddmt_fft(py::module_& mod) {
                                              static_cast<SizeType>(dl.ndim)),
                     nsamps, false);
                 return ddmt_execute_device<uint8_t, float>(
-                    e, call, packed.obj, input, nsamps, e.get_nbeams() > 1, out,
+                    e, call, packed.obj, input, nsamps, dl.ndim == 3, out,
                     [&](DeviceSpan<const uint8_t> in, DeviceSpan<float> dmt,
                         Stream s) { e.execute(in, nsamps, dmt, s); });
             },
@@ -437,8 +455,35 @@ void bind_ddmt_fft(py::module_& mod) {
             "out"_a = py::none(), "stream"_a = py::none(),
             "Dedisperse a channel-major packed uint8 device array (float32 "
             "output).")
+        .def(
+            "execute_time_major",
+            [](DDMTFFT& e, const DeviceArray& packed, SizeType nsamps,
+               const py::object& out, const py::object& stream) {
+                const DeviceCall call =
+                    device_call("DDMTFFT.execute_time_major", e.backend(),
+                                e.device(), packed, stream);
+                const auto input = call.consume<uint8_t>(
+                    packed.obj, "filterbank_packed", false);
+                const auto& dl = input.tensor();
+                check_ddmt_packed_shape(
+                    e, "DDMTFFT.execute_time_major", "filterbank_packed",
+                    std::span<const int64_t>(dl.shape,
+                                             static_cast<SizeType>(dl.ndim)),
+                    nsamps, true);
+                return ddmt_execute_device<uint8_t, float>(
+                    e, call, packed.obj, input, nsamps, dl.ndim == 3, out,
+                    [&](DeviceSpan<const uint8_t> in, DeviceSpan<float> dmt,
+                        Stream s) {
+                        e.execute_time_major(in, nsamps, dmt, s);
+                    });
+            },
+            "filterbank_packed"_a, py::kw_only(), "nsamps"_a,
+            "out"_a = py::none(), "stream"_a = py::none(),
+            "Dedisperse a time-major packed uint8 device array (float32 "
+            "output).")
         .def("get_output_nsamps", &DDMTFFT::get_output_nsamps, "input_nsamps"_a)
-        .def("reset_history", &DDMTFFT::reset_history)
+        .def("reset_history", &DDMTFFT::reset_history,
+             py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &DDMTFFT::history_state_size)
         .def("save_history",
              [](const DDMTFFT& e) {

@@ -50,6 +50,21 @@ TEST_CASE("CohFDMTBoxcar refuses unsupported settings",
     check_refusals(Exec::cpu());
 }
 
+TEST_CASE("CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_keep_by_width(Exec::cpu());
+}
+
+TEST_CASE("CohFDMTBoxcar fused flush, lead-in quota and finite-block variance",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_fused_flush_and_lead_quota(Exec::cpu());
+}
+
+TEST_CASE("CohFDMTBoxcar tight-budget shrink matches explicit block noise LUTs",
+          "[cfdmt][cpu][cfdmt_boxcar]") {
+    check_tight_budget_noise_tables(Exec::cpu());
+}
+
 TEST_CASE("CohFDMTBoxcar on the CPU refuses device memory",
           "[cfdmt][cpu][cfdmt_boxcar]") {
     algorithms::CohFDMTBoxcar search(small_search_config(), Exec::cpu());

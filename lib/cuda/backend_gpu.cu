@@ -19,24 +19,6 @@ void check_gpu_backend(Backend backend, std::string_view what) {
     }
 }
 
-// Restores the calling thread's current device on scope exit.
-class CurrentDevice {
-public:
-    explicit CurrentDevice(int device) {
-        gpu_utils::check_gpu_call(cudaGetDevice(&m_previous),
-                                  "Failed to get device");
-        if (device != m_previous) {
-            gpu_utils::set_device(device);
-        }
-    }
-    CurrentDevice(const CurrentDevice&)            = delete;
-    CurrentDevice& operator=(const CurrentDevice&) = delete;
-    ~CurrentDevice() { (void)cudaSetDevice(m_previous); }
-
-private:
-    int m_previous = 0;
-};
-
 } // namespace
 
 int pointer_device(Backend backend, const void* ptr) {
@@ -68,7 +50,7 @@ void stream_wait(Backend backend,
     if (consumer.native == producer.native) {
         return;
     }
-    const CurrentDevice guard(device);
+    const gpu_utils::ScopedDevice guard(device);
     cudaEvent_t event = nullptr;
     gpu_utils::check_gpu_call(
         cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
@@ -87,5 +69,79 @@ void stream_wait(Backend backend,
     gpu_utils::check_gpu_call(
         wait, "stream_wait: failed to wait on the consumer stream");
 }
+
+namespace backend_detail {
+
+void* record_stream_event(Backend backend, int device, Stream stream) noexcept {
+    if (backend != algorithms::detail::kGPUBackend) {
+        return nullptr;
+    }
+    const gpu_utils::ScopedDevice guard(device,
+                                        gpu_utils::ScopedDevice::kNoThrow);
+    cudaEvent_t event = nullptr;
+    if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    if (cudaEventRecord(event, static_cast<cudaStream_t>(stream.native)) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaEventDestroy(event);
+        return nullptr;
+    }
+    return static_cast<void*>(event);
+}
+
+bool event_ready(Backend backend, int device, void* event) noexcept {
+    if (backend != algorithms::detail::kGPUBackend || event == nullptr) {
+        return true;
+    }
+    const gpu_utils::ScopedDevice guard(device,
+                                        gpu_utils::ScopedDevice::kNoThrow);
+    const auto err = cudaEventQuery(static_cast<cudaEvent_t>(event));
+    if (err == cudaSuccess) {
+        return true;
+    }
+    if (err == cudaErrorNotReady) {
+        return false;
+    }
+    (void)cudaGetLastError();
+    return true;
+}
+
+void destroy_stream_event(Backend backend,
+                          int device,
+                          void* event,
+                          bool wait) noexcept {
+    if (backend != algorithms::detail::kGPUBackend || event == nullptr) {
+        return;
+    }
+    const gpu_utils::ScopedDevice guard(device,
+                                        gpu_utils::ScopedDevice::kNoThrow);
+    auto* ev = static_cast<cudaEvent_t>(event);
+    if (wait) {
+        if (cudaEventSynchronize(ev) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+    }
+    if (cudaEventDestroy(ev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
+void stream_synchronize(Backend backend, int device, Stream stream) noexcept {
+    if (backend != algorithms::detail::kGPUBackend) {
+        return;
+    }
+    const gpu_utils::ScopedDevice guard(device,
+                                        gpu_utils::ScopedDevice::kNoThrow);
+    if (cudaStreamSynchronize(static_cast<cudaStream_t>(stream.native)) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
+} // namespace backend_detail
 
 } // namespace dmt

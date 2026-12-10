@@ -73,7 +73,8 @@ kernel_init_fdmt(const Input waterfall,
             return waterfall.load(wf_row, t);
         }
         if constexpr (Mode == FDMTMode::kRoll) {
-            return waterfall.load(wf_row, t + nsamps);
+            const int r = t % nsamps;
+            return waterfall.load(wf_row, r < 0 ? r + nsamps : r);
         } else if constexpr (Mode == FDMTMode::kValid) {
             return (hist != nullptr) ? hist[hist_offset + hist_len + t] : 0.0F;
         } else {
@@ -350,10 +351,9 @@ void FDMTCudaEngine::execute_search(std::span<const float> waterfall,
             "FDMT (" DMT_GPU_NAME
             "): host search needs a float search-only engine");
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     // Default stream, as the host overloads of FDMTBoxcar.
     const Stream queue{};
-    m_device_work.order(to_cuda(queue));
     const SizeType ns   = m_plan.get_nsamps();
     const SizeType rows = m_nbeams * m_plan.get_nchans();
     float* staged       = thrust::raw_pointer_cast(m_search_in_f32_d.data());
@@ -380,7 +380,9 @@ void FDMTCudaEngine::search_float(const Source& chunk_at,
         throw std::logic_error(
             "FDMT search requires valid mode and a separate root");
     }
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const auto stream = to_cuda(queue);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         const SizeType active = std::min(m_chunk, m_plan.get_nsamps() - t0);
         start(chunk_at(t0, active, stream), m_float_levels, nullptr, active,
@@ -466,7 +468,7 @@ void FDMTCudaEngine::search_float(const Source& chunk_at,
         m_current_level  = root;
         m_is_initialized = false;
     }
-    m_device_work.mark(stream);
+    work.mark();
 }
 
 void FDMTCudaEngine::execute_search(DeviceSpan<const uint8_t> waterfall,
@@ -479,7 +481,7 @@ void FDMTCudaEngine::execute_search(DeviceSpan<const uint8_t> waterfall,
     }
     check_packed_inputs(waterfall.size(), nbits,
                         m_nbeams * m_plan.get_dmt_size());
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const FDMTInputPacked full{
         .data      = waterfall.data(),
         .row_bytes = static_cast<int>(
@@ -507,9 +509,8 @@ void FDMTCudaEngine::execute_search(std::span<const uint8_t> waterfall,
         throw std::logic_error("FDMT (" DMT_GPU_NAME
                                "): host search needs a search-only engine");
     }
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const Stream queue{};
-    m_device_work.order(to_cuda(queue));
     const SizeType rows = m_nbeams * m_plan.get_nchans();
     const SizeType row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
@@ -537,7 +538,9 @@ void FDMTCudaEngine::search_packed(const Source& chunk_at,
                                    SizeType /*nbits*/,
                                    detail::FDMTSearchSink& sink,
                                    Stream queue) {
+    const gpu_utils::ScopedDevice dev(m_device_id);
     const auto stream = to_cuda(queue);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     if (m_search_u32) {
         execute_search_int_typed<uint32_t>(
             chunk_at, thrust::raw_pointer_cast(m_integer32_ring.data()), sink,
@@ -547,7 +550,7 @@ void FDMTCudaEngine::search_packed(const Source& chunk_at,
             chunk_at, thrust::raw_pointer_cast(m_integer_ring.data()), sink,
             queue, stream);
     }
-    m_device_work.mark(stream);
+    work.mark();
 }
 
 template <typename TInt, typename Source>
@@ -814,7 +817,7 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
 void FDMTCudaEngine::execute(std::span<const float> waterfall_h,
                              std::span<float> dmt_h) {
     check_inputs(waterfall_h.size(), dmt_h.size());
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     execute_d(cuda::std::span<const float>(
@@ -860,7 +863,7 @@ void FDMTCudaEngine::execute(std::span<const uint8_t> waterfall_h,
                              SizeType nbits,
                              std::span<float> dmt_h) {
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     // Only the packed bytes cross PCIe (32/nbits times less than float).
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
@@ -900,41 +903,55 @@ void FDMTCudaEngine::execute_d(cuda::std::span<const uint8_t> waterfall_d,
     const FDMTInputPacked input{.data      = waterfall_d.data(),
                                 .row_bytes = static_cast<int>(row_bytes),
                                 .nbits     = static_cast<int>(nbits)};
-    run_block(input,
-              (m_int_tree && !(m_direct && m_direct->skewed))
-                  ? m_int_levels[nbits]
-                  : m_float_levels,
-              dmt_d, stream);
+    const bool float_hist_in_reach = resolve_direct_nonpacked_f32(stream);
+    run_block(
+        input,
+        (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
+            ? m_int_levels[nbits]
+            : m_float_levels,
+        dmt_d, stream);
 }
 
 void FDMTCudaEngine::execute(DeviceSpan<const float> d_waterfall,
                              DeviceSpan<float> d_dmt,
                              Stream stream) {
-    execute_d(to_cuda(d_waterfall), to_cuda(d_dmt), to_cuda(stream));
-    m_device_work.mark(to_cuda(stream));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto s = to_cuda(stream);
+    gpu_utils::ScopedDeviceWork work(m_device_work, s);
+    execute_d(to_cuda(d_waterfall), to_cuda(d_dmt), s);
+    work.mark();
 }
 
 void FDMTCudaEngine::execute(DeviceSpan<const uint8_t> d_waterfall,
                              SizeType nbits,
                              DeviceSpan<float> d_dmt,
                              Stream stream) {
-    execute_d(to_cuda(d_waterfall), nbits, to_cuda(d_dmt), to_cuda(stream));
-    m_device_work.mark(to_cuda(stream));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto s = to_cuda(stream);
+    gpu_utils::ScopedDeviceWork work(m_device_work, s);
+    execute_d(to_cuda(d_waterfall), nbits, to_cuda(d_dmt), s);
+    work.mark();
 }
 
 void FDMTCudaEngine::reset(DeviceSpan<const uint8_t> d_waterfall,
                            SizeType nbits,
                            DeviceSpan<float> d_dmt,
                            Stream stream) {
-    reset_impl(to_cuda(d_waterfall), nbits, to_cuda(d_dmt), to_cuda(stream));
-    m_device_work.mark(to_cuda(stream));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto s = to_cuda(stream);
+    gpu_utils::ScopedDeviceWork work(m_device_work, s);
+    reset_impl(to_cuda(d_waterfall), nbits, to_cuda(d_dmt), s);
+    work.mark();
 }
 
 void FDMTCudaEngine::reset(DeviceSpan<const float> d_waterfall,
                            DeviceSpan<float> d_dmt,
                            Stream stream) {
-    reset_impl(to_cuda(d_waterfall), to_cuda(d_dmt), to_cuda(stream));
-    m_device_work.mark(to_cuda(stream));
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto s = to_cuda(stream);
+    gpu_utils::ScopedDeviceWork work(m_device_work, s);
+    reset_impl(to_cuda(d_waterfall), to_cuda(d_dmt), s);
+    work.mark();
 }
 
 void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
@@ -942,7 +959,7 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
     check_root_output();
     check_stepper_block();
     check_inputs(waterfall_h.size(), dmt_h.size());
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     reset_impl(cuda::std::span<const float>(
@@ -960,7 +977,7 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
     check_root_output();
     check_stepper_block();
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
-    gpu_utils::set_device(m_device_id);
+    const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
     reset_impl(cuda::std::span<const uint8_t>(
@@ -1253,6 +1270,22 @@ void FDMTCudaEngine::layout_levels(const std::vector<Elem>& types, float* dmt) {
                           .type = Elem::kF32};
 }
 
+void FDMTCudaEngine::check_previous_block_finished() const {
+    // In "valid" mode every block must reach the root before the next
+    // one starts or history is saved: levels a stepper run never executed
+    // would skip this block's history update, leaving torn cross-block state.
+    if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
+        throw std::logic_error(fmt::format(
+            "FDMT (" DMT_GPU_NAME
+            "): the previous block's stepper run stopped at "
+            "level {} of {}. In mode='valid' every block must be finalized "
+            "before the next reset()/execute()/save_history(), or its "
+            "cross-block history is lost. Call finalize(), or reset_history() "
+            "to abandon the stream.",
+            m_current_level, total_levels() - 1));
+    }
+}
+
 template <typename Input>
 void FDMTCudaEngine::start(const Input& input,
                            const std::vector<Elem>& types,
@@ -1260,22 +1293,8 @@ void FDMTCudaEngine::start(const Input& input,
                            SizeType active,
                            cudaStream_t stream,
                            bool fuse) {
-    gpu_utils::set_device(m_device_id);
-    // In "valid" mode every block must reach the root before the next
-    // one starts: levels a stepper run never executed would skip this
-    // block's history update, and the next block would read the
-    // two-blocks-old ping-pong buffer.
-    if (m_mode == FDMTMode::kValid && m_is_initialized && !is_finished()) {
-        throw std::logic_error(fmt::format(
-            "FDMT (" DMT_GPU_NAME
-            "): the previous block's stepper run stopped at "
-            "level "
-            "{} of {}. In mode='valid' every block must be finalized "
-            "before the next reset()/execute(), or its cross-block "
-            "history is lost. Call finalize(), or reset_history() to "
-            "abandon the stream.",
-            m_current_level, total_levels() - 1));
-    }
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    check_previous_block_finished();
     m_stream           = stream;
     m_active           = active;
     m_current_level    = 0;
@@ -1322,7 +1341,10 @@ void FDMTCudaEngine::start(const Input& input,
             advance_level0_history(input, stream);
         }
         if constexpr (detail::kFDMTPackedInput<Input>) {
-            m_direct_nbits = static_cast<SizeType>(input.nbits);
+            m_direct_nbits =
+                (m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until)
+                    ? 0
+                    : static_cast<SizeType>(input.nbits);
         } else {
             m_direct_nbits = 0;
         }
@@ -1338,6 +1360,15 @@ void FDMTCudaEngine::start(const Input& input,
             initialise_device<Input, T0>(
                 input, reinterpret_cast<T0*>(m_levels_d[0].base), stream);
         });
+    }
+    if (m_mode == FDMTMode::kValid && m_direct) {
+        if constexpr (!detail::kFDMTPackedInput<Input>) {
+            const uint64_t horizon =
+                m_next_pos + static_cast<uint64_t>(m_direct->window) +
+                (m_direct->skewed ? static_cast<uint64_t>(m_chunk) : 0ULL);
+            m_direct_f32_until = std::max(m_direct_f32_until, horizon);
+            m_direct_f32_dirty = true;
+        }
     }
     if (m_direct && !m_direct->skewed) {
         advance_direct_window(input, stream);

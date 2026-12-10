@@ -152,10 +152,14 @@ public:
     void init_device_structures(SizeType fuse_levels);
 
     ~FDMTCudaEngine() override {
-        (void)cudaSetDevice(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id,
+                                          gpu_utils::ScopedDevice::kNoThrow);
         try {
             m_device_work.wait();
         } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+        if (m_util_stream != nullptr) {
+            (void)cudaStreamDestroy(m_util_stream);
         }
     }
     FDMTCudaEngine(const FDMTCudaEngine&)            = delete;
@@ -533,6 +537,7 @@ private:
         int pitch{0};
         SizeType smem{0};
         int64_t win_ring_size{0};
+        uint64_t chan_ring_hash{0};
         std::vector<int32_t> row_off;
         std::vector<int32_t> batch_sub_off;
         gpu_utils::PlannedVector<detail::FDMTDirectSub> subs;
@@ -543,12 +548,14 @@ private:
             hist_coords;
         std::vector<int32_t> hist_max_delay;
         std::array<gpu_utils::PlannedVector<float>, 2> win;
-        gpu_utils::PlannedVector<float> prefix;
+        gpu_utils::PlannedVector<double> prefix_f64;
+        gpu_utils::PlannedVector<uint32_t> prefix_u32;
         gpu_utils::PlannedVector<int32_t> chan_ring_len;
         gpu_utils::PlannedVector<int64_t> chan_ring_off;
         gpu_utils::PlannedVector<float> win_ring;
         gpu_utils::PlannedVector<uint8_t> win_ring_u8;
         gpu_utils::PlannedVector<uint16_t> win_ring_u16;
+        gpu_utils::PlannedVector<int> nonpacked_flag;
         std::vector<std::function<void()>> kernel_setup;
     };
     std::unique_ptr<DirectLevelsD> m_direct;
@@ -560,6 +567,12 @@ private:
     // Input of the latest direct chunk (0: float, else packed nbits): its
     // box means rebuild the levels' histories.
     SizeType m_direct_nbits{0};
+    // Stream position until which the direct float input window/ring may still
+    // contain non-packed float history (negative/fractional/>65535); packed
+    // direct chunks stay on double running sums until m_chunk_pos reaches this.
+    uint64_t m_direct_f32_until{0};
+    bool m_direct_f32_dirty{false};
+    bool m_direct_f32_has_nonpacked{false};
     const float* m_direct_win_in{nullptr};
     float* m_direct_win_out{nullptr};
     // Real input samples in the window (a load_history() empties it).
@@ -576,6 +589,7 @@ private:
         int nrows{0};
         int max_ring{0};
         int64_t ring_size{0}; ///< per beam
+        uint64_t ring_len_hash{0};
         gpu_utils::PlannedVector<int32_t> out_row;
         gpu_utils::PlannedVector<int32_t> leaf_off;
         gpu_utils::PlannedVector<detail::FDMTDirectTopLeaf> leaves;
@@ -637,6 +651,7 @@ private:
     SizeType m_current_level{0};
     std::vector<LevelBufD> m_levels_d;
     cudaStream_t m_stream{nullptr};
+    cudaStream_t m_util_stream{nullptr};
     // End of the latest device-memory call; host-memory calls wait for it.
     mutable gpu_utils::DeviceWorkFence m_device_work;
     std::vector<int> m_coords_sum_offsets;
@@ -667,10 +682,11 @@ private:
     // plans_cuda.cuh), and the kernels index within one beam in 32-bit
     // arithmetic (only the beam-strided part is 64-bit). Reject plans whose
     // per-beam extents do not fit, instead of silently wrapping indices.
-    void check_int32_extents() const;
+    void check_int32_extents(SizeType max_active_level_elems) const;
     /// Throws for a search-only engine (FDMTEngineConfig::search_only),
     /// whose root output may exceed the 32-bit range.
     void check_root_output() const;
+    void check_previous_block_finished() const;
 
     /// Tree history offsets are unsigned 32-bit (plans_cuda.cuh), taken from
     /// the full tree layout. Checked at construction against the highest
@@ -950,6 +966,10 @@ private:
     template <typename T, typename PtrFn>
     void
     launch_skewed_batch_mid(SizeType b, PtrFn&& lvl_ptr, cudaStream_t stream);
+
+    /// Checks lazily whether any float sample still in reach of the direct
+    /// window/ring lies outside exact [0, 65535] integers (NC FC-04).
+    bool resolve_direct_nonpacked_f32(cudaStream_t stream);
 
     template <typename Input>
     void launch_direct(const Input& input, cudaStream_t stream);

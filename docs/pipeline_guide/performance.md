@@ -465,15 +465,18 @@ Every engine has a static `estimate_memory(...)` that returns what an
 instance would hold, computed without allocating it, so a pipeline can
 check a configuration against a device before building it. It is exact:
 the instance's `memory_usage` (C++ `get_memory_usage()`) equals the
-estimate's `usage` (for `CohFDMT`, whose `memory_usage()` and estimate are
-dicts, the two dicts are equal). Memory follows the arguments alone; no
-engine sizes itself to the free memory of the device.
+estimate's `usage` (for `CohFDMT`, `estimate_memory()` returns a
+`CohFDMTMemoryUsage` equal to `coh.memory_usage`). Memory follows the
+arguments alone; no engine sizes itself to the free memory of the device.
 
-An estimate raises what the constructor would raise, including the error
-of a configuration over `max_memory_bytes` (its message gives the
-requirement; pass a larger budget to get the full estimate). On a GPU an
-estimate makes the cuFFT plans, but not their work areas, to know their
-exact size.
+Across all six budgeted engines (`FDMT`, `FDMTBoxcar`, `FDMTFFT`,
+`FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`), `max_memory_bytes = 0` means
+unlimited, and exceeding a positive budget raises `MemoryBudgetError` (a
+`std::invalid_argument` / `ValueError` subclass with `required_bytes` and
+`budget_bytes`). An estimate raises what the constructor would raise,
+including `MemoryBudgetError` when nothing fits `max_memory_bytes` (pass a
+larger budget or `0` to get the full estimate). On a GPU an estimate makes
+the cuFFT plans, but not their work areas, to know their exact size.
 
 - `FDMT`, `FDMTFFT`, `FDMTBoxcar`, `FDMTFFTBoxcar`: the constructor's
   arguments; everything is allocated at construction. On a GPU,
@@ -481,6 +484,8 @@ exact size.
   buffers the first host-memory call adds, and `host_pinned` (reported in
   `memory_usage.pinned` once allocated, excluded from `total()`) is the
   pinned host staging it adds when the output reaches the staging threshold;
+  `FDMTFFT`'s `device_staging` is the float block a device-memory
+  `execute_time_major()` on packed input adds;
   `FDMTBoxcar` and `FDMTFFTBoxcar` stage host input inside their budget
   (`usage`), so host calls add nothing.
 - `CohFDMT`: the configuration and backend (reports `pinned` and

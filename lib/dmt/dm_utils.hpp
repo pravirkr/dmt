@@ -73,7 +73,7 @@ SizeType find_nearest_sorted_idx(std::span<const IndexType> arr_sorted,
 SizeType generate_delay_offset(std::span<const float> dm_arr,
                                SizeType nchans,
                                float f_min,
-                               float df,
+                               double df,
                                float tsamp,
                                double f_ref);
 
@@ -96,7 +96,7 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
 std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
                                            SizeType nchans,
                                            float f_min,
-                                           float df,
+                                           double df,
                                            float tsamp,
                                            double f_ref);
 
@@ -116,7 +116,7 @@ std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
  *        only f_min or f_max).
  */
 std::vector<float> generate_fractional_delay_table(
-    SizeType nchans, float f_min, float df, float tsamp, double f_ref);
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref);
 
 /**
  * @brief Generate an optimal DM trial grid using Lina Levin's pulse-broadening

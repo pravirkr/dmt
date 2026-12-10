@@ -97,7 +97,9 @@ void validate_range(double dm_min, double dm_max) {
  */
 class LossModel {
 public:
-    explicit LossModel(const DMGridConfig& c) : m_w0(c.pulse_width / c.tsamp) {
+    explicit LossModel(const DMGridConfig& c)
+        : m_w0(c.pulse_width / c.tsamp),
+          m_box_smearing(c.box_smearing) {
         const double df = (c.f_max - c.f_min) / static_cast<double>(c.nchans);
         std::vector<double> r_all;
         std::vector<double> s_all;
@@ -162,9 +164,10 @@ public:
         a.width.resize(m);
         std::array<double, kNumWidths> var{};
         for (SizeType g = 0; g < m; ++g) {
-            const double s = u * m_s[g];
-            const double l = 1.0 + s;
-            a.width[g] = std::sqrt(((m_w0 * m_w0) + 1.0 + (2.0 * s * s)) / 6.0);
+            const double s      = u * m_s[g];
+            const double l      = m_box_smearing ? (1.0 + s) : 1.0;
+            const double s_term = m_box_smearing ? (2.0 * s * s) : (s * s);
+            a.width[g] = std::sqrt(((m_w0 * m_w0) + 1.0 + s_term) / 6.0);
             for (SizeType w = 0; w < kNumWidths; ++w) {
                 const double mn = std::min(l, kWidths[w]);
                 const double mx = std::max(l, kWidths[w]);
@@ -287,6 +290,7 @@ public:
 
 private:
     double m_w0;
+    bool m_box_smearing{true};
     std::vector<double> m_n;
     std::vector<double> m_r;
     std::vector<double> m_s;
@@ -376,11 +380,13 @@ std::vector<double> step_grid(
 /// each at the smallest step inside it and at least min_run trials long.
 std::vector<double> piecewise_wrap(const std::vector<double>& dms,
                                    SizeType min_run) {
+    if (min_run == 0) {
+        throw std::invalid_argument("DM grid: min_run must be >= 1");
+    }
     const SizeType n = dms.size();
     if (n < 2) {
         return dms;
     }
-    min_run          = std::max<SizeType>(min_run, 1);
     const auto st    = [&](SizeType i) { return dms[i + 1] - dms[i]; };
     const double end = dms.back();
     std::vector<double> out;
@@ -401,22 +407,56 @@ std::vector<double> piecewise_wrap(const std::vector<double>& dms,
             ++j;
             step = std::min(step, next);
         }
-        const double b = std::min(end, dms[j + 1]);
-        auto count     = static_cast<SizeType>(std::ceil((b - a) / step));
-        if (count < min_run) {
-            step  = (b - a) / static_cast<double>(min_run);
-            count = min_run;
+        const double b       = std::min(end, dms[j + 1]);
+        const double end_mag = std::max(std::abs(a), std::abs(b));
+        const double min_step =
+            std::nextafter(end_mag, std::numeric_limits<double>::max()) -
+            end_mag;
+        step                   = std::max(step, min_step);
+        const double raw_count = std::ceil((b - a) / step);
+        if (!utils::is_finite_bits(raw_count) ||
+            raw_count > static_cast<double>(kMaxGridTrials)) {
+            throw std::invalid_argument(fmt::format(
+                "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
         }
-        count = std::max<SizeType>(count, 1);
+        SizeType count =
+            std::max<SizeType>(static_cast<SizeType>(raw_count), 1);
+        if (count < min_run) {
+            const double refined = (b - a) / static_cast<double>(min_run);
+            if (refined >= min_step) {
+                step  = refined;
+                count = min_run;
+            }
+        }
         while (a + (step * static_cast<double>(count)) < b) {
+            if (count >= kMaxGridTrials) {
+                throw std::invalid_argument(
+                    fmt::format("DM grid: trial count exceeds maximum ({})",
+                                kMaxGridTrials));
+            }
             ++count;
         }
-        for (SizeType q = 0; q < count; ++q) {
-            out.push_back(a + (step * static_cast<double>(q)));
+        if (out.size() + 1 >= kMaxGridTrials ||
+            count > kMaxGridTrials - out.size() - 1) {
+            throw std::invalid_argument(fmt::format(
+                "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
         }
-        a += step * static_cast<double>(count);
+        for (SizeType q = 0; q < count; ++q) {
+            const double v = a + (step * static_cast<double>(q));
+            if (out.empty() || v > out.back()) {
+                out.push_back(v);
+            }
+        }
+        const double next_a = a + (step * static_cast<double>(count));
+        if (!(next_a > a)) {
+            throw std::invalid_argument(
+                "DM grid: piecewise step underflowed floating-point precision");
+        }
+        a = next_a;
     }
-    out.push_back(a);
+    if (out.empty() || a > out.back()) {
+        out.push_back(a);
+    }
     return out;
 }
 
@@ -451,6 +491,9 @@ generate_dm_grid(const DMGridConfig& config, double dm_min, double dm_max) {
     validate_band(config);
     validate_range(dm_min, dm_max);
     const double target = 1.0 - target_loss(config);
+    if (config.piecewise && config.min_run == 0) {
+        throw std::invalid_argument("DM grid: min_run must be >= 1");
+    }
     if (dm_min == dm_max) {
         return {dm_min};
     }

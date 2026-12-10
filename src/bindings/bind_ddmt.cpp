@@ -52,7 +52,7 @@ py::object ddmt_packed_device(DDMT& ddmt,
         std::span<const int64_t>(dl.shape, static_cast<SizeType>(dl.ndim)),
         nsamps, time_major);
     return ddmt_execute_device<uint8_t, int32_t>(
-        ddmt, call, packed.obj, input, nsamps, ddmt.get_nbeams() > 1, out,
+        ddmt, call, packed.obj, input, nsamps, dl.ndim == 3, out,
         [&](DeviceSpan<const uint8_t> in, DeviceSpan<int32_t> dmt, Stream s) {
             run(in, nsamps, dmt, s);
         });
@@ -357,6 +357,9 @@ void bind_ddmt(py::module_& mod) {
                     nsamps_out > 0
                         ? std::span<float>(dmt.mutable_data(), dmt.size())
                         : std::span<float>{};
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute(in_span, out_span);
@@ -392,7 +395,7 @@ void bind_ddmt(py::module_& mod) {
                 const auto nbeams     = ddmt.get_nbeams();
 
                 auto dmt = shaped_output<int32_t>(
-                    nbeams > 1
+                    waterfall_packed.ndim() == 3
                         ? std::vector<py::ssize_t>{static_cast<py::ssize_t>(
                                                        nbeams),
                                                    static_cast<py::ssize_t>(
@@ -410,6 +413,9 @@ void bind_ddmt(py::module_& mod) {
                     nsamps_out > 0
                         ? std::span<int32_t>(dmt.mutable_data(), dmt.size())
                         : std::span<int32_t>{};
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute(in_span, nsamps, out_span);
@@ -445,7 +451,7 @@ void bind_ddmt(py::module_& mod) {
                 const auto nbeams     = ddmt.get_nbeams();
 
                 auto dmt = shaped_output<int32_t>(
-                    nbeams > 1
+                    filterbank_packed.ndim() == 3
                         ? std::vector<py::ssize_t>{static_cast<py::ssize_t>(
                                                        nbeams),
                                                    static_cast<py::ssize_t>(
@@ -463,6 +469,9 @@ void bind_ddmt(py::module_& mod) {
                     filterbank_packed.data(), filterbank_packed.size());
                 const std::span<int32_t> out_span(dmt.mutable_data(),
                                                   dmt.size());
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     out_span.data(), out_span.size_bytes(),
+                                     "DDMT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
                     ddmt.execute_time_major(in_span, nsamps, out_span);
@@ -508,7 +517,8 @@ void bind_ddmt(py::module_& mod) {
                 C-contiguous float32 PyTorch, CuPy, Numba or other
                 ``__dlpack__`` / ``__cuda_array_interface__`` array on this
                 instance's device, shaped as for NumPy input.
-                Another dtype or layout raises ``TypeError``.
+                A wrong dtype raises ``TypeError`` and a non-C-contiguous
+                layout raises ``ValueError``.
             out : array, optional
                 Writeable C-contiguous device array of at least
                 ``nbeams * n_dm * output_nsamps`` elements (float32; int32
@@ -570,7 +580,8 @@ void bind_ddmt(py::module_& mod) {
             )doc")
         .def_property_readonly("gulp_size", &DDMT::get_gulp_size)
         .def("get_output_nsamps", &DDMT::get_output_nsamps, "input_nsamps"_a)
-        .def("reset_history", &DDMT::reset_history)
+        .def("reset_history", &DDMT::reset_history,
+             py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &DDMT::history_state_size)
         .def("save_history",
              [](const DDMT& ddmt) -> py::object {

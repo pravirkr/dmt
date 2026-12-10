@@ -49,8 +49,10 @@ inline bool brighter(const RawCandidate& a, const RawCandidate& b) noexcept {
     if (a.subband_idx != b.subband_idx) {
         return a.subband_idx < b.subband_idx;
     }
-    if (a.staggered != b.staggered) {
-        return a.staggered < b.staggered;
+    const uint32_t a_stag = a.flags & kCandidateFlagStaggered;
+    const uint32_t b_stag = b.flags & kCandidateFlagStaggered;
+    if (a_stag != b_stag) {
+        return a_stag < b_stag;
     }
     if (a.dm_idx != b.dm_idx) {
         return a.dm_idx < b.dm_idx;
@@ -83,7 +85,7 @@ inline void compare(std::vector<RawCandidate> actual,
     const auto same = [](const RawCandidate& a, const RawCandidate& e) {
         return key(a) == key(e) && a.width == e.width &&
                a.chan_begin == e.chan_begin && a.chan_end == e.chan_end &&
-               a.staggered == e.staggered && a.dm == e.dm &&
+               a.flags == e.flags && a.dm == e.dm &&
                a.f_low_mhz == e.f_low_mhz && a.f_high_mhz == e.f_high_mhz &&
                Catch::Matchers::WithinRel(e.snr, 2e-5F).match(a.snr);
     };
@@ -100,7 +102,7 @@ inline void compare(std::vector<RawCandidate> actual,
         CHECK(actual[i].width == expected[i].width);
         CHECK(actual[i].chan_begin == expected[i].chan_begin);
         CHECK(actual[i].chan_end == expected[i].chan_end);
-        CHECK(actual[i].staggered == expected[i].staggered);
+        CHECK(actual[i].flags == expected[i].flags);
         CHECK(actual[i].dm == expected[i].dm);
         CHECK(actual[i].f_low_mhz == expected[i].f_low_mhz);
         CHECK(actual[i].f_high_mhz == expected[i].f_high_mhz);
@@ -113,7 +115,7 @@ inline bool same_candidate_exact(const RawCandidate& a,
                                  const RawCandidate& b) noexcept {
     return key(a) == key(b) && a.width == b.width &&
            a.chan_begin == b.chan_begin && a.chan_end == b.chan_end &&
-           a.staggered == b.staggered &&
+           a.flags == b.flags &&
            std::bit_cast<uint32_t>(a.dm) == std::bit_cast<uint32_t>(b.dm) &&
            std::bit_cast<uint32_t>(a.f_low_mhz) ==
                std::bit_cast<uint32_t>(b.f_low_mhz) &&
@@ -143,7 +145,7 @@ inline void compare_exact(std::vector<RawCandidate> actual,
         CHECK(actual[i].width == expected[i].width);
         CHECK(actual[i].chan_begin == expected[i].chan_begin);
         CHECK(actual[i].chan_end == expected[i].chan_end);
-        CHECK(actual[i].staggered == expected[i].staggered);
+        CHECK(actual[i].flags == expected[i].flags);
         CHECK(std::bit_cast<uint32_t>(actual[i].dm) ==
               std::bit_cast<uint32_t>(expected[i].dm));
         CHECK(std::bit_cast<uint32_t>(actual[i].f_low_mhz) ==
@@ -237,10 +239,11 @@ inline void compare_clusters(const std::vector<RawCandidate>& actual,
     std::vector<Tagged> all;
     for (int side = 0; side < 2; ++side) {
         for (const auto& c : side == 0 ? actual : expected) {
-            all.push_back({{c.beam_idx, c.subband_level, c.subband_idx,
-                            c.staggered, c.dm_idx, c.filter_idx},
-                           &c,
-                           side});
+            all.push_back(
+                {{c.beam_idx, c.subband_level, c.subband_idx,
+                  c.flags & kCandidateFlagStaggered, c.dm_idx, c.filter_idx},
+                 &c,
+                 side});
         }
     }
     std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
@@ -332,7 +335,8 @@ direct_windows(std::span<const plans::BoxcarPlanePlan> planes,
             const auto& values = rows[row_idx];
             std::vector<RawCandidate> open(p.widths.size());
             std::vector<bool> active(p.widths.size());
-            const auto point = [&](SizeType t, SizeType f, float snr) {
+            const auto point = [&](SizeType t, SizeType f, float snr,
+                                   bool is_trap, bool is_tr) {
                 RawCandidate c;
                 c.peak_sample = c.begin_sample = c.end_sample = t;
                 c.snr                                         = snr;
@@ -344,7 +348,9 @@ direct_windows(std::span<const plans::BoxcarPlanePlan> planes,
                 c.subband_idx   = p.subband_idx;
                 c.chan_begin    = p.chan_begin;
                 c.chan_end      = p.chan_end;
-                c.staggered     = p.staggered;
+                c.flags         = (p.staggered ? kCandidateFlagStaggered : 0U) |
+                                  (is_tr ? kCandidateFlagMaskTransition : 0U) |
+                                  (is_trap ? kCandidateFlagTrapezoid : 0U);
                 c.f_low_mhz     = p.f_low_mhz;
                 c.f_high_mhz    = p.f_high_mhz;
                 return c;
@@ -402,11 +408,12 @@ direct_windows(std::span<const plans::BoxcarPlanePlan> planes,
                     for (SizeType k = w_edge; k < core_end; ++k) {
                         sum += *(x - k);
                     }
-                    const bool valid      = !config.skip_cold_prefix ||
-                                            t >= p.warmup_samples[d] + w - 1;
-                    const auto [thr, inv] = table(row_idx, t, f);
-                    const bool above      = valid && sum >= thr;
-                    const auto c = point(t, f, static_cast<float>(sum * inv));
+                    const bool valid = !config.skip_cold_prefix ||
+                                       t >= p.warmup_samples[d] + w - 1;
+                    const auto [thr, inv, is_tr] = table(row_idx, t, f);
+                    const bool above             = valid && sum >= thr;
+                    const auto c = point(t, f, static_cast<float>(sum * inv),
+                                         w_edge > 0, is_tr);
                     if (config.peak_mode ==
                         PeakFindingMode::kAllAboveThreshold) {
                         if (above) {
@@ -450,7 +457,7 @@ direct_windows(std::span<const plans::BoxcarPlanePlan> planes,
         planes, rows, config, [&](SizeType row, SizeType, SizeType f) {
             const auto& p    = planes[where[row].first];
             const SizeType i = (where[row].second * p.widths.size()) + f;
-            return std::pair{p.raw_thresh_lut[i], p.inv_sigma_lut[i]};
+            return std::tuple{p.raw_thresh_lut[i], p.inv_sigma_lut[i], false};
         });
 }
 
@@ -673,18 +680,29 @@ masked_reference(const plans::FDMTPlan& plan,
         planes, rows, config, [&](SizeType row, SizeType t, SizeType f) {
             const SizeType k  = t / ns;
             const Tables* tab = steady[k];
-            if (transition[k] != nullptr &&
-                t < (k * ns) + support[row] + planes.front().widths[f] - 1) {
+            bool is_tr =
+                transition[k] != nullptr &&
+                t < (k * ns) + support[row] + planes.front().widths[f] - 1;
+            if (is_tr) {
                 tab = transition[k];
             }
             if (use_catch) {
                 const SizeType q = (t + lags[row]) / ns;
                 if (q + 1 >= ring && k + ring <= q + 1) {
                     tab = catch_all[std::min(q, input.size() - 1)];
+                    const SizeType front_k     = q + 1 - ring;
+                    const Tables* front_steady = front_k < input.size()
+                                                     ? steady[front_k]
+                                                     : steady.back();
+                    const bool front_had_tr    = front_k < input.size() &&
+                                                 transition[front_k] != nullptr;
+                    const bool front_tr = (tab != front_steady) || front_had_tr;
+                    is_tr = front_tr && (t < (front_k * ns) + support[row] +
+                                                 planes.front().widths[f] - 1);
                 }
             }
-            return std::pair{tab->thr[(row * nf) + f],
-                             tab->inv[(row * nf) + f]};
+            return std::tuple{tab->thr[(row * nf) + f],
+                              tab->inv[(row * nf) + f], is_tr};
         });
     out.candidates = to_arrival(plan, std::move(out.candidates));
     return out;

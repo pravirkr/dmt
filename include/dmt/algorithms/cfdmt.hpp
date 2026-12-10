@@ -18,6 +18,23 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+namespace dmt {
+
+/**
+ * @brief Plan and memory estimate chosen by CohFDMT::estimate_plan()
+ * without allocating any engine buffers.
+ */
+struct CohFDMTPlanEstimate {
+    /// The resolved plan (including any budget-fitted block length), identical
+    /// to CohFDMT::get_plan().
+    plans::CohFDMTPlan plan;
+    /// Exact construction-time memory usage, identical to
+    /// CohFDMT::estimate_memory().
+    plans::CohFDMTMemoryUsage memory;
+};
+
+} // namespace dmt
+
 namespace dmt::algorithms {
 
 /// Input element types of CohFDMT::execute(): raw bytes decoded per the
@@ -143,6 +160,22 @@ public:
     estimate_memory(const CohFDMTConfig& config,
                     Exec exec                          = {},
                     std::span<const uint8_t> kill_mask = {});
+
+    /**
+     * @brief Plan and memory estimate a CohFDMT built with these arguments
+     * would choose, computed without allocating any engine buffers.
+     *
+     * Lets callers inspect the budget-fitted block length, stride, read
+     * offsets and memory usage before sizing their own buffers or constructing
+     * the engine. A GPU backend needs the device but allocates no device
+     * buffers.
+     * @throws std::invalid_argument or MemoryBudgetError as the constructor
+     * would.
+     */
+    [[nodiscard]] static CohFDMTPlanEstimate
+    estimate_plan(const CohFDMTConfig& config,
+                  Exec exec                          = {},
+                  std::span<const uint8_t> kill_mask = {});
 
     /**
      * @brief Statistics of the last block searched (zeros before the

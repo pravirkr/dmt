@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -633,6 +634,62 @@ TEST_CASE("FDMT engine skewed path: wiring, history and input types",
         }
     }
 
+    SECTION("float->packed transition with negative/fractional/large history") {
+        auto skew = make_cpu_engine(plan, true, 1024);
+        auto tree = make_cpu_engine(plan, false, 1024);
+        std::vector<float> a(plan.get_dmt_size());
+        std::vector<float> b(plan.get_dmt_size());
+        // Block 0: float with negative integers, fractional floats, and > 65535
+        std::vector<float> fblk(nch * ns);
+        for (SizeType i = 0; i < fblk.size(); ++i) {
+            if (i % 3 == 0) {
+                fblk[i] = -7.0F;
+            } else if (i % 3 == 1) {
+                fblk[i] = 3.25F;
+            } else {
+                fblk[i] = 70000.0F;
+            }
+        }
+        skew->execute(fblk, a);
+        tree->execute(fblk, b);
+        require_close(a, b);
+
+        // Block 1: packed 8-bit block while float history is still in reach.
+        const auto pblk = blk(77);
+        const auto xs   = run_engine(*skew, plan, pblk, /*packed=*/true);
+        // Reference: tree running equivalent float values of pblk.
+        std::vector<float> ref(plan.get_dmt_size());
+        tree->execute(pblk.values, ref);
+        // Must stay close (no uint32 wraparound ~4.29e9!).
+        const double bound = 0.5 * static_cast<double>(nch) + 1.0;
+        double worst       = 0.0;
+        for (SizeType q = 0; q < xs.size(); ++q) {
+            REQUIRE(utils::is_finite_bits(xs[q]));
+            worst = std::max(worst, std::abs(static_cast<double>(xs[q]) -
+                                             static_cast<double>(ref[q])));
+        }
+        CHECK(worst <= bound);
+    }
+
+    SECTION("load_history rejects NaN/Inf in packed ring words") {
+        FDMTSkewCpu e(plan, true, 4, 1024, 4, 8);
+        const auto pblk = blk(55);
+        std::vector<float> out(plan.get_dmt_size());
+        e.execute(pblk.packed, 8, out);
+        std::vector<float> hist(e.history_state_size());
+        e.save_history(hist);
+        const float nan_f = std::bit_cast<float>(0x7FC00000U);
+        const float inf_f = std::bit_cast<float>(0x7F800000U);
+        auto bad_nan      = hist;
+        bad_nan.back()    = nan_f;
+        // Corrupt a packed ring word (right after the header).
+        bad_nan[algorithms::detail::kFDMTHistHeader] = nan_f;
+        CHECK_THROWS_AS(e.load_history(bad_nan), std::invalid_argument);
+        auto bad_inf                                 = hist;
+        bad_inf[algorithms::detail::kFDMTHistHeader] = inf_f;
+        CHECK_THROWS_AS(e.load_history(bad_inf), std::invalid_argument);
+    }
+
     SECTION("a packed-only skew engine rejects float input") {
         // Ring widening (packed -> float) happens only on float-capable
         // instances (nbits 32, as the engine builds them for transforms);
@@ -707,10 +764,10 @@ void require_same_before(std::vector<RawCandidate> actual,
     SizeType stag = 0;
     for (const auto& e : expected) {
         sub += e.subband_level > 0 ? 1 : 0;
-        stag += e.staggered;
+        stag += (e.flags & kCandidateFlagStaggered) != 0 ? 1 : 0;
     }
     const auto same = [&](const RawCandidate& a, const RawCandidate& e) {
-        return cand_key(a) == cand_key(e) && a.staggered == e.staggered &&
+        return cand_key(a) == cand_key(e) && a.flags == e.flags &&
                (snr_rtol == 0.0F
                     ? a.snr == e.snr
                     : Catch::Matchers::WithinRel(e.snr, snr_rtol).match(a.snr));
@@ -726,7 +783,7 @@ void require_same_before(std::vector<RawCandidate> actual,
                           << e.filter_idx << " [" << e.begin_sample << ", "
                           << e.end_sample << "] snr " << e.snr);
         REQUIRE(cand_key(a) == cand_key(e));
-        REQUIRE(a.staggered == e.staggered);
+        REQUIRE(a.flags == e.flags);
         if (snr_rtol == 0.0F) {
             REQUIRE(a.snr == e.snr);
         } else {

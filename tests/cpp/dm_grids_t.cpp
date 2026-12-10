@@ -365,4 +365,57 @@ TEST_CASE("generate_dm_grid: piecewise end steps stay representable in float32",
     }
 }
 
+TEST_CASE("generate_dm_grid and calculate_snr_loss respect box_smearing=false",
+          "[grid][cpu]") {
+    auto with_box         = lband();
+    with_box.pulse_width  = 0.0;
+    with_box.box_smearing = true;
+    auto no_box           = with_box;
+    no_box.box_smearing   = false;
+    const auto g_box      = plans::generate_dm_grid(with_box, 0.0, 1000.0);
+    const auto g_nobox    = plans::generate_dm_grid(no_box, 0.0, 1000.0);
+    CHECK(g_nobox.size() > g_box.size());
+    const auto mids      = midpoints(g_nobox);
+    const auto l_nobox   = plans::calculate_snr_loss(no_box, g_nobox, mids);
+    const auto mids_box  = midpoints(g_box);
+    const auto l_with    = plans::calculate_snr_loss(with_box, g_box, mids_box);
+    const auto l_without = plans::calculate_snr_loss(no_box, g_box, mids_box);
+    CHECK(*std::ranges::max_element(l_nobox) <= no_box.max_snr_loss * 1.15);
+    CHECK(*std::ranges::max_element(l_without) >
+          *std::ranges::max_element(l_with));
+    CHECK(*std::ranges::max_element(l_nobox) <
+          *std::ranges::max_element(l_without));
+}
+
+TEST_CASE("generate_dm_grid: piecewise guards min_run, trial cap and sub-ULP "
+          "steps",
+          "[grid][cpu]") {
+    auto c      = lband();
+    c.piecewise = true;
+
+    c.min_run = 0;
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 0.0, 100.0),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 5.0, 5.0),
+                    std::invalid_argument);
+
+    c.min_run = 20'000'000;
+    CHECK_THROWS_AS(plans::generate_dm_grid(c, 0.0, 100.0),
+                    std::invalid_argument);
+
+    // Sub-ULP refinement: at DM ~ 1e14, ULP(double) is 2^-6 = 0.015625,
+    // so (b - a) / min_run = 0.1 / 10000 = 1e-5 < ULP. Emitted DMs must still
+    // be strictly ascending with no duplicates.
+    auto sub      = lband();
+    sub.piecewise = true;
+    sub.min_run   = 10'000;
+    const auto pw = plans::generate_dm_grid(sub, 1.0E14, 1.0E14 + 0.1);
+    REQUIRE(pw.size() >= 2);
+    CHECK(pw.front() == 1.0E14);
+    CHECK(pw.back() >= 1.0E14 + 0.1);
+    for (SizeType i = 1; i < pw.size(); ++i) {
+        REQUIRE(pw[i] > pw[i - 1]);
+    }
+}
+
 } // namespace dmt

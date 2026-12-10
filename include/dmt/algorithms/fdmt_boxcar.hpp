@@ -106,13 +106,14 @@ struct FDMTBoxcarMemoryEstimate {
  * GPU, construction also checks the chosen configuration against the device's
  * free memory and throws std::bad_alloc before allocating when it does not fit
  * (the choice never depends on free memory). max_memory_bytes (default
- * kFDMTDefaultMaxMemory, 10 GiB) bounds what the instance allocates where it
- * runs (get_memory_usage().budgeted()): everything on the CPU; device memory on
- * a GPU, where the host plan copies, host result storage and per-call mask
- * noise model are reported (get_memory_usage().host) but not budgeted. The
- * boxcar carry, peaks and candidate buffers are fixed by the plan and config;
- * the FDMT takes a fast path within the rest (see FDMT). Construction
- * throws std::invalid_argument when nothing fits. On a GPU, host-memory input
+ * kFDMTDefaultMaxMemory, 10 GiB; 0 = unlimited) bounds what the instance
+ * allocates where it runs (get_memory_usage().budgeted()): everything on the
+ * CPU; device memory on a GPU, where the host plan copies, host result storage
+ * and per-call mask noise model are reported (get_memory_usage().host) but not
+ * budgeted. The boxcar carry, peaks and candidate buffers are fixed by the
+ * plan and config; the FDMT takes a fast path within the rest (see FDMT).
+ * Construction throws MemoryBudgetError (derived from std::invalid_argument)
+ * when nothing fits a positive budget. On a GPU, host-memory input
  * is copied to the device one chunk at a time into a buffer reserved at
  * construction inside that budget (a few MiB to ~100 MiB, held whether
  * or not host input is used), so host calls allocate nothing. On the

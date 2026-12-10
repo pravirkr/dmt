@@ -602,4 +602,227 @@ inline void check_refusals(const Exec& exec) {
     CHECK(s.get_input_size() == s.get_plan().get_input_size());
 }
 
+// kKeepBrightestByWidth Step-2 cap_candidates() preserves narrow/wide balance
+// across coarse trials on CohFDMTBoxcar.
+inline void check_keep_by_width(const Exec& exec) {
+    auto open                    = small_search_config();
+    open.boxcar.max_boxcar       = 64;
+    open.boxcar.wtsp             = 2.0F;
+    open.boxcar.detect_thresh    = 2.5F;
+    open.boxcar.overflow_policy  = OverflowPolicy::kKeepBrightestByWidth;
+    open.boxcar.max_cands_per_dm = 8;
+    open.boxcar.max_candidates   = 1U << 18;
+
+    CohFDMTBoxcar s_open(open, exec);
+    const auto& plan    = s_open.get_plan();
+    const SizeType lead = s_open.get_lead_in_nsamps();
+    const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
+    const SizeType j    = lead + (core / 2);
+    const auto v =
+        stream_of(plan, open.cfdmt, s_open.get_block_nsamps(), {j}, {1});
+    const auto bytes = block_bytes(s_open, v, s_open.get_block_nsamps(), 0);
+    const auto r_open =
+        s_open.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    SizeType open_narrow = 0;
+    SizeType open_wide   = 0;
+    for (const auto& c : r_open.candidates) {
+        CHECK(c.flags == 0U);
+        if (static_cast<uint64_t>(c.width) * c.width <=
+            open.boxcar.max_boxcar) {
+            ++open_narrow;
+        } else {
+            ++open_wide;
+        }
+    }
+    REQUIRE(open_narrow >= 10);
+    REQUIRE(open_wide >= 10);
+
+    auto capped                  = open;
+    capped.boxcar.max_candidates = 16;
+    CohFDMTBoxcar s_cap(capped, exec);
+    const auto r_cap = s_cap.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    REQUIRE(r_cap.overflowed());
+    REQUIRE(r_cap.candidates.size() == 16);
+    CHECK(r_cap.emitted_count == 16);
+    CHECK(r_cap.total_detected == r_open.total_detected);
+    CHECK(r_cap.dropped_per_dm == r_open.dropped_per_dm);
+    CHECK(r_cap.dropped_global == r_open.candidates.size() - 16);
+    SizeType cap_narrow = 0;
+    SizeType cap_wide   = 0;
+    for (const auto& c : r_cap.candidates) {
+        CHECK(c.flags == 0U);
+        if (static_cast<uint64_t>(c.width) * c.width <=
+            capped.boxcar.max_boxcar) {
+            ++cap_narrow;
+        } else {
+            ++cap_wide;
+        }
+    }
+    CHECK(cap_narrow == 8);
+    CHECK(cap_wide == 8);
+}
+
+// CohFDMTBoxcar regressions:
+// - finite-block (1 - w / msamp) variance correction in search plane LUTs
+// - fused execute_driven + flush_end enforces max_cands_per_dm across closed
+//   and end-of-block-open excursions
+// - lead-in emit_from prevents lead-in pulses from consuming core per-DM quota
+// - get_candidate_frontier() matches get_searched_nsamps()
+// - nthreads() returns 1 on GPU backends
+inline void check_fused_flush_and_lead_quota(const Exec& exec) {
+    auto cfg                    = small_search_config();
+    cfg.boxcar.max_boxcar       = 32;
+    cfg.boxcar.wtsp             = 2.0F;
+    cfg.boxcar.detect_thresh    = 5.0F;
+    cfg.boxcar.peak_mode        = PeakFindingMode::kContiguousPeakPerWidth;
+    cfg.boxcar.overflow_policy  = OverflowPolicy::kKeepBrightest;
+    cfg.boxcar.max_cands_per_dm = 2;
+
+    {
+        // Value check only: this engine is constructed, never executed.
+        Exec exec_multi     = exec;
+        exec_multi.nthreads = 4;
+        const CohFDMTBoxcar multi(cfg, exec_multi);
+        CHECK(multi.nthreads() == (exec.backend == Backend::kCPU ? 4 : 1));
+    }
+    CohFDMTBoxcar search(cfg, exec);
+    CHECK(search.get_candidate_frontier() == 0);
+
+    // Verify finite-block (1 - w / msamp) variance factor in inv_sigma_lut.
+    const auto& plan   = search.get_plan();
+    const auto& plane  = search.get_search_plans().front();
+    const double msamp = static_cast<double>(plan.get_msamp());
+    const SizeType nw  = plane.widths.size();
+    for (SizeType f = 0; f < nw; ++f) {
+        const auto w   = plane.widths[f];
+        const auto var = plan.get_effective_variance_grid(w);
+        const double ex =
+            1.0 / (static_cast<double>(cfg.boxcar.noise_sigma) *
+                   std::sqrt(static_cast<double>(var[0]) *
+                             (1.0 - (static_cast<double>(w) / msamp))));
+        CHECK(plane.inv_sigma_lut[f] == Catch::Approx(ex).epsilon(1.0E-5));
+    }
+
+    // Block 0: inject 3 pulses in the core including one right at the end of
+    // block 0 so it stays open and gets flushed at end-of-block. Every DM row
+    // must still emit at most max_cands_per_dm (2), never up to 2x cap.
+    const SizeType lead = search.get_lead_in_nsamps();
+    const SizeType core = plan.get_stride_nsamps() / plan.get_n_p();
+    const SizeType nout = plan.get_output_nsamps();
+    const SizeType total =
+        search.get_block_nsamps() + search.get_stride_nsamps();
+    const std::vector<SizeType> samples{
+        lead + 20,        // block 0 core
+        lead + 80,        // block 0 core
+        nout - 2,         // end of block 0 (open at flush) AND block 1 lead-in
+        core + lead + 40, // block 1 core
+    };
+    const std::vector<SizeType> widths_in{1, 1, 4, 1};
+    const auto v  = stream_of(plan, cfg.cfdmt, total, samples, widths_in);
+    const auto b0 = block_bytes(search, v, total, 0);
+    const auto b1 = block_bytes(search, v, total, 1);
+
+    const auto r0 = search.execute<uint8_t>(std::span<const uint8_t>(b0));
+    CHECK(search.get_candidate_frontier() == search.get_searched_nsamps());
+    CHECK(search.get_candidate_frontier() == nout);
+    std::vector<SizeType> per_row(plan.get_ndm(), 0);
+    for (const auto& c : r0.candidates) {
+        ++per_row[c.dm_idx];
+    }
+    for (const SizeType cnt : per_row) {
+        CHECK(cnt <= cfg.boxcar.max_cands_per_dm);
+    }
+
+    // Block 1 with max_cands_per_dm = 1: a bright pulse sits inside block 1's
+    // lead-in (core + lead - 2) while another pulse sits in block 1's core
+    // (core + lead + 40). Lead-in filtering inside the scorer must let the
+    // core pulse survive without losing its per-DM slot to the lead-in.
+    auto lead_cfg                    = cfg;
+    lead_cfg.boxcar.max_cands_per_dm = 1;
+    CohFDMTBoxcar s1(lead_cfg, exec);
+    static_cast<void>(s1.execute<uint8_t>(std::span<const uint8_t>(b0)));
+    const auto r1 = s1.execute<uint8_t>(std::span<const uint8_t>(b1));
+    CHECK(s1.get_candidate_frontier() == s1.get_searched_nsamps());
+    bool found_core = false;
+    for (const auto& c : r1.candidates) {
+        CHECK(c.peak_sample >= core + lead);
+        if (c.peak_sample + 8 >= core + lead + 40 &&
+            c.peak_sample <= core + lead + 48) {
+            found_core = true;
+        }
+    }
+    CHECK(found_core);
+}
+
+// Regression: shrinking block_nsamps under max_memory_bytes must rebuild the
+// (1 - w / msamp) finite-block noise LUTs for the fitted msamp, matching an
+// explicit CohFDMTBoxcar constructed with that fitted block_nsamps bit for bit.
+inline void check_tight_budget_noise_tables(const Exec& exec) {
+    auto cfg_unlim                   = small_search_config();
+    cfg_unlim.cfdmt.block_nsamps     = 0;
+    cfg_unlim.cfdmt.max_memory_bytes = 0;
+    cfg_unlim.boxcar.max_boxcar      = 32;
+    cfg_unlim.boxcar.wtsp            = 2.0F;
+    cfg_unlim.boxcar.detect_thresh   = 5.0F;
+
+    const auto est_unlim = CohFDMTBoxcar::estimate_plan(cfg_unlim, exec);
+    CohFDMTBoxcar s_unlim(cfg_unlim, exec);
+    auto cfg_tight                   = cfg_unlim;
+    cfg_tight.cfdmt.max_memory_bytes = est_unlim.memory.budgeted() - 1;
+
+    const auto est_tight = CohFDMTBoxcar::estimate_plan(cfg_tight, exec);
+    REQUIRE(est_tight.plan.get_msamp() < est_unlim.plan.get_msamp());
+
+    CohFDMTBoxcar s_auto(cfg_tight, exec);
+    REQUIRE(s_auto.get_plan().get_msamp() == est_tight.plan.get_msamp());
+
+    auto cfg_explicit                   = cfg_tight;
+    cfg_explicit.cfdmt.block_nsamps     = s_auto.get_block_nsamps();
+    cfg_explicit.cfdmt.max_memory_bytes = 0;
+    CohFDMTBoxcar s_explicit(cfg_explicit, exec);
+    REQUIRE(s_explicit.get_plan().get_msamp() == s_auto.get_plan().get_msamp());
+
+    const auto& p_unlim    = s_unlim.get_search_plans().front();
+    const auto& p_auto     = s_auto.get_search_plans().front();
+    const auto& p_explicit = s_explicit.get_search_plans().front();
+    CHECK(p_auto.raw_thresh_lut != p_unlim.raw_thresh_lut);
+    CHECK(p_auto.inv_sigma_lut != p_unlim.inv_sigma_lut);
+    CHECK(p_auto.raw_thresh_lut == p_explicit.raw_thresh_lut);
+    CHECK(p_auto.inv_sigma_lut == p_explicit.inv_sigma_lut);
+
+    const SizeType lead = s_auto.get_lead_in_nsamps();
+    const SizeType core =
+        s_auto.get_plan().get_stride_nsamps() / s_auto.get_plan().get_n_p();
+    const SizeType j = lead + (core / 2);
+    const auto v     = stream_of(s_auto.get_plan(), cfg_explicit.cfdmt,
+                                 s_auto.get_block_nsamps(), {j}, {1});
+    const auto bytes = block_bytes(s_auto, v, s_auto.get_block_nsamps(), 0);
+    const auto r_auto =
+        s_auto.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    const auto r_explicit =
+        s_explicit.execute<uint8_t>(std::span<const uint8_t>(bytes));
+    REQUIRE(!r_auto.candidates.empty());
+    // Both engines share the exact same block_nsamps and msamp; the explicit
+    // plan searches an extra lead-in FFT block past nout_auto, so compare the
+    // injected pulse (peak near j) and verify identical S/N and LUTs.
+    const auto best_near = [&](std::span<const RawCandidate> cands) {
+        const RawCandidate* best = nullptr;
+        for (const auto& c : cands) {
+            if (c.peak_sample + 32 >= j && c.peak_sample <= j + 32 &&
+                (best == nullptr || c.snr > best->snr)) {
+                best = &c;
+            }
+        }
+        return best;
+    };
+    const RawCandidate* best_auto     = best_near(r_auto.candidates);
+    const RawCandidate* best_explicit = best_near(r_explicit.candidates);
+    REQUIRE(best_auto != nullptr);
+    REQUIRE(best_explicit != nullptr);
+    CHECK(best_auto->dm_idx == best_explicit->dm_idx);
+    CHECK(best_auto->width == best_explicit->width);
+    CHECK(best_auto->peak_sample == best_explicit->peak_sample);
+    CHECK(best_auto->snr == best_explicit->snr);
+}
+
 } // namespace dmt::test::cfdmt_boxcar

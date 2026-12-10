@@ -46,12 +46,13 @@ namespace dmt::algorithms {
  * short last block. Host calls block; device
  * calls are asynchronous on the given stream. Not safe for concurrent calls.
  *
- * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB) bounds
- * get_memory_usage().budgeted() as on FDMTBoxcar (device memory on a GPU,
- * everything on the CPU). Over it, the overlap-save segments are shortened
- * (each try halves the transform length; get_chunk_nsamps() reports the
- * segment) until the instance fits. Construction throws std::invalid_argument,
- * naming the budget and the memory at the shortest segment, when nothing fits.
+ * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB;
+ * 0 = unlimited) bounds get_memory_usage().budgeted() as on FDMTBoxcar (device
+ * memory on a GPU, everything on the CPU). Over a positive budget, the
+ * overlap-save segments are shortened (each try halves the transform length;
+ * get_chunk_nsamps() reports the segment) until the instance fits. Construction
+ * throws MemoryBudgetError (derived from std::invalid_argument), naming the
+ * budget and the memory at the shortest segment, when nothing fits.
  * On a GPU the device copy of a host-memory block is reserved at
  * construction inside that budget (held whether or not host input is used),
  * so host calls allocate nothing. Shorter

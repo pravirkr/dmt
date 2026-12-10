@@ -485,9 +485,10 @@ public:
             m_catch_undo.steady            = front.steady;
             m_catch_undo.transition_tables = front.transition_tables;
             m_catch_undo.transition        = front.transition;
+            const bool conservative        = (m_catch_all != front.steady);
             front.steady                   = m_catch_all;
             front.transition_tables        = m_catch_all;
-            front.transition               = true;
+            front.transition               = conservative || front.transition;
         }
         m_commit_open = true;
     }

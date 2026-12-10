@@ -541,4 +541,20 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
     }
 }
 
+TEST_CASE("FDMT CPU save_history rejects unfinished stepper block",
+          "[fdmt][cpu]") {
+    const plans::FDMTPlan plan(kFMin, 1500.0F, 32, 256, kTsamp, 32);
+    FDMT eng(plan, true, Exec::cpu());
+    const std::vector<float> wf(32 * 256, 1.0F);
+    std::vector<float> dmt(plan.get_dmt_size(), 0.0F);
+    std::vector<float> hist(eng.history_state_size(), 0.0F);
+
+    eng.reset(wf, dmt);
+    eng.advance(1);
+    REQUIRE_FALSE(eng.is_finished());
+    CHECK_THROWS_AS(eng.save_history(hist), std::logic_error);
+    eng.finalize();
+    CHECK_NOTHROW(eng.save_history(hist));
+}
+
 } // namespace dmt

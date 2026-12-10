@@ -536,6 +536,21 @@ TEST_CASE("FDMTPlan negative and symmetric dispersion", "[dmt_plans][cpu]") {
         CHECK(plan.trace_dm(dt_grid.size() - 1).size() == nchans);
         CHECK_THROWS_AS(plan.trace_dm(dt_grid.size()), std::out_of_range);
     }
+
+    SECTION("Level-0 |dt_min| >= nsamps rejected in full and roll modes") {
+        for (const auto* mode : {"full", "roll"}) {
+            CAPTURE(mode);
+            CHECK_THROWS_AS(
+                FDMTPlan(100.0F, 1000.0F, 2, 10, 0.001F, 0, -12, 1, mode),
+                std::invalid_argument);
+            CHECK_THROWS_AS(
+                FDMTPlan(100.0F, 1000.0F, 2, 10, 0.001F, 12, 0, 1, mode),
+                std::invalid_argument);
+        }
+        // Valid mode supports delays exceeding nsamps via cross-block history.
+        CHECK_NOTHROW(
+            FDMTPlan(100.0F, 1000.0F, 2, 10, 0.001F, 0, -12, 1, "valid"));
+    }
 }
 
 } // namespace dmt

@@ -529,7 +529,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         } else {
             tried_skew = true;
         }
-        if (used <= cfg.max_memory_bytes) {
+        if (detail::fits_memory_budget(used, cfg.max_memory_bytes)) {
             if (!cfg.defer_allocation) {
                 eng->allocate();
             }
@@ -564,7 +564,11 @@ detail::make_fdmt_cpu(const plans::FDMTPlan& plan,
                       const detail::FDMTEngineConfig& cfg) {
     auto res = try_make_fdmt_cpu(plan, cfg);
     if (!res.engine) {
-        throw std::invalid_argument(res.error);
+        if (res.needed == std::numeric_limits<SizeType>::max()) {
+            throw std::invalid_argument(res.error);
+        }
+        detail::throw_memory_budget_error(res.error, res.needed,
+                                          cfg.max_memory_bytes);
     }
     return std::move(res.engine);
 }

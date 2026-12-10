@@ -17,13 +17,45 @@ namespace dmt::algorithms::detail::fdmt_cuda {
  * dt0_max raw samples of every channel) by one chunk of `nsamps` samples on
  * the GPU, for any chunk length.
  */
+/// True when `v` is a finite integer in [0, 65535] (safe for unsigned uint32_t
+/// running sums on packed blocks after float history). Uses bit inspection so
+/// NaN/Inf and negative zeros are handled cleanly under -use_fast_math.
+__device__ __forceinline__ bool is_u16_integer_f32(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    if ((bits & 0x7F800000U) == 0x7F800000U) {
+        return false; // NaN or Inf
+    }
+    if ((bits & 0x7FFFFFFFU) == 0U) {
+        return true; // +0.0F or -0.0F
+    }
+    if ((bits & 0x80000000U) != 0U) {
+        return false; // negative
+    }
+    return v <= 65535.0F && v == floorf(v);
+}
+
+__global__ inline void kernel_scan_u16_ring(const float* __restrict__ data,
+                                            SizeType n,
+                                            int* __restrict__ nonpacked_flag) {
+    const auto idx =
+        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const auto stride = static_cast<SizeType>(gridDim.x) * blockDim.x;
+    for (SizeType i = idx; i < n; i += stride) {
+        if (!is_u16_integer_f32(data[i])) {
+            *nonpacked_flag = 1;
+            return;
+        }
+    }
+}
+
 template <typename Input>
 __global__ void kernel_advance_history_window(float* __restrict__ hist_out,
                                               const float* __restrict__ hist_in,
                                               const Input waterfall,
                                               int nsubs,
                                               int nsamps,
-                                              int dt_max_final) {
+                                              int dt_max_final,
+                                              int* nonpacked_flag = nullptr) {
     // (dt_max_final: the window length, hist_len.)
     const auto t = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
     const auto i_sub = static_cast<int>(blockIdx.y);
@@ -38,15 +70,25 @@ __global__ void kernel_advance_history_window(float* __restrict__ hist_out,
     const auto wf_row = (i_beam * nsubs) + i_sub;
 
     if (nsamps >= dt_max_final) {
-        hist_out[hist_offset + t] =
-            waterfall.load(wf_row, nsamps - dt_max_final + t);
+        const float v = waterfall.load(wf_row, nsamps - dt_max_final + t);
+        if constexpr (!detail::kFDMTPackedInput<Input>) {
+            if (nonpacked_flag != nullptr && !is_u16_integer_f32(v)) {
+                *nonpacked_flag = 1;
+            }
+        }
+        hist_out[hist_offset + t] = v;
     } else {
         if (t < dt_max_final - nsamps) {
             hist_out[hist_offset + t] =
                 (hist_in != nullptr) ? hist_in[hist_offset + t + nsamps] : 0.0F;
         } else {
-            hist_out[hist_offset + t] =
-                waterfall.load(wf_row, t - (dt_max_final - nsamps));
+            const float v = waterfall.load(wf_row, t - (dt_max_final - nsamps));
+            if constexpr (!detail::kFDMTPackedInput<Input>) {
+                if (nonpacked_flag != nullptr && !is_u16_integer_f32(v)) {
+                    *nonpacked_flag = 1;
+                }
+            }
+            hist_out[hist_offset + t] = v;
         }
     }
 }

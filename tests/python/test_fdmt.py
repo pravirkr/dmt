@@ -1186,7 +1186,7 @@ class TestFDMTPerformanceParams:
             fdmt.execute(packed)
         with pytest.raises(TypeError):
             fdmt.execute(packed, 8)
-        with pytest.raises(ValueError):
+        with pytest.raises(TypeError):
             fdmt.execute(packed.astype(np.float32), nbits=8)
         with pytest.raises(ValueError):
             fdmt.execute(packed, nbits=3)
@@ -1233,7 +1233,7 @@ class TestFDMTUsageContract:
         assert got.base is out or np.shares_memory(got, out)
         with pytest.raises(ValueError):
             fdmt.execute(wf, out=np.empty(fdmt.plan.dmt_size - 1, np.float32))
-        with pytest.raises(ValueError, match="out must be"):
+        with pytest.raises(TypeError, match="out must have dtype"):
             fdmt.execute(wf, out=np.empty(fdmt.plan.dmt_size, np.float64))
 
     def test_batched_result_is_a_strided_view(self) -> None:
@@ -1398,7 +1398,7 @@ def test_estimate_memory_matches_instance_gpu(gpu_backend: str) -> None:
 
 def test_add_frb_track_and_dt_grid_input_validation() -> None:
     plan = libdmt.FDMTPlan(700.0, 1200.0, 8, 64, 0.001, 16)
-    with pytest.raises(ValueError, match="float32"):
+    with pytest.raises(TypeError, match="float32"):
         libdmt.add_frb_track(np.zeros((8, 64), dtype=np.float64), plan, 0)
     with pytest.raises(ValueError, match="C-contiguous"):
         libdmt.add_frb_track(np.zeros((8, 64), dtype=np.float32, order="F"), plan, 0)

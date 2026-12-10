@@ -25,6 +25,7 @@
 #include "dmt/cfdmt_common.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/fdmt_search.hpp"
+#include "dmt/logging.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -124,23 +125,32 @@ void fill_cfdmt_tables(const plans::CohFDMTPlan& plan,
         plan, p.widths, p.coord_indices, live, vars);
     const double noise_sigma   = static_cast<double>(config.noise_sigma);
     const double detect_thresh = static_cast<double>(config.detect_thresh);
-    for (SizeType i = 0; i < nrows * nw; ++i) {
-        const double var = vars[i];
-        float inv        = 0.0F;
-        float th         = std::numeric_limits<float>::max();
-        if (var > 0.0) {
-            const double sigma = noise_sigma * std::sqrt(var);
-            inv                = static_cast<float>(1.0 / sigma);
-            th                 = static_cast<float>(detect_thresh * sigma);
-            if (!utils::is_finite_bits(inv) || !utils::is_finite_bits(th) ||
-                inv <= 0.0F || th <= 0.0F) {
-                throw std::invalid_argument(
-                    "CohFDMTBoxcar: noise threshold or scale leaves "
-                    "finite float range");
+    const bool norm            = plan.get_config().normalize;
+    const auto n_block         = static_cast<double>(plan.get_msamp());
+    for (SizeType d = 0; d < nrows; ++d) {
+        for (SizeType f = 0; f < nw; ++f) {
+            const SizeType i = (d * nw) + f;
+            const double scale_block =
+                norm ? std::max(0.0, 1.0 - (static_cast<double>(p.widths[f]) /
+                                            n_block))
+                     : 1.0;
+            const double var = vars[i] * scale_block;
+            float inv        = 0.0F;
+            float th         = std::numeric_limits<float>::max();
+            if (var > 0.0) {
+                const double sigma = noise_sigma * std::sqrt(var);
+                inv                = static_cast<float>(1.0 / sigma);
+                th                 = static_cast<float>(detect_thresh * sigma);
+                if (!utils::is_finite_bits(inv) || !utils::is_finite_bits(th) ||
+                    inv <= 0.0F || th <= 0.0F) {
+                    throw std::invalid_argument(
+                        "CohFDMTBoxcar: noise threshold or scale leaves "
+                        "finite float range");
+                }
             }
+            inv_sigma[i] = inv;
+            thresh[i]    = th;
         }
-        inv_sigma[i] = inv;
-        thresh[i]    = th;
     }
 }
 
@@ -211,6 +221,12 @@ void check_config(const plans::CohFDMTPlan& plan,
     if (config.max_boxcar == 0 || lead + 1 < config.max_boxcar) {
         throw std::logic_error(
             "CohFDMTBoxcar: the plan's lead-in is shorter than max_boxcar - 1");
+    }
+    if (plan.get_config().normalize && config.max_boxcar >= plan.get_msamp()) {
+        throw std::invalid_argument(fmt::format(
+            "CohFDMTBoxcar: max_boxcar={} must be strictly less than "
+            "plan.get_msamp()={} when normalize is true",
+            config.max_boxcar, plan.get_msamp()));
     }
 }
 
@@ -293,8 +309,7 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
                            m_config.max_candidates_per_plane)
                 : m_config.max_candidates;
     m_cands_cap =
-        (m_config.overflow_policy == OverflowPolicy::kKeepBrightest ? 2 : 1) *
-        m_cap;
+        (detail::is_keep_brightest(m_config.overflow_policy) ? 2 : 1) * m_cap;
     if (!defer) {
         allocate();
     }
@@ -390,12 +405,11 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
                                  SizeType k,
                                  uint64_t first,
                                  uint64_t local_keep) {
-    const auto nfine   = m_plan.get_ndm_fine();
-    const auto& dms    = m_plan.get_dm_grid_final();
-    const SizeType cap = m_cap;
-    const bool brightest =
-        m_config.overflow_policy == OverflowPolicy::kKeepBrightest;
-    uint64_t lead_out = 0;
+    const auto nfine     = m_plan.get_ndm_fine();
+    const auto& dms      = m_plan.get_dm_grid_final();
+    const SizeType cap   = m_cap;
+    const bool brightest = detail::is_keep_brightest(m_config.overflow_policy);
+    uint64_t lead_out    = 0;
     m_counts.emitted_count += view.emitted_count;
     m_counts.total_detected += view.total_detected;
     m_counts.dropped_global += view.dropped_global;
@@ -425,20 +439,22 @@ void CohFDMTBlockSearch::collect(const CandidateResultView& view,
     m_counts.total_detected -= lead_out;
 }
 
-// The brightest m_cap of the store (kKeepBrightest; under kDropNew the
-// store never exceeds the cap).
+// The brightest m_cap of the store (kKeepBrightest / kKeepBrightestByWidth;
+// under kDropNew the store never exceeds the cap).
 void CohFDMTBlockSearch::cap_candidates() {
     const SizeType cap = m_cap;
     if (m_cands.size() <= cap) {
         return;
     }
-    std::ranges::nth_element(m_cands,
-                             m_cands.begin() + static_cast<std::ptrdiff_t>(cap),
-                             [](const RawCandidate& a, const RawCandidate& b) {
-                                 return brighter(a, b); // dmt/boxcar.hpp
-                             });
-    const auto excess = static_cast<uint64_t>(m_cands.size() - cap);
-    m_cands.resize(cap);
+    const uint32_t split_filter =
+        m_planes.empty() ? 0U
+                         : keep_width_split_point(m_config.overflow_policy, cap,
+                                                  m_planes.front().widths,
+                                                  m_config.max_boxcar);
+    const SizeType kept = select_keep_brightest(m_cands.begin(), m_cands.end(),
+                                                cap, split_filter);
+    const auto excess   = static_cast<uint64_t>(m_cands.size() - kept);
+    m_cands.resize(kept);
     m_counts.emitted_count -= excess;
     m_counts.dropped_global += excess;
 }
@@ -518,13 +534,12 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
             m_scorer->push_block_noise(std::move(entry));
         }
         if (m_gpu) {
-            static_cast<void>(m_scorer->execute_driven(0, n, stream));
-            collect(m_scorer->copy_result(stream), k, first, local_keep);
-            static_cast<void>(m_scorer->flush_device(stream));
+            static_cast<void>(
+                m_scorer->execute_driven(0, n, true, local_keep, stream));
             collect(m_scorer->copy_result(stream), k, first, local_keep);
         } else {
-            collect(m_scorer->execute_driven(0, n), k, first, local_keep);
-            collect(m_scorer->flush(), k, first, local_keep);
+            collect(m_scorer->execute_driven(0, n, true, local_keep), k, first,
+                    local_keep);
         }
     }
     m_driver->set_rows(nullptr, 0, 0);
@@ -602,7 +617,8 @@ public:
             "CohFDMTBoxcar",
             [&](plans::CohFDMTPlan plan, const SearchPtr* reuse) -> SearchPtr {
                 std::vector<plans::BoxcarPlanePlan> planes;
-                if (reuse != nullptr) {
+                if (reuse != nullptr &&
+                    (*reuse)->plan().get_msamp() == plan.get_msamp()) {
                     const auto src = (*reuse)->planes();
                     planes.assign(src.begin(), src.end());
                 }
@@ -616,6 +632,17 @@ public:
             });
         if (!estimate_only) {
             m_search->allocate();
+            const auto msamp  = m_search->plan().get_msamp();
+            const double frac = static_cast<double>(config.boxcar.max_boxcar) /
+                                static_cast<double>(msamp);
+            if (frac > 0.1) {
+                logging::debug(
+                    "CohFDMTBoxcar: max_boxcar={} is {:.1f}% of block "
+                    "msamp={}; per-block channel mean subtraction removes "
+                    "w/msamp of wide-pulse flux; raise block_nsamps or lower "
+                    "max_boxcar",
+                    config.boxcar.max_boxcar, 100.0 * frac, msamp);
+            }
         }
     }
 
@@ -825,6 +852,9 @@ void CohFDMTBoxcar::reset_history() noexcept { m_impl->reset(); }
 uint64_t CohFDMTBoxcar::get_searched_nsamps() const noexcept {
     return m_impl->m_searched;
 }
+uint64_t CohFDMTBoxcar::get_candidate_frontier() const noexcept {
+    return get_searched_nsamps();
+}
 CohFDMTBoxcarMemoryUsage CohFDMTBoxcar::get_memory_usage() const noexcept {
     return m_impl->m_search->memory_usage();
 }
@@ -872,7 +902,8 @@ Backend CohFDMTBoxcar::backend() const noexcept {
     return m_impl->m_exec.backend;
 }
 int CohFDMTBoxcar::nthreads() const noexcept {
-    return std::max(1, m_impl->m_exec.nthreads);
+    return backend() == Backend::kCPU ? std::max(1, m_impl->m_exec.nthreads)
+                                      : 1;
 }
 int CohFDMTBoxcar::device() const noexcept {
     return backend() == Backend::kCPU ? -1 : m_impl->m_exec.device;
@@ -888,6 +919,16 @@ std::string CohFDMTBoxcar::summary() const {
         planes.empty() ? 0 : planes[0].widths.size(), b.max_boxcar, b.wtsp,
         b.detect_thresh, b.noise_sigma, get_lead_in_nsamps(),
         get_plan().get_ndm_coh(), get_plan().get_ndm_fine());
+    const auto msamp = get_plan().get_msamp();
+    if (static_cast<double>(b.max_boxcar) / static_cast<double>(msamp) > 0.1) {
+        out += fmt::format(
+            "Note: max_boxcar ({}) is {:.1f}% of block msamp ({}); per-block "
+            "mean subtraction removes ~w/msamp of wide-pulse flux\n",
+            b.max_boxcar,
+            100.0 * static_cast<double>(b.max_boxcar) /
+                static_cast<double>(msamp),
+            msamp);
+    }
     return out;
 }
 

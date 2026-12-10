@@ -567,6 +567,12 @@ void FDMTPlan::Impl::make_plan_iter0(
         ncoords += ndt_sub;
     }
 
+    if (m_mode != FDMTMode::kValid && max_dt_overall >= m_nsamps) {
+        throw std::invalid_argument(fmt::format(
+            "FDMT: level-0 delay ({}) must be < nsamps ({}) in mode '{}'",
+            max_dt_overall, m_nsamps, fdmt_mode_to_string(m_mode)));
+    }
+
     const auto [ndt_min_it, ndt_max_it] = std::minmax_element(
         m_container.grids[i_iter].begin(), m_container.grids[i_iter].end(),
         [](const auto& a, const auto& b) { return a.ndt < b.ndt; });
@@ -596,6 +602,15 @@ void FDMTPlan::Impl::make_level0_boxes() {
         if (m_container.level0_max_box_s >= (SizeType{1} << 29U)) {
             throw std::invalid_argument(
                 "FDMT: level-0 box width exceeds 2^29 samples");
+        }
+        if (m_mode != FDMTMode::kValid &&
+            (m_container.level0_max_box_s >= m_nsamps ||
+             m_container.level0_causal_delay >= m_nsamps)) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT: level-0 box extent (box_s={}, causal_delay={}) must be "
+                "< nsamps ({}) in mode '{}'",
+                m_container.level0_max_box_s, m_container.level0_causal_delay,
+                m_nsamps, fdmt_mode_to_string(m_mode)));
         }
         return;
     }

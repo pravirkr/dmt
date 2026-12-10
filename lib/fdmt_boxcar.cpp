@@ -114,18 +114,21 @@ public:
         if (build_now) {
             const auto res = try_build(max_memory);
             if (!res.ok) {
-                throw std::invalid_argument(res.error);
+                detail::throw_memory_budget_error(res.error, res.needed,
+                                                  max_memory);
             }
             finalize_build(estimate_only);
         }
     }
 
-    /// Tries to pick and build (deferred) an engine within `budget`. Never
-    /// throws for a budget miss (non-budget errors still throw).
+    /// Tries to pick and build (deferred) an engine within `budget` (0 =
+    /// unlimited). Never throws for a budget miss (non-budget errors still
+    /// throw).
     BuildResult try_build(SizeType budget) {
         engine.reset();
-        max_memory = budget;
-        if (fixed >= budget) {
+        max_memory                = budget;
+        const SizeType eff_budget = detail::effective_memory_budget(budget);
+        if (budget > 0 && fixed >= budget) {
             return {
                 .ok     = false,
                 .needed = fixed + 1,
@@ -134,8 +137,7 @@ public:
                     "over max_memory_bytes ({:.2f} GiB); lower max_boxcar or "
                     "max_candidates (or max_cands_per_dm with kKeepBrightest), "
                     "or raise the budget",
-                    static_cast<double>(fixed) / (1 << 30),
-                    static_cast<double>(budget) / (1 << 30)),
+                    detail::bytes_to_gib(fixed), detail::bytes_to_gib(budget)),
             };
         }
         detail::FDMTEngineConfig cfg{
@@ -153,7 +155,7 @@ public:
                          plan.get_niters() - plan.get_subband_depth()),
             .search_upper_levels = plan.get_subband_depth() > 0,
             .search_nbits        = config.input_nbits,
-            .max_memory_bytes    = budget - fixed,
+            .max_memory_bytes    = budget == 0 ? SizeType{0} : (budget - fixed),
             .search_only         = true,
             // Candidates are sized, not allocated: only the chosen one is.
             .defer_allocation = true,
@@ -215,14 +217,14 @@ public:
             if (!res.ok) {
                 return fail_fdmt(res);
             }
-            if (used > budget && chunk == 0 && cfg.mode == FDMTMode::kValid &&
-                exec.backend == Backend::kCPU &&
+            if (used > eff_budget && chunk == 0 &&
+                cfg.mode == FDMTMode::kValid && exec.backend == Backend::kCPU &&
                 detail::is_skewed_path(engine->path())) {
                 const SizeType boxcar_actual =
                     used > fdmt_bytes ? used - fdmt_bytes : SizeType{0};
                 boxcar_est = std::max(boxcar_est, boxcar_actual);
-                if (boxcar_actual < budget) {
-                    const SizeType exact_budget = budget - boxcar_actual;
+                if (boxcar_actual < eff_budget) {
+                    const SizeType exact_budget = eff_budget - boxcar_actual;
                     if (exact_budget < cfg.max_memory_bytes) {
                         cfg.max_memory_bytes = exact_budget;
                         engine.reset();
@@ -233,10 +235,10 @@ public:
                     }
                 }
             }
-            while (used > budget && chunk == 0 &&
+            while (used > eff_budget && chunk == 0 &&
                    cfg.mode == FDMTMode::kValid &&
                    engine->chunk_nsamps() > 256) {
-                const SizeType excess = used - budget;
+                const SizeType excess = used - eff_budget;
                 cfg.chunk_nsamps      = engine->chunk_nsamps() / 2;
                 cfg.max_memory_bytes  = cfg.max_memory_bytes > excess
                                             ? cfg.max_memory_bytes - excess
@@ -247,7 +249,7 @@ public:
                     return fail_fdmt(res);
                 }
             }
-            if (used > budget) {
+            if (used > eff_budget) {
                 // The FDMT fit its share on its larger path (CPU tree, GPU
                 // unskewed direct levels), the whole engine did not.
                 return over(used, !detail::is_skewed_path(engine->path()));
@@ -306,7 +308,7 @@ public:
                 }
             };
             const auto choice = detail::choose_gpu_search(
-                list, budget, plan.get_nsamps(), measure);
+                list, eff_budget, plan.get_nsamps(), measure);
             if (!choice.index) {
                 if (choice.min_needed == std::numeric_limits<SizeType>::max() &&
                     unavailable) {
@@ -319,7 +321,7 @@ public:
             pick.chunk = std::min(pick.chunk, plan.get_nsamps());
             if (last != pick) {
                 const auto rebuilt = build_at(pick);
-                if (!rebuilt || *rebuilt > budget) {
+                if (!rebuilt || *rebuilt > eff_budget) {
                     throw std::logic_error(
                         "FDMTBoxcar: the chosen configuration grew on rebuild");
                 }
@@ -645,14 +647,17 @@ public:
             (exec.backend == Backend::kCPU ? model_bytes(*model, ring(*model))
                                            : 0) +
             engine->block_noise_bytes();
-        const SizeType used = engine->memory_usage().budgeted();
-        if (used + extra > max_memory) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTBoxcar: per-call kill masks need {:.2f} GiB more, over "
-                "max_memory_bytes ({:.2f} GiB, {:.2f} GiB in use)",
-                static_cast<double>(extra) / (1 << 30),
-                static_cast<double>(max_memory) / (1 << 30),
-                static_cast<double>(used) / (1 << 30)));
+        const SizeType used   = engine->memory_usage().budgeted();
+        const SizeType needed = used + extra;
+        if (!detail::fits_memory_budget(needed, max_memory)) {
+            detail::throw_memory_budget_error(
+                fmt::format("FDMTBoxcar: per-call kill masks need {:.2f} GiB "
+                            "more, over max_memory_bytes ({:.2f} GiB, {:.2f} "
+                            "GiB in use)",
+                            detail::bytes_to_gib(extra),
+                            detail::bytes_to_gib(max_memory),
+                            detail::bytes_to_gib(used)),
+                needed, max_memory);
         }
         engine->enable_block_noise(model->support());
         noise     = std::move(model);
@@ -861,8 +866,12 @@ FDMTBoxcar::execute(DeviceSpan<const uint8_t> waterfall,
         return m_impl->engine->execute(waterfall, stream);
     });
 }
-CandidateResultView FDMTBoxcar::flush() { return m_impl->engine->flush(); }
+CandidateResultView FDMTBoxcar::flush() {
+    m_impl->drain_state.check_open("FDMTBoxcar::flush");
+    return m_impl->engine->flush();
+}
 CandidateDeviceResultView FDMTBoxcar::flush_device(Stream stream) {
+    m_impl->drain_state.check_open("FDMTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
 }

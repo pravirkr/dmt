@@ -1,10 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <complex>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -187,7 +189,7 @@ private:
             return py::type_error(fmt::format(
                 "__cuda_array_interface__: unsupported typestr '{}'", s));
         };
-        if (s.size() < 3 || s[0] == '>') { // big-endian data is not native
+        if (s.size() < 3 || (s[0] != '<' && s[0] != '|' && s[0] != '=')) {
             throw bad();
         }
         uint8_t code = 0;
@@ -210,13 +212,24 @@ private:
         default:
             throw bad();
         }
+        const std::string_view width_str(s.data() + 2, s.size() - 2);
+        if (width_str.empty() ||
+            !std::ranges::all_of(width_str, [](unsigned char ch) {
+                return ch >= '0' && ch <= '9';
+            })) {
+            throw bad();
+        }
         int bytes = 0;
         try {
-            bytes = std::stoi(s.substr(2));
+            std::size_t pos = 0;
+            bytes           = std::stoi(std::string(width_str), &pos);
+            if (pos != width_str.size()) {
+                throw bad();
+            }
         } catch (const std::exception&) {
             throw bad();
         }
-        if (bytes <= 0 || bytes > 32) {
+        if (bytes <= 0 || bytes > 16) {
             throw bad();
         }
         return {
@@ -244,23 +257,156 @@ private:
     }
 };
 
+/// Stream-ordered deferred release for generic or copied DLPack capsules:
+/// keeps the producer's capsule alive until a GPU event recorded on the
+/// consuming stream completes, so a capsule-owned temporary GPU buffer is
+/// never freed while async kernels are still queued. PyTorch and CuPy non-copy
+/// exports skip this queue entirely (zero overhead, zero host sync).
+class DeferredDLPackQueue {
+public:
+    void reap() {
+        if (!m_has_pending.load(std::memory_order_relaxed)) {
+            return;
+        }
+        std::vector<Entry> ready;
+        {
+            const std::scoped_lock lock(m_mutex);
+            auto it = m_entries.begin();
+            while (it != m_entries.end()) {
+                if (backend_detail::event_ready(it->device.backend,
+                                                it->device.id, it->event)) {
+                    ready.push_back(*it);
+                    it = m_entries.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            m_has_pending.store(!m_entries.empty(), std::memory_order_relaxed);
+        }
+        for (const auto& entry : ready) {
+            backend_detail::destroy_stream_event(
+                entry.device.backend, entry.device.id, entry.event, false);
+            release_capsules(entry.versioned, entry.unversioned);
+        }
+    }
+
+    void enqueue(Device device,
+                 Stream stream,
+                 DLManagedTensorVersioned* versioned,
+                 DLManagedTensor* unversioned) noexcept {
+        try {
+            reap();
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+        }
+        void* event = backend_detail::record_stream_event(device.backend,
+                                                          device.id, stream);
+        if (event == nullptr) {
+            backend_detail::stream_synchronize(device.backend, device.id,
+                                               stream);
+            release_capsules(versioned, unversioned);
+            return;
+        }
+        try {
+            const std::scoped_lock lock(m_mutex);
+            m_entries.push_back({.device      = device,
+                                 .event       = event,
+                                 .versioned   = versioned,
+                                 .unversioned = unversioned});
+            m_has_pending.store(true, std::memory_order_relaxed);
+        } catch (...) {
+            backend_detail::destroy_stream_event(device.backend, device.id,
+                                                 event, true);
+            release_capsules(versioned, unversioned);
+        }
+    }
+
+    void drain() {
+        std::vector<Entry> all;
+        {
+            const std::scoped_lock lock(m_mutex);
+            all.swap(m_entries);
+            m_has_pending.store(false, std::memory_order_relaxed);
+        }
+        if (all.empty()) {
+            return;
+        }
+        {
+            const py::gil_scoped_release release;
+            for (const auto& entry : all) {
+                backend_detail::destroy_stream_event(
+                    entry.device.backend, entry.device.id, entry.event, true);
+            }
+        }
+        for (const auto& entry : all) {
+            release_capsules(entry.versioned, entry.unversioned);
+        }
+    }
+
+private:
+    struct Entry {
+        Device device{};
+        void* event                         = nullptr;
+        DLManagedTensorVersioned* versioned = nullptr;
+        DLManagedTensor* unversioned        = nullptr;
+    };
+
+    static void release_capsules(DLManagedTensorVersioned* versioned,
+                                 DLManagedTensor* unversioned) noexcept {
+        if (versioned != nullptr && versioned->deleter != nullptr) {
+            versioned->deleter(versioned);
+        }
+        if (unversioned != nullptr && unversioned->deleter != nullptr) {
+            unversioned->deleter(unversioned);
+        }
+    }
+
+    std::mutex m_mutex;
+    std::atomic<bool> m_has_pending{false};
+    std::vector<Entry> m_entries;
+};
+
+inline DeferredDLPackQueue& deferred_dlpack_queue() {
+    static DeferredDLPackQueue queue;
+    return queue;
+}
+
+inline void drain_deferred_dlpack() { deferred_dlpack_queue().drain(); }
+
+/// True for libraries whose non-copied DLPack exports keep backing storage
+/// safe across async calls without deferring the capsule deleter (PyTorch via
+/// `record_stream`, CuPy via caller-held arrays / stream-ordered pool).
+inline bool is_known_async_dlpack_library(py::handle obj) {
+    const auto mod =
+        py::getattr(py::type::handle_of(obj), "__module__", py::str(""))
+            .cast<std::string>();
+    const auto top = std::string_view(mod).substr(0, mod.find('.'));
+    return top == "torch" || top == "cupy";
+}
+
 /// A device array consumed for one call: a tensor from `__dlpack__`, whose
-/// deleter runs on destruction, or a `__cuda_array_interface__` description
-/// holding a reference to its producer. Either way the memory stays valid
-/// while this lives (keep_alive() extends that past the call).
+/// deleter runs on destruction (or deferred until the consuming stream passes
+/// an event for generic / copied capsules), or a `__cuda_array_interface__`
+/// description holding a reference to its producer. Either way the memory
+/// stays valid while this lives (keep_alive() extends that past the call).
 class DeviceTensor {
 public:
     DeviceTensor() = default;
     DeviceTensor(DeviceTensor&& other) noexcept
         : m_versioned(std::exchange(other.m_versioned, nullptr)),
           m_unversioned(std::exchange(other.m_unversioned, nullptr)),
-          m_cai(std::move(other.m_cai)) {}
+          m_cai(std::move(other.m_cai)),
+          m_defer_device(other.m_defer_device),
+          m_defer_stream(other.m_defer_stream),
+          m_defer(std::exchange(other.m_defer, false)) {}
     DeviceTensor& operator=(DeviceTensor&& other) noexcept {
         if (this != &other) {
             release();
-            m_versioned   = std::exchange(other.m_versioned, nullptr);
-            m_unversioned = std::exchange(other.m_unversioned, nullptr);
-            m_cai         = std::move(other.m_cai);
+            m_versioned    = std::exchange(other.m_versioned, nullptr);
+            m_unversioned  = std::exchange(other.m_unversioned, nullptr);
+            m_cai          = std::move(other.m_cai);
+            m_defer_device = other.m_defer_device;
+            m_defer_stream = other.m_defer_stream;
+            m_defer        = std::exchange(other.m_defer, false);
         }
         return *this;
     }
@@ -358,6 +504,14 @@ public:
         return true;
     }
 
+    /// Marks this DLPack capsule for stream-ordered deferred release on
+    /// destruction (after async kernels have been queued on `stream`).
+    void defer_release_on(Device device, Stream stream) noexcept {
+        m_defer_device = device;
+        m_defer_stream = stream;
+        m_defer        = true;
+    }
+
 private:
     static void mark_used(PyObject* capsule, const char* used_name) {
         if (PyCapsule_SetName(capsule, used_name) != 0) {
@@ -365,20 +519,29 @@ private:
         }
     }
     void release() noexcept {
-        if (m_versioned != nullptr && m_versioned->deleter != nullptr) {
-            m_versioned->deleter(m_versioned);
-        }
-        if (m_unversioned != nullptr && m_unversioned->deleter != nullptr) {
-            m_unversioned->deleter(m_unversioned);
+        if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr)) {
+            deferred_dlpack_queue().enqueue(m_defer_device, m_defer_stream,
+                                            m_versioned, m_unversioned);
+        } else {
+            if (m_versioned != nullptr && m_versioned->deleter != nullptr) {
+                m_versioned->deleter(m_versioned);
+            }
+            if (m_unversioned != nullptr && m_unversioned->deleter != nullptr) {
+                m_unversioned->deleter(m_unversioned);
+            }
         }
         m_versioned   = nullptr;
         m_unversioned = nullptr;
+        m_defer       = false;
         m_cai.reset();
     }
 
     DLManagedTensorVersioned* m_versioned = nullptr;
     DLManagedTensor* m_unversioned        = nullptr;
     std::unique_ptr<CudaArrayInterface> m_cai;
+    Device m_defer_device{};
+    Stream m_defer_stream;
+    bool m_defer = false;
 };
 
 /// A Python object owning `tensor`, for memory an engine keeps using after
@@ -472,6 +635,10 @@ inline DeviceTensor DeviceTensor::consume(py::handle obj,
 /// the current stream of `like`'s array library (see dmtlib._device).
 inline std::uintptr_t resolve_stream(const py::object& stream,
                                      py::handle like) {
+    if (py::isinstance<py::bool_>(stream)) {
+        throw py::type_error(
+            "stream must be an int, a stream object, or None, not bool");
+    }
     if (py::isinstance<py::int_>(stream)) {
         return stream.cast<std::uintptr_t>();
     }
@@ -525,15 +692,24 @@ struct DeviceCall {
     /// ordered before this call's stream (an event, no host wait).
     [[nodiscard]] DeviceTensor consume(py::handle obj,
                                        std::string_view arg) const {
+        deferred_dlpack_queue().reap();
         const auto dev = gpu_device_of(obj);
-        if (!dev || !accepts(*dev)) {
+        if (!dev) {
             throw py::type_error(fmt::format(
-                "{}: {} must be a device array on {} (like the input){}", what,
-                arg, device_name(device),
-                dev ? fmt::format(", got {}", device_name(*dev)) : ""));
+                "{}: {} must be a device array on {} (like the input)", what,
+                arg, device_name(device)));
+        }
+        if (!accepts(*dev)) {
+            throw py::value_error(fmt::format(
+                "{}: {} must be a device array on {} (like the input), got {}",
+                what, arg, device_name(device), device_name(*dev)));
         }
         if (has_dlpack(obj)) {
-            return DeviceTensor::consume(obj, dlpack_stream(), stream);
+            auto t = DeviceTensor::consume(obj, dlpack_stream(), stream);
+            if (!is_known_async_dlpack_library(obj) || t.copied()) {
+                t.defer_release_on(device, native_stream());
+            }
+            return t;
         }
         auto cai = CudaArrayInterface::parse(obj, device.id);
         if (cai->stream && cuda_array_interface_sync()) {
@@ -557,11 +733,11 @@ struct DeviceCall {
                             dtype_name<T>(), dl_dtype_name(t.tensor().dtype)));
         }
         if (!t.is_c_contiguous()) {
-            throw py::type_error(
+            throw py::value_error(
                 fmt::format("{}: {} must be C-contiguous", what, arg));
         }
         if (writable && (t.read_only() || t.copied())) {
-            throw py::type_error(fmt::format(
+            throw py::value_error(fmt::format(
                 "{}: {} must be writeable in place (the producer exported a "
                 "read-only array or a copy)",
                 what, arg));
@@ -651,6 +827,25 @@ DeviceOutput device_output(const DeviceCall& call,
         array = device_helper("view")(out, count, shape_tuple);
     }
     return {.array = std::move(array), .tensor = std::move(tensor)};
+}
+
+/// Rejects overlapping byte ranges between two device tensors on the same GPU.
+inline void check_disjoint_device(const DeviceTensor& in,
+                                  const DeviceTensor& out,
+                                  std::string_view name) {
+    const auto& a = in.tensor();
+    const auto& b = out.tensor();
+    if (a.data == nullptr || b.data == nullptr) {
+        return;
+    }
+    const SizeType a_bytes =
+        in.size() * ((static_cast<SizeType>(a.dtype.bits) * a.dtype.lanes) / 8);
+    const SizeType b_bytes =
+        out.size() *
+        ((static_cast<SizeType>(b.dtype.bits) * b.dtype.lanes) / 8);
+    const auto* a_ptr = static_cast<const uint8_t*>(a.data) + a.byte_offset;
+    const auto* b_ptr = static_cast<const uint8_t*>(b.data) + b.byte_offset;
+    check_disjoint_bytes(a_ptr, a_bytes, b_ptr, b_bytes, name);
 }
 
 /// The shape of a DLPack tensor.
@@ -744,6 +939,7 @@ py::object ddmt_execute_device(Engine& eng,
         shape.insert(shape.begin(), eng.get_nbeams());
     }
     auto result = device_output<Out>(call, like, out, shape);
+    check_disjoint_device(input, result.tensor, call.what);
     {
         const py::gil_scoped_release release;
         run(call.span<const In>(input), call.span<Out>(result.tensor),

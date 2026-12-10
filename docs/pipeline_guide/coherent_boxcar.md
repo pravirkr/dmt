@@ -73,8 +73,23 @@ for s0 in range(0, nsamps_file - plan.block_nsamps + 1, plan.stride_nsamps):
 - **Results.** Each result owns its candidates, so it stays valid after the
   next call. At most `max_candidates` (capped by `max_candidates_per_plane`
   when nonzero) are kept per block. With `OverflowPolicy.KEEP_BRIGHTEST`,
-  they are the brightest.
-- **New stream.** `search.reset_history()` makes the next block block 0.
+  they are the brightest; with `OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH`,
+  narrow (`width^2 <= max_boxcar`) and wide (`width^2 > max_boxcar`) detections
+  share both the per-DM and per-block quotas with a soft-floor split so wide
+  red noise cannot crowd out narrow bursts.
+- **Frontier & new stream.** `search.candidate_frontier` (and
+  `search.get_candidate_frontier()`) reports the stream samples whose
+  candidates are complete (equal to `search.searched_nsamps`).
+  `search.reset_history()` makes the next block block 0.
+- **Finite-block normalisation (`w / N`).** Because `CohFDMT` with
+  `normalize=True` subtracts each channel's block mean over the `N` output
+  samples of a block, a boxcar sum of width `w` on white noise has variance
+  reduced by the exact factor `(1 - w / N)`. `CohFDMTBoxcar` applies this
+  factor to its noise tables so white-noise S/N stays unit-calibrated, and
+  rejects `max_boxcar >= N`. Note that a real pulse of width `w` still loses a
+  fraction `w / N` of its amplitude to the block-mean subtraction; keep
+  `max_boxcar / N <= 0.1` (use a longer block when searching very wide
+  boxcars).
 
 ### The last block
 
@@ -91,9 +106,14 @@ next `execute()` raises until `reset_history()`.
 ## Masks
 
 `execute(..., mask=..., notch=...)` takes a channel mask and notch ranges for
-one block, as `CohFDMT.execute` does. Thresholds and S/N use the noise of the
-block's live channels: kept by the constructor's `kill_mask` and the block's
-`mask`, and not dead in the data (`search.block_stats()["live"]`).
+one block, as `CohFDMT.execute` does. Set `CohFDMTConfig.remove_dc=True` to
+zero baseband DC bin 0 before power measurement, and
+`CohFDMTConfig.min_notch_bw_frac` (default `0.5`) to auto-kill fine channels
+whose surviving unnotched power fraction drops below the threshold so notch
+slivers cannot skew S/N. Thresholds and S/N use the noise of the block's live
+channels: kept by the constructor's `kill_mask` and the block's `mask`, not
+auto-killed by a notch, and not dead in the data
+(`search.block_stats()["live"]`).
 
 A block whose live channels differ from the constructor's gets its own noise
 tables. They are computed the first time that set of channels is seen, and
@@ -109,17 +129,18 @@ plan and memory estimate (`CohFDMTBoxcarPlan`, with `.plan` and `.memory`)
 without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
 returns the memory breakdown alone, and `search.memory_usage` reports the same
 right after construction. Both give a
-`CohFDMTBoxcarMemoryUsage`: the transform (`transform`), the search
-(`search`), the per-block noise tables (`tables`) and the candidate store
-(`candidates`). On a GPU, `host` is the part in host memory, and a first
-host-memory (NumPy) call lazily allocates a device copy of the input block
-(`transform["host_staging"]`, outside `max_memory_bytes`); device-array
-callers never allocate it. A nonzero `cfg.cfdmt.max_memory_bytes` bounds
-`budgeted`, which is all of it on the CPU and the device part on a GPU: an
-automatic block (`block_nsamps = 0`) is shortened to fit (subject to
-`min_useful_fraction`), and construction raises `MemoryBudgetError` (a
-`ValueError` subclass with `.required_bytes` and `.budget_bytes`) when no
-valid block fits or an explicit `block_nsamps` needs more.
+`CohFDMTBoxcarMemoryUsage`: the transform (`transform`, a
+`CohFDMTMemoryUsage`), the search (`search`), the per-block noise tables
+(`tables`) and the candidate store (`candidates`). On a GPU, `host` is the part
+in host memory, and a first host-memory (NumPy) call lazily allocates a device
+copy of the input block (`transform.host_staging`, outside `max_memory_bytes`);
+device-array callers never allocate it. A nonzero `cfg.cfdmt.max_memory_bytes`
+bounds `budgeted` (`0` means unlimited), which is all of it on the CPU and the
+device part on a GPU: an automatic block (`block_nsamps = 0`) is shortened to
+fit (subject to `min_useful_fraction`), and construction raises
+`MemoryBudgetError` (a `ValueError` subclass with `.required_bytes` and
+`.budget_bytes`) when no valid block fits or an explicit `block_nsamps` needs
+more.
 
 ## GPU and device input
 

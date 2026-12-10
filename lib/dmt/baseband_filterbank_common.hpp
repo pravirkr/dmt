@@ -40,6 +40,7 @@ struct BasebandFilterbankGeometry {
     double tbin{};
     double df{};
     double tsamp{};
+    double output_time_offset{};
     SizeType n_v{};
     SizeType hop{};
     SizeType nframes{};
@@ -158,6 +159,10 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
                        "stride_nsamps");
     g.tsamp =
         static_cast<double>(g.tscrunch) * static_cast<double>(g.hop) * g.tbin;
+    g.output_time_offset = 0.5 *
+                           (static_cast<double>((g.tscrunch - 1) * g.hop) +
+                            static_cast<double>(g.n_v - 1)) *
+                           g.tbin;
     return g;
 }
 

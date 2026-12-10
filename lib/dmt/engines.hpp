@@ -77,6 +77,26 @@ host_staging_pinned_bytes(SizeType output_bytes) noexcept {
     return output_bytes >= need ? need : 0;
 }
 
+[[nodiscard]] constexpr SizeType
+effective_memory_budget(SizeType budget) noexcept {
+    return budget == 0 ? std::numeric_limits<SizeType>::max() : budget;
+}
+
+[[nodiscard]] constexpr bool fits_memory_budget(SizeType required,
+                                                SizeType budget) noexcept {
+    return budget == 0 || required <= budget;
+}
+
+[[nodiscard]] constexpr double bytes_to_gib(SizeType bytes) noexcept {
+    return static_cast<double>(bytes) / static_cast<double>(SizeType{1} << 30U);
+}
+
+[[noreturn]] inline void throw_memory_budget_error(const std::string& message,
+                                                   SizeType required,
+                                                   SizeType budget) {
+    throw MemoryBudgetError(message, required, budget);
+}
+
 // ---------------------------------------------------------------------------
 // FDMT
 // ---------------------------------------------------------------------------
@@ -408,6 +428,10 @@ public:
                          SizeType nsamps,
                          DeviceSpan<float> dmt,
                          Stream stream);
+    virtual void execute_time_major(DeviceSpan<const uint8_t> filterbank_packed,
+                                    SizeType nsamps,
+                                    DeviceSpan<float> dmt,
+                                    Stream stream);
     virtual void save_history(DeviceSpan<float> out, Stream stream) const;
     virtual void load_history(DeviceSpan<const float> in, Stream stream);
 
@@ -419,7 +443,11 @@ public:
     /// "nufft", "piecewise_nufft" or "brute": how the grid's trials are
     /// summed, the same on every backend (a GPU engine transforms a run
     /// too long for shared memory as equal NUFFT sub-runs).
-    [[nodiscard]] virtual std::string_view method_used() const noexcept    = 0;
+    [[nodiscard]] virtual std::string_view method_used() const noexcept = 0;
+    /// Final trial DMs evaluated by this engine (exact arithmetic progression
+    /// on NUFFT runs; requested plan DMs on brute-force trials).
+    [[nodiscard]] virtual const std::vector<double>&
+    dm_grid_final() const noexcept                                         = 0;
     [[nodiscard]] virtual DDMTFFTMemoryUsage memory_usage() const noexcept = 0;
     // Estimate-only engines: sizes what a cold stream of calls of `nsamps`
     // holds once warm, replaying the calls' buffer requests.
@@ -533,6 +561,7 @@ public:
                          Stream stream);
     virtual void execute(DeviceSpan<const uint8_t> packed,
                          SizeType nbits,
+                         bool time_major,
                          DeviceSpan<float> dmt,
                          Stream stream);
     virtual void reset(DeviceSpan<const float> waterfall,

@@ -189,6 +189,7 @@ SizeType CohFDMT::get_buffer_size() const noexcept {
     return m_impl->m_plan->get_buffer_size();
 }
 plans::CohFDMTMemoryUsage CohFDMT::get_memory_usage() const noexcept {
+    const std::scoped_lock lock(m_impl->m_mutex);
     return m_impl->m_engine->memory_usage();
 }
 std::string CohFDMT::summary() const {
@@ -219,6 +220,13 @@ CohFDMT::estimate_memory(const CohFDMTConfig& config,
                          std::span<const uint8_t> kill_mask) {
     const Impl impl(config, exec, kill_mask, true);
     return impl.m_engine->memory_usage();
+}
+
+CohFDMTPlanEstimate CohFDMT::estimate_plan(const CohFDMTConfig& config,
+                                           Exec exec,
+                                           std::span<const uint8_t> kill_mask) {
+    const Impl impl(config, exec, kill_mask, true);
+    return {.plan = *impl.m_plan, .memory = impl.m_engine->memory_usage()};
 }
 
 CohFDMTBlockStats CohFDMT::get_block_stats() const {

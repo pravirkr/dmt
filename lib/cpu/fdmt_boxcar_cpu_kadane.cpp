@@ -329,13 +329,12 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
 }
 
 template <typename T, typename C, bool Noise>
-void FDMTBoxcarCpuEngine::lazy_score_tile(
-    SizeType row_idx,
-    SizeType beam,
-    const FDMTSearchInput& in,
-    SizeType t0,
-    SizeType n,
-    const TileTables* precomputed_tables) {
+void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
+                                          SizeType beam,
+                                          const FDMTSearchInput& in,
+                                          SizeType t0,
+                                          SizeType n,
+                                          RowPrefixState& st) {
     const auto tid = static_cast<SizeType>(omp_get_thread_num());
     using Prefix = std::conditional_t<std::is_integral_v<T>, uint64_t, double>;
     Prefix* prefix       = nullptr;
@@ -359,11 +358,66 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(
     const bool root         = plane.level == m_plan.get_niters();
     const SizeType ring0    = boxcar_ring0(in, row);
     const SizeType lookback = m_width - 1;
+    const SizeType runway   = m_prefix_stride - lookback - 1;
     const uint64_t start    = in.sample_begin + t0;
 
+    // Incremental O(N) prefix maintenance across triggered tiles of this row:
+    // each sample of the chunk is added at most once. Float rows accumulate
+    // uninterrupted in double from sample_begin - lookback (bit-identical to
+    // kPrefix); integer rows rebase on slides so uint64_t never wraps.
     const Prefix* tile_prefix = prefix;
-    if constexpr (!std::is_integral_v<T>) {
-        if (t0 + n <= m_kadane_exact_prefix_cap) {
+    if constexpr (std::is_integral_v<T>) {
+        if (!st.initialized || t0 > st.valid_to + lookback) {
+            prefix[0] = Prefix{0};
+            if (t0 >= lookback) {
+                prefix_tile<T>(in, row, beam, root, ring0, t0 - lookback,
+                               lookback + n, prefix);
+            } else {
+                const SizeType pre_in = lookback - t0;
+                const SizeType cold =
+                    in.sample_begin >= pre_in
+                        ? SizeType{0}
+                        : (pre_in - static_cast<SizeType>(in.sample_begin));
+                for (SizeType j = 0; j < cold; ++j) {
+                    prefix[j + 1] = Prefix{0};
+                }
+                if (cold < pre_in) {
+                    const SizeType from_carry = pre_in - cold;
+                    auto slot                 = static_cast<SizeType>(
+                        (in.sample_begin - from_carry) % m_width);
+                    for (SizeType j = cold; j < pre_in; ++j) {
+                        prefix[j + 1] = prefix[j] + carry[slot];
+                        slot          = (slot + 1 == m_width) ? 0 : (slot + 1);
+                    }
+                }
+                prefix_tile<T>(in, row, beam, root, ring0, 0, t0 + n,
+                               prefix + pre_in);
+            }
+            st.buf_base    = t0;
+            st.valid_to    = t0 + n;
+            st.initialized = true;
+            tile_prefix    = prefix;
+        } else if (t0 + n - st.buf_base <= runway) {
+            prefix_tile<T>(in, row, beam, root, ring0, st.valid_to,
+                           (t0 + n) - st.valid_to,
+                           prefix + lookback + (st.valid_to - st.buf_base));
+            st.valid_to = t0 + n;
+            tile_prefix = prefix + (t0 - st.buf_base);
+        } else {
+            const SizeType shift    = t0 - st.buf_base;
+            const SizeType keep_cnt = lookback + 1 - (t0 - st.valid_to);
+            const uint64_t base_val = prefix[shift];
+            for (SizeType j = 0; j < keep_cnt; ++j) {
+                prefix[j] = prefix[shift + j] - base_val;
+            }
+            st.buf_base = t0;
+            prefix_tile<T>(in, row, beam, root, ring0, st.valid_to,
+                           (t0 + n) - st.valid_to, prefix + (keep_cnt - 1));
+            st.valid_to = t0 + n;
+            tile_prefix = prefix;
+        }
+    } else {
+        if (!st.initialized) {
             const uint64_t first = in.sample_begin;
             prefix[0]            = 0.0;
             const SizeType cold =
@@ -380,37 +434,42 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(
                     slot          = (slot + 1 == m_width) ? 0 : (slot + 1);
                 }
             }
-            prefix_tile<T>(in, row, beam, root, ring0, 0, t0 + n,
-                           prefix + lookback);
-            tile_prefix = prefix + t0;
+            st.buf_base    = 0;
+            st.valid_to    = 0;
+            st.initialized = true;
         }
-    }
-    if (tile_prefix == prefix &&
-        (std::is_integral_v<T> || t0 + n > m_kadane_exact_prefix_cap)) {
-        prefix[0] = Prefix{0};
-        if (t0 >= lookback) {
-            prefix_tile<T>(in, row, beam, root, ring0, t0 - lookback,
-                           lookback + n, prefix);
+        if (t0 + n - st.buf_base <= runway) {
+            prefix_tile<T>(in, row, beam, root, ring0, st.valid_to,
+                           (t0 + n) - st.valid_to,
+                           prefix + lookback + (st.valid_to - st.buf_base));
+            st.valid_to = t0 + n;
+            tile_prefix = prefix + (t0 - st.buf_base);
+        } else if (t0 <= st.valid_to + lookback) {
+            const SizeType shift    = t0 - st.buf_base;
+            const SizeType keep_cnt = lookback + 1 - (t0 - st.valid_to);
+            std::copy(prefix + shift, prefix + shift + keep_cnt, prefix);
+            st.buf_base = t0;
+            prefix_tile<T>(in, row, beam, root, ring0, st.valid_to,
+                           (t0 + n) - st.valid_to, prefix + (keep_cnt - 1));
+            st.valid_to = t0 + n;
+            tile_prefix = prefix;
         } else {
-            const SizeType pre_in = lookback - t0;
-            const SizeType cold =
-                in.sample_begin >= pre_in
-                    ? SizeType{0}
-                    : (pre_in - static_cast<SizeType>(in.sample_begin));
-            for (SizeType j = 0; j < cold; ++j) {
-                prefix[j + 1] = Prefix{0};
+            double acc   = prefix[lookback + (st.valid_to - st.buf_base)];
+            SizeType pos = st.valid_to;
+            const SizeType target = t0 - lookback;
+            while (pos < target) {
+                const SizeType step = std::min(runway, target - pos);
+                prefix[0]           = acc;
+                prefix_tile<T>(in, row, beam, root, ring0, pos, step, prefix);
+                acc = prefix[step];
+                pos += step;
             }
-            if (cold < pre_in) {
-                const SizeType from_carry = pre_in - cold;
-                auto slot                 = static_cast<SizeType>(
-                    (in.sample_begin - from_carry) % m_width);
-                for (SizeType j = cold; j < pre_in; ++j) {
-                    prefix[j + 1] = prefix[j] + carry[slot];
-                    slot          = (slot + 1 == m_width) ? 0 : (slot + 1);
-                }
-            }
-            prefix_tile<T>(in, row, beam, root, ring0, 0, t0 + n,
-                           prefix + pre_in);
+            prefix[0] = acc;
+            prefix_tile<T>(in, row, beam, root, ring0, target, lookback + n,
+                           prefix);
+            st.buf_base = t0;
+            st.valid_to = t0 + n;
+            tile_prefix = prefix;
         }
     }
 
@@ -421,19 +480,16 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(
                     ? plane.integer_thresh_lut.data() + (dm * m_filters)
                     : nullptr,
     };
-    local_tables.screen_ithr     = local_tables.ithr;
-    const TileTables* tables_ptr = &local_tables;
+    local_tables.screen_ithr = local_tables.ithr;
     if constexpr (!std::is_integral_v<T> || Noise) {
-        if (precomputed_tables != nullptr) {
-            tables_ptr = precomputed_tables;
-        } else if (m_noise_ring.enabled()) {
+        if (m_noise_ring.enabled()) {
             (void)tile_tables(plane, dm, row_idx, start, n, tid, local_tables);
         }
     }
 
     auto* peaks = m_peaks.data() + (index * m_peak_count);
     score_tile<T, Prefix, Noise>(plane, dm, row, beam, tile_prefix, lookback,
-                                 start, n, peaks, row_idx, *tables_ptr);
+                                 start, n, peaks, row_idx, local_tables);
     bool any_open = false;
     if (m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
         any_open = std::any_of(peaks, peaks + m_peak_count,
@@ -502,10 +558,20 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                    lane_in[q1].nsamps == total_nsamps) {
                 ++q1;
             }
-            const SizeType sub_n = q1 - q0;
-            const SizeType r_off = b_lo + q0;
+            const SizeType sub_n  = q1 - q0;
+            const SizeType r_off  = b_lo + q0;
+            const SizeType ntiles = (total_nsamps + kGateTile - 1) / kGateTile;
+            std::array<uint32_t, 256> hit_stack{};
+            std::vector<uint32_t> hit_heap;
+            uint32_t* hit_masks = hit_stack.data();
+            if (ntiles > hit_stack.size()) {
+                hit_heap.resize(ntiles, 0U);
+                hit_masks = hit_heap.data();
+            }
+            uint32_t any_hit = 0U;
 
-            for (SizeType t0 = 0; t0 < total_nsamps; t0 += kGateTile) {
+            SizeType ti = 0;
+            for (SizeType t0 = 0; t0 < total_nsamps; t0 += kGateTile, ++ti) {
                 const SizeType n = std::min(kGateTile, total_nsamps - t0);
                 std::array<SizeType, kBatch> fv{};
                 bool any_fv = false;
@@ -557,7 +623,6 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
 
                     // Per-call masks: the tile's integer cutoffs give the
                     // lanes' cuts at the plan's fixed biases.
-                    std::array<TileTables, kBatch> lane_tables{};
                     const int32_t* icut_ptr = m_kadane_plan.icut.data() + r_off;
                     SizeType icut_stride    = rs;
                     if (m_noise_ring.enabled()) {
@@ -572,16 +637,16 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                             const SizeType dm = r - m_offsets[p];
                             const uint64_t s0 =
                                 lane_in[q0 + l].sample_begin + t0;
+                            TileTables tbl{};
                             (void)tile_tables(m_planes[p], dm, r, s0, n, tid,
-                                              lane_tables[l]);
+                                              tbl);
                             const uint64_t* ctor_ithr =
                                 m_planes[p].integer_thresh_lut.data() +
                                 (dm * m_filters);
-                            if (lane_tables[l].screen_ithr != ctor_ithr) {
+                            if (tbl.screen_ithr != ctor_ithr) {
                                 any_custom = true;
                                 m_kadane_plan.recompute_row_icuts(
-                                    r, {lane_tables[l].screen_ithr, m_filters},
-                                    r_cuts);
+                                    r, {tbl.screen_ithr, m_filters}, r_cuts);
                                 for (SizeType k = 0; k < nb; ++k) {
                                     thr_icuts[(k * kBatch) + l] = r_cuts[k];
                                 }
@@ -623,22 +688,8 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         }
                     }
 
-                    for (SizeType l = 0; l < sub_n; ++l) {
-                        const SizeType r   = r_off + l;
-                        const SizeType idx = (beam * m_rows.size()) + r;
-                        const bool hit =
-                            ((hit_mask >> static_cast<uint32_t>(l)) & 1U) != 0U;
-                        if (hit || m_open[idx] != 0U) {
-                            if (m_noise_ring.enabled()) {
-                                lazy_score_tile<uint64_t, uint32_t, true>(
-                                    r, beam, lane_in[q0 + l], t0, n,
-                                    &lane_tables[l]);
-                            } else {
-                                lazy_score_tile<uint64_t, uint32_t>(
-                                    r, beam, lane_in[q0 + l], t0, n, nullptr);
-                            }
-                        }
-                    }
+                    hit_masks[ti] = hit_mask;
+                    any_hit |= hit_mask;
                 } else {
                     std::array<const float*, kBatch> ptrs{};
                     float* scratch =
@@ -655,7 +706,6 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         }
                     }
 
-                    std::array<TileTables, kBatch> lane_tables{};
                     const float* cut_ptr = m_kadane_plan.cut.data() + r_off;
                     SizeType cut_stride  = rs;
                     if (m_noise_ring.enabled()) {
@@ -670,8 +720,9 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                             const SizeType dm = r - m_offsets[p];
                             const uint64_t s0 =
                                 lane_in[q0 + l].sample_begin + t0;
+                            TileTables tbl{};
                             const float* screen_thr = tile_tables(
-                                m_planes[p], dm, r, s0, n, tid, lane_tables[l]);
+                                m_planes[p], dm, r, s0, n, tid, tbl);
                             const float* ctor_thr =
                                 m_planes[p].raw_thresh_lut.data() +
                                 (dm * m_filters);
@@ -683,8 +734,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                                     // one (as init_kadane()).
                                     float* eff =
                                         m_screen_eff.data() + (tid * m_filters);
-                                    const uint64_t* ithr =
-                                        lane_tables[l].screen_ithr;
+                                    const uint64_t* ithr = tbl.screen_ithr;
                                     for (SizeType f = 0; f < m_filters; ++f) {
                                         eff[f] = screen_thr[f];
                                         if (ithr[f] != UINT64_MAX) {
@@ -768,35 +818,50 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         }
                     }
 
-                    for (SizeType l = 0; l < sub_n; ++l) {
-                        const SizeType r   = r_off + l;
-                        const SizeType idx = (beam * m_rows.size()) + r;
-                        const bool hit =
-                            ((hit_mask >> static_cast<uint32_t>(l)) & 1U) != 0U;
-                        if (hit || m_open[idx] != 0U) {
-                            if (m_config.input_nbits == 32) {
-                                lazy_score_tile<float, float>(
-                                    r, beam, lane_in[q0 + l], t0, n,
-                                    m_noise_ring.enabled() ? &lane_tables[l]
-                                                           : nullptr);
-                            } else if (m_noise_ring.enabled()) {
-                                if (m_carry32) {
-                                    lazy_score_tile<uint64_t, uint32_t, true>(
-                                        r, beam, lane_in[q0 + l], t0, n,
-                                        &lane_tables[l]);
-                                } else {
-                                    lazy_score_tile<uint64_t, uint64_t, true>(
-                                        r, beam, lane_in[q0 + l], t0, n,
-                                        &lane_tables[l]);
-                                }
-                            } else if (m_carry32) {
-                                lazy_score_tile<uint64_t, uint32_t>(
-                                    r, beam, lane_in[q0 + l], t0, n, nullptr);
-                            } else {
-                                lazy_score_tile<uint64_t, uint64_t>(
-                                    r, beam, lane_in[q0 + l], t0, n, nullptr);
-                            }
+                    hit_masks[ti] = hit_mask;
+                    any_hit |= hit_mask;
+                }
+            }
+
+            // Stage 2: run triggered (or open-excursion) rows one at a time so
+            // each row owns the thread's prefix buffer and extends it
+            // incrementally in O(N) over the chunk.
+            for (SizeType l = 0; l < sub_n; ++l) {
+                const SizeType r   = r_off + l;
+                const SizeType idx = (beam * m_rows.size()) + r;
+                const bool lane_hit =
+                    ((any_hit >> static_cast<uint32_t>(l)) & 1U) != 0U;
+                if (!lane_hit && m_open[idx] == 0U) {
+                    continue;
+                }
+                RowPrefixState prefix_state{};
+                SizeType tile_i = 0;
+                for (SizeType t0 = 0; t0 < total_nsamps;
+                     t0 += kGateTile, ++tile_i) {
+                    const SizeType n = std::min(kGateTile, total_nsamps - t0);
+                    const bool hit =
+                        ((hit_masks[tile_i] >> static_cast<uint32_t>(l)) &
+                         1U) != 0U;
+                    if (!hit && m_open[idx] == 0U) {
+                        continue;
+                    }
+                    if (m_config.input_nbits == 32) {
+                        lazy_score_tile<float, float>(r, beam, lane_in[q0 + l],
+                                                      t0, n, prefix_state);
+                    } else if (m_noise_ring.enabled()) {
+                        if (m_carry32) {
+                            lazy_score_tile<uint64_t, uint32_t, true>(
+                                r, beam, lane_in[q0 + l], t0, n, prefix_state);
+                        } else {
+                            lazy_score_tile<uint64_t, uint64_t, true>(
+                                r, beam, lane_in[q0 + l], t0, n, prefix_state);
                         }
+                    } else if (m_carry32) {
+                        lazy_score_tile<uint64_t, uint32_t>(
+                            r, beam, lane_in[q0 + l], t0, n, prefix_state);
+                    } else {
+                        lazy_score_tile<uint64_t, uint64_t>(
+                            r, beam, lane_in[q0 + l], t0, n, prefix_state);
                     }
                 }
             }

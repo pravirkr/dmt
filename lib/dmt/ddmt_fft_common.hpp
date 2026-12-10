@@ -77,7 +77,9 @@ struct DelayModel {
     /// constant delay offset.
     [[nodiscard]] SizeType out_start() const noexcept { return guard + offset; }
 
-    DelayModel(const plans::DDMTPlan& plan, SizeType guard_samples)
+    DelayModel(const plans::DDMTPlan& plan,
+               SizeType guard_samples,
+               DDMTFFTMethod method = DDMTFFTMethod::kBrute)
         : guard(guard_samples) {
         const auto& pc     = plan.get_container();
         const auto nchans  = plan.get_nchans();
@@ -107,6 +109,18 @@ struct DelayModel {
             }
         }
         detect_runs();
+        if (method == DDMTFFTMethod::kNUFFT) {
+            // Only snap runs that actually execute through the NUFFT; brute-
+            // force trials keep their exact requested DMs.
+            for (const auto& r : runs) {
+                if (r.count > 1 && nufft_run(r, /*explicit_nufft=*/true)) {
+                    for (SizeType q = 0; q < r.count; ++q) {
+                        dm[r.begin + q] =
+                            r.dm0 + (r.ddm * static_cast<double>(q));
+                    }
+                }
+            }
+        }
         double max_dm = 0.0;
         for (const auto v : dm) {
             max_dm = std::max(max_dm, v);
@@ -118,7 +132,8 @@ struct DelayModel {
             max_neg = std::max(max_neg, -rate[c]);
         }
         max_tau = max_dm * std::max(max_pos, max_neg);
-        offset  = pc.time_offset;
+        offset  = std::max(pc.time_offset,
+                           static_cast<SizeType>(std::ceil(max_dm * max_neg)));
         max_delay =
             offset + static_cast<SizeType>(std::ceil(max_dm * max_pos)) + guard;
     }
@@ -133,12 +148,14 @@ struct DelayModel {
 
 private:
     // Float plan grids are dm0 + i * step rounded to float: allow that
-    // rounding (a few ulp of the largest DM) plus 1e-3 of the spacing.
+    // rounding (a few ulp of the largest DM) plus 1e-3 of the spacing,
+    // capped at 5% of the spacing so a fine non-uniform grid at high DM is
+    // never collapsed into a single uniform run.
     [[nodiscard]] static double run_tol(double step, double a, double b) {
-        return std::max(
-            1.0E-3 * step,
+        const double ulp_tol =
             8.0 * static_cast<double>(std::numeric_limits<float>::epsilon()) *
-                std::max(std::abs(a), std::abs(b)));
+            std::max(std::abs(a), std::abs(b));
+        return std::min(5.0E-2 * step, std::max(1.0E-3 * step, ulp_tol));
     }
 
     // True if dm[i..j] lies within tolerance of its endpoint line.
@@ -191,9 +208,6 @@ private:
             UniformRun r{.begin = i, .count = j - i + 1, .dm0 = dm[i]};
             if (r.count > 1) {
                 r.ddm = (dm[j] - dm[i]) / static_cast<double>(j - i);
-                for (SizeType q = 0; q < r.count; ++q) {
-                    dm[i + q] = r.dm0 + (r.ddm * static_cast<double>(q));
-                }
             }
             runs.push_back(r);
             i = j + 1;

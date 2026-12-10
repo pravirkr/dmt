@@ -190,7 +190,7 @@ public:
                 "noverlap={}, nfft={})",
                 m_groups.size(), nbin, noverlap, nfft));
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         m_step   = m_nbin - (2 * m_noverlap);
         m_nsamps = (m_nfft * m_step) + (2 * m_noverlap);
         m_nsub   = 0;
@@ -285,7 +285,7 @@ public:
                                        : valid[k]};
             }
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         // The descriptors hold this call's pointers; the (pageable) copy is
         // staged by the runtime before cudaMemcpyAsync returns.
         gpu_utils::check_gpu_call(
@@ -296,7 +296,7 @@ public:
     }
 
     const double* stats(cudaStream_t stream) {
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         stats_kernel<<<static_cast<unsigned>(m_nsub), fourier_gpu::kBlock, 0,
                        stream>>>(m_partials.data(), m_nfft * ntiles() * kWarps,
                                  m_stats.data());
@@ -327,7 +327,7 @@ public:
         if (sub_begin == sub_end) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         const auto nsub = sub_end - sub_begin;
         const auto rows = nsub * m_nfft;
         const dim3 grid(static_cast<unsigned>(ntiles()),

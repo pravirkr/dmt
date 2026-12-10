@@ -1020,4 +1020,221 @@ TEST_CASE("FDMT (gpu) chunked execution matches whole blocks",
         std::logic_error);
 }
 
+TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
+          "[fdmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const Device dev      = {.backend = exec.backend, .id = exec.device};
+    const SizeType nchans = 32;
+    const SizeType nsamps = 256;
+    const IndexType dt    = 32;
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt);
+
+    cudaStream_t s_a = nullptr;
+    cudaStream_t s_b = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&s_a, cudaStreamNonBlocking) ==
+            cudaSuccess);
+    REQUIRE(cudaStreamCreateWithFlags(&s_b, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    constexpr SizeType kBlocks = 4;
+    std::mt19937 gen(20261208);
+    std::uniform_int_distribution<int> dis(0, 7);
+    std::vector<std::vector<float>> h_in(kBlocks,
+                                         std::vector<float>(nchans * nsamps));
+    std::vector<thrust::device_vector<float>> d_in(kBlocks);
+    for (SizeType b = 0; b < kBlocks; ++b) {
+        for (float& v : h_in[b]) {
+            v = static_cast<float>(dis(gen));
+        }
+        d_in[b].assign(h_in[b].begin(), h_in[b].end());
+    }
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    const SizeType out_n = plan.get_dmt_size();
+    std::vector<std::vector<float>> ref_out(kBlocks, std::vector<float>(out_n));
+    {
+        FDMT ref(plan, true, exec, 1);
+        for (SizeType b = 0; b < kBlocks; ++b) {
+            ref.execute(std::span<const float>(h_in[b]),
+                        std::span<float>(ref_out[b]));
+        }
+    }
+
+    // Alternating non-blocking streams without host sync between blocks.
+    {
+        FDMT eng(plan, true, exec, 1);
+        std::vector<thrust::device_vector<float>> d_out(kBlocks);
+        for (SizeType b = 0; b < kBlocks; ++b) {
+            d_out[b].resize(out_n);
+            const Stream st{(b % 2 == 0) ? s_a : s_b};
+            eng.execute(
+                DeviceSpan<const float>(
+                    thrust::raw_pointer_cast(d_in[b].data()), d_in[b].size(),
+                    dev),
+                DeviceSpan<float>(thrust::raw_pointer_cast(d_out[b].data()),
+                                  d_out[b].size(), dev),
+                st);
+        }
+        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+        for (SizeType b = 0; b < kBlocks; ++b) {
+            std::vector<float> got(out_n);
+            thrust::copy(d_out[b].begin(), d_out[b].end(), got.begin());
+            REQUIRE_THAT(got, Catch::Matchers::Equals(ref_out[b]));
+        }
+        // Engine-owned non-blocking reset_history() leaves state cleanly cold.
+        eng.reset_history();
+        thrust::device_vector<float> d_cold(out_n);
+        eng.execute(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[0].data()),
+                                    d_in[0].size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_cold.data()),
+                              d_cold.size(), dev),
+            Stream{s_b});
+        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+        std::vector<float> got_cold(out_n);
+        thrust::copy(d_cold.begin(), d_cold.end(), got_cold.begin());
+        REQUIRE_THAT(got_cold, Catch::Matchers::Equals(ref_out[0]));
+    }
+
+    // Multi-stream stepper + save_history / load_history across streams.
+    {
+        FDMT eng(plan, true, exec, 1, kFDMTAutoFuse, true, nsamps);
+        FDMT copy_eng(plan, true, exec, 1, kFDMTAutoFuse, true, nsamps);
+        thrust::device_vector<float> d_out0(out_n);
+        thrust::device_vector<float> d_out1(out_n);
+        thrust::device_vector<float> d_hist(eng.history_state_size());
+
+        eng.reset(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[0].data()),
+                                    d_in[0].size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out0.data()),
+                              d_out0.size(), dev),
+            Stream{s_a});
+        eng.advance(1, Stream{s_b});
+        eng.advance(2, Stream{s_a});
+        eng.finalize(Stream{s_b});
+        eng.save_history(
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_hist.data()),
+                              d_hist.size(), dev),
+            Stream{s_a});
+        // Order copy_eng's load on s_b after eng's save on s_a via stream_wait.
+        stream_wait(exec.backend, exec.device, Stream{s_b}, Stream{s_a});
+        copy_eng.load_history(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_hist.data()),
+                                    d_hist.size(), dev),
+            Stream{s_b});
+        copy_eng.execute(
+            DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[1].data()),
+                                    d_in[1].size(), dev),
+            DeviceSpan<float>(thrust::raw_pointer_cast(d_out1.data()),
+                              d_out1.size(), dev),
+            Stream{s_a});
+        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+
+        std::vector<float> got0(out_n);
+        std::vector<float> got1(out_n);
+        thrust::copy(d_out0.begin(), d_out0.end(), got0.begin());
+        thrust::copy(d_out1.begin(), d_out1.end(), got1.begin());
+        REQUIRE_THAT(got0, Catch::Matchers::Equals(ref_out[0]));
+        REQUIRE_THAT(got1, Catch::Matchers::Equals(ref_out[1]));
+    }
+
+    REQUIRE(cudaStreamDestroy(s_a) == cudaSuccess);
+    REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
+}
+
+TEST_CASE("FDMT GPU direct levels match tree on DC-offset and integer floats",
+          "[fdmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec         = test::gpu_exec();
+    const float f_min       = 1200.0F;
+    const float f_max       = 1600.0F;
+    const SizeType nchans   = 256;
+    const SizeType nsamps   = 4096;
+    const float tsamp       = 64e-6F;
+    const IndexType dt_max  = 256;
+    const SizeType wf_elems = nchans * nsamps;
+
+    std::mt19937 gen(20261208U);
+    std::normal_distribution<float> norm(128.0F, 1.0F);
+    std::vector<float> wf_dc(wf_elems);
+    for (auto& v : wf_dc) {
+        v = norm(gen);
+    }
+    std::uniform_int_distribution<uint32_t> u16(0U, 65535U);
+    std::vector<float> wf_i16(wf_elems);
+    for (auto& v : wf_i16) {
+        v = static_cast<float>(u16(gen));
+    }
+
+    for (const bool smear : {false, true}) {
+        CAPTURE(smear);
+        const plans::FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, dt_max);
+        FDMT tree(plan, smear, exec, 1, /*fuse_levels=*/0);
+        FDMT direct(plan, smear, exec, 1, kFDMTAutoFuse);
+        const SizeType out_n = plan.get_dmt_size();
+        std::vector<float> o_tree(out_n);
+        std::vector<float> o_dir(out_n);
+
+        // 1) noise + 128 DC offset: must stay within float32 association error
+        // (formerly ~0.46 row-sigma with float32 running sums).
+        tree.execute(wf_dc, o_tree);
+        direct.execute(wf_dc, o_dir);
+        float max_dc_err = 0.0F;
+        for (SizeType i = 0; i < out_n; ++i) {
+            max_dc_err = std::max(max_dc_err, std::abs(o_tree[i] - o_dir[i]));
+        }
+        CHECK(max_dc_err < 0.05F);
+
+        // 2) float-held 16-bit integers: bit-exact without box smearing and
+        // within a few float32 ULPs at ~1e7 scale with box smearing.
+        tree.reset_history();
+        direct.reset_history();
+        tree.execute(wf_i16, o_tree);
+        direct.execute(wf_i16, o_dir);
+        float max_i16_err = 0.0F;
+        for (SizeType i = 0; i < out_n; ++i) {
+            max_i16_err = std::max(max_i16_err, std::abs(o_tree[i] - o_dir[i]));
+        }
+        if (!smear) {
+            CHECK(max_i16_err == 0.0F);
+        } else {
+            CHECK(max_i16_err <= 4.0F);
+        }
+    }
+}
+
+TEST_CASE("FDMT GPU save_history rejects unfinished stepper block",
+          "[fdmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec = test::gpu_exec();
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 0.001F, 32);
+    FDMT eng(plan, true, exec, 1, kFDMTAutoFuse, true, 256);
+    const std::vector<float> wf(32 * 256, 1.0F);
+    std::vector<float> dmt(plan.get_dmt_size(), 0.0F);
+    std::vector<float> hist(eng.history_state_size(), 0.0F);
+    thrust::device_vector<float> d_hist(eng.history_state_size(), 0.0F);
+
+    eng.reset(wf, dmt);
+    eng.advance(1);
+    REQUIRE_FALSE(eng.is_finished());
+    const Device dev{exec.backend, exec.device};
+    CHECK_THROWS_AS(eng.save_history(hist), std::logic_error);
+    CHECK_THROWS_AS(
+        eng.save_history(DeviceSpan<float>(
+            thrust::raw_pointer_cast(d_hist.data()), d_hist.size(), dev)),
+        std::logic_error);
+    eng.finalize();
+    CHECK_NOTHROW(eng.save_history(hist));
+}
+
 } // namespace dmt

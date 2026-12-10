@@ -458,4 +458,79 @@ inline void set_device(int device_id) {
     check_gpu_call(cudaSetDevice(device_id),
                    fmt::format("Failed to set device {}", device_id));
 }
+
+/// RAII guard that activates @p device_id for the current scope and restores
+/// the calling thread's previous device on destruction.
+class ScopedDevice {
+public:
+    struct NoThrowTag {};
+    static constexpr NoThrowTag kNoThrow{};
+
+    explicit ScopedDevice(int device_id) {
+        check_gpu_call(cudaGetDevice(&m_previous), "Failed to get device");
+        if (device_id != m_previous) {
+            set_device(device_id);
+            m_changed = true;
+        }
+    }
+
+    ScopedDevice(int device_id, NoThrowTag) noexcept {
+        if (cudaGetDevice(&m_previous) == cudaSuccess &&
+            device_id != m_previous &&
+            cudaSetDevice(device_id) == cudaSuccess) {
+            m_changed = true;
+        }
+    }
+
+    ~ScopedDevice() {
+        if (m_changed) {
+            (void)cudaSetDevice(m_previous);
+        }
+    }
+
+    ScopedDevice(const ScopedDevice&)            = delete;
+    ScopedDevice& operator=(const ScopedDevice&) = delete;
+    ScopedDevice(ScopedDevice&&)                 = delete;
+    ScopedDevice& operator=(ScopedDevice&&)      = delete;
+
+private:
+    int m_previous{0};
+    bool m_changed{false};
+};
+
+/// RAII guard around DeviceWorkFence: orders @p stream after prior marked work
+/// on entry and marks @p stream on exit (including during stack unwinding).
+class ScopedDeviceWork {
+public:
+    ScopedDeviceWork(DeviceWorkFence& fence, cudaStream_t stream)
+        : m_fence(fence),
+          m_stream(stream) {
+        m_fence.order(m_stream);
+    }
+
+    ~ScopedDeviceWork() noexcept {
+        if (!m_marked) {
+            try {
+                m_fence.mark(m_stream);
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+            }
+        }
+    }
+
+    /// Marks the fence explicitly on the normal path so GPU errors propagate.
+    void mark() {
+        m_marked = true;
+        m_fence.mark(m_stream);
+    }
+
+    ScopedDeviceWork(const ScopedDeviceWork&)            = delete;
+    ScopedDeviceWork& operator=(const ScopedDeviceWork&) = delete;
+    ScopedDeviceWork(ScopedDeviceWork&&)                 = delete;
+    ScopedDeviceWork& operator=(ScopedDeviceWork&&)      = delete;
+
+private:
+    DeviceWorkFence& m_fence;
+    cudaStream_t m_stream;
+    bool m_marked{false};
+};
 } // namespace dmt::gpu_utils

@@ -139,9 +139,13 @@ most when there are few coarse trials, and memory grows with the block:
 | waterfall | `nchans` × `plan.fdmt_nsamps` floats (one coarse trial) |
 | result | `plan.ndm` × `plan.output_nsamps` floats (your buffer) |
 
-`CohFDMT.estimate_memory(config, backend=...)` gives the exact numbers before
-construction and `search.memory_usage()` after it (`plan.memory_estimate()` is
-only a rough lower bound).
+`CohFDMT.estimate_plan(config, backend=...)` resolves the budget-fitted plan
+and exact memory breakdown (`CohFDMTPlanEstimate`, with `.plan` and `.memory`)
+without allocating buffers. `CohFDMT.estimate_memory(config, backend=...)`
+returns the `CohFDMTMemoryUsage` breakdown alone, equal to `search.memory_usage`
+after construction (`plan.memory_estimate()` is only a rough lower bound). Set
+`max_memory_bytes=0` for an unlimited budget; over-budget configurations raise
+`MemoryBudgetError`.
 The automatic choice aims for four times as many valid samples as the sweep
 costs, within 1 GiB of spectrum.
 
@@ -189,6 +193,19 @@ every DM, so the DM step has to stay at one sample of band delay. Use
 With `normalize=True`, every channel is scaled by its own noise statistics,
 measured once per block from the forward spectrum (Parseval). The chirp only
 changes phase, so these statistics are the same for all coarse trials.
+
+Set `remove_dc=True` on `CohFDMTConfig` to zero baseband DC bin 0 of each
+subband before power measurement and dedispersion (for ADC DC offsets). When
+passing sky-frequency `notch=` ranges, `min_notch_bw_frac` (default `0.5`)
+auto-kills any fine channel whose surviving unnotched power fraction drops
+below the threshold so thin notch slivers do not corrupt channel variance.
+
+```{note}
+All `dmt` engines use the TEMPO2 dispersion constant `kDispConstMT = 1 / 2.41e-4`
+s MHz² cm³ pc⁻¹. When comparing against PRESTO, DSPSR or PSRCHIVE ephemerides
+(which use `kDispConstSI = 4148.8064`), convert via
+`DM_dmt = DM_SI * (kDispConstSI / kDispConstMT)` (~0.0138% lower).
+```
 
 Under stationary, uncorrelated dual-polarisation Gaussian noise with every
 channel live (and up to the finite-block estimation of each channel's mean and

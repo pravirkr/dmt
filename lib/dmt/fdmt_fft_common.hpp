@@ -122,21 +122,20 @@ inline FractionalDelays fractional_delays(const plans::FDMTPlan& plan,
         const auto& sums = pc.coordinates_sum[l];
         out.shift[l].resize(sums.size());
         for (SizeType i = 0; i < sums.size(); ++i) {
-            const auto& c  = sums[i];
-            const auto& t  = prev[c.tail_buf_offset / c.tail_nsamps];
-            const auto& h  = prev[c.head_buf_offset / c.head_nsamps];
-            const auto& gp = pc.grids[l][c.i_sub];
-            const auto dt  = gp.dt_grid[c.i_dt];
-            double shift   = static_cast<double>(c.delay);
-            double dk      = 0.0; // g-distance tail edge -> head edge
+            const auto& c   = sums[i];
+            const auto& t   = prev[c.tail_buf_offset / c.tail_nsamps];
+            const auto& h   = prev[c.head_buf_offset / c.head_nsamps];
+            const auto& gp  = pc.grids[l][c.i_sub];
+            const auto dt   = gp.dt_grid[c.i_dt];
+            double shift    = static_cast<double>(c.delay);
+            const double fs = gp.f_start;
+            // The tail child's upper edge (the tree is not positional:
+            // see plans::FDMTCoordGrid).
+            const double fmid = pc.grids[l - 1][gp.i_sub_tail].f_end;
+            const double dk   = g(fs) - g(fmid); // tail edge -> head edge
             if (dt > 0) {
-                const double fs = gp.f_start;
-                // The tail child's upper edge (the tree is not positional:
-                // see plans::FDMTCoordGrid).
-                const double fmid = pc.grids[l - 1][gp.i_sub_tail].f_end;
                 const double dmg =
                     static_cast<double>(dt) / (g(fs) - g(gp.f_end));
-                dk              = g(fs) - g(fmid);
                 const double et = t.s - (t.k * dmg);
                 const double eh = h.s - (h.k * dmg);
                 shift           = std::max(0.0, (dk * dmg) + et - eh);

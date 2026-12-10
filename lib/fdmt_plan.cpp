@@ -162,7 +162,7 @@ FDMTPlan::Impl::get_complexity(bool use_box_smearing) const noexcept {
     };
 }
 
-std::vector<float> FDMTPlan::Impl::get_dm_grid_final() const noexcept {
+std::vector<float> FDMTPlan::Impl::get_dm_grid_final() const {
     const float dm_conv       = utils::get_dmconv(m_f_min, m_f_max, m_tsamp);
     const auto& dt_grid_final = get_dt_grid_final();
     std::vector<float> dm_grid_final(dt_grid_final.size());
@@ -245,7 +245,7 @@ void FDMTPlan::Impl::smearing_row(SizeType level,
         });
 }
 
-std::vector<float> FDMTPlan::Impl::get_smearing_grid_final() const noexcept {
+std::vector<float> FDMTPlan::Impl::get_smearing_grid_final() const {
     const auto ndms = get_dmt_ndms();
     std::vector<float> smearing_grid(ndms * m_nchans, 0.0F);
     if (m_niters == 0 || m_nchans == 0) {
@@ -547,13 +547,13 @@ SizeType FDMTPlan::get_total_flops(bool use_box_smearing) const noexcept {
 float FDMTPlan::get_theoretical_gflops(bool use_box_smearing) const noexcept {
     return m_impl->get_theoretical_gflops(use_box_smearing);
 }
-std::vector<IndexType> FDMTPlan::get_dt_grid_final() const noexcept {
+std::vector<IndexType> FDMTPlan::get_dt_grid_final() const {
     return m_impl->get_dt_grid_final();
 }
-std::vector<float> FDMTPlan::get_dm_grid_final() const noexcept {
+std::vector<float> FDMTPlan::get_dm_grid_final() const {
     return m_impl->get_dm_grid_final();
 }
-std::vector<float> FDMTPlan::get_smearing_grid_final() const noexcept {
+std::vector<float> FDMTPlan::get_smearing_grid_final() const {
     return m_impl->get_smearing_grid_final();
 }
 SizeType FDMTPlan::get_box_fraction_bits() const noexcept {

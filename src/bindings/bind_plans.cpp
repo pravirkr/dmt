@@ -684,20 +684,53 @@ void bind_plans(py::module_& mod) {
             "max_lag"_a,
             "Correlation coefficient of detected noise within a channel at "
             "lags 0..max_lag.")
-        .def(
-            "memory_estimate",
-            [](const CohFDMTPlan& plan) {
-                const auto m = plan.get_memory_estimate();
-                return py::dict("spectrum"_a  = m.spectrum,
-                                "waterfall"_a = m.waterfall, "fdmt"_a = m.fdmt,
-                                "workspace"_a = m.workspace,
-                                "output"_a = m.output, "total"_a = m.total());
-            },
-            "Rough engine memory in bytes, by kind, from the plan alone: a "
-            "lower bound. ``CohFDMT.estimate_memory(config)`` gives the "
-            "exact figure for a backend.")
+        .def("memory_estimate", &CohFDMTPlan::get_memory_estimate,
+             "Rough engine memory in bytes, by kind "
+             "(:class:`CohFDMTMemoryUsage`), "
+             "from the plan alone: a lower bound. "
+             "``CohFDMT.estimate_memory(config)`` gives the exact figure for a "
+             "backend.")
         .def("summary", &CohFDMTPlan::summary,
              "Human-readable summary of the CohFDMT plan.");
+
+    py::class_<plans::CohFDMTMemoryUsage>(mod, "CohFDMTMemoryUsage", R"doc(
+        Memory of a :class:`CohFDMT` engine, in bytes
+        (:attr:`CohFDMT.memory_usage`, :meth:`CohFDMT.estimate_memory`,
+        :attr:`CohFDMTPlanEstimate.memory`,
+        :attr:`CohFDMTBoxcarMemoryUsage.transform`).
+
+        ``output`` (the caller-side result buffer), ``pinned``, ``host_pinned``
+        and ``host_staging`` are reported alongside ``total`` and are not part
+        of ``total``.
+        )doc")
+        .def_readonly("spectrum", &plans::CohFDMTMemoryUsage::spectrum)
+        .def_readonly("waterfall", &plans::CohFDMTMemoryUsage::waterfall)
+        .def_readonly("fdmt", &plans::CohFDMTMemoryUsage::fdmt)
+        .def_readonly("workspace", &plans::CohFDMTMemoryUsage::workspace)
+        .def_readonly("output", &plans::CohFDMTMemoryUsage::output)
+        .def_readonly("pinned", &plans::CohFDMTMemoryUsage::pinned)
+        .def_readonly("host_pinned", &plans::CohFDMTMemoryUsage::host_pinned)
+        .def_readonly("host_staging", &plans::CohFDMTMemoryUsage::host_staging)
+        .def_property_readonly("total", &plans::CohFDMTMemoryUsage::total)
+        .def(
+            "__eq__",
+            [](const plans::CohFDMTMemoryUsage& a,
+               const plans::CohFDMTMemoryUsage& b) {
+                return a.spectrum == b.spectrum && a.waterfall == b.waterfall &&
+                       a.fdmt == b.fdmt && a.workspace == b.workspace &&
+                       a.output == b.output && a.pinned == b.pinned &&
+                       a.host_pinned == b.host_pinned &&
+                       a.host_staging == b.host_staging;
+            },
+            py::is_operator())
+        .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
+            return fmt::format(
+                "CohFDMTMemoryUsage(spectrum={}, waterfall={}, fdmt={}, "
+                "workspace={}, total={}, output={}, pinned={}, "
+                "host_pinned={}, host_staging={})",
+                m.spectrum, m.waterfall, m.fdmt, m.workspace, m.total(),
+                m.output, m.pinned, m.host_pinned, m.host_staging);
+        });
 
     py::class_<LevinConfig>(mod, "LevinConfig",
                             R"doc(
@@ -911,7 +944,7 @@ void bind_plans(py::module_& mod) {
                       double dm_min, double dm_max, double pulse_width,
                       double max_snr_loss, std::optional<double> tol,
                       double chan_dm, const py::object& kill_mask,
-                      bool piecewise, SizeType min_run) {
+                      bool piecewise, SizeType min_run, bool box_smearing) {
             auto c = grid_config(f_min, f_max, nchans, tsamp, pulse_width);
             c.max_snr_loss = max_snr_loss;
             c.tol          = tol.value_or(0.0);
@@ -919,12 +952,13 @@ void bind_plans(py::module_& mod) {
             c.kill_mask    = extract_kill_mask(kill_mask);
             c.piecewise    = piecewise;
             c.min_run      = min_run;
+            c.box_smearing = box_smearing;
             return as_pyarray(plans::generate_dm_grid(c, dm_min, dm_max));
         },
         "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_min"_a, "dm_max"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "max_snr_loss"_a = 0.05,
         "tol"_a = py::none(), "chan_dm"_a = 0.0, "kill_mask"_a = py::none(),
-        "piecewise"_a = false, "min_run"_a = 32,
+        "piecewise"_a = false, "min_run"_a = 32, "box_smearing"_a = true,
         R"doc(
         Trial DMs (pc cm^-3) from ``dm_min`` to ``dm_max``, ascending, by
         dmt's S/N-loss rule (``dmt::plans::generate_dm_grid``).
@@ -965,6 +999,9 @@ void bind_plans(py::module_& mod) {
             step halves or doubles, never coarser than the plain grid).
         min_run : int, optional
             Shortest uniform segment when ``piecewise`` (default 32).
+        box_smearing : bool, optional
+            Model FDMT's level-0 box smearing (default ``True``). Set
+            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------
@@ -1025,13 +1062,15 @@ void bind_plans(py::module_& mod) {
         )doc");
     mod.def(
         "calculate_snr_loss",
-        [grid_config](const py::object& dm_test, const py::object& trial_dms,
+        [grid_config](const py::object& trial_dms, const py::object& dm_test,
                       double f_min, double f_max, SizeType nchans, double tsamp,
                       double pulse_width, double chan_dm,
-                      const py::object& kill_mask) -> py::object {
+                      const py::object& kill_mask,
+                      bool box_smearing) -> py::object {
             auto c      = grid_config(f_min, f_max, nchans, tsamp, pulse_width);
             c.chan_dm   = chan_dm;
             c.kill_mask = extract_kill_mask(kill_mask);
+            c.box_smearing = box_smearing;
             using Arr =
                 py::array_t<double, py::array::c_style | py::array::forcecast>;
             const auto trials = Arr::ensure(trial_dms);
@@ -1053,9 +1092,9 @@ void bind_plans(py::module_& mod) {
             std::ranges::copy(loss, out.mutable_data());
             return out;
         },
-        "dm_test"_a, "trial_dms"_a, "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a,
+        "trial_dms"_a, "dm_test"_a, "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "chan_dm"_a = 0.0,
-        "kill_mask"_a = py::none(),
+        "kill_mask"_a = py::none(), "box_smearing"_a = true,
         R"doc(
         Expected fractional S/N loss of pulses at ``dm_test`` searched with
         the trials ``trial_dms`` (sorted ascending), on the model of
@@ -1064,10 +1103,10 @@ void bind_plans(py::module_& mod) {
 
         Parameters
         ----------
-        dm_test : float or array_like
-            True DM(s) of the pulse (pc cm^-3).
         trial_dms : array_like
             Sorted 1-D trial DMs.
+        dm_test : float or array_like
+            True DM(s) of the pulse (pc cm^-3).
         f_min, f_max, nchans, tsamp
             Band (MHz) and sampling (s), as :func:`generate_dm_grid`.
         pulse_width : float, optional
@@ -1077,6 +1116,9 @@ void bind_plans(py::module_& mod) {
             DM the channels were coherently dedispersed to (default 0).
         kill_mask : array_like, optional
             Channels in use (nonzero keep, 0 dead).
+        box_smearing : bool, optional
+            Model FDMT's level-0 box smearing (default ``True``). Set
+            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------

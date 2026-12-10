@@ -119,6 +119,7 @@ void FDMTCpuEngine::reset_history() noexcept {
 }
 
 void FDMTCpuEngine::save_history(std::span<float> out) const {
+    check_previous_block_finished();
     if (out.size() != history_state_size()) {
         throw std::invalid_argument(
             fmt::format("FDMT::save_history: Invalid output size. "

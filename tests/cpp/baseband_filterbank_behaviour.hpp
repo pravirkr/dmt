@@ -163,6 +163,8 @@ inline void run_shared_behaviour(Exec exec) {
         CHECK(fb.get_output_size() == 640);
         CHECK(fb.get_tbin() == Catch::Approx(2.5E-7));
         CHECK(fb.get_tsamp() == Catch::Approx(3.0 * 8.0 * 2.5E-7));
+        CHECK(fb.get_output_time_offset() ==
+              Catch::Approx(0.5 * ((2.0 * 8.0) + 15.0) * 2.5E-7));
 
         const auto freqs = fb.get_channel_frequencies();
         REQUIRE(freqs.size() == 64);

@@ -67,7 +67,7 @@ def test_packed_history_and_beams():
     b.load_history(hist)
     wf = _noise((NCHANS, 700), 9)
     np.testing.assert_array_equal(a.execute(wf), b.execute(wf))
-    with pytest.raises(ValueError, match="float32"):
+    with pytest.raises(TypeError, match="float32"):
         b.load_history(hist.astype(np.float64))
 
     multi = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, 20.0, 0.5, nbeams=2)
@@ -186,3 +186,25 @@ def test_estimate_memory_matches_warm_stream_cpu() -> None:
 
 def test_estimate_memory_matches_warm_stream_gpu(gpu_backend: str) -> None:
     _check_estimate(gpu_backend)
+
+
+def test_dm_grid_final_and_dedisperse() -> None:
+    # Uniform grid -> NUFFT exposes float64 arithmetic progression via
+    # dm_grid_final / get_dm_grid_final(), and dmtlib.dedisperse() wires it.
+    dms = np.linspace(0.0, 10.0, 48, dtype=np.float32)
+    eng = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_arr=dms)
+    assert eng.method_used == "nufft"
+    got = eng.dm_grid_final
+    assert got.dtype == np.float64
+    np.testing.assert_array_equal(got, eng.get_dm_grid_final())
+    assert got.shape == dms.shape
+
+    wf = np.ones((NCHANS, 512), dtype=np.float32)
+    res = dmtlib.dedisperse(
+        wf, F_MIN, F_MAX, TSAMP, dms, engine="ddmt_fft", use_box_smearing=False
+    )
+    np.testing.assert_array_equal(res.dms, got)
+
+    # Brute force never mutates requested DMs.
+    brute = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_arr=dms, method="brute")
+    np.testing.assert_array_equal(brute.dm_grid_final, dms.astype(np.float64))

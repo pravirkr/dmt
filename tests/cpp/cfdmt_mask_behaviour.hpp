@@ -484,4 +484,146 @@ inline void check_block_stats_counts(const Exec& exec) {
     CHECK(total > 0);
 }
 
+// Partially-notched channels whose surviving filter power drops below
+// min_notch_bw_frac are auto-killed (live[c] == 0), while setting
+// min_notch_bw_frac = 0 keeps them live.
+inline void check_notch_sliver_autokill(const Exec& exec) {
+    auto bad              = small_config();
+    bad.min_notch_bw_frac = -0.1F;
+    CHECK_THROWS_AS(CohFDMT(bad, exec), std::invalid_argument);
+    bad.min_notch_bw_frac = 1.1F;
+    CHECK_THROWS_AS(CohFDMT(bad, exec), std::invalid_argument);
+
+    auto cfg              = small_config();
+    cfg.min_notch_bw_frac = 0.5F;
+    const CohFDMT strict(cfg, exec);
+    auto relaxed_cfg              = cfg;
+    relaxed_cfg.min_notch_bw_frac = 0.0F;
+    const CohFDMT relaxed(relaxed_cfg, exec);
+
+    const auto& plan = strict.get_plan();
+    const auto n     = plan.get_block_nsamps();
+    const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                            n, {}, 12.0F, 73, 1);
+    const auto freqs  = plan.get_channel_frequencies();
+    const double bw_c = static_cast<double>(plan.get_bw_chan());
+    const SizeType c  = plan.get_nchans() / 3;
+    // Notch 80% of channel c's bandwidth -> surviving power < 0.5.
+    const std::array<FreqRange, 1> wide_notch{
+        {{freqs[c] - (0.4 * bw_c), freqs[c] + (0.4 * bw_c)}}};
+    const CohFDMTMask mask{.channel = {}, .notch = wide_notch};
+
+    static_cast<void>(run_masked(strict, v, 1.0F, mask));
+    static_cast<void>(run_masked(relaxed, v, 1.0F, mask));
+    const auto st_strict  = strict.get_block_stats();
+    const auto st_relaxed = relaxed.get_block_stats();
+    CHECK(st_strict.live[c] == 0);
+    CHECK(st_strict.nlive == plan.get_nchans() - 1);
+    CHECK(st_relaxed.live[c] == 1);
+    CHECK(st_relaxed.nlive == plan.get_nchans());
+}
+
+// remove_dc zeros baseband DC bin 0 (landing in the middle channel for odd n_p)
+// before channel power statistics while leaving raw dc_mean intact.
+inline void check_remove_dc(const Exec& exec) {
+    auto cfg      = small_config();
+    cfg.t_p       = static_cast<float>(3.0 / (cfg.bw_sub * 1.0E6)); // n_p = 3
+    cfg.remove_dc = false;
+    const CohFDMT keep_dc(cfg, exec);
+    auto dc_cfg      = cfg;
+    dc_cfg.remove_dc = true;
+    const CohFDMT strip_dc(dc_cfg, exec);
+    const auto& plan = keep_dc.get_plan();
+    REQUIRE(plan.get_n_p() == 3);
+    const auto n = plan.get_block_nsamps();
+    auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub, n, {},
+                                      6.0F, 91, 1);
+    const ComplexType dc_offset{30.0F, -20.0F};
+    for (auto& s : v) {
+        s += dc_offset;
+    }
+    static_cast<void>(run_masked(keep_dc, v, 1.0F));
+    static_cast<void>(run_masked(strip_dc, v, 1.0F));
+    const auto st_keep  = keep_dc.get_block_stats();
+    const auto st_strip = strip_dc.get_block_stats();
+    // Raw dc_mean still reports the injected DC offset on both engines.
+    CHECK(st_strip.dc_mean[0].real() == Catch::Approx(30.0F).margin(2.0F));
+    CHECK(st_strip.dc_mean[0].imag() == Catch::Approx(-20.0F).margin(2.0F));
+    // Centre channel of subband 0 (c = 1 for n_p = 3) carries the DC spike
+    // unless remove_dc is set; neighbouring channels match closely.
+    CHECK(st_keep.channel_power[2 * 1] > 10.0F * st_strip.channel_power[2 * 1]);
+    CHECK(st_strip.channel_power[2 * 1] ==
+          Catch::Approx(st_strip.channel_power[2 * 0]).epsilon(0.15));
+}
+
+// get_block_stats() before the first execute() returns clean zeros; invalid
+// calls after a valid execute() preserve previous stats and engine state.
+inline void check_pre_execute_stats_and_validation(const Exec& exec) {
+    const auto cfg = small_config();
+    const CohFDMT search(cfg, exec);
+    const auto& plan = search.get_plan();
+    const auto st0   = search.get_block_stats();
+    CHECK(st0.nlive == 0);
+    REQUIRE(st0.live.size() == plan.get_nchans());
+    CHECK(std::ranges::all_of(st0.live, [](uint8_t x) { return x == 0; }));
+    REQUIRE(st0.channel_power.size() == plan.get_nchans() * 2);
+    CHECK(std::ranges::all_of(st0.channel_power,
+                              [](float x) { return x == 0.0F; }));
+    CHECK(
+        std::ranges::all_of(st0.clip_count, [](uint64_t x) { return x == 0; }));
+    CHECK(std::ranges::all_of(st0.power, [](float x) { return x == 0.0F; }));
+
+    const auto n = plan.get_block_nsamps();
+    const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                            n, {}, 10.0F, 17, 1);
+    const auto bytes =
+        utils::pack_baseband(v, cfg.nsub, n, plan.get_format(), 1.0F);
+    std::vector<float> dmt(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const uint8_t>(bytes), dmt);
+    const auto st1 = search.get_block_stats();
+    REQUIRE(st1.nlive == plan.get_nchans());
+
+    // Invalid notch and wrong group size must throw without corrupting state.
+    const std::array<FreqRange, 1> bad_notch{{{1500.0, 1400.0}}};
+    CHECK_THROWS_AS(
+        search.execute<uint8_t>(std::span<const uint8_t>(bytes), dmt,
+                                CohFDMTMask{.channel = {}, .notch = bad_notch}),
+        std::invalid_argument);
+    const std::vector<uint8_t> short_bytes(bytes.size() - 1, 0);
+    CHECK_THROWS_AS(
+        search.execute<uint8_t>(std::span<const uint8_t>(short_bytes), dmt),
+        std::invalid_argument);
+    const auto st_after_err = search.get_block_stats();
+    CHECK(st_after_err.live == st1.live);
+    CHECK(st_after_err.channel_power == st1.channel_power);
+
+    // Subsequent valid call matches the first call bit-for-bit.
+    std::vector<float> dmt2(search.get_dmt_size());
+    search.execute<uint8_t>(std::span<const uint8_t>(bytes), dmt2);
+    CHECK(dmt2 == dmt);
+}
+
+// CohFDMT::estimate_plan() matches CohFDMT without allocating, and
+// CohFDMTPlan::get_tsamp() preserves full double precision.
+inline void check_estimate_plan_and_tsamp(const Exec& exec) {
+    const auto cfg = small_config();
+    const auto est = CohFDMT::estimate_plan(cfg, exec);
+    const CohFDMT eng(cfg, exec);
+    CHECK(est.plan.get_block_nsamps() == eng.get_plan().get_block_nsamps());
+    CHECK(est.plan.get_stride_nsamps() == eng.get_plan().get_stride_nsamps());
+    CHECK(est.memory.total() == eng.get_memory_usage().total());
+    static_assert(std::is_same_v<decltype(est.plan.get_tsamp()), double>);
+    CHECK(est.plan.get_tsamp() ==
+          static_cast<double>(est.plan.get_n_p()) * est.plan.get_tbin());
+
+    auto tight             = cfg;
+    tight.block_nsamps     = est.plan.get_block_nsamps();
+    tight.max_memory_bytes = est.memory.total() - 1;
+    CHECK_THROWS_AS(CohFDMT::estimate_plan(tight, exec), MemoryBudgetError);
+    auto impossible             = cfg;
+    impossible.max_memory_bytes = 1;
+    CHECK_THROWS_AS(CohFDMT::estimate_plan(impossible, exec),
+                    MemoryBudgetError);
+}
+
 } // namespace dmt::test::cfdmt

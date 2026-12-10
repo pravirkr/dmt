@@ -110,10 +110,11 @@ public:
      * @param kill_mask Optional per-channel mask (size nchans, 1 = keep,
      * 0 = kill; empty keeps every channel). Killed channels read as zero.
      * @param max_memory_bytes Budget for what the constructor allocates
-     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB).
-     * Over it, execute()'s overlap-save segments are shortened (each try
-     * halves the transform length; estimate_memory().chunk_nsamps reports
-     * the segment) until the instance fits; throws std::invalid_argument,
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB;
+     * 0 = unlimited). Over a positive budget, execute()'s overlap-save segments
+     * are shortened (each try halves the transform length;
+     * estimate_memory().chunk_nsamps reports the segment) until the instance
+     * fits; throws MemoryBudgetError (derived from std::invalid_argument),
      * naming the budget and the memory at the shortest segment, when nothing
      * fits (mode "roll" transforms the whole block at once and cannot be
      * shortened). Under the budget the segments are those chosen for speed,
@@ -337,6 +338,11 @@ public:
     void execute_time_major(std::span<const uint8_t> filterbank_packed,
                             SizeType nbits,
                             std::span<float> dmt);
+    /// @brief Device-memory analogue of execute_time_major() (GPU backends).
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nbits,
+                            DeviceSpan<float> d_dmt,
+                            Stream stream = {});
 
     /**
      * @brief The stream's last, short block (mode "valid"): only the first
@@ -346,17 +352,21 @@ public:
      * or device memory; the same overloads); its samples from @p n_tail on
      * are padding and read as zero, whatever they hold. Output sample o is
      * stream time block_start - get_output_latency() + o, as for execute():
-     * the outputs before stream time block_start + n_tail (o < n_tail +
-     * get_output_latency()) are the stream's, with zero signal after its
-     * last sample (with fractional delays the interpolation reads up to the
-     * guard past an output); later outputs are the padding's. With
-     * fractional delays a tail longer than nsamps - get_output_latency()
-     * leaves its last samples beyond this block's output: pass it, zero
-     * padded, to execute() and end with execute_tail() of a zero block and
-     * n_tail = n_tail + get_output_latency() - nsamps. This ends the
-     * stream: execute(), execute_time_major(), execute_tail(), reset() and
-     * save_history() then throw std::logic_error until reset_history() or
-     * load_history() (the history now holds padding).
+     * in a single execute_tail() call (when n_tail + get_output_latency() <=
+     * nsamps), the outputs with o < n_tail + get_output_latency() are the
+     * stream's (zero signal after its last sample; with fractional delays the
+     * interpolation reads up to the guard past an output), and later outputs
+     * are padding. When n_tail > nsamps - get_output_latency() (requiring
+     * nsamps > get_output_latency() to flush in one extra block), pass the
+     * zero-padded tail to execute() (keeping all nsamps outputs, covering
+     * stream times up to block_start + nsamps - get_output_latency() - 1) and
+     * end with execute_tail() of an all-zero block with
+     * n_rem = n_tail + get_output_latency() - nsamps, keeping only the first
+     * n_rem outputs of that final block (which cover the remaining stream
+     * times up to block_start + n_tail - 1; outputs o >= n_rem are padding).
+     * This ends the stream: execute(), execute_time_major(), execute_tail(),
+     * reset() and save_history() then throw std::logic_error until
+     * reset_history() or load_history() (the history now holds padding).
      *
      * @throws std::invalid_argument outside mode "valid", or unless
      * 1 <= n_tail <= nsamps; otherwise as execute().

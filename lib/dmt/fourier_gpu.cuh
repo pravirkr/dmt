@@ -123,6 +123,16 @@ public:
                                       "device upload failed");
         }
     }
+    /// Asynchronous upload on @p s (non-deferred scratch only).
+    void upload_async(std::span<const T> h, cudaStream_t s) {
+        reserve(h.size());
+        if (!h.empty()) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(m_ptr, h.data(), h.size_bytes(),
+                                cudaMemcpyHostToDevice, s),
+                "device upload failed");
+        }
+    }
     [[nodiscard]] T* data() const noexcept { return m_ptr; }
     [[nodiscard]] SizeType capacity() const noexcept { return m_cap; }
     [[nodiscard]] SizeType bytes() const noexcept { return m_cap * sizeof(T); }
@@ -392,6 +402,9 @@ inline void unpack_time_major(const uint8_t* packed,
                               SizeType nchans,
                               SizeType nsamps,
                               cudaStream_t s) {
+    if (nsamps == 0 || nchans == 0 || nbeams == 0) {
+        return;
+    }
     switch (nbits) {
     case 1:
         launch_unpack_time_major<1>(packed, out, nbeams, nchans, nsamps, s);

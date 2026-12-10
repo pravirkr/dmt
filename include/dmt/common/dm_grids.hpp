@@ -10,7 +10,8 @@
  * @file dm_grids.hpp
  * @brief Trial DM grids for searches (convenience generators).
  *
- * Every engine takes any DM grid (FDMTPlan rounds DMs to integer delays);
+ * Every engine takes any DM grid (FDMTPlan rounds DMs to integer delays;
+ * DDMT, SDMT and DDMTFFT require non-negative DMs >= 0);
  * these build common ones from the observation and a sensitivity target:
  *
  * - generate_dm_grid(): dmt's rule. Trials are spaced so a pulse halfway
@@ -57,6 +58,10 @@ struct DMGridConfig {
     bool piecewise{false};
     /// Shortest uniform segment of a piecewise grid.
     SizeType min_run{32};
+    /// generate_dm_grid() and calculate_snr_loss(): model FDMT's level-0 box
+    /// smearing (true, default). Set false for DDMT, SDMT, DDMTFFT, or FDMT
+    /// with use_box_smearing = false.
+    bool box_smearing{true};
 };
 
 /**

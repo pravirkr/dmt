@@ -312,8 +312,9 @@ public:
     /// @brief Maximum frequency in MHz
     [[nodiscard]] float get_f_max() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
-    /// edge of the band. Output sample t is the arrival time at f_min. All
-    /// dmt engines share this reference.
+    /// edge of the band, for non-negative delay trials (dt >= 0). Negative-DM
+    /// rows (dt < 0) in FDMT and FDMTFFT are referenced to the upper band edge
+    /// f_max instead so causality holds for reverse-dispersed sweeps.
     [[nodiscard]] float get_f_ref() const noexcept;
     /// @brief Number of frequency channels
     [[nodiscard]] SizeType get_nchans() const noexcept;
@@ -373,11 +374,11 @@ public:
 
     // --- Methods ---
     /// @brief Final delay grid in time samples at the root of the tree
-    [[nodiscard]] std::vector<IndexType> get_dt_grid_final() const noexcept;
+    [[nodiscard]] std::vector<IndexType> get_dt_grid_final() const;
     /// @brief Final DM grid in pc/cm^3
-    [[nodiscard]] std::vector<float> get_dm_grid_final() const noexcept;
+    [[nodiscard]] std::vector<float> get_dm_grid_final() const;
     /// @brief Final intra-channel smearing grid in samples per channel
-    [[nodiscard]] std::vector<float> get_smearing_grid_final() const noexcept;
+    [[nodiscard]] std::vector<float> get_smearing_grid_final() const;
 
     /**
      * @brief Common scale B of the level-0 box-mean weights
@@ -387,8 +388,9 @@ public:
      *
      * A level-0 box of L samples is averaged: its sum times the weight
      * round(2^b(L) / L) * 2^-b(L), b(L) = ceil(log2 L) + 2: within 1/8 of
-     * 1/L, so each channel contributes its box *mean* (under 0.15% of S/N
-     * from the exact mean). The weight depends on L alone. Integer tree
+     * 1/L, so each channel contributes its box *mean* (S/N loss against the
+     * exact mean is typically ~0.15%, worst-case <= 0.30%, reaching 0.295% at
+     * L = 14, 15). The weight depends on L alone. Integer tree
      * state (int_tree) holds it on the common scale 2^-B.
      */
     [[nodiscard]] SizeType get_box_fraction_bits() const noexcept;
@@ -763,7 +765,7 @@ public:
     /// (`f_min + (c + 0.5) * bw_chan`, length `get_nchans()`)
     [[nodiscard]] std::vector<double> get_channel_frequencies() const;
     /// @brief Output (detected) sampling interval in seconds (n_p * tbin)
-    [[nodiscard]] float get_tsamp() const noexcept;
+    [[nodiscard]] double get_tsamp() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
     /// band edge, as for every dmt engine. Channels are shifted from their
     /// centres.
@@ -1075,22 +1077,21 @@ public:
     /// @brief Time sample interval in seconds
     [[nodiscard]] float get_tsamp() const noexcept;
     /// @brief DM array in pc/cm^3
-    [[nodiscard]] std::vector<float> get_dm_arr() const noexcept;
+    [[nodiscard]] std::vector<float> get_dm_arr() const;
     /// @brief Read-only reference to precomputed delay tables and masks
     [[nodiscard]] const DDMTPlanContainer& get_container() const noexcept;
     /// @brief DM grid in pc/cm^3
-    [[nodiscard]] std::vector<float> get_dm_grid() const noexcept;
+    [[nodiscard]] std::vector<float> get_dm_grid() const;
     /// @brief Per-channel delay rate d(delay)/d(DM) (size nchans) in bins /
     /// (pc cm^-3): K (f_c^-2 - f_ref^-2) / tsamp, negative for channels
     /// above f_ref.
-    [[nodiscard]] std::vector<float>
-    get_fractional_delay_table() const noexcept;
+    [[nodiscard]] std::vector<float> get_fractional_delay_table() const;
     /// @brief Bit precision per input sample (32 => float, 1/2/4/8/16 => packed
     /// integer)
     [[nodiscard]] SizeType get_nbits() const noexcept;
     /// @brief Channel kill mask (1 = keep, 0 = masked out); size == nchans.
     /// Nonzero input values are stored as 1.
-    [[nodiscard]] std::vector<uint8_t> get_kill_mask() const noexcept;
+    [[nodiscard]] std::vector<uint8_t> get_kill_mask() const;
     /// @brief Human-readable summary: band, channels, DM trials and range,
     /// maximum delay, input width and masked channels.
     [[nodiscard]] std::string summary() const;
@@ -1116,10 +1117,9 @@ public:
     /// @brief Theoretical noise standard deviation for a DM trial
     [[nodiscard]] float get_effective_sigma() const noexcept;
     /// @brief Theoretical noise variance grid, one value per DM trial
-    [[nodiscard]] std::vector<float>
-    get_effective_variance_grid() const noexcept;
+    [[nodiscard]] std::vector<float> get_effective_variance_grid() const;
     /// @brief Theoretical noise standard deviation grid, one value per DM trial
-    [[nodiscard]] std::vector<float> get_effective_sigma_grid() const noexcept;
+    [[nodiscard]] std::vector<float> get_effective_sigma_grid() const;
 
     /**
      * @brief Generates an optimal DM trial grid using Lina Levin's tolerance

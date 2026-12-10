@@ -292,4 +292,60 @@ TEST_CASE("DDMT (gpu) device-memory calls reject 32-bit sample overflow",
     }
 }
 
+TEST_CASE("DDMT and SDMT accept odd-aligned 16-bit packed device input (gpu)",
+          "[ddmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const Device dev      = {.backend = exec.backend, .id = exec.device};
+    const SizeType nchans = 16;
+    const SizeType nsamps = 128;
+    const DDMTPlan plan(test::kFMin, test::kFMax, nchans, test::kTsamp, 20.0F,
+                        5.0F, 0.0F, /*nbits=*/16);
+    const SizeType row_bytes = bit_pack_utils::packed_row_bytes(nsamps, 16);
+    std::vector<uint8_t> h_packed(nchans * row_bytes);
+    for (SizeType c = 0; c < nchans; ++c) {
+        for (SizeType t = 0; t < nsamps; ++t) {
+            const auto val =
+                static_cast<uint32_t>(((c * 131U) + (t * 17U) + 300U) & 0xFFFF);
+            bit_pack_utils::write_packed_sample<16>(
+                h_packed.data() + (c * row_bytes), t, val);
+        }
+    }
+    // Prepend 1 byte so the DeviceSpan starts at an odd device address.
+    std::vector<uint8_t> h_padded(1 + h_packed.size(), 0xA5U);
+    std::ranges::copy(h_packed, h_padded.begin() + 1);
+    const thrust::device_vector<uint8_t> d_padded(h_padded.begin(),
+                                                  h_padded.end());
+    const uint8_t* odd_ptr = thrust::raw_pointer_cast(d_padded.data()) + 1;
+    REQUIRE((reinterpret_cast<std::uintptr_t>(odd_ptr) & 1U) == 1U);
+
+    DDMT cpu(plan, Exec::cpu());
+    const SizeType out_n =
+        cpu.get_output_nsamps(nsamps) * plan.get_dm_arr().size();
+    std::vector<int32_t> expected(out_n);
+    cpu.execute(std::span<const uint8_t>(h_packed), nsamps,
+                std::span<int32_t>(expected));
+
+    for (const bool use_sdmt : {false, true}) {
+        CAPTURE(use_sdmt);
+        thrust::device_vector<int32_t> d_out(out_n, 0);
+        const DeviceSpan<const uint8_t> din(odd_ptr, h_packed.size(), dev);
+        const DeviceSpan<int32_t> dout(thrust::raw_pointer_cast(d_out.data()),
+                                       d_out.size(), dev);
+        if (use_sdmt) {
+            algorithms::SDMT eng(plan, exec);
+            eng.execute(din, nsamps, dout);
+        } else {
+            DDMT eng(plan, exec);
+            eng.execute(din, nsamps, dout);
+        }
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<int32_t> got(out_n);
+        thrust::copy(d_out.begin(), d_out.end(), got.begin());
+        CHECK(got == expected);
+    }
+}
+
 } // namespace dmt

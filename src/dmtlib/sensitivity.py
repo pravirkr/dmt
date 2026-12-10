@@ -278,8 +278,9 @@ def inject_pulse(
 def boxcar_widths(w_max: float) -> np.ndarray:
     """Search widths: every integer to 16, then a ``2**(1/4)`` ladder.
 
-    The ladder keeps the width-mismatch loss of a boxcar below about 0.4 per
-    cent; it stops at the first width >= ``w_max``.
+    For a rectangular pulse, a ``2**(1/4)`` width ladder has worst-case
+    width-mismatch S/N loss ``1 - 2**(-1/16)`` (about 4.24 per cent); it stops
+    at the first width >= ``w_max``.
     """
     widths = list(range(1, min(16, math.ceil(w_max)) + 1))
     k = 1
@@ -703,20 +704,33 @@ class TrialRunner:
 # --------------------------------------------------------------------------
 # The experiment
 # --------------------------------------------------------------------------
+def _nearest_grid_indices(grid: np.ndarray, draws: np.ndarray) -> np.ndarray:
+    """Index of the nearest point in ascending 1-D ``grid`` for each draw.
+
+    Matches ``np.abs(grid[None, :] - draws[:, None]).argmin(axis=1)``
+    (lower-index tie-breaking) in ``O(M log G)`` time and ``O(M)`` memory.
+    """
+    right = np.searchsorted(grid, draws, side="left")
+    left = np.maximum(right - 1, 0)
+    right_clamped = np.minimum(right, len(grid) - 1)
+    choose_left = np.abs(grid[left] - draws) <= np.abs(grid[right_clamped] - draws)
+    return np.where(choose_left, left, right_clamped)
+
+
 def select_trials(cfg: SearchConfig, n_dm: int, seed: int = 0) -> np.ndarray:
     """``n_dm`` DMs spread evenly over the grid, at integer band delays.
 
-    One uniformly random DM is drawn in each of ``n_dm`` equal DM strata and
-    moved to the nearest trial of the grid, then to the nearest integer
-    delay across the band, so that every engine (FDMT included, whose trials
-    are integer delays) integrates exactly the injected DM. The lowest trial
-    is always included.
+    One uniformly random DM is drawn in each of ``n_dm`` equal DM strata,
+    snapped on-grid to the nearest trial of ``cfg.dm_trials`` (lower-index
+    tie-breaking), and then snapped to the nearest integer delay across the
+    band so that every engine (FDMT included, whose trials are integer delays)
+    integrates exactly the injected DM. The lowest trial is always included.
     """
     rng = np.random.default_rng(seed)
     grid = cfg.dm_trials.astype(np.float64)
     edges = np.linspace(cfg.dm_min, cfg.dm_max, n_dm + 1)
     draws = rng.uniform(edges[:-1], edges[1:])
-    idx = np.abs(grid[None, :] - draws[:, None]).argmin(axis=1)
+    idx = _nearest_grid_indices(grid, draws)
     dms = np.concatenate(([grid[0]], grid[idx]))
     return np.unique(np.rint(dms / cfg.dm_per_dt)) * cfg.dm_per_dt
 
@@ -1043,26 +1057,23 @@ def _measure_engine(
 
 
 def detection_fluence(signal: np.ndarray, noise: np.ndarray, threshold: float) -> float:
-    """Smallest fluence ``f`` with ``max(f * signal + noise) > threshold``.
+    """Smallest fluence ``f >= 0`` reaching ``max(f * signal + noise) >= threshold``.
 
     ``signal`` and ``noise`` are the S/N of the same boxcars for the pulse at
-    unit fluence and for the noise alone; the maximum is convex and
-    non-decreasing in ``f``, so bisection finds the crossing. Returns 0 if
-    the noise alone exceeds the threshold.
+    unit fluence and for the noise alone. Because each score
+    ``n_i + f * s_i`` is affine in ``f >= 0``, the crossing is the exact
+    minimum ``(threshold - n_i) / s_i`` over entries with ``s_i > 0`` (or
+    ``math.inf`` if none). Returns ``0.0`` if the noise alone exceeds
+    ``threshold``.
     """
-    if np.max(noise) > threshold:
+    sig = np.asarray(signal, dtype=np.float64)
+    nse = np.asarray(noise, dtype=np.float64)
+    if float(np.max(nse)) > threshold:
         return 0.0
-    top = float(np.max(signal))
-    if top <= 0.0:
+    pos = sig > 0.0
+    if not np.any(pos):
         return math.inf
-    lo, hi = 0.0, (threshold - float(np.min(noise))) / top
-    for _ in range(40):
-        mid = 0.5 * (lo + hi)
-        if np.max(mid * signal + noise) > threshold:
-            hi = mid
-        else:
-            lo = mid
-    return hi
+    return float(np.min((threshold - nse[pos]) / sig[pos]))
 
 
 def measure_recovery(

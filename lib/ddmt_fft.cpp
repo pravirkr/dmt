@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -259,6 +260,9 @@ std::string DDMTFFT::summary() const {
 std::string_view DDMTFFT::method_used() const noexcept {
     return m_impl->m_engine->method_used();
 }
+std::vector<double> DDMTFFT::get_dm_grid_final() const {
+    return m_impl->m_engine->dm_grid_final();
+}
 SizeType DDMTFFT::get_max_delay() const noexcept {
     return m_impl->m_engine->max_delay();
 }
@@ -298,6 +302,15 @@ void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  std::span<float> dmt) {
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
+}
+void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                                 SizeType nsamps,
+                                 DeviceSpan<float> d_dmt,
+                                 Stream stream) {
+    m_impl->check_device(d_filterbank_packed, "DDMTFFT::execute_time_major");
+    m_impl->check_device(d_dmt, "DDMTFFT::execute_time_major");
+    m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,
+                                         stream);
 }
 
 SizeType DDMTFFT::get_output_nsamps(SizeType input_nsamps) const noexcept {

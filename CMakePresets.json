@@ -113,6 +113,7 @@
     {
       "name": "base",
       "hidden": true,
+      "environment": { "OMP_NUM_THREADS": "1", "OMP_THREAD_LIMIT": "1" },
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error" }
     },

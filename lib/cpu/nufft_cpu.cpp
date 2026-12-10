@@ -124,7 +124,7 @@ void gauss_legendre(int n, std::vector<double>& x, std::vector<double>& w) {
 
 class Type1Plan::Impl {
 public:
-    Impl(SizeType modes, double tol) : m_modes(modes) {
+    Impl(SizeType modes, double tol, bool with_cpu_fft) : m_modes(modes) {
         if (modes == 0) {
             throw std::invalid_argument("NUFFT: modes must be >= 1");
         }
@@ -136,8 +136,10 @@ public:
         m_beta = 2.30 * m_w;
         m_nf   = Type1Plan::fine_grid_for(modes, tol);
         m_half = modes / 2;
-        m_fft  = std::make_unique<utils::FFTWRowPlan>(
-            utils::FFTKind::kC2CBackward, m_nf);
+        if (with_cpu_fft) {
+            m_fft = std::make_unique<utils::FFTWRowPlan>(
+                utils::FFTKind::kC2CBackward, m_nf);
+        }
 
         // Kernel Fourier transform at the centred modes m = d - half:
         // Psi(m) = int psi(t) cos(2 pi m t / nf) dt, t in [-w/2, w/2].
@@ -393,6 +395,10 @@ public:
             grid[l % m_nf] += grid[m_nf + l];        // right overflow
             grid[(l + left_shift) % m_nf] += ext[l]; // left overflow
         }
+        if (!m_fft) {
+            throw std::logic_error(
+                "NUFFT: execute() called on a table-only Type1Plan");
+        }
         m_fft->c2c(grid);
         const auto half = static_cast<SizeType>(m_half);
         // m = d - half >= 0: grid[m]; m < 0: grid[nf + m].
@@ -417,8 +423,8 @@ public:
     std::unique_ptr<utils::FFTWRowPlan> m_fft;
 };
 
-Type1Plan::Type1Plan(SizeType modes, double tol)
-    : m_impl(std::make_unique<Impl>(modes, tol)) {}
+Type1Plan::Type1Plan(SizeType modes, double tol, bool with_cpu_fft)
+    : m_impl(std::make_unique<Impl>(modes, tol, with_cpu_fft)) {}
 Type1Plan::~Type1Plan()                                     = default;
 Type1Plan::Type1Plan(Type1Plan&& other) noexcept            = default;
 Type1Plan& Type1Plan::operator=(Type1Plan&& other) noexcept = default;

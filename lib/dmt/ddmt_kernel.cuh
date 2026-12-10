@@ -65,9 +65,6 @@ fetch_sample(const DDMTSegments& seg, SizeType row, int g) {
     }
     if constexpr (NBITS == 32) {
         return reinterpret_cast<const float*>(base)[idx];
-    } else if constexpr (NBITS == 16) {
-        // Rows of a device buffer are 2-byte aligned (row_bytes is even).
-        return reinterpret_cast<const uint16_t*>(base)[idx];
     } else {
         return static_cast<int32_t>(
             bit_pack_utils::read_packed_sample<NBITS>(base, idx));

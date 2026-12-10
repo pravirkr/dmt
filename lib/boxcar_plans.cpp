@@ -169,7 +169,7 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
         static_cast<unsigned>(config.peak_mode) >
             static_cast<unsigned>(PeakFindingMode::kAllAboveThreshold) ||
         static_cast<unsigned>(config.overflow_policy) >
-            static_cast<unsigned>(OverflowPolicy::kKeepBrightest) ||
+            static_cast<unsigned>(OverflowPolicy::kKeepBrightestByWidth) ||
         static_cast<unsigned>(config.screen_mode) >
             static_cast<unsigned>(BoxcarScreenMode::kAuto) ||
         plan.get_nchans() > UINT32_MAX ||
@@ -179,16 +179,20 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
             "finite threshold/sigma and capacity, kill mask of nchans "
             "entries)");
     }
-    // kKeepBrightest keeps a store of max_cands_per_dm candidates per row:
+    // kKeepBrightest / kKeepBrightestByWidth keep a store per row:
     // the default 4096 (meant for kDropNew) would cost GBs on a large search.
     constexpr SizeType kMaxKeepPerDM = 1024;
-    if (config.overflow_policy == OverflowPolicy::kKeepBrightest &&
+    if (algorithms::detail::is_keep_brightest(config.overflow_policy) &&
         (config.max_cands_per_dm == 0 ||
          config.max_cands_per_dm > kMaxKeepPerDM)) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar: kKeepBrightest needs max_cands_per_dm in 1..{} (a "
-            "per-row store; e.g. 16), got {}",
-            kMaxKeepPerDM, config.max_cands_per_dm));
+        const char* policy_name =
+            config.overflow_policy == OverflowPolicy::kKeepBrightestByWidth
+                ? "kKeepBrightestByWidth"
+                : "kKeepBrightest";
+        throw std::invalid_argument(
+            fmt::format("FDMTBoxcar: {} needs max_cands_per_dm in 1..{} (a "
+                        "per-row store; e.g. 16), got {}",
+                        policy_name, kMaxKeepPerDM, config.max_cands_per_dm));
     }
     const bool packed = config.input_nbits != 32;
     if ((!packed && config.input_mean != 0) ||
@@ -210,14 +214,16 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
         const uint64_t maxval = (uint64_t{1} << config.input_nbits) - 1;
         uint64_t leaf         = 1;
         if (smear) {
-            for (SizeType len = 1; len <= plan.get_box_weights().size();
-                 ++len) {
-                leaf = std::max(
-                    leaf, static_cast<uint64_t>(len) *
-                              box_weight(len, plan.get_box_fraction_bits()));
+            const auto weights = plan.get_box_weights();
+            for (SizeType len = 1; len <= weights.size(); ++len) {
+                leaf = std::max(leaf,
+                                static_cast<uint64_t>(len) * weights[len - 1]);
             }
         }
-        if (leaf > UINT64_MAX / maxval / plan.get_nchans() / 8192) {
+        const uint64_t prefix_span =
+            static_cast<uint64_t>(config.use_trapezoid ? 2 : 1) *
+            (static_cast<uint64_t>(config.max_boxcar) + 4096U);
+        if (leaf > UINT64_MAX / maxval / plan.get_nchans() / prefix_span) {
             throw std::invalid_argument(
                 "FDMTBoxcar: dyadic integer prefix would overflow uint64");
         }
@@ -367,11 +373,12 @@ make_boxcar_rows(const plans::FDMTPlan& plan,
             row.candidate.dm_idx = static_cast<uint32_t>(d);
             row.candidate.subband_level = plane.subband_level;
             row.candidate.subband_idx   = plane.subband_idx;
-            row.candidate.staggered     = plane.staggered ? 1U : 0U;
-            row.candidate.chan_begin    = plane.chan_begin;
-            row.candidate.chan_end      = plane.chan_end;
-            row.candidate.f_low_mhz     = plane.f_low_mhz;
-            row.candidate.f_high_mhz    = plane.f_high_mhz;
+            row.candidate.flags =
+                plane.staggered ? kCandidateFlagStaggered : 0U;
+            row.candidate.chan_begin = plane.chan_begin;
+            row.candidate.chan_end   = plane.chan_end;
+            row.candidate.f_low_mhz  = plane.f_low_mhz;
+            row.candidate.f_high_mhz = plane.f_high_mhz;
             if (unmat) {
                 const SizeType lvl  = plane.level;
                 const SizeType prev = pc.state_shape[lvl - 1].nsamps;

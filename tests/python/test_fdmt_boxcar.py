@@ -79,7 +79,7 @@ def test_streamed_matches_monolithic(mode: PeakFindingMode) -> None:
     plans = streamed.search_plans
     assert len(plans) == 11
     assert [p.staggered for p in plans].count(True) == 4
-    assert np.any(actual["staggered"] == 1)
+    assert np.any((actual["flags"] & dmtlib.CANDIDATE_FLAG_STAGGERED) != 0)
 
 
 def test_validation_and_owned_results() -> None:
@@ -101,13 +101,14 @@ def test_validation_and_owned_results() -> None:
     search.reset_history()
     search.execute(np.zeros_like(data))
     np.testing.assert_array_equal(result.candidates, saved)
+    with pytest.raises(TypeError, match="float32"):
+        search.execute(data.astype(np.float64))
     for invalid in [
-        data.astype(np.float64),
         data[:, ::-1],
         data.reshape(128),
         data[:, :-1],
     ]:
-        with pytest.raises(ValueError, match="float32"):
+        with pytest.raises(ValueError):
             search.execute(invalid)
     with pytest.raises(ValueError):
         FDMTBoxcar(plan, cfg, nbeams=0)
@@ -180,7 +181,7 @@ def test_packed_streaming_and_centered_reference(
             np.testing.assert_allclose(a[name], b[name], rtol=2e-5)
         else:
             np.testing.assert_array_equal(a[name], b[name])
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         packed.execute(np.zeros((2, 7, samples), np.float32))
     with pytest.raises(ValueError):
         packed.execute(pack_lsb_first(codes[:, :, :samples], bits)[:, :, :-1].copy())
@@ -1143,3 +1144,160 @@ def test_drain_short_tail_kill_mask_and_skewed_padding() -> None:
             assert len(baseline) > 0
         else:
             assert_same(merged, baseline)
+
+
+def test_candidate_flags_and_constants() -> None:
+    """RawCandidate structured dtype exposes flags and CANDIDATE_FLAG_* bits."""
+    assert dmtlib.CANDIDATE_FLAG_STAGGERED == 1
+    assert dmtlib.CANDIDATE_FLAG_MASK_TRANSITION == 2
+    assert dmtlib.CANDIDATE_FLAG_TRAPEZOID == 4
+    plan = FDMTPlan(700.0, 1200.0, 8, 256, 0.001, dt_grid=[0, 2, 5], subband_depth=1)
+    cfg = BoxcarConfig(
+        max_boxcar=8,
+        wtsp=2.0,
+        detect_thresh=1.5,
+        use_trapezoid=True,
+        max_cands_per_dm=0,
+        max_candidates=1 << 18,
+        per_call_masks=True,
+    )
+    rng = np.random.default_rng(31)
+    blocks = [rng.standard_normal((8, 256), dtype=np.float32) for _ in range(3)]
+    mask_all = np.ones(8, dtype=np.uint8)
+    mask_half = np.array([1, 1, 1, 1, 0, 0, 1, 1], dtype=np.uint8)
+    search = FDMTBoxcar(plan, cfg)
+    cands = np.concatenate(
+        [
+            search.execute(blocks[0], kill_mask=mask_all).candidates,
+            search.execute(blocks[1], kill_mask=mask_half).candidates,
+            search.execute(blocks[2], kill_mask=mask_half).candidates,
+            search.flush().candidates,
+        ]
+    )
+    assert "flags" in cands.dtype.names
+    assert "staggered" not in cands.dtype.names
+    flags = cands["flags"]
+    assert np.any((flags & dmtlib.CANDIDATE_FLAG_STAGGERED) != 0)
+    assert np.any((flags & dmtlib.CANDIDATE_FLAG_MASK_TRANSITION) != 0)
+    wide = cands["width"] >= 3
+    assert np.any(wide)
+    assert np.any(~wide)
+    assert np.all((flags[wide] & dmtlib.CANDIDATE_FLAG_TRAPEZOID) != 0)
+    assert np.all((flags[~wide] & dmtlib.CANDIDATE_FLAG_TRAPEZOID) == 0)
+
+
+def test_keep_brightest_by_width_step2_and_drain() -> None:
+    """KEEP_BRIGHTEST_BY_WIDTH protects narrow pulses at Step-2 global/plane caps and drain()."""
+    nchans, nsamps = 16, 4096
+    dts = list(range(0, 32, 2))
+    plan = FDMTPlan(1000.0, 1200.0, nchans, nsamps, 0.001, dt_grid=dts)
+    wf = np.zeros((nchans, nsamps), dtype=np.float32)
+    wide_amp = 30.0 / np.sqrt(nchans * 256)
+    for i in range(4):
+        t0 = 800 + i * 800
+        wf[:, t0 : t0 + 256] += wide_amp
+    narrow_t0 = 600
+    wf[:, narrow_t0 : narrow_t0 + 2] += 10.0 / np.sqrt(nchans * 2)
+
+    plain_cfg = BoxcarConfig(
+        max_boxcar=512,
+        wtsp=2.0,
+        detect_thresh=6.0,
+        max_cands_per_dm=4,
+        max_candidates=12,
+        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST,
+    )
+    split_cfg = BoxcarConfig(
+        max_boxcar=512,
+        wtsp=2.0,
+        detect_thresh=6.0,
+        max_cands_per_dm=4,
+        max_candidates=12,
+        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
+    )
+    plain = FDMTBoxcar(plan, plain_cfg).execute(wf).candidates
+    split = FDMTBoxcar(plan, split_cfg).execute(wf).candidates
+
+    def has_narrow(cands: np.ndarray) -> bool:
+        return bool(
+            np.any(
+                (cands["width"] <= 16)
+                & (cands["peak_sample"] >= narrow_t0)
+                & (cands["peak_sample"] <= narrow_t0 + 4)
+                & (cands["snr"] > 8.0)
+            )
+        )
+
+    assert not has_narrow(plain)
+    assert has_narrow(split)
+    assert len(split) == 12
+
+    # FDMTFFTBoxcar drain() with KEEP_BRIGHTEST_BY_WIDTH.
+    fft_plan = FDMTPlan(700.0, 1200.0, 8, 16, 0.001, dt_grid=[0, 3, 9, 20])
+    rng = np.random.default_rng(7)
+    fft_blocks = [rng.standard_normal((8, 16), dtype=np.float32) for _ in range(6)]
+    fft_cfg = BoxcarConfig(
+        max_boxcar=8,
+        wtsp=1.0,
+        detect_thresh=1.0,
+        peak_mode=PeakFindingMode.ALL_ABOVE_THRESHOLD,
+        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
+        max_cands_per_dm=6,
+        max_candidates=12,
+    )
+    fft_search = dmtlib.FDMTFFTBoxcar(fft_plan, fft_cfg, fractional_delays=True)
+    for blk in fft_blocks:
+        fft_search.execute(blk)
+    dr = fft_search.drain()
+    assert dr.emitted_count == 12
+    widths = dr.candidates["width"]
+    assert np.any(widths * widths <= fft_cfg.max_boxcar)
+    assert np.any(widths * widths > fft_cfg.max_boxcar)
+
+
+def test_chan_dm_drain_and_flush_after_drain() -> None:
+    """chan_dm drain() recovers a pulse inside the final causal lag and guards flush()."""
+    nchans, nsamps, nblocks = 32, 512, 8
+    total = nblocks * nsamps
+    plan = FDMTPlan(
+        1000.0,
+        1400.0,
+        nchans,
+        nsamps,
+        0.001,
+        dm_grid=np.array([1480.0, 1490.0, 1500.0, 1510.0, 1520.0], dtype=np.float32),
+        chan_dm=1500.0,
+    )
+    lag = plan.level0_causal_delay
+    assert lag >= 8
+    t_pulse = total - lag // 2
+    full = np.zeros((nchans, total), dtype=np.float32)
+    f_centres = plan.f_min + (np.arange(nchans, dtype=np.float64) + 0.5) * plan.df
+    dts = np.rint(
+        (1.0 / 2.41e-4)
+        * 1500.0
+        * (1.0 / plan.f_min**2 - 1.0 / f_centres**2)
+        / plan.tsamp
+    ).astype(np.int64)
+    for c in range(nchans):
+        t = int(t_pulse - dts[c])
+        if 0 <= t < total - 1:
+            full[c, t : t + 2] = 20.0
+    blocks = [
+        np.ascontiguousarray(full[:, b * nsamps : (b + 1) * nsamps])
+        for b in range(nblocks)
+    ]
+    cfg = BoxcarConfig(max_boxcar=16, wtsp=2.0, detect_thresh=8.0, max_cands_per_dm=0)
+    for cls in (FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+        search = cls(plan, cfg)
+        parts = [search.execute(blk).candidates for blk in blocks]
+        dr = search.drain()
+        parts.append(dr.candidates)
+        all_cands = np.concatenate(parts)
+        assert search.searched_nsamps == total + lag
+        assert search.get_candidate_frontier() == total
+        best = all_cands[np.argmax(all_cands["snr"])]
+        assert best["snr"] > 80.0
+        assert t_pulse - 2 <= int(best["peak_sample"]) <= t_pulse + 3
+        with pytest.raises(RuntimeError, match="drained"):
+            search.flush()

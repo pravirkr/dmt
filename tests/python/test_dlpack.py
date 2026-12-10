@@ -351,7 +351,7 @@ class TestFDMT:
         wf = xp.asarray(np.zeros((64, 256), dtype=np.float32))
         with pytest.raises(TypeError, match="float32"):
             fdmt.execute(xp.astype(wf, np.float64))
-        with pytest.raises(TypeError, match="C-contiguous"):
+        with pytest.raises(ValueError, match="C-contiguous"):
             fdmt.execute(xp.empty((64, 512), np.float32)[:, ::2])
         with pytest.raises(TypeError, match="nbits"):
             fdmt.execute(xp.astype(wf, np.uint8))
@@ -1151,11 +1151,11 @@ class TestCohFDMTBoxcar:
     ) -> None:
         search = dmtlib.CohFDMTBoxcar(self._config(), backend=cuda)
         before = search.memory_usage
-        assert before.transform["host_staging"] > 0
+        assert before.transform.host_staging > 0
         raw = self._block(search)
         search.execute(xp.asarray(raw))
         after = search.memory_usage
-        assert after.transform["host_staging"] == before.transform["host_staging"]
+        assert after.transform.host_staging == before.transform.host_staging
         assert after.budgeted == before.budgeted
 
 
@@ -1501,9 +1501,9 @@ class TestCudaArrayInterface:
         fdmt = FDMT(*FDMT_ARGS, backend="cuda")
         wf = cp.zeros((64, 256), dtype=cp.float32)
         out = cp.empty(fdmt.plan.dmt_size, dtype=cp.float32)
-        with pytest.raises(TypeError, match="C-contiguous"):
+        with pytest.raises(ValueError, match="C-contiguous"):
             fdmt.execute(CAIOnly(cp.zeros((64, 512), cp.float32)[:, ::2]), out=out)
-        with pytest.raises(TypeError, match="writeable"):
+        with pytest.raises(ValueError, match="writeable"):
             ptr = out.data.ptr
             fdmt.execute(wf, out=CAIOnly(out, data=(ptr, True)))
         with pytest.raises(TypeError, match="masked"):
@@ -1512,6 +1512,13 @@ class TestCudaArrayInterface:
             fdmt.execute(CAIOnly(wf, stream=0), out=out)
         with pytest.raises(TypeError, match="typestr"):
             fdmt.execute(CAIOnly(wf, typestr=">f4"), out=out)
+        for bad_ts in ("<f32", "<f4x", "!f4", "<f+4", "<f0"):
+            with pytest.raises(TypeError, match="typestr"):
+                fdmt.execute(CAIOnly(wf, typestr=bad_ts), out=out)
+        with pytest.raises(TypeError, match="bool"):
+            fdmt.execute(wf, stream=True)
+        with pytest.raises(TypeError, match="bool"):
+            fdmt.execute(wf, stream=False)
         with pytest.raises(TypeError, match="float32"):
             fdmt.execute(CAIOnly(wf, typestr="<i4"), out=out)
         host = np.zeros((64, 256), dtype=np.float32)
@@ -1695,3 +1702,219 @@ def test_kill_mask_dlpack_host_and_error_guards() -> None:
     ):
         with pytest.raises(TypeError, match="1-D bool or integer array"):
             dmtlib.DDMTPlan(1000.0, 1500.0, 16, 0.001, dms, kill_mask=bad)
+
+
+def test_gpu_phase_e_packed_3d_time_major_and_boxcar_reset_stream(
+    cuda: str, xp: Lib
+) -> None:
+    """GPU 3D (1,...) packed shape, FDMTFFT/DDMTFFT device execute_time_major, boxcar reset_history(stream=)."""
+    rng = np.random.default_rng(19)
+    nchans, nsamps = 32, 256
+    dms = np.array([0.0, 5.0, 12.0], dtype=np.float32)
+    packed_cm = rng.integers(0, 256, (1, nchans, nsamps), dtype=np.uint8)
+    packed_tm = np.ascontiguousarray(packed_cm.transpose(0, 2, 1))
+
+    for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
+        eng = cls(1000.0, 1500.0, nchans, 0.001, dms, nbits=8, backend=cuda)
+        got = eng.execute(xp.asarray(packed_cm), nsamps=nsamps)
+        xp.synchronize()
+        assert got.ndim == 3
+        assert got.shape[0] == 1
+        assert got.shape[1] == len(dms)
+        eng_tm_host = cls(1000.0, 1500.0, nchans, 0.001, dms, nbits=8, backend=cuda)
+        want_tm = eng_tm_host.execute_time_major(packed_tm, nsamps=nsamps)
+        eng.reset_history()
+        got_tm = eng.execute_time_major(xp.asarray(packed_tm), nsamps=nsamps)
+        xp.synchronize()
+        assert got_tm.ndim == 3
+        np.testing.assert_array_equal(xp.get(got_tm), want_tm)
+
+    plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, 16)
+    f_host = dmtlib.FDMTFFT(plan, backend=cuda)
+    f_dev = dmtlib.FDMTFFT(plan, backend=cuda)
+    want_f = f_host.execute_time_major(packed_tm, nbits=8)
+    got_f = f_dev.execute_time_major(xp.asarray(packed_tm), nbits=8)
+    xp.synchronize()
+    assert got_f.ndim == 3
+    np.testing.assert_array_equal(xp.get(got_f), want_f)
+
+    # Boxcar reset_history(stream=...) on GPU.
+    s = xp.stream()
+    for bcls in (dmtlib.FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+        search = bcls(plan, dmtlib.BoxcarConfig(8), backend=cuda)
+        search.reset_history(stream=s)
+        xp.synchronize()
+        with pytest.raises(TypeError, match="bool"):
+            search.reset_history(stream=True)
+
+
+def test_overlapping_out_buffers_rejected_device(cuda: str, xp: Lib) -> None:
+    """Overlapping device input and out= views raise ValueError; adjacent views work."""
+    nchans, nsamps, dt_max = 16, 64, 8
+    plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, dt_max)
+    in_n = nchans * nsamps
+    out_n = plan.dmt_size
+    buf = xp.asarray(np.zeros(in_n + out_n, dtype=np.float32))
+    wf = buf[:in_n].reshape(nchans, nsamps)
+    out_overlap = buf[in_n - 4 : in_n - 4 + out_n]
+    out_disjoint = buf[in_n : in_n + out_n]
+
+    for cls in (dmtlib.FDMT, dmtlib.FDMTFFT):
+        eng = cls(plan, backend=cuda)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            eng.execute(wf, out=out_overlap)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            eng.execute_tail(wf, nsamps // 2, out=out_overlap)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            eng.reset(wf, dmt=out_overlap)
+        got = eng.execute(wf, out=out_disjoint)
+        xp.synchronize()
+        assert got.shape == (plan.dmt_ndms, plan.dmt_nsamps)
+
+    dms = np.array([0.0, 1.0], dtype=np.float32)
+    ddmt_nsamps = 256
+    ddmt_in = nchans * ddmt_nsamps
+    for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
+        eng = cls(1000.0, 1500.0, nchans, 0.001, dms, backend=cuda)
+        nout = eng.get_output_nsamps(ddmt_nsamps)
+        assert nout > 0
+        need = len(dms) * nout
+        dbuf = xp.asarray(np.zeros(ddmt_in + need, dtype=np.float32))
+        x = dbuf[:ddmt_in].reshape(nchans, ddmt_nsamps)
+        with pytest.raises(ValueError, match="out must not overlap input"):
+            eng.execute(x, out=dbuf[ddmt_in - 2 : ddmt_in - 2 + need])
+        got = eng.execute(x, out=dbuf[ddmt_in : ddmt_in + need])
+        xp.synchronize()
+        assert got.shape == (len(dms), nout)
+
+
+def test_generic_and_copied_dlpack_deferred_release_async(cp: Any) -> None:  # noqa: ANN401
+    """Generic and IS_COPIED DLPack capsules defer deleter until stream completion."""
+    import ctypes  # noqa: PLC0415
+
+    class _DLPackVersion(ctypes.Structure):
+        _fields_ = [("major", ctypes.c_uint32), ("minor", ctypes.c_uint32)]
+
+    class _DLDevice(ctypes.Structure):
+        _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+
+    class _DLDataType(ctypes.Structure):
+        _fields_ = [
+            ("code", ctypes.c_uint8),
+            ("bits", ctypes.c_uint8),
+            ("lanes", ctypes.c_uint16),
+        ]
+
+    class _DLTensor(ctypes.Structure):
+        _fields_ = [
+            ("data", ctypes.c_void_p),
+            ("device", _DLDevice),
+            ("ndim", ctypes.c_int32),
+            ("dtype", _DLDataType),
+            ("shape", ctypes.POINTER(ctypes.c_int64)),
+            ("strides", ctypes.POINTER(ctypes.c_int64)),
+            ("byte_offset", ctypes.c_uint64),
+        ]
+
+    deleter_t = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+    class _DLManagedTensorVersioned(ctypes.Structure):
+        _fields_ = [
+            ("version", _DLPackVersion),
+            ("manager_ctx", ctypes.c_void_p),
+            ("deleter", deleter_t),
+            ("flags", ctypes.c_uint64),
+            ("dl_tensor", _DLTensor),
+        ]
+
+    pyapi = ctypes.pythonapi
+    pyapi.PyCapsule_New.restype = ctypes.py_object
+    pyapi.PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+
+    # Keep live state per exported capsule until its deleter runs.
+    live_handles: list[object] = []
+
+    class _GenericDLPackArray:
+        """Minimal generic DLPack producer (module != torch/cupy) with tracked deleter."""
+
+        def __init__(self, arr: Any, *, flags: int = 0) -> None:  # noqa: ANN401
+            self._arr = arr
+            self._flags = flags
+            self.deleter_calls = 0
+
+        def __dlpack_device__(self) -> tuple[int, int]:
+            return (2, int(self._arr.device.id))
+
+        def __dlpack__(
+            self,
+            *,
+            stream: int | None = None,
+            max_version: tuple[int, int] | None = None,
+        ) -> object:
+            del stream, max_version
+            shape_arr = (ctypes.c_int64 * self._arr.ndim)(*self._arr.shape)
+            itemsize = self._arr.dtype.itemsize
+            strides_arr = (ctypes.c_int64 * self._arr.ndim)(
+                *(s // itemsize for s in self._arr.strides)
+            )
+            managed = _DLManagedTensorVersioned()
+
+            def _on_delete(_ptr: int) -> None:
+                self.deleter_calls += 1
+                live_handles.remove(keep)
+
+            cb = deleter_t(_on_delete)
+            managed.version = _DLPackVersion(1, 0)
+            managed.manager_ctx = None
+            managed.deleter = cb
+            managed.flags = self._flags
+            managed.dl_tensor = _DLTensor(
+                data=ctypes.c_void_p(self._arr.data.ptr),
+                device=_DLDevice(2, int(self._arr.device.id)),
+                ndim=self._arr.ndim,
+                dtype=_DLDataType(2, 32, 1),  # float32
+                shape=shape_arr,
+                strides=strides_arr,
+                byte_offset=0,
+            )
+            keep = (managed, shape_arr, strides_arr, cb, self._arr)
+            live_handles.append(keep)
+            return pyapi.PyCapsule_New(
+                ctypes.addressof(managed), b"dltensor_versioned", None
+            )
+
+    fdmt, wf, want = warm_fdmt(cp)
+    nb = cp.cuda.Stream(non_blocking=True)
+    with nb:
+        d_wf = cp.asarray(wf)
+        d_out = cp.empty((fdmt.plan.dmt_ndms, fdmt.plan.dmt_nsamps), dtype=cp.float32)
+    cp.cuda.Device().synchronize()
+
+    # 1. Generic producer (flags=0) and copied export (flags=IS_COPIED=2) on input:
+    #    both must stay async, defer deleter while stream is gated, produce exact
+    #    output, and reap cleanly once the stream finishes.
+    for flags in (0, 2):
+        gen = _GenericDLPackArray(d_wf, flags=flags)
+        with _StreamGate() as gate:
+            gate.wait(nb.ptr)
+            fdmt.execute(gen, out=d_out, stream=nb)
+            # Call returned asynchronously; kernels are still behind gate, so
+            # the producer's deleter must NOT have run yet.
+            assert gen.deleter_calls == 0
+            gate.release()
+        nb.synchronize()
+        np.testing.assert_array_equal(d_out.get(), want)
+        # Next device call reaps the completed deferred capsule.
+        fdmt.execute(d_wf, out=d_out, stream=nb)
+        nb.synchronize()
+        assert gen.deleter_calls == 1
+
+    # 2. IS_COPIED on out= must still be rejected.
+    copied_out = _GenericDLPackArray(d_out, flags=2)
+    with pytest.raises(ValueError, match="writeable in place"):
+        fdmt.execute(d_wf, out=copied_out, stream=nb)
+    # Trigger reap for the rejected out capsule (its stream event is already done).
+    fdmt.execute(d_wf, out=d_out, stream=nb)
+    nb.synchronize()
+    assert copied_out.deleter_calls == 1
+    assert not live_handles

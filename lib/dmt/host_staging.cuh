@@ -100,15 +100,16 @@ public:
             has_gpu_res = has_gpu_res || (m_done[b] != nullptr);
         }
         if (has_gpu_res) {
-            (void)cudaSetDevice(m_device_id);
-        }
-        for (int b = 0; b < kBuffers; ++b) {
-            if (m_done[b] != nullptr) {
-                cudaEventDestroy(m_done[b]);
+            const gpu_utils::ScopedDevice dev(
+                m_device_id, gpu_utils::ScopedDevice::kNoThrow);
+            for (int b = 0; b < kBuffers; ++b) {
+                if (m_done[b] != nullptr) {
+                    cudaEventDestroy(m_done[b]);
+                }
             }
-        }
-        if (m_stream != nullptr) {
-            cudaStreamDestroy(m_stream);
+            if (m_stream != nullptr) {
+                cudaStreamDestroy(m_stream);
+            }
         }
     }
     ChunkedStager(const ChunkedStager&)            = delete;
@@ -219,7 +220,7 @@ private:
         if (m_stream != nullptr) {
             return;
         }
-        gpu_utils::set_device(m_device_id);
+        const gpu_utils::ScopedDevice dev(m_device_id);
         // A blocking stream: legacy default-stream work (synchronous
         // cudaMemcpy of host snapshots, say) stays ordered with it.
         gpu_utils::check_gpu_call(cudaStreamCreate(&m_stream),

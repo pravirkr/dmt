@@ -50,8 +50,9 @@ __device__ __forceinline__ Elem<NBITS> load_elem(const uint8_t* rb, int k) {
     if constexpr (NBITS == 32) {
         return reinterpret_cast<const float*>(rb)[k];
     } else if constexpr (NBITS == 16) {
-        // Device rows are 2-byte aligned (see fetch_sample).
-        return reinterpret_cast<const uint16_t*>(rb)[k];
+        // Byte loads: a uint16_t load faults on an odd-aligned device slice.
+        return bit_pack_utils::read_packed_sample<16>(rb,
+                                                      static_cast<SizeType>(k));
     } else if constexpr (NBITS == 8) {
         return rb[k];
     } else {

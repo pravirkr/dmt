@@ -67,7 +67,19 @@ FDMTBoxcarMemoryEstimate check_minimum(const plans::FDMTPlan& plan,
         CHECK(m.chunk_nsamps == chunk);
     }
     CHECK_THROWS_AS(estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk),
-                    std::invalid_argument);
+                    MemoryBudgetError);
+    try {
+        static_cast<void>(
+            estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk));
+        FAIL("expected MemoryBudgetError");
+    } catch (const MemoryBudgetError& err) {
+        CHECK(err.budget_bytes() == m.max_memory_bytes - 1);
+        CHECK(err.required_bytes() > err.budget_bytes());
+    }
+    const auto unlimited = estimate(plan, cfg, exec, 0, chunk);
+    const auto huge      = estimate(plan, cfg, exec, SizeType{1} << 40, chunk);
+    CHECK(unlimited.usage.budgeted() == huge.usage.budgeted());
+    CHECK(unlimited.chunk_nsamps == huge.chunk_nsamps);
     return m;
 }
 
@@ -147,7 +159,7 @@ void check_backend(Exec exec) {
         const auto m    = check_minimum(plan, small_config(), exec);
         CHECK_THROWS_MATCHES(
             estimate(plan, small_config(), exec, m.max_memory_bytes - 1),
-            std::invalid_argument,
+            MemoryBudgetError,
             Catch::Matchers::MessageMatches(Catch::Matchers::StartsWith(
                 "FDMTBoxcar: this configuration needs")));
     }

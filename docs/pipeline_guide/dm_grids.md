@@ -1,7 +1,8 @@
 # DM grids
 
 Every engine searches whatever DM trials you give it (`FDMTPlan` rounds
-them to integer delays across the band). `dmt` also generates grids from the
+them to integer delays across the band; `DDMT`, `SDMT` and `DDMTFFT` require
+non-negative DMs `>= 0`). `dmt` also generates grids from the
 observation and a sensitivity target, in C++ (`dmt/common/dm_grids.hpp`) and
 Python:
 
@@ -13,9 +14,8 @@ Python:
 | `dmtlib.generate_dm_grid`, `dmtlib.generate_levin_dm_grid`, `dmtlib.calculate_snr_loss` | the same, from Python |
 
 All take frequencies in MHz and times (`tsamp`, `pulse_width`) in seconds,
-and return DMs in pc cm⁻³ (float64). Notice the argument order on
-`calculate_snr_loss`: C++ takes `(config, trial_dms, dm_test)` while Python
-takes `(dm_test, trial_dms, ...)`.
+and return DMs in pc cm⁻³ (float64). Both C++ and Python take
+`(trial_dms, dm_test, ...)` on `calculate_snr_loss`.
 
 ## Two rules
 
@@ -28,10 +28,12 @@ pulse's own width, and the best boxcar width with the noise it adds. So:
 
 - it holds on very wide bands, where one frequency can't describe the
   band;
-- it supports negative DMs (mirroring the positive trials) and never stops
-  short at high DM;
-- it takes `chan_dm` for coherently dedispersed data (below) and
-  `kill_mask` for dead channels;
+- it supports negative DMs (mirroring the positive trials, for `FDMT` and
+  `FDMTFFT`; `DDMT`, `SDMT` and `DDMTFFT` accept non-negative DMs only) and
+  never stops short at high DM;
+- it takes `chan_dm` for coherently dedispersed data (below), `kill_mask` for
+  dead channels, and `box_smearing=True` (set `box_smearing=False` for `DDMT`,
+  `SDMT`, `DDMTFFT` or `FDMT(..., use_box_smearing=False)`);
 - `tol` (> 1) sets `max_snr_loss = 1 - 1/tol` instead.
 
 **`generate_levin_dm_grid`.** The classic Levin (2012) rule, as in Heimdall,
@@ -138,7 +140,7 @@ plan = dmtlib.FDMTPlan(704.0, 4032.0, 6656, 65536, 64e-6, dm_grid=dms_coh,
                        chan_dm=413.0)
 # What a Levin grid loses at its midpoints, on the same model.
 levin = dmtlib.generate_levin_dm_grid(704.0, 4032.0, 6656, 64e-6, 0.0, 2000.0)
-loss = dmtlib.calculate_snr_loss(0.5 * (levin[1:] + levin[:-1]), levin,
+loss = dmtlib.calculate_snr_loss(levin, 0.5 * (levin[1:] + levin[:-1]),
                                  704.0, 4032.0, 6656, 64e-6)
 ```
 :::

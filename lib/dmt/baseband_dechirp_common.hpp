@@ -283,9 +283,11 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
     std::vector<SizeType> offsets_asc(config.nsub, 0);
     for (SizeType s = 0; s < config.nsub; ++s) {
         const double raw_off = static_cast<double>(d_top_int) - d_raw[s];
-        const auto off_i     = std::max<int64_t>(0, std::llround(raw_off));
-        offsets_asc[s]       = static_cast<SizeType>(off_i);
-        g.r_sub[s]           = static_cast<double>(off_i) - raw_off;
+        const int64_t off_i = (s + 1 == config.nsub)
+                                  ? 0
+                                  : std::max<int64_t>(0, std::llround(raw_off));
+        offsets_asc[s]      = static_cast<SizeType>(off_i);
+        g.r_sub[s]          = static_cast<double>(off_i) - raw_off;
     }
 
     g.read_offsets.resize(config.nsub);

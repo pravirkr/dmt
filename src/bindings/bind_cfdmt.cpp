@@ -40,7 +40,7 @@ using ByteArray = py::array_t<uint8_t, py::array::c_style>;
 // Baseband samples as given: bytes (uint8 or int8, decoded per the
 // config's BasebandFormat) or complex64 (BasebandFormat nbits = 32).
 bool host_complex(const py::array& arr) {
-    return arr.dtype().kind() == 'c' && arr.itemsize() == 8;
+    return arr.dtype().equal(py::dtype::of<std::complex<float>>());
 }
 
 // A C-contiguous host block of element type T (uint8_t: any 1-byte integer
@@ -168,7 +168,7 @@ DeviceGroups consume_groups(const DeviceCall& call,
         }
         complex = is_complex;
         if (!t.is_c_contiguous()) {
-            throw py::type_error(
+            throw py::value_error(
                 fmt::format("{}: baseband blocks must be C-contiguous", name));
         }
         tensors.push_back(std::move(t));
@@ -234,6 +234,9 @@ coh_execute_device(const CohFDMT& coh,
     const auto& plan     = coh.get_plan();
     auto result          = device_output<float>(
         call, items.front(), out, {plan.get_ndm(), plan.get_output_nsamps()});
+    for (const auto& t : g.tensors) {
+        check_disjoint_device(t, result.tensor, c.name);
+    }
     const auto run = [&]<typename T>() {
         std::vector<DeviceSpan<const T>> groups;
         groups.reserve(g.tensors.size());
@@ -270,6 +273,10 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
         out.is_none() ? std::nullopt
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<float> dmt(buf.mutable_data(), buf.size());
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dmt.data(), dmt.size_bytes(), c.name);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());
@@ -286,9 +293,9 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
     const auto ndm   = static_cast<py::ssize_t>(plan.get_ndm());
     const auto nout  = static_cast<py::ssize_t>(plan.get_output_nsamps());
     const auto fsize = static_cast<py::ssize_t>(sizeof(float));
-    return {
-        py::array_t<float>({ndm, nout}, {nout * fsize, fsize}, buf.data(), buf),
-        n};
+    return {py::array_t<float>({ndm, nout}, {nout * fsize, fsize},
+                               buf.mutable_data(), buf),
+            n};
 }
 
 py::object coh_execute(const CohFDMT& coh,
@@ -317,14 +324,6 @@ py::tuple coh_execute_tail(const CohFDMT& coh,
         coh, data, out, stream,
         {.name = "CohFDMT.execute_tail", .n_valid = n_valid, .mask = mask});
     return py::make_tuple(std::move(array), n);
-}
-
-py::dict coh_memory_dict(const plans::CohFDMTMemoryUsage& m) {
-    return py::dict("spectrum"_a = m.spectrum, "waterfall"_a = m.waterfall,
-                    "fdmt"_a = m.fdmt, "workspace"_a = m.workspace,
-                    "output"_a = m.output, "pinned"_a = m.pinned,
-                    "host_pinned"_a  = m.host_pinned,
-                    "host_staging"_a = m.host_staging, "total"_a = m.total());
 }
 
 py::dict coh_stats_dict(CohFDMTBlockStats st, SizeType nsub) {
@@ -437,6 +436,9 @@ py::object fb_execute(const BasebandFilterbank& fb,
                 shape.insert(shape.begin(), SizeType{2});
             }
             auto result = device_output<float>(call, items.front(), out, shape);
+            for (const auto& t : g.tensors) {
+                check_disjoint_device(t, result.tensor, kName);
+            }
             const auto run = [&]<typename T>() {
                 std::vector<DeviceSpan<const T>> groups;
                 groups.reserve(g.tensors.size());
@@ -467,6 +469,10 @@ py::object fb_execute(const BasebandFilterbank& fb,
         out.is_none() ? std::nullopt
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<float> dst(buf.mutable_data(), buf.size());
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dst.data(), dst.size_bytes(), kName);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());
@@ -489,9 +495,10 @@ py::object fb_execute(const BasebandFilterbank& fb,
     if (per_pol) {
         return py::array_t<float>({py::ssize_t{2}, sn, sc},
                                   {sn * sc * fsize, sc * fsize, fsize},
-                                  buf.data(), buf);
+                                  buf.mutable_data(), buf);
     }
-    return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.data(), buf);
+    return py::array_t<float>({sn, sc}, {sc * fsize, fsize}, buf.mutable_data(),
+                              buf);
 }
 
 py::object dc_execute(const BasebandDechirp& dc,
@@ -511,6 +518,9 @@ py::object dc_execute(const BasebandDechirp& dc,
             const DeviceGroups g = consume_groups(call, items, kName);
             auto result          = device_output<std::complex<float>>(
                 call, items.front(), out, {nsub, nout, SizeType{2}});
+            for (const auto& t : g.tensors) {
+                check_disjoint_device(t, result.tensor, kName);
+            }
             const auto run = [&]<typename T>() {
                 std::vector<DeviceSpan<const T>> groups;
                 groups.reserve(g.tensors.size());
@@ -544,6 +554,10 @@ py::object dc_execute(const BasebandDechirp& dc,
                       : std::optional<py::array>(out.cast<py::array>()));
     const std::span<ComplexType> dst(buf.mutable_data(),
                                      static_cast<SizeType>(buf.size()));
+    for (const auto& a : arrays) {
+        check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
+                             dst.data(), dst.size_bytes(), kName);
+    }
     const auto run = [&]<typename T>() {
         std::vector<std::span<const T>> groups;
         groups.reserve(arrays.size());
@@ -590,7 +604,9 @@ void bind_cfdmt(py::module_& mod) {
         pulse_toa : float
             Pulse time of arrival at the lowest channel, in samples.
         amplitude : float, optional
-            Peak amplitude (default 1).
+            Per-channel integrated fluence (sum of weights deposited into each
+            channel, default 1; peak sample value scales as
+            ``amplitude / dt_sub``).
 
         Returns
         -------
@@ -697,6 +713,13 @@ void bind_cfdmt(py::module_& mod) {
         normalize : bool, optional
             Normalise every channel to zero mean and unit variance
             (default True).
+        remove_dc : bool, optional
+            Zero baseband DC bin 0 of every subband's forward spectrum before
+            channel power statistics and coherent dedispersion (default False).
+        min_notch_bw_frac : float, optional
+            Minimum surviving unnotched filter-power fraction in [0, 1] for a
+            partially notched channel to stay live (default 0.5; 0 disables
+            auto-kill).
         format : BasebandFormat, optional
             Input layout and encoding (default GUPPI FTPRI int8).
         subband_groups : list of int, optional
@@ -720,8 +743,8 @@ void bind_cfdmt(py::module_& mod) {
             py::init([](float f_center, float bw_sub, SizeType nsub, float t_p,
                         float dm_min, float dm_max, SizeType block_nsamps,
                         SizeType nbin, float smear_tol, float filter_leakage,
-                        SizeType dt_step, bool normalize,
-                        const BasebandFormat& format,
+                        SizeType dt_step, bool normalize, bool remove_dc,
+                        float min_notch_bw_frac, const BasebandFormat& format,
                         std::vector<SizeType> subband_groups, bool skewed_input,
                         float min_useful_fraction, SizeType max_memory_bytes) {
                 return CohFDMTConfig{.f_center            = f_center,
@@ -736,6 +759,8 @@ void bind_cfdmt(py::module_& mod) {
                                      .filter_leakage      = filter_leakage,
                                      .dt_step             = dt_step,
                                      .normalize           = normalize,
+                                     .remove_dc           = remove_dc,
+                                     .min_notch_bw_frac   = min_notch_bw_frac,
                                      .skewed_input        = skewed_input,
                                      .min_useful_fraction = min_useful_fraction,
                                      .max_memory_bytes    = max_memory_bytes,
@@ -746,7 +771,8 @@ void bind_cfdmt(py::module_& mod) {
             "f_center"_a, "bw_sub"_a, "nsub"_a, "t_p"_a, "dm_min"_a, "dm_max"_a,
             py::kw_only(), "block_nsamps"_a = 0, "nbin"_a = 0,
             "smear_tol"_a = 1.0F, "filter_leakage"_a = 1.0E-4F, "dt_step"_a = 1,
-            "normalize"_a = true, "format"_a = BasebandFormat{},
+            "normalize"_a = true, "remove_dc"_a = false,
+            "min_notch_bw_frac"_a = 0.5F, "format"_a = BasebandFormat{},
             "subband_groups"_a = std::vector<SizeType>{},
             "skewed_input"_a = false, "min_useful_fraction"_a = 0.25F,
             "max_memory_bytes"_a = SizeType{10} << 30)
@@ -762,12 +788,31 @@ void bind_cfdmt(py::module_& mod) {
         .def_readwrite("filter_leakage", &CohFDMTConfig::filter_leakage)
         .def_readwrite("dt_step", &CohFDMTConfig::dt_step)
         .def_readwrite("normalize", &CohFDMTConfig::normalize)
+        .def_readwrite("remove_dc", &CohFDMTConfig::remove_dc)
+        .def_readwrite("min_notch_bw_frac", &CohFDMTConfig::min_notch_bw_frac)
         .def_readwrite("format", &CohFDMTConfig::format)
         .def_readwrite("subband_groups", &CohFDMTConfig::subband_groups)
         .def_readwrite("skewed_input", &CohFDMTConfig::skewed_input)
         .def_readwrite("min_useful_fraction",
                        &CohFDMTConfig::min_useful_fraction)
         .def_readwrite("max_memory_bytes", &CohFDMTConfig::max_memory_bytes);
+
+    py::class_<CohFDMTPlanEstimate>(mod, "CohFDMTPlanEstimate", R"doc(
+        Plan and memory estimate returned by :meth:`CohFDMT.estimate_plan`
+        without allocating any engine buffers.
+        )doc")
+        .def_readonly("plan", &CohFDMTPlanEstimate::plan,
+                      "Resolved :class:`CohFDMTPlan` (including any "
+                      "budget-fitted block length).")
+        .def_readonly("memory", &CohFDMTPlanEstimate::memory,
+                      "Exact construction-time :class:`CohFDMTMemoryUsage`.")
+        .def("__repr__", [](const CohFDMTPlanEstimate& p) {
+            return fmt::format(
+                "CohFDMTPlanEstimate(block_nsamps={}, stride_nsamps={}, "
+                "total={})",
+                p.plan.get_block_nsamps(), p.plan.get_stride_nsamps(),
+                p.memory.total());
+        });
 
     py::class_<CohFDMT>(mod, "CohFDMT",
                         R"doc(
@@ -825,13 +870,11 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("dmt_size", &CohFDMT::get_dmt_size)
         .def("input_size", &CohFDMT::get_input_size, "igroup"_a = 0,
              "Bytes of subband group ``igroup`` per block.")
-        .def(
-            "memory_usage",
-            [](const CohFDMT& coh) {
-                return coh_memory_dict(coh.get_memory_usage());
-            },
-            "Bytes allocated by the engine, by kind (``output`` is the "
-            "caller's result buffer and not part of ``total``).")
+        .def_property_readonly(
+            "memory_usage", &CohFDMT::get_memory_usage,
+            "Bytes allocated by the engine (:class:`CohFDMTMemoryUsage`; "
+            "``output`` is the caller's result buffer and not part of "
+            "``total``).")
         .def("summary", &CohFDMT::summary,
              "Human-readable summary: plan, engine configuration and memory.")
         .def(
@@ -868,18 +911,29 @@ void bind_cfdmt(py::module_& mod) {
                const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const auto kill = extract_kill_mask(kill_mask);
-                plans::CohFDMTMemoryUsage usage;
-                {
-                    const py::gil_scoped_release release;
-                    usage = CohFDMT::estimate_memory(config, exec, kill);
-                }
-                return coh_memory_dict(usage);
+                const py::gil_scoped_release release;
+                return CohFDMT::estimate_memory(config, exec, kill);
             },
             "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
             "device"_a = 0, "kill_mask"_a = py::none(),
             "What ``CohFDMT(config, nthreads, backend=..., device=...)`` "
-            "would allocate, computed without allocating it: equal to that "
-            "instance's ``memory_usage()``.")
+            "would allocate (:class:`CohFDMTMemoryUsage`), computed without "
+            "allocating it: equal to that instance's :attr:`memory_usage`.")
+        .def_static(
+            "estimate_plan",
+            [](const CohFDMTConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
+                const auto exec = make_exec(backend, nthreads, device);
+                const auto kill = extract_kill_mask(kill_mask);
+                const py::gil_scoped_release release;
+                return CohFDMT::estimate_plan(config, exec, kill);
+            },
+            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
+            "device"_a = 0, "kill_mask"_a = py::none(),
+            "Plan and memory estimate a ``CohFDMT`` built with the same "
+            "arguments would choose (:class:`CohFDMTPlanEstimate`), computed "
+            "without allocating any engine buffers.")
         .def("execute", &coh_execute, "data"_a, py::kw_only(),
              "out"_a = py::none(), "stream"_a = py::none(),
              "mask"_a = py::none(), "notch"_a = py::none(),
@@ -973,13 +1027,9 @@ void bind_cfdmt(py::module_& mod) {
         (:attr:`CohFDMTBoxcar.memory_usage`,
         :meth:`CohFDMTBoxcar.estimate_memory`).
         )doc")
-        .def_property_readonly(
-            "transform",
-            [](const CohFDMTBoxcarMemoryUsage& m) {
-                return coh_memory_dict(m.transform);
-            },
-            "The transform's memory, by kind (as "
-            ":meth:`CohFDMT.memory_usage`).")
+        .def_readonly("transform", &CohFDMTBoxcarMemoryUsage::transform,
+                      "The transform's memory (:class:`CohFDMTMemoryUsage`, "
+                      "as :attr:`CohFDMT.memory_usage`).")
         .def_readonly("search", &CohFDMTBoxcarMemoryUsage::search,
                       "The search's memory (:class:`FDMTBoxcarMemoryUsage`).")
         .def_readonly("tables", &CohFDMTBoxcarMemoryUsage::tables,
@@ -1214,12 +1264,22 @@ void bind_cfdmt(py::module_& mod) {
             )doc")
         .def(
             "reset_history",
-            [](CohFDMTBoxcar& search) { search.reset_history(); },
+            [](CohFDMTBoxcar& search) {
+                const py::gil_scoped_release release;
+                search.reset_history();
+            },
             "Start a new stream: the next block is block 0.")
+        .def("get_candidate_frontier", &CohFDMTBoxcar::get_candidate_frontier,
+             "Stream output samples whose candidates are complete (equals "
+             ":attr:`searched_nsamps`, as blocks are stateless).")
         .def_property_readonly("searched_nsamps",
                                &CohFDMTBoxcar::get_searched_nsamps,
                                "Stream output samples searched so far (0 "
                                "after :meth:`reset_history`).")
+        .def_property_readonly(
+            "candidate_frontier", &CohFDMTBoxcar::get_candidate_frontier,
+            "Stream output samples whose candidates are complete (equals "
+            ":attr:`searched_nsamps`, as blocks are stateless).")
         .def_property_readonly(
             "plan", &CohFDMTBoxcar::get_plan,
             py::return_value_policy::reference_internal,
@@ -1490,6 +1550,10 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("tscrunch", &BasebandFilterbank::get_tscrunch)
         .def_property_readonly("tbin", &BasebandFilterbank::get_tbin)
         .def_property_readonly("tsamp", &BasebandFilterbank::get_tsamp)
+        .def_property_readonly(
+            "output_time_offset", &BasebandFilterbank::get_output_time_offset,
+            "Seconds from the block's first raw sample to the centroid of "
+            "output row 0: ``((tscrunch - 1) * hop + (n_v - 1)) / 2 * tbin``.")
         .def_property_readonly("block_nsamps",
                                &BasebandFilterbank::get_block_nsamps)
         .def_property_readonly("stride_nsamps",

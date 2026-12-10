@@ -567,15 +567,23 @@ void fdmt_init_impl_row_shift(const TS* __restrict__ wf_sub,
                               TOut* __restrict__ buf_row,
                               SizeType shift,
                               SizeType nsamps) noexcept {
+    if (nsamps == 0) {
+        return;
+    }
     if constexpr (UseRoll) {
-        for (SizeType isamp = 0; isamp < shift; ++isamp) {
-            buf_row[isamp] = static_cast<TOut>(wf_sub[nsamps - shift + isamp]);
+        const SizeType s = shift % nsamps;
+        for (SizeType isamp = 0; isamp < s; ++isamp) {
+            buf_row[isamp] = static_cast<TOut>(wf_sub[nsamps - s + isamp]);
+        }
+        for (SizeType isamp = s; isamp < nsamps; ++isamp) {
+            buf_row[isamp] = static_cast<TOut>(wf_sub[isamp - s]);
         }
     } else {
-        std::fill(buf_row, buf_row + shift, TOut{0});
-    }
-    for (SizeType isamp = shift; isamp < nsamps; ++isamp) {
-        buf_row[isamp] = static_cast<TOut>(wf_sub[isamp - shift]);
+        const SizeType s = std::min(shift, nsamps);
+        std::fill(buf_row, buf_row + s, TOut{0});
+        for (SizeType isamp = s; isamp < nsamps; ++isamp) {
+            buf_row[isamp] = static_cast<TOut>(wf_sub[isamp - s]);
+        }
     }
 }
 
@@ -692,8 +700,10 @@ void fdmt_init_row0_box(const TS* __restrict__ wf_sub,
     for (SizeType s = 1; s <= s0; ++s) {
         const SizeType nb = std::min(s, nsamps);
         if constexpr (Mode == FDMTMode::kRoll) {
+            const SizeType rem = nsamps > 0 ? (s % nsamps) : 0;
             for (SizeType i = 0; i < nb; ++i) {
-                acc[i] = fdmt_init_add<TAcc>(acc[i], wf_sub[nsamps - s + i]);
+                const SizeType src = i >= rem ? (i - rem) : (nsamps - rem + i);
+                acc[i]             = fdmt_init_add<TAcc>(acc[i], wf_sub[src]);
             }
         } else if constexpr (Mode == FDMTMode::kValid) {
             for (SizeType i = 0; i < nb; ++i) {
@@ -749,8 +759,10 @@ void fdmt_init_box_extend(const TS* __restrict__ wf_sub,
                           bool keep_acc) noexcept {
     const SizeType nb = std::min(s, nsamps);
     if constexpr (Mode == FDMTMode::kRoll) {
+        const SizeType rem = nsamps > 0 ? (s % nsamps) : 0;
         for (SizeType i = 0; i < nb; ++i) {
-            acc[i] = fdmt_init_add<TAcc>(acc[i], wf_sub[nsamps - s + i]);
+            const SizeType src = i >= rem ? (i - rem) : (nsamps - rem + i);
+            acc[i]             = fdmt_init_add<TAcc>(acc[i], wf_sub[src]);
         }
     } else if constexpr (Mode == FDMTMode::kValid) {
         for (SizeType i = 0; i < nb; ++i) {
@@ -812,8 +824,10 @@ void fdmt_init_box_extend_block(const TS* __restrict__ wf_sub,
         const Scale scale = scales[k];
         const SizeType nb = std::min(s, head);
         if constexpr (Mode == FDMTMode::kRoll) {
+            const SizeType rem = nsamps > 0 ? (s % nsamps) : 0;
             for (SizeType i = 0; i < nb; ++i) {
-                acc[i] = fdmt_init_add<TAcc>(acc[i], wf_sub[nsamps - s + i]);
+                const SizeType src = i >= rem ? (i - rem) : (nsamps - rem + i);
+                acc[i]             = fdmt_init_add<TAcc>(acc[i], wf_sub[src]);
             }
         } else if constexpr (Mode == FDMTMode::kValid) {
             for (SizeType i = 0; i < nb; ++i) {

@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
@@ -238,6 +239,10 @@ public:
     /// "piecewise_nufft" (one NUFFT per uniform run of the grid, trials
     /// outside such runs by brute force) or "brute".
     [[nodiscard]] std::string_view method_used() const noexcept;
+    /// @brief Final trial DMs evaluated by this engine (pc cm^-3, float64):
+    /// exact uniform arithmetic progressions on NUFFT runs, and the requested
+    /// plan DMs unchanged on brute-force trials.
+    [[nodiscard]] std::vector<double> get_dm_grid_final() const;
     /// @brief Effective maximum delay in samples: plan.get_time_offset() +
     /// ceil(largest positive delay) + guard.
     [[nodiscard]] SizeType get_max_delay() const noexcept;
@@ -278,6 +283,11 @@ public:
     void execute_time_major(std::span<const uint8_t> filterbank_packed,
                             SizeType nsamps,
                             std::span<float> dmt);
+    /// @brief Device-memory analogue of execute_time_major() (GPU backends).
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> d_dmt,
+                            Stream stream = {});
 
     /// @brief Output samples for a block of @p input_nsamps new samples.
     [[nodiscard]] SizeType

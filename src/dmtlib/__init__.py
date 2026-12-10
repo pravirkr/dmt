@@ -9,6 +9,9 @@ from . import libdmt as _libdmt
 from . import sensitivity
 from .dedisperse import Dedispersed, dedisperse, dispersion_delay
 from .libdmt import (
+    CANDIDATE_FLAG_MASK_TRANSITION,
+    CANDIDATE_FLAG_STAGGERED,
+    CANDIDATE_FLAG_TRAPEZOID,
     DDMT,
     DDMTFFT,
     FDMT,
@@ -31,7 +34,9 @@ from .libdmt import (
     CohFDMTBoxcarMemoryUsage,
     CohFDMTBoxcarPlan,
     CohFDMTConfig,
+    CohFDMTMemoryUsage,
     CohFDMTPlan,
+    CohFDMTPlanEstimate,
     DDMTFFTMemoryEstimate,
     DDMTFFTMemoryUsage,
     DDMTMemoryEstimate,
@@ -95,6 +100,9 @@ def get_log_level() -> str:
 
 
 __all__ = [
+    "CANDIDATE_FLAG_MASK_TRANSITION",
+    "CANDIDATE_FLAG_STAGGERED",
+    "CANDIDATE_FLAG_TRAPEZOID",
     "DDMT",
     "DDMTFFT",
     "FDMT",
@@ -118,7 +126,9 @@ __all__ = [
     "CohFDMTBoxcarMemoryUsage",
     "CohFDMTBoxcarPlan",
     "CohFDMTConfig",
+    "CohFDMTMemoryUsage",
     "CohFDMTPlan",
+    "CohFDMTPlanEstimate",
     "DDMTFFTMemoryEstimate",
     "DDMTFFTMemoryUsage",
     "DDMTMemoryEstimate",

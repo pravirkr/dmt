@@ -118,14 +118,14 @@ public:
         return static_cast<float>(get_total_operations(use_box_smearing)) /
                (m_tsamp * 1e9F);
     }
-    std::vector<IndexType> get_dt_grid_final() const noexcept {
+    std::vector<IndexType> get_dt_grid_final() const {
         return m_container.grids[m_niters][0].dt_grid;
     }
-    std::vector<float> get_dm_grid_final() const noexcept;
+    std::vector<float> get_dm_grid_final() const;
     void smearing_row(SizeType level,
                       SizeType coord_idx,
                       std::span<float> out) const noexcept;
-    std::vector<float> get_smearing_grid_final() const noexcept;
+    std::vector<float> get_smearing_grid_final() const;
     /**
      * @brief Per-channel input-sample shift needed to *place* a synthetic
      * pulse so it reconstructs at a given DM/dt trial, i.e. the inverse of

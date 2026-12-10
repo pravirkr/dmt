@@ -29,6 +29,13 @@ namespace dmt::algorithms {
 
 namespace {
 
+SizeType checked_nbeams(SizeType nbeams) {
+    if (nbeams == 0) {
+        throw std::invalid_argument("FDMTFFT: nbeams must be positive");
+    }
+    return nbeams;
+}
+
 std::vector<uint8_t> checked_kill_mask(std::span<const uint8_t> mask,
                                        SizeType nchans) {
     if (!mask.empty() && mask.size() != nchans) {
@@ -74,7 +81,7 @@ public:
           m_cfg{
               .use_box_smearing  = use_box_smearing,
               .mode              = parse_fdmt_mode(mode),
-              .nbeams            = nbeams,
+              .nbeams            = checked_nbeams(nbeams),
               .exec              = exec,
               .fractional_delays = fractional_delays,
               .kill_mask = checked_kill_mask(kill_mask, m_plan.get_nchans()),
@@ -364,6 +371,8 @@ FDMTMemoryEstimate FDMTFFT::estimate_memory(const plans::FDMTPlan& plan,
             (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
             out_bytes;
         e.host_pinned = detail::host_staging_pinned_bytes(out_bytes);
+        e.device_staging =
+            nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float);
     }
     return e;
 }
@@ -416,15 +425,17 @@ std::string FDMTFFT::summary() const {
                "Mode: {}, {}, nbeams {}, {} delays, {} segment(s) of {} "
                "output samples, latency {}\n"
                "Memory: plan {:.1f} MiB, state {:.1f} MiB, history {:.1f} "
-               "MiB, workspace {:.1f} MiB (total {:.1f} MiB, budget {:.1f} "
-               "MiB); output buffer {:.1f} MiB per execute()\n",
+               "MiB, workspace {:.1f} MiB (total {:.1f} MiB, budget {}); "
+               "output buffer {:.1f} MiB per execute()\n",
                to_string(backend()), plan.get_mode(),
                m_impl->on_cpu() ? fmt::format("{} threads", nthreads())
                                 : fmt::format("device {}", device()),
                get_nbeams(), fractional_delays() ? "fractional" : "integer",
                nseg, hop, get_output_latency(), mib(mem.plan), mib(mem.state),
                mib(mem.history), mib(mem.workspace), mib(mem.total()),
-               mib(m_impl->m_max_memory),
+               m_impl->m_max_memory == 0
+                   ? std::string("unlimited")
+                   : fmt::format("{:.1f} MiB", mib(m_impl->m_max_memory)),
                mib(get_nbeams() * plan.get_dmt_size() * sizeof(float)));
 }
 
@@ -453,13 +464,22 @@ void FDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
     m_impl->check_open("execute");
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::execute");
     m_impl->check_device(d_dmt, "FDMTFFT::execute");
-    m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
+    m_impl->m_engine->execute(d_waterfall_packed, nbits, false, d_dmt, stream);
 }
 void FDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  SizeType nbits,
                                  std::span<float> dmt) {
     m_impl->check_open("execute_time_major");
     m_impl->m_engine->execute(filterbank_packed, nbits, true, dmt);
+}
+void FDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                                 SizeType nbits,
+                                 DeviceSpan<float> d_dmt,
+                                 Stream stream) {
+    m_impl->check_open("execute_time_major");
+    m_impl->check_device(d_filterbank_packed, "FDMTFFT::execute_time_major");
+    m_impl->check_device(d_dmt, "FDMTFFT::execute_time_major");
+    m_impl->m_engine->execute(d_filterbank_packed, nbits, true, d_dmt, stream);
 }
 // The tail is a whole block whose samples from n_tail on are padding, read
 // as zero; the stream then ends.
@@ -494,7 +514,8 @@ void FDMTFFT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::execute_tail");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_tail");
     m_impl->run_tail(n_tail, [&] {
-        m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
+        m_impl->m_engine->execute(d_waterfall_packed, nbits, false, d_dmt,
+                                  stream);
     });
 }
 void FDMTFFT::reset(std::span<const float> waterfall, std::span<float> dmt) {

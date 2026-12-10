@@ -702,4 +702,81 @@ TEST_CASE("DDMTFFT geometry cache evicts one LRU entry (cpu)",
     }
 }
 
+TEST_CASE("DDMTFFT does not collapse fine high-DM non-uniform grids or mutate "
+          "brute DMs",
+          "[ddmt_fft_cpu][cpu]") {
+    // Alternating steps 0.001 / 0.002 at DM=1000 (FD-05): float32 ULP at 1000
+    // is ~1.19e-4, so 8*eps*1000 = 9.54e-4 previously swallowed the
+    // alternation.
+    std::vector<float> dms;
+    double cur = 1000.0;
+    for (SizeType i = 0; i < 64; ++i) {
+        dms.push_back(static_cast<float>(cur));
+        cur += (i % 2 == 0) ? 0.001 : 0.002;
+    }
+    const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, dms);
+    const DDMTFFT auto_eng(plan, Exec::cpu());
+    CHECK(auto_eng.method_used() == "brute");
+    const auto final_auto = auto_eng.get_dm_grid_final();
+    REQUIRE(final_auto.size() == dms.size());
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        CHECK(final_auto[i] == static_cast<double>(dms[i]));
+    }
+
+    // Explicit kBrute on a uniform grid also preserves exact requested DMs.
+    const plans::DDMTPlan uplan(1100.0F, 1500.0F, 16, 0.001F, 10.0F, 0.1F,
+                                0.0F);
+    const DDMTFFT brute_eng(uplan, Exec::cpu(), 1,
+                            algorithms::DDMTFFTOptions{
+                                .method = algorithms::DDMTFFTMethod::kBrute});
+    CHECK(brute_eng.method_used() == "brute");
+    const auto final_brute = brute_eng.get_dm_grid_final();
+    const auto& req        = uplan.get_dm_arr();
+    REQUIRE(final_brute.size() == req.size());
+    for (SizeType i = 0; i < req.size(); ++i) {
+        CHECK(final_brute[i] == static_cast<double>(req[i]));
+    }
+
+    // NUFFT exposes the snapped uniform arithmetic progression.
+    const DDMTFFT nufft_eng(uplan, Exec::cpu(), 1,
+                            algorithms::DDMTFFTOptions{
+                                .method = algorithms::DDMTFFTMethod::kNUFFT});
+    CHECK(nufft_eng.method_used() == "nufft");
+    const auto final_nufft = nufft_eng.get_dm_grid_final();
+    REQUIRE(final_nufft.size() == req.size());
+    const double step = (final_nufft.back() - final_nufft.front()) /
+                        static_cast<double>(final_nufft.size() - 1);
+    for (SizeType i = 0; i < final_nufft.size(); ++i) {
+        CHECK(final_nufft[i] == Catch::Approx(final_nufft.front() +
+                                              (step * static_cast<double>(i)))
+                                    .margin(1e-12));
+    }
+}
+
+TEST_CASE("DDMTFFT DelayModel offset never goes negative when guard == 0",
+          "[ddmt_fft_cpu][cpu]") {
+    // f_ref = f_min makes top-channel delays negative; guard == 0 exercises
+    // the exact double-precision offset bound (FD-10).
+    const plans::DDMTPlan plan(704.0F, 4032.0F, 333, 64e-6F, 50.0F, 5.0F, 0.0F,
+                               32, {}, /*f_ref=*/704.0F);
+    DDMTFFT eng(plan, Exec::cpu(), 1, algorithms::DDMTFFTOptions{.guard = 0});
+    const SizeType ns = eng.get_max_delay() + 64;
+    const std::vector<float> wf(333 * ns, 1.0F);
+    std::vector<float> out(plan.get_dm_arr().size() *
+                           eng.get_output_nsamps(ns));
+    CHECK_NOTHROW(eng.execute(wf, out));
+    for (const float v : out) {
+        // Cold-start 0->1 step with guard == 0 has tiny Gibbs ringing (~0.02),
+        // but must not wrap circularly.
+        CHECK(v == Catch::Approx(333.0F).margin(0.1F));
+    }
+    // Second block is warm: still zero circular wrap at guard == 0.
+    std::vector<float> out2(plan.get_dm_arr().size() *
+                            eng.get_output_nsamps(ns));
+    CHECK_NOTHROW(eng.execute(wf, out2));
+    for (const float v : out2) {
+        CHECK(v == Catch::Approx(333.0F).margin(0.1F));
+    }
+}
+
 } // namespace dmt

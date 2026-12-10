@@ -130,7 +130,10 @@ namespace dmt::algorithms {
  * `[t * tscrunch * hop, (t + 1) * tscrunch * hop + n_v - hop)`. Advancing
  * consecutive blocks by
  * `get_stride_nsamps() = get_output_nsamps() * tscrunch * hop` raw samples
- * tiles the stream with the same frame overlap across block boundaries.
+ * tiles the stream with the same frame overlap across block boundaries. Note
+ * that because overlapping Hann frames have `hop = n_v / 2` (for `n_v >= 2`),
+ * adjacent output rows share 50% of their raw samples when `tscrunch == 1`,
+ * introducing a positive lag-1 temporal noise correlation.
  *
  * **Threads and streams.** One instance owns one set of working buffers:
  * concurrent execute() calls are serialised, and GPU device calls on different
@@ -197,6 +200,9 @@ public:
     [[nodiscard]] double get_tbin() const noexcept;
     /// @brief Output sampling interval in seconds (tscrunch * hop * tbin).
     [[nodiscard]] double get_tsamp() const noexcept;
+    /// @brief Seconds from the block's first raw sample to the centroid of
+    /// output row 0: `((tscrunch - 1) * hop + (n_v - 1)) / 2 * tbin`.
+    [[nodiscard]] double get_output_time_offset() const noexcept;
     /// @brief Raw samples per subband per execute() block.
     [[nodiscard]] SizeType get_block_nsamps() const noexcept;
     /// @brief Raw samples per subband to advance between consecutive blocks
