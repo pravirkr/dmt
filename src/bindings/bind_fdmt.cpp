@@ -131,7 +131,8 @@ py::array_t<float> stepper_view_array(const py::object& self,
                           out.mutable_data());
         return out;
     }
-    return {std::move(shape), data.data(), stepper_view_owner(self, eng)};
+    return py::array_t<float>(std::move(shape), data.data(),
+                              stepper_view_owner(self, eng));
 }
 
 template <typename Engine>

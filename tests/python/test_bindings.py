@@ -670,7 +670,8 @@ class TestPhaseEContracts:
             # next reset(), which replaces it.
             eng3 = cls(1000.0, 1500.0, 16, 64, 0.001, 8, mode="full", nthreads=1)
             eng3.reset(wf1)
-            eng3.finalize()
+            eng3.advance_until_remaining(0)
+            assert eng3.is_finished
             views = [
                 eng3.view_level_data(),
                 eng3.view_subband_data(0),
