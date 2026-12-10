@@ -666,6 +666,23 @@ class TestPhaseEContracts:
             gc.collect()
             np.testing.assert_array_equal(sv.data, snap_sv)
 
+            # Root-level views keep the reset() dmt buffer alive across the
+            # next reset(), which replaces it.
+            eng3 = cls(1000.0, 1500.0, 16, 64, 0.001, 8, mode="full", nthreads=1)
+            eng3.reset(wf1)
+            eng3.finalize()
+            views = [
+                eng3.view_level_data(),
+                eng3.view_subband_data(0),
+                eng3.view_subband(0).data,
+            ]
+            snaps = [v.copy() for v in views]
+            eng3.reset(wf2)
+            eng3.finalize()
+            gc.collect()
+            for v, snap in zip(views, snaps, strict=True):
+                np.testing.assert_array_equal(v, snap)
+
     def test_canonical_out_reuse_loop_writeable(self) -> None:
         rng = np.random.default_rng(7)
         wf1 = rng.standard_normal((16, 64), dtype=np.float32)

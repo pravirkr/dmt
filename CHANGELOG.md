@@ -6,96 +6,64 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.9.5] - 2026-12-09
+## [0.9.5] - 2026-12-10
 
 ### Added
 
-- **`CohFDMTBoxcar`:** the coherent transform and the boxcar search in one
-  engine, raw voltages in and candidates out (CPU and GPU, host and device
-  input, Python too). Each coarse trial is searched as it is made, so the
-  DM-time plane is never stored. Blocks are stateless, with `execute_tail()`,
-  per-block masks, `get_candidate_frontier()`, `estimate_memory()` and
-  non-allocating `estimate_plan()`.
-- **`CohFDMT` at high DM:** `skewed_input` reads every subband from its own
-  offset (`get_subband_read_offsets()`), so a block covers the sweep of
-  `dm_max - dm_min` only.
-- **`CohFDMT` masks, DC removal, notch guard and statistics:** a constructor
-  `kill_mask`, per-call `CohFDMTMask` (channel mask and sky-frequency notches),
-  `remove_dc`, `min_notch_bw_frac` (auto-kills fine channels whose surviving
-  unnotched power fraction drops below threshold), `get_block_stats()`,
-  `estimate_plan()`, and variance grids over live channels
-  (`get_effective_variance_grid(width, live)`).
-- **`CohFDMT` input:** complex64 voltages (`BasebandFormat::nbits = 32`, host
-  and device) and `execute_tail()` for a short final block.
+- **`CohFDMTBoxcar`:** coherent transform and boxcar search in one engine,
+  raw voltages in and candidates out (CPU and GPU, host and device, Python).
+  The DM-time plane is never stored; blocks are stateless, with
+  `execute_tail()`, per-block masks and `estimate_plan()`.
+- **`CohFDMT`:** `skewed_input` (a block covers the sweep of
+  `dm_max - dm_min` only), `kill_mask` and per-call `CohFDMTMask` (channels
+  and notches), `remove_dc`, `min_notch_bw_frac`, `get_block_stats()`,
+  complex64 input and `execute_tail()`.
 - **`CohFDMTPlan`:** `get_dm(k, r)` and `get_tsamp()` in double precision,
-  `get_row_owned()` for DM-seam ownership, `get_channel_frequencies()`,
-  `get_lead_in_nsamps()` and `get_useful_fraction()`.
-- **`BasebandFilterbank`:** intensity spectra from raw baseband (edge-aligned
-  midpoint-Hann STFT, `n_v` 1 to 4096, `tscrunch`, Stokes I or per
-  polarisation, `get_output_time_offset()`), CPU and GPU, Python too.
-- **`BasebandDechirp`:** removes a fixed reference DM from every subband and
-  writes complex64 voltages that `CohFDMT` and `CohFDMTBoxcar` read directly
-  (CPU and GPU, Python too). It keeps high-DM searches at very fine time
-  resolution on the fused GPU kernel.
-- **Boxcar candidate flags & width-split overflow:** `OverflowPolicy::kKeepBrightestByWidth`
-  with soft-floor narrow/wide splitting at both Step 1 (per DM row) and Step 2
-  (per-plane and global caps, `drain()`, and `CohFDMTBoxcar`);
-  `RawCandidate::flags` (`kCandidateFlagStaggered`,
-  `kCandidateFlagMaskTransition`, `kCandidateFlagTrapezoid`) replacing
-  `staggered`.
-- **Fourier & DM-grid parity:** `DDMTFFT::get_dm_grid_final()`,
-  `DMGridConfig::box_smearing` (C++ and Python), and device-memory
-  `execute_time_major()` overloads on `FDMTFFT` and `DDMTFFT`.
-- **Scripts and benchmarks:** `bench/scripts/guppi_raw.py` (GUPPI RAW reader),
-  `bench/scripts/guppi_search.py` (reference search loop), and a `cfdmt_boxcar`
-  benchmark suite with results for a GBT 820 MHz setup.
+  `get_row_owned()`, `get_channel_frequencies()`, `get_lead_in_nsamps()`
+  and `get_useful_fraction()`.
+- **`BasebandFilterbank`** (intensity spectra from raw baseband) and
+  **`BasebandDechirp`** (removes a fixed reference DM before `CohFDMT`), CPU
+  and GPU, Python too.
+- **Boxcar search:** `OverflowPolicy::kKeepBrightestByWidth` keeps narrow
+  and wide candidates apart under every cap, and `RawCandidate::flags`
+  marks staggered, mask-transition and trapezoid candidates.
+- **Fourier engines and DM grids:** `DDMTFFT::get_dm_grid_final()`,
+  `DMGridConfig::box_smearing`, and device-memory `execute_time_major()` on
+  `FDMTFFT` and `DDMTFFT` (`FDMTMemoryEstimate::device_staging`).
+- **Scripts and benchmarks:** a GUPPI RAW reader and search loop in
+  `bench/scripts/`, and a `cfdmt_boxcar` benchmark suite.
 
 ### Changed
 
-- **Unified memory-budget contract:** all six budgeted engines (`FDMT`,
-  `FDMTBoxcar`, `FDMTFFT`, `FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`) treat
-  `max_memory_bytes = 0` as unlimited and throw `MemoryBudgetError` (subclass
-  of `std::invalid_argument` / `ValueError`, carrying `required_bytes` and
-  `budget_bytes`) when a positive budget is exceeded.
-- **Python API consistency:** `CohFDMT.memory_usage` is now a read-only
-  property returning typed `CohFDMTMemoryUsage` (also returned by
-  `CohFDMT.estimate_memory()`, `CohFDMTPlan.memory_estimate()`,
-  `CohFDMTPlanEstimate.memory` and `CohFDMTBoxcarMemoryUsage.transform`);
-  `BoxcarConfig(overflow_policy=KEEP_BRIGHTEST*)` defaults `max_cands_per_dm`
-  to `16` when omitted; host and device validation consistently raise
-  `TypeError` for wrong dtype and `ValueError` for shape/layout errors;
-  packed `DDMT`/`SDMT`/`DDMTFFT` preserve 3D `(1, ...)` single-beam shapes;
-  `FDMTBoxcar`/`FDMTFFTBoxcar.reset_history()` accept keyword-only `stream=`;
-  `Dedispersed.arrival_times()` accounts for `FDMT`/`FDMTFFT` negative-DM
-  top-edge timestamps; `calculate_snr_loss` argument order is aligned across
-  C++ and Python.
-- **`CohFDMT` output & noise calibration:** the coherent stage aligns fine
-  channels to a fraction of a sample, `normalize` scales each polarisation by
-  its own power before summing, and `CohFDMTBoxcar` applies the `(1 - w / N)`
-  finite-block variance correction to normalized noise tables. Outputs differ
-  from 0.9.0.
-- **`CohFDMT` automatic blocks:** raised to at least 25% valid output
-  (`min_useful_fraction`), and channel FFTs of at most 4096 bins are
-  preferred when the block allows. An explicit `block_nsamps` is unchanged.
-- **`CohFDMT` GPU memory:** the device copies of a host-memory call are
-  allocated on the first such call (`CohFDMTMemoryUsage::host_staging`);
-  device-array callers never allocate them.
+- **Memory budgets:** `FDMT`, `FDMTBoxcar`, `FDMTFFT`, `FDMTFFTBoxcar`,
+  `CohFDMT` and `CohFDMTBoxcar` treat `max_memory_bytes = 0` as unlimited and
+  raise `MemoryBudgetError` (a `ValueError`) over a positive budget.
+- **Breaking — `calculate_snr_loss`:** Python now takes
+  `(trial_dms, dm_test, ...)`, as in C++. Old positional calls with two
+  arrays run without error and give wrong losses.
+- **Breaking — candidate flags:** `RawCandidate::staggered` (the `staggered`
+  field of Python candidate arrays) is replaced by `flags`.
+- **Breaking — `CohFDMT` memory:** `memory_usage` is a property, and it and
+  every `CohFDMT` estimate return `CohFDMTMemoryUsage` instead of a dict.
+- **Python errors:** wrong dtype raises `TypeError`, wrong shape, layout or
+  device `ValueError`, and an `out=` that overlaps the input `ValueError`.
+  Python `BoxcarConfig` keep-brightest policies default `max_cands_per_dm`
+  to 16.
+- **`CohFDMT` output:** fine channels are aligned to a fraction of a sample,
+  each polarisation is normalised on its own, and `CohFDMTBoxcar` noise
+  tables include the `(1 - w / N)` block factor. Outputs differ from 0.9.0.
+- **`CohFDMT` automatic blocks** give at least 25% valid output, and host
+  staging on the GPU is allocated by the first host-memory call.
 
 ### Fixed
 
-- **Memory safety, GPU streams & Python lifetime:** fixed Python use-after-free
-  in `FDMT`/`FDMTFFT` `finalize()` and `view_subband()`, `writeable=False`
-  host output returns breaking `out=` reuse loops, endianness and DLPack/CAI
-  validation edge cases, GIL releases on blocking `reset_history()`/`view_*()`
-  calls, GPU multi-stream ordering and device restoration, `DDMTFFT` LRU
-  eviction sync, `FFTW_UNALIGNED` under `FFTW_ESTIMATE`, and `SKBUILD` wheel
-  install gating.
-- **Numerical accuracy & performance:** double-precision running sums in GPU
-  direct FDMT levels, linear-time O(N) CPU `kKadane` screening, O(P) GPU
-  multi-plane `kKeepBrightest*` selection, fused per-trial end-of-block flush
-  and lead-in filtering in `CohFDMTBoxcar`, `chan_dm` tail recovery in
-  `drain()`, `FDMT` bounds/history guards, Levin grid sub-ULP termination,
-  and baseband/periodic simulator pulse fluence and smearing direction.
+- **Python lifetime:** results of `finalize()` and the stepper `view_*`
+  methods stay valid after the next `reset()`; host outputs are writeable.
+- **GPU:** multi-stream ordering, device restoration, `DDMTFFT` cache
+  eviction, and double-precision sums in direct FDMT levels.
+- **Other:** `dedisperse()` DMs (`DDMTFFT`) and arrival times (negative DMs),
+  FFTW on unaligned buffers, `chan_dm` tails in `drain()`, Levin grid
+  termination, simulator fluence and smearing, and wheel installs.
 
 ## [0.9.0] - 2026-11-29
 
@@ -320,7 +288,8 @@ their changes are included here.
 
 - FDMT on the CPU (`FDMTCPU`) and GPU (`FDMTGPU`) with Python bindings.
 
-[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.9.5...HEAD
+[0.9.5]: https://github.com/pravirkr/dmt/compare/v0.9.0...v0.9.5
 [0.9.0]: https://github.com/pravirkr/dmt/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/pravirkr/dmt/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/pravirkr/dmt/compare/v0.2.0...v0.7.0

@@ -105,7 +105,7 @@ struct FDMTMemoryEstimate {
     SizeType chunk_nsamps{0};
     /// GPU backends: device bytes the first host-memory execute() or reset()
     /// adds (float32 input block and output plane), outside the budget;
-    /// device-memory calls never allocate them (packed host input stages
+    /// device-memory calls do not allocate them (packed host input stages
     /// its packed bytes instead of the float block). 0 on the CPU.
     SizeType host_staging{0};
     /// GPU backends: pinned host bytes the first host-memory execute() or
@@ -113,6 +113,10 @@ struct FDMTMemoryEstimate {
     /// (16 MiB); 0 for smaller outputs,
     /// device-memory calls, and the CPU.
     SizeType host_pinned{0};
+    /// GPU FDMTFFT: device bytes the first device-memory
+    /// execute_time_major() on packed input adds (its float32 block), outside
+    /// the budget. 0 for FDMT and on the CPU.
+    SizeType device_staging{0};
 };
 
 /**

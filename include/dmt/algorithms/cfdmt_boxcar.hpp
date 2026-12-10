@@ -156,8 +156,8 @@ namespace dmt::algorithms {
  * this finite-block factor directly. For a pulse of width `w`, subtracting the
  * block mean also removes a fraction `w / N` of the pulse's window sum
  * (self-subtraction) and shifts the row baseline by `-sum / N`, so wide
- * boxcars on short blocks lose `~w / N` of S/N (a warning is logged when
- * `max_boxcar / N > 0.1`).
+ * boxcars on short blocks lose `~w / N` of S/N (with debug logging on, a
+ * message is logged when `max_boxcar / N > 0.1`).
  *
  * **Threads and streams.** Not thread-safe: an instance tracks stream position
  * and owns its working buffers, so concurrent calls on the same instance are

@@ -484,6 +484,8 @@ the cuFFT plans, but not their work areas, to know their exact size.
   buffers the first host-memory call adds, and `host_pinned` (reported in
   `memory_usage.pinned` once allocated, excluded from `total()`) is the
   pinned host staging it adds when the output reaches the staging threshold;
+  `FDMTFFT`'s `device_staging` is the float block a device-memory
+  `execute_time_major()` on packed input adds;
   `FDMTBoxcar` and `FDMTFFTBoxcar` stage host input inside their budget
   (`usage`), so host calls add nothing.
 - `CohFDMT`: the configuration and backend (reports `pinned` and

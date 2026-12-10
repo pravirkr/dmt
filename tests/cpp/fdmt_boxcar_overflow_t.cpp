@@ -426,6 +426,7 @@ void check_by_width_core(Exec exec, bool is_gpu) {
                         const auto expected = packed ? run_calls(cpu, codes)
                                                      : run_calls(cpu, input);
                         const auto actual   = run(keep, nullptr);
+                        REQUIRE(actual.size() == expected.size());
                         for (SizeType i = 0; i < actual.size(); ++i) {
                             require_same(actual[i], expected[i]);
                         }

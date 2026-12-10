@@ -723,6 +723,17 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
         f.execute(std::span<const float>(in_h), std::span<float>(out_h));
         CHECK(f.get_memory_usage().total() == total + e.host_staging);
         CHECK(f.get_memory_usage().pinned == e.host_pinned);
+        // A device time-major call on packed input adds device_staging.
+        thrust::device_vector<uint8_t> packed(2 * 1024 * 64, 1);
+        f.execute_time_major(
+            DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(packed.data()),
+                                      packed.size()),
+            8,
+            DeviceSpan<float>(thrust::raw_pointer_cast(out.data()),
+                              out.size()));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(f.get_memory_usage().total() ==
+              total + e.host_staging + e.device_staging);
     }
     SECTION("nothing is allocated") {
         // 2^16 beams: hundreds of GB of buffers and cuFFT work areas, sized

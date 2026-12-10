@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,62 @@ void check_packed_waterfall(const Engine& eng,
     check_input_shape(what, "waterfall_packed", packed, eng.get_nbeams(),
                       plan.get_nchans(), packed_bytes(plan.get_nsamps(), nbits),
                       "nchans, row_bytes");
+}
+
+// Stepper view_* results. CPU FDMT views point into the engine's fixed level
+// buffers, or at the root into the dmt buffer given to reset(), which the
+// next reset() may release, so a view keeps both alive. Every other engine
+// views a host snapshot that later views resize, so it returns copies.
+template <typename Engine> bool stepper_views_in_place(const Engine& eng) {
+    return std::is_same_v<Engine, FDMT> && eng.backend() == Backend::kCPU;
+}
+
+template <typename Engine>
+py::object stepper_view_owner(const py::object& self, const Engine& eng) {
+    if (eng.is_finished() && py::hasattr(self, "_dmt_buffer")) {
+        return py::make_tuple(self, self.attr("_dmt_buffer"));
+    }
+    return self;
+}
+
+template <typename Engine>
+py::array_t<float> stepper_view_array(const py::object& self,
+                                      const Engine& eng,
+                                      std::span<const float> data,
+                                      std::vector<py::ssize_t> shape) {
+    if (!stepper_views_in_place(eng)) {
+        py::array_t<float> out(std::move(shape));
+        std::ranges::copy(data.first(static_cast<SizeType>(out.size())),
+                          out.mutable_data());
+        return out;
+    }
+    return {std::move(shape), data.data(), stepper_view_owner(self, eng)};
+}
+
+template <typename Engine>
+py::object stepper_view_subband(const py::object& self,
+                                Engine& eng,
+                                SizeType subband_idx) {
+    algorithms::FDMTSubbandView view;
+    {
+        const py::gil_scoped_release release;
+        view = eng.view_subband(subband_idx);
+    }
+    py::object extra;
+    if (!stepper_views_in_place(eng)) {
+        py::array_t<float> copy(static_cast<py::ssize_t>(view.data.size()));
+        std::ranges::copy(view.data, copy.mutable_data());
+        view.data = {copy.data(), view.data.size()};
+        extra     = std::move(copy);
+    } else if (eng.is_finished() && py::hasattr(self, "_dmt_buffer")) {
+        extra = self.attr("_dmt_buffer");
+    }
+    py::object result = py::cast(view);
+    py::detail::keep_alive_impl(result, self);
+    if (extra) {
+        py::detail::keep_alive_impl(result, extra);
+    }
+    return result;
 }
 
 // Host finalize() view of the stepper's dmt buffer: keeps `dmt` alive
@@ -287,17 +344,22 @@ void bind_fdmt(py::module_& mod) {
         the first host-memory call adds outside ``max_memory_bytes`` (float32
         input block and output plane; 0 on the CPU); ``host_pinned`` (GPU
         backends) the pinned host bytes a host-memory call adds when the
-        output reaches the staging threshold (0 otherwise and on the CPU).
+        output reaches the staging threshold (0 otherwise and on the CPU);
+        ``device_staging`` (GPU ``FDMTFFT``) the device bytes the first
+        device-memory ``execute_time_major`` on packed input adds (0 for
+        ``FDMT`` and on the CPU).
         )doc")
         .def_readonly("usage", &FDMTMemoryEstimate::usage)
         .def_readonly("chunk_nsamps", &FDMTMemoryEstimate::chunk_nsamps)
         .def_readonly("host_staging", &FDMTMemoryEstimate::host_staging)
         .def_readonly("host_pinned", &FDMTMemoryEstimate::host_pinned)
+        .def_readonly("device_staging", &FDMTMemoryEstimate::device_staging)
         .def("__repr__", [](const FDMTMemoryEstimate& e) {
             return fmt::format("FDMTMemoryEstimate(total={}, chunk_nsamps={}, "
-                               "host_staging={}, host_pinned={})",
+                               "host_staging={}, host_pinned={}, "
+                               "device_staging={})",
                                e.usage.total(), e.chunk_nsamps, e.host_staging,
-                               e.host_pinned);
+                               e.host_pinned, e.device_staging);
         });
 
     py::class_<FDMT>(mod, "FDMT", py::dynamic_attr(),
@@ -1059,8 +1121,8 @@ void bind_fdmt(py::module_& mod) {
                      const py::gil_scoped_release release;
                      span = fdmt.view_level_data();
                  }
-                 return py::array_t<float>(static_cast<py::ssize_t>(span.size()),
-                                           span.data(), self);
+                 return stepper_view_array(
+                     self, fdmt, span, {static_cast<py::ssize_t>(span.size())});
              })
         .def(
             "view_subband_data",
@@ -1071,20 +1133,19 @@ void bind_fdmt(py::module_& mod) {
                     const py::gil_scoped_release release;
                     sub_view = fdmt.view_subband(subband_idx);
                 }
-                return py::array_t<float>(
-                    {sub_view.ndt, sub_view.nsamps},
-                    {sub_view.nsamps * sizeof(float), sizeof(float)},
-                    sub_view.data.data(), self);
+                return stepper_view_array(
+                    self, fdmt, sub_view.data,
+                    {static_cast<py::ssize_t>(sub_view.ndt),
+                     static_cast<py::ssize_t>(sub_view.nsamps)});
             },
             py::arg("subband_idx"))
         .def(
             "view_subband",
             [](const py::object& self, SizeType subband_idx) {
-                auto& fdmt = self.cast<FDMT&>();
-                const py::gil_scoped_release release;
-                return fdmt.view_subband(subband_idx);
+                return stepper_view_subband(self, self.cast<FDMT&>(),
+                                            subband_idx);
             },
-            py::arg("subband_idx"), py::keep_alive<0, 1>())
+            py::arg("subband_idx"))
         .def(
             "finalize",
             [](const py::object& self, const py::object& stream) -> py::object {
@@ -1828,8 +1889,8 @@ void bind_fdmt(py::module_& mod) {
                      const py::gil_scoped_release release;
                      span = fdmt.view_level_data();
                  }
-                 return py::array_t<float>(
-                     static_cast<py::ssize_t>(span.size()), span.data(), self);
+                 return stepper_view_array(
+                     self, fdmt, span, {static_cast<py::ssize_t>(span.size())});
              })
         .def(
             "view_subband_data",
@@ -1840,20 +1901,19 @@ void bind_fdmt(py::module_& mod) {
                     const py::gil_scoped_release release;
                     sub_view = fdmt.view_subband(subband_idx);
                 }
-                return py::array_t<float>(
-                    {sub_view.ndt, sub_view.nsamps},
-                    {sub_view.nsamps * sizeof(float), sizeof(float)},
-                    sub_view.data.data(), self);
+                return stepper_view_array(
+                    self, fdmt, sub_view.data,
+                    {static_cast<py::ssize_t>(sub_view.ndt),
+                     static_cast<py::ssize_t>(sub_view.nsamps)});
             },
             py::arg("subband_idx"))
         .def(
             "view_subband",
             [](const py::object& self, SizeType subband_idx) {
-                auto& fdmt = self.cast<FDMTFFT&>();
-                const py::gil_scoped_release release;
-                return fdmt.view_subband(subband_idx);
+                return stepper_view_subband(self, self.cast<FDMTFFT&>(),
+                                            subband_idx);
             },
-            py::arg("subband_idx"), py::keep_alive<0, 1>())
+            py::arg("subband_idx"))
         .def(
             "finalize",
             [](const py::object& self, const py::object& stream) -> py::object {

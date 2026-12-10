@@ -77,10 +77,12 @@ TEST_CASE("FFTWManager rejects a mismatched buffer and the wrong execute",
 TEST_CASE("FFTWManager handles unaligned subspans and multi-threaded odd "
           "offsets",
           "[fft][cpu]") {
-    // Under FFTW_ESTIMATE, length=32, howmany=6, nthreads=2 gives n_complex=17
-    // so worker 1 starts at byte offset 3 * 17 * 8 = 408 (408 % 16 == 8).
-    // Passing subspan(1) further forces odd 4-byte (float) and 8-byte (complex)
-    // base alignments for C2C, R2C and C2R.
+    // nthreads=2 sets the two-worker split; OMP_THREAD_LIMIT=1 (test presets)
+    // runs both workers on one thread. Under FFTW_ESTIMATE, length=32,
+    // howmany=6, nthreads=2 gives n_complex=17, so worker 1 starts at byte
+    // offset 3 * 17 * 8 = 408 (408 % 16 == 8). Passing subspan(1) further
+    // forces odd 4-byte (float) and 8-byte (complex) base alignments for C2C,
+    // R2C and C2R.
     const SizeType length    = 32;
     const SizeType howmany   = 6;
     const SizeType n_complex = (length / 2) + 1;

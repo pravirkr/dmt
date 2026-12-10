@@ -712,16 +712,17 @@ void bind_plans(py::module_& mod) {
         .def_readonly("host_pinned", &plans::CohFDMTMemoryUsage::host_pinned)
         .def_readonly("host_staging", &plans::CohFDMTMemoryUsage::host_staging)
         .def_property_readonly("total", &plans::CohFDMTMemoryUsage::total)
-        .def("__eq__",
-             [](const plans::CohFDMTMemoryUsage& a,
-                const plans::CohFDMTMemoryUsage& b) {
-                 return a.spectrum == b.spectrum &&
-                        a.waterfall == b.waterfall && a.fdmt == b.fdmt &&
-                        a.workspace == b.workspace && a.output == b.output &&
-                        a.pinned == b.pinned &&
-                        a.host_pinned == b.host_pinned &&
-                        a.host_staging == b.host_staging;
-             })
+        .def(
+            "__eq__",
+            [](const plans::CohFDMTMemoryUsage& a,
+               const plans::CohFDMTMemoryUsage& b) {
+                return a.spectrum == b.spectrum && a.waterfall == b.waterfall &&
+                       a.fdmt == b.fdmt && a.workspace == b.workspace &&
+                       a.output == b.output && a.pinned == b.pinned &&
+                       a.host_pinned == b.host_pinned &&
+                       a.host_staging == b.host_staging;
+            },
+            py::is_operator())
         .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
             return fmt::format(
                 "CohFDMTMemoryUsage(spectrum={}, waterfall={}, fdmt={}, "
@@ -1053,9 +1054,6 @@ void bind_plans(py::module_& mod) {
             Piecewise-uniform segments for :class:`DDMTFFT`.
         min_run : int, optional
             Shortest uniform segment when ``piecewise`` (default 32).
-        box_smearing : bool, optional
-            Model FDMT's level-0 box smearing (default ``True``). Set
-            ``False`` for DDMT, SDMT, DDMTFFT, or FDMT without box smearing.
 
         Returns
         -------

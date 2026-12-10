@@ -2,7 +2,9 @@ import functools
 import os
 
 # Keep local pytest runs single-threaded per test, matching CI and ctest.
+# OMP_THREAD_LIMIT also caps explicit num_threads(n) clauses.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 import pytest
 

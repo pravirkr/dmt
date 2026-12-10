@@ -662,7 +662,7 @@ inline void check_keep_by_width(const Exec& exec) {
     CHECK(cap_wide == 8);
 }
 
-// Phase D regressions on CohFDMTBoxcar:
+// CohFDMTBoxcar regressions:
 // - finite-block (1 - w / msamp) variance correction in search plane LUTs
 // - fused execute_driven + flush_end enforces max_cands_per_dm across closed
 //   and end-of-block-open excursions
@@ -678,14 +678,14 @@ inline void check_fused_flush_and_lead_quota(const Exec& exec) {
     cfg.boxcar.overflow_policy  = OverflowPolicy::kKeepBrightest;
     cfg.boxcar.max_cands_per_dm = 2;
 
-    Exec exec_multi     = exec;
-    exec_multi.nthreads = 4;
-    CohFDMTBoxcar search(cfg, exec_multi);
-    if (exec.backend == Backend::kCPU) {
-        CHECK(search.nthreads() == 4);
-    } else {
-        CHECK(search.nthreads() == 1);
+    {
+        // Value check only: this engine is constructed, never executed.
+        Exec exec_multi     = exec;
+        exec_multi.nthreads = 4;
+        const CohFDMTBoxcar multi(cfg, exec_multi);
+        CHECK(multi.nthreads() == (exec.backend == Backend::kCPU ? 4 : 1));
     }
+    CohFDMTBoxcar search(cfg, exec);
     CHECK(search.get_candidate_frontier() == 0);
 
     // Verify finite-block (1 - w / msamp) variance factor in inv_sigma_lut.

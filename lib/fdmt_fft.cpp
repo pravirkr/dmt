@@ -371,6 +371,8 @@ FDMTMemoryEstimate FDMTFFT::estimate_memory(const plans::FDMTPlan& plan,
             (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
             out_bytes;
         e.host_pinned = detail::host_staging_pinned_bytes(out_bytes);
+        e.device_staging =
+            nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float);
     }
     return e;
 }
