@@ -37,7 +37,7 @@ struct FDMTSearchInput {
     /// state + b * beam_stride (beam_stride 0 for a single-beam buffer).
     SizeType beam_begin = 0;
     SizeType beam_count = SIZE_MAX;
-    Stream stream{};
+    Stream stream;
     const uint64_t* integer_state        = nullptr;
     const uint64_t* integer_prev_state   = nullptr;
     const uint64_t* integer_history      = nullptr;
