@@ -270,6 +270,19 @@ public:
     /// (GPU direct levels and direct top), e.g. "direct levels 0-3, direct
     /// top 5 -> 9"; empty otherwise.
     [[nodiscard]] virtual std::string search_path() const { return {}; }
+    /// Human-readable transform path chosen for this engine (never empty:
+    /// "tree", "fused 0-F", "direct levels ...", or "skewed ...").
+    [[nodiscard]] virtual std::string selected_path() const {
+        auto p = search_path();
+        if (!p.empty()) {
+            return p;
+        }
+        const SizeType f = get_fuse_levels();
+        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
+    }
+    /// Number of lowest tree levels computed directly from level-0 sums
+    /// (0 when running the plain or fused tree path).
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Search latency of execute_search(): input samples that a stream
     /// sample waits for before every searched row has emitted it (the
     /// largest row lag of a subband search on the skewed paths; 0 otherwise).

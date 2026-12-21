@@ -385,6 +385,8 @@ void FDMTCudaEngine::search_float(const Source& chunk_at,
     gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         const SizeType active = std::min(m_chunk, m_plan.get_nsamps() - t0);
+        m_active_valid =
+            t0 < m_valid_nsamps ? std::min(active, m_valid_nsamps - t0) : 0;
         start(chunk_at(t0, active, stream), m_float_levels, nullptr, active,
               stream, true);
         const auto consume = [&](SizeType l, SizeType source) {
@@ -570,7 +572,9 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
     const SizeType fused = get_fuse_levels();
     const auto h_stride  = static_cast<int64_t>(m_ring_size);
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
-        m_active    = std::min(m_chunk, m_plan.get_nsamps() - t0);
+        m_active = std::min(m_chunk, m_plan.get_nsamps() - t0);
+        m_active_valid =
+            t0 < m_valid_nsamps ? std::min(m_active, m_valid_nsamps - t0) : 0;
         m_chunk_pos = m_next_pos;
         m_next_pos += m_active;
         // Ping-pong the level-0 history and the FIFOs once per chunk.
@@ -718,15 +722,27 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
             (l < m_level_max_extra.size() ? m_level_max_extra[l] : 0));
         const bool skewed_mid = m_direct->skewed && m_top && l <= m_top->level;
         const auto h_base     = static_cast<int64_t>(ring_base_for_level(l));
-        const bool fuse_ring =
-            launch_execute_iter<FDMTMode::kValid, TInt, TInt, TInt>(
-                level_ptr(l - 1), level_ptr(l), sums, copies,
-                skewed_mid ? nullptr : ring, nsamps_l,
-                static_cast<int>(reg_sum), static_cast<int>(shape.ncoords_copy),
-                static_cast<int>(m_half_elems), static_cast<int>(m_half_elems),
-                h_stride, h_base, m_chunk_pos, 1.0F, static_cast<int>(m_active),
-                m_nbeams, !skewed_mid,
-                skewed_mid ? static_cast<int>(m_chunk) : 0, stream);
+        bool fuse_ring        = false;
+        with_search_elem<TInt>(l - 1, [&](auto in_tag) {
+            using TIn = decltype(in_tag);
+            with_search_elem<TInt>(l, [&](auto out_tag) {
+                using TOut = decltype(out_tag);
+                if constexpr (sizeof(TIn) <= sizeof(TOut)) {
+                    fuse_ring =
+                        launch_execute_iter<FDMTMode::kValid, TIn, TOut, TInt>(
+                            search_level_ptr<TIn, TInt>(l - 1),
+                            search_level_ptr<TOut, TInt>(l), sums, copies,
+                            skewed_mid ? nullptr : ring, nsamps_l,
+                            static_cast<int>(reg_sum),
+                            static_cast<int>(shape.ncoords_copy),
+                            static_cast<int>(m_half_elems),
+                            static_cast<int>(m_half_elems), h_stride, h_base,
+                            m_chunk_pos, 1.0F, static_cast<int>(m_active),
+                            m_nbeams, !skewed_mid,
+                            skewed_mid ? static_cast<int>(m_chunk) : 0, stream);
+                }
+            });
+        });
         return (skewed_mid || fuse_ring) ? static_cast<int>(reg_sum) : 0;
     };
     const auto advance = [&](SizeType l, int adv_begin) {
@@ -741,15 +757,20 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
             const auto newest =
                 static_cast<int>(std::min<SizeType>(shape.dt_max, m_active));
             const auto h_base = static_cast<int64_t>(ring_base_for_level(l));
-            launch_advance_tree_history(
-                level_ptr(l - 1), sums, ring, ring, adv_count, newest,
-                static_cast<int>(m_half_elems), h_stride, h_base, m_chunk_pos,
-                1.0F, stream);
+            with_search_elem<TInt>(l - 1, [&](auto in_tag) {
+                using TIn = decltype(in_tag);
+                launch_advance_tree_history(
+                    search_level_ptr<TIn, TInt>(l - 1), sums, ring, ring,
+                    adv_count, newest, static_cast<int>(m_half_elems), h_stride,
+                    h_base, m_chunk_pos, 1.0F, stream);
+            });
         }
     };
     const SizeType levels = m_direct->levels;
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
-        m_active    = std::min(m_chunk, m_plan.get_nsamps() - t0);
+        m_active = std::min(m_chunk, m_plan.get_nsamps() - t0);
+        m_active_valid =
+            t0 < m_valid_nsamps ? std::min(m_active, m_valid_nsamps - t0) : 0;
         m_chunk_pos = m_next_pos;
         m_next_pos += m_active;
         const int in = m_parity ? 1 : 0;
@@ -761,7 +782,11 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
         }
         m_parity                    = !m_parity;
         const FDMTInputPacked input = chunk_at(t0, m_active, stream);
-        launch_direct_int<TInt>(input, level_ptr(levels), stream);
+        with_search_elem<TInt>(levels, [&](auto store_tag) {
+            using TStore = decltype(store_tag);
+            launch_direct_int<TInt, TStore>(
+                input, search_level_ptr<TStore, TInt>(levels), stream);
+        });
         advance_direct_window(input, stream);
         SizeType level = (m_skew_nbatches > 1 && m_top) ? m_top->level : levels;
         consume(level, level_ptr(level), nullptr, beam_stride, false);
@@ -814,11 +839,60 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
     }
 }
 
+void FDMTCudaEngine::ensure_host_staging(SizeType wf_bytes, bool packed) {
+    const SizeType cur_wf_bytes =
+        packed ? m_stage_wf_packed_d.size()
+               : (m_stage_wf_f32_d.size() * sizeof(float));
+    const SizeType dmt_elems     = m_nbeams * m_plan.get_dmt_size();
+    const SizeType dmt_bytes     = dmt_elems * sizeof(float);
+    const SizeType cur_dmt_bytes = m_stage_dmt_d.size() * sizeof(float);
+    const SizeType add_wf =
+        wf_bytes > cur_wf_bytes ? wf_bytes - cur_wf_bytes : SizeType{0};
+    const SizeType add_dmt =
+        dmt_bytes > cur_dmt_bytes ? dmt_bytes - cur_dmt_bytes : SizeType{0};
+    const SizeType add_total = add_wf + add_dmt;
+    if (add_total == 0) {
+        return;
+    }
+    const auto before = gpu_utils::device_memory_info();
+    gpu_utils::check_free_memory("FDMT (" DMT_GPU_NAME ")", add_total, before,
+                                 gpu_utils::kAdviceBudget);
+    const SizeType old_wf_elems =
+        packed ? m_stage_wf_packed_d.size() : m_stage_wf_f32_d.size();
+    try {
+        if (packed) {
+            if (m_stage_wf_packed_d.size() < wf_bytes) {
+                m_stage_wf_packed_d.resize(wf_bytes);
+            }
+        } else {
+            const SizeType wf_elems = wf_bytes / sizeof(float);
+            if (m_stage_wf_f32_d.size() < wf_elems) {
+                m_stage_wf_f32_d.resize(wf_elems);
+            }
+        }
+        if (m_stage_dmt_d.size() < dmt_elems) {
+            m_stage_dmt_d.resize(dmt_elems);
+        }
+    } catch (const std::exception& e) {
+        if (packed) {
+            m_stage_wf_packed_d.resize(old_wf_elems);
+            m_stage_wf_packed_d.shrink_to_fit();
+        } else {
+            m_stage_wf_f32_d.resize(old_wf_elems);
+            m_stage_wf_f32_d.shrink_to_fit();
+        }
+        throw gpu_utils::allocation_failure("FDMT (" DMT_GPU_NAME ")",
+                                            add_total, before, e,
+                                            gpu_utils::kAdviceBudget);
+    }
+}
+
 void FDMTCudaEngine::execute(std::span<const float> waterfall_h,
                              std::span<float> dmt_h) {
     check_inputs(waterfall_h.size(), dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
+    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/false);
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     execute_d(cuda::std::span<const float>(
                   thrust::raw_pointer_cast(m_stage_wf_f32_d.data()),
@@ -846,8 +920,11 @@ void FDMTCudaEngine::run_block(const Input& input,
                                cudaStream_t stream) {
     const SizeType nsamps = m_plan.get_nsamps();
     for (SizeType t0 = 0; t0 < nsamps; t0 += m_chunk) {
-        start(chunk_input(input, t0), types, dmt_d.data() + t0,
-              std::min(m_chunk, nsamps - t0), stream, /*fuse=*/true);
+        const SizeType active = std::min(m_chunk, nsamps - t0);
+        m_active_valid =
+            t0 < m_valid_nsamps ? std::min(active, m_valid_nsamps - t0) : 0;
+        start(chunk_input(input, t0), types, dmt_d.data() + t0, active, stream,
+              /*fuse=*/true);
         if (m_top_chunk) {
             advance(m_top->level - m_current_level, Stream{stream});
             run_top(dmt_d.data() + t0, level_beam_stride(m_plan.get_niters()),
@@ -866,6 +943,7 @@ void FDMTCudaEngine::execute(std::span<const uint8_t> waterfall_h,
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     // Only the packed bytes cross PCIe (32/nbits times less than float).
+    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/true);
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
     execute_d(cuda::std::span<const uint8_t>(
                   thrust::raw_pointer_cast(m_stage_wf_packed_d.data()),
@@ -961,6 +1039,7 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
     check_inputs(waterfall_h.size(), dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
+    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/false);
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     reset_impl(cuda::std::span<const float>(
                    thrust::raw_pointer_cast(m_stage_wf_f32_d.data()),
@@ -979,6 +1058,7 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
+    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/true);
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
     reset_impl(cuda::std::span<const uint8_t>(
                    thrust::raw_pointer_cast(m_stage_wf_packed_d.data()),
@@ -1185,6 +1265,70 @@ SizeType FDMTCudaEngine::fused_smem_limit() const {
                      : lim_mode(Valid{}, std::false_type{});
 }
 
+void FDMTCudaEngine::setup_fused_smem(SizeType smem_bytes) const {
+    constexpr std::string_view kMsg =
+        "FDMT (" DMT_GPU_NAME "): fused levels shared-memory opt-in";
+    const auto opt_smear = [&](auto mode_tag, auto chandm_tag, auto smear_tag) {
+        constexpr FDMTMode Mode  = decltype(mode_tag)::value;
+        constexpr bool HasChanDM = decltype(chandm_tag)::value;
+        constexpr bool Smear     = decltype(smear_tag)::value;
+        gpu_utils::raise_dynamic_smem(
+            kernel_fused_levels<Mode, Smear, detail::FDMTInputF32, float,
+                                HasChanDM>,
+            smem_bytes, kMsg);
+        gpu_utils::raise_dynamic_smem(
+            kernel_fused_levels<Mode, Smear, detail::FDMTInputPacked, float,
+                                HasChanDM>,
+            smem_bytes, kMsg);
+        if (m_int_tree) {
+            gpu_utils::raise_dynamic_smem(
+                kernel_fused_levels<Mode, Smear, detail::FDMTInputPacked,
+                                    uint8_t, HasChanDM>,
+                smem_bytes, kMsg);
+            gpu_utils::raise_dynamic_smem(
+                kernel_fused_levels<Mode, Smear, detail::FDMTInputPacked,
+                                    uint16_t, HasChanDM>,
+                smem_bytes, kMsg);
+        }
+        if constexpr (Mode == FDMTMode::kValid) {
+            if (m_search_nbits != 32) {
+                if (m_search_u32) {
+                    gpu_utils::raise_dynamic_smem(
+                        kernel_fused_levels<Mode, Smear,
+                                            detail::FDMTInputPacked, uint32_t,
+                                            HasChanDM>,
+                        smem_bytes, kMsg);
+                } else {
+                    gpu_utils::raise_dynamic_smem(
+                        kernel_fused_levels<Mode, Smear,
+                                            detail::FDMTInputPacked, uint64_t,
+                                            HasChanDM>,
+                        smem_bytes, kMsg);
+                }
+            }
+        }
+    };
+    const auto opt_mode = [&](auto mode_tag, auto chandm_tag) {
+        if (m_use_box_smearing) {
+            opt_smear(mode_tag, chandm_tag, std::true_type{});
+        } else {
+            opt_smear(mode_tag, chandm_tag, std::false_type{});
+        }
+    };
+    using Full  = std::integral_constant<FDMTMode, FDMTMode::kFull>;
+    using Roll  = std::integral_constant<FDMTMode, FDMTMode::kRoll>;
+    using Valid = std::integral_constant<FDMTMode, FDMTMode::kValid>;
+    if (m_mode == FDMTMode::kFull) {
+        opt_mode(Full{}, std::false_type{});
+    } else if (m_mode == FDMTMode::kRoll) {
+        opt_mode(Roll{}, std::false_type{});
+    } else if (m_chan_dm) {
+        opt_mode(Valid{}, std::true_type{});
+    } else {
+        opt_mode(Valid{}, std::false_type{});
+    }
+}
+
 template <FDMTMode Mode,
           bool Smear,
           typename Input,
@@ -1193,13 +1337,7 @@ template <FDMTMode Mode,
 void FDMTCudaEngine::launch_fused_kernel(const Input& input,
                                          TOut* out,
                                          cudaStream_t stream) {
-    const auto& f = *m_fused;
-    if (f.smem_bytes > kDefaultSmemBytes - 1024) {
-        gpu_utils::raise_dynamic_smem(
-            kernel_fused_levels<Mode, Smear, Input, TOut, HasChanDM>,
-            f.smem_bytes,
-            "FDMT (" DMT_GPU_NAME "): fused levels shared-memory opt-in");
-    }
+    const auto& f    = *m_fused;
     const bool valid = Mode == FDMTMode::kValid;
     // Valid mode: this chunk's samples only.
     const int ntiles =
@@ -1295,8 +1433,11 @@ void FDMTCudaEngine::start(const Input& input,
                            bool fuse) {
     const gpu_utils::ScopedDevice dev(m_device_id);
     check_previous_block_finished();
-    m_stream           = stream;
-    m_active           = active;
+    m_stream = stream;
+    m_active = active;
+    if (m_valid_nsamps == std::numeric_limits<SizeType>::max()) {
+        m_active_valid = active;
+    }
     m_current_level    = 0;
     m_host_dmt         = {};
     m_host_level_valid = false;
@@ -1670,12 +1811,15 @@ void FDMTCudaEngine::advance_level0_history(const Input& waterfall_d,
     if (m_mode == FDMTMode::kValid && m_level0_hist_out_ptr != nullptr &&
         dt_max_final > 0) {
         const dim3 block_hist = dim3(256, 1);
-        const dim3 grid_hist  = dim3(
-            (dt_max_final + block_hist.x - 1) / block_hist.x, nsubs, m_nbeams);
+        const dim3 grid_hist =
+            dim3((dt_max_final + block_hist.x - 1) / block_hist.x,
+                 std::min(nsubs, kMaxGridY), m_nbeams);
+        gpu_utils::check_kernel_launch_params(grid_hist, block_hist);
         kernel_advance_history_window<Input>
             <<<grid_hist, block_hist, 0, stream>>>(
                 m_level0_hist_out_ptr, m_level0_hist_in_ptr, waterfall_d, nsubs,
-                nsamps, dt_max_final);
+                nsamps, dt_max_final, nullptr,
+                static_cast<int>(m_active_valid));
         gpu_utils::check_last_gpu_error(
             "kernel_advance_history_window launch failed");
     }

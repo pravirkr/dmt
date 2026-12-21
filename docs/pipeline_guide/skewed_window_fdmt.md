@@ -227,10 +227,26 @@ float and packed, CPU and GPU.
   one engine rejects a run whose shortest chunk does not fit, else a
   bisection finds its longest fitting chunk (one to about five engines in
   all). Full-band searches and plain `FDMT` keep the automatic chunk
-  (96 MiB cache target, else 1024) and halve it while over budget.
+  (queried device L2 cache target, else 1024) and halve it while over budget.
 - **FDMTBoxcar** gives the FDMT the budget minus its own carry, peak,
   candidate and threshold buffers, and halves an automatic chunk again if
   the measured total is still over.
+
+```text
+  FDMT / FDMTBoxcar (mode="valid", max_memory_bytes)
+     │
+     ├── Tree path (default when state + tree history fit budget)
+     │     ├── GPU: L2-sized chunk -> narrow u8/u16 tree intermediates
+     │     │        + direct low levels (DirectFloat2 / u32) + direct top
+     │     └── CPU: fused time-tiled tree + SIMD/SWAR sub-byte unpack
+     │
+     └── Skewed-window path (fallback when tree exceeds budget, or packed
+                             CPU when chunk >= 2048)
+           ├── Raw channel ring (narrow u8/u16 for packed; DirectFloat2/f32)
+           ├── Per-batch tight SMEM / per-subband cpass (GPU)
+           │   or smooth fused levels up to 8 with hugepage rings (CPU)
+           └── Zero-copy kill mask via set_search_keep (nbeams * nchans B)
+```
 
 ## Memory
 
@@ -268,8 +284,8 @@ the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
 | :--- | ---: | ---: |
 | full band, uint8 | 0.31 s per block (6.9× real time) | – |
 | full band, float32 | 0.34 s (6.2×) | – |
-| depth 4, uint8 | 1.02 s (2.06×) | 4.06 s (0.52×) |
-| depth 4, float32 | 2.05 s (1.02×) | 6.42 s (0.33×) |
+| depth 4, uint8 | 0.83 s (2.52×) | 3.73 s (0.56×) |
+| depth 4, float32 | ~2.0–2.3 s (~0.9–1.0×) | 6.42 s (0.33×) |
 
 (The suite does not time the CPU full-band search.)
 

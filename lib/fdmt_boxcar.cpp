@@ -466,8 +466,9 @@ public:
             .search_only      = true,
             .defer_allocation = true,
         };
-        auto driver = std::make_unique<SizingBoxcarDriver>(
-            sizing_chunk, 0, exec.backend != Backend::kCPU);
+        // Both CPU and GPU FDMT engines support set_search_keep().
+        auto driver = std::make_unique<SizingBoxcarDriver>(sizing_chunk, 0,
+                                                           /*keeps_rows=*/true);
         std::unique_ptr<detail::FDMTBoxcarEngine> sizing;
         if (exec.backend == Backend::kCPU) {
             sizing = detail::make_fdmt_boxcar_cpu(plan, config, planes, cfg,
@@ -1010,6 +1011,15 @@ SizeType FDMTBoxcar::get_chunk_nsamps() const noexcept {
 }
 SizeType FDMTBoxcar::get_fuse_levels() const noexcept {
     return m_impl->engine->fuse_levels();
+}
+SizeType FDMTBoxcar::get_max_memory_bytes() const noexcept {
+    return m_impl->max_memory;
+}
+std::string FDMTBoxcar::selected_path() const {
+    return m_impl->engine->selected_path();
+}
+SizeType FDMTBoxcar::direct_levels() const noexcept {
+    return m_impl->engine->direct_levels();
 }
 Backend FDMTBoxcar::backend() const noexcept { return m_impl->exec.backend; }
 int FDMTBoxcar::device() const noexcept {

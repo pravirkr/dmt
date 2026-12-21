@@ -104,18 +104,19 @@ inline SizeType auto_skew_fuse_level(const plans::FDMTPlan& plan,
     }
     const SizeType nt         = static_cast<SizeType>(std::max(1, nthreads));
     const SizeType min_groups = std::max<SizeType>(2 * nt, 8);
-    const auto st0            = w.stats(level);
-    const bool large_state    = ((st0.sum_spread + (st0.used * chunk)) *
-                                 sizeof(float)) >= (SizeType{512} << 20);
-    const SizeType max_f      = large_state ? SizeType{8} : SizeType{6};
-    const SizeType spread_mul = large_state ? SizeType{2} : SizeType{8};
-    SizeType best             = level;
-    for (SizeType f = level + 1; f <= std::min(cap, max_f); ++f) {
+    // Smooth scale-invariant fusion cap: fuse up to level 8 while average
+    // per-row ring spread stays within a quarter of the chunk length (avoiding
+    // any 512 MiB step-function cliff between DM regimes and capping halo
+    // work).
+    constexpr SizeType kMaxF      = 8;
+    constexpr SizeType kSpreadMul = 4;
+    SizeType best                 = level;
+    for (SizeType f = level + 1; f <= std::min(cap, kMaxF); ++f) {
         if (pc.state_shape[f].nchans < min_groups) {
             break;
         }
         const auto st = w.stats(f - 1);
-        if (st.sum_spread * spread_mul > st.used * chunk) {
+        if (st.sum_spread * kSpreadMul > st.used * chunk) {
             break;
         }
         best = f;
@@ -239,7 +240,7 @@ public:
         }
         const SizeType elem_scale = m_state_elem / sizeof(float);
         m_state.assign((m_half0_len + m_half1_len) * elem_scale, m_nthreads);
-        m_ring_f.assign(m_ring_f_floats, 0.0F);
+        m_ring_f.assign(m_ring_f_floats, m_nthreads);
         if (m_nbits != 32) {
             m_ring.assign(m_chan_ring_off[m_nchans] * m_ring_elem, m_nthreads);
         }
@@ -315,7 +316,9 @@ public:
         run_search(
             Input{.f32       = waterfall.data(),
                   .ring_elem = sizeof(float),
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
+                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
+                  .keep      = m_search_keep,
+                  .fill      = m_search_fill},
             sink);
     }
 
@@ -340,8 +343,15 @@ public:
                   .row_bytes = row_bytes,
                   .nbits     = nbits,
                   .ring_elem = m_ring_elem,
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
+                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
+                  .keep      = m_search_keep,
+                  .fill      = m_search_fill},
             sink);
+    }
+
+    void set_search_keep(const uint8_t* keep, float fill) noexcept {
+        m_search_keep = keep;
+        m_search_fill = fill;
     }
 
     /// One block of zero input (FDMTBoxcar::drain() padding), searched as
@@ -556,7 +566,9 @@ public:
             ops += v.size() * sizeof(Op);
         }
         return ops + (m_leaves.size() * sizeof(Leaf)) +
-               (m_subs.size() * sizeof(KSub));
+               (m_subs.size() * sizeof(KSub)) +
+               (m_box_w.size() * sizeof(float)) +
+               (m_box_round.size() * sizeof(FDMTBoxRound));
     }
     [[nodiscard]] const FDMTSkewWindows& windows() const noexcept {
         return m_win;
@@ -610,6 +622,10 @@ private:
         SizeType n_valid{std::numeric_limits<SizeType>::max()};
         /// All-zero block: f32/packed only select the path, never read.
         bool zero{false};
+        /// Optional per-channel flag: 0=zero, 1=read, 2=fill.
+        const uint8_t* keep{nullptr};
+        /// Packed fill code when keep[c] == 2.
+        float fill{0.0F};
     };
 
     static constexpr uint32_t kOpNone = UINT32_MAX;
@@ -1691,27 +1707,58 @@ private:
             }
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (SizeType c = 0; c < m_nchans; ++c) {
-                const SizeType W   = m_chan_ring_len[c];
-                const SizeType pos = m_stream_pos % W;
-                T* dst             = ring + m_chan_ring_off[c];
-                const T* src       = nullptr;
+                const SizeType W     = m_chan_ring_len[c];
+                const SizeType pos   = m_stream_pos % W;
+                T* dst               = ring + m_chan_ring_off[c];
+                const SizeType first = std::min(valid, W - pos);
+                const uint8_t k =
+                    (in.keep != nullptr) ? in.keep[c] : uint8_t{1};
+                if (k == 0) {
+                    zero_span(dst, W, pos, n);
+                    continue;
+                }
+                if (k == 2) {
+                    const auto v = static_cast<T>(in.fill);
+                    std::fill_n(dst + pos, first, v);
+                    std::fill_n(dst, valid - first, v);
+                    if (valid < n) {
+                        zero_span(dst, W, (pos + valid) % W, n - valid);
+                    }
+                    continue;
+                }
                 if (in.f32 != nullptr) {
                     if constexpr (std::is_same_v<T, float>) {
-                        src = in.f32 + (c * m_nsamps) + t0;
+                        const T* src = in.f32 + (c * m_nsamps) + t0;
+                        std::memcpy(dst + pos, src, first * sizeof(T));
+                        std::memcpy(dst, src + first,
+                                    (valid - first) * sizeof(T));
                     }
                 } else {
-                    auto* tid_scratch = reinterpret_cast<T*>(
-                        m_scratch.data() +
-                        (static_cast<SizeType>(omp_get_thread_num()) *
-                         m_thread_scratch_bytes));
-                    bit_pack_utils::unpack_row(in.packed + (c * in.row_bytes) +
-                                                   ((t0 * in.nbits) / 8),
-                                               in.nbits, valid, tid_scratch);
-                    src = tid_scratch;
+                    const uint8_t* prow =
+                        in.packed + (c * in.row_bytes) + ((t0 * in.nbits) / 8);
+                    if (first == valid) {
+                        // Contiguous span: unpack directly into the ring.
+                        bit_pack_utils::unpack_row(prow, in.nbits, valid,
+                                                   dst + pos);
+                    } else if (((first * in.nbits) & 7U) == 0U) {
+                        // Byte-aligned wrap: unpack both halves directly.
+                        bit_pack_utils::unpack_row(prow, in.nbits, first,
+                                                   dst + pos);
+                        bit_pack_utils::unpack_row(
+                            prow + ((first * in.nbits) / 8), in.nbits,
+                            valid - first, dst);
+                    } else {
+                        auto* tid_scratch = reinterpret_cast<T*>(
+                            m_scratch.data() +
+                            (static_cast<SizeType>(omp_get_thread_num()) *
+                             m_thread_scratch_bytes));
+                        bit_pack_utils::unpack_row(prow, in.nbits, valid,
+                                                   tid_scratch);
+                        std::memcpy(dst + pos, tid_scratch, first * sizeof(T));
+                        std::memcpy(dst, tid_scratch + first,
+                                    (valid - first) * sizeof(T));
+                    }
                 }
-                const SizeType first = std::min(valid, W - pos);
-                std::memcpy(dst + pos, src, first * sizeof(T));
-                std::memcpy(dst, src + first, (valid - first) * sizeof(T));
                 if (valid < n) {
                     zero_span(dst, W, (pos + valid) % W, n - valid);
                 }
@@ -2195,7 +2242,14 @@ private:
                 }
             }
         } else {
-            const float unit = m_int_unit;
+            const float unit   = m_int_unit;
+            const auto store32 = [&](uint32_t v) -> StateT {
+                if constexpr (std::is_integral_v<StateT>) {
+                    return static_cast<StateT>(v);
+                } else {
+                    return static_cast<float>(v) * unit;
+                }
+            };
             const auto store = [&](uint64_t v) -> StateT {
                 if constexpr (std::is_integral_v<StateT>) {
                     return static_cast<StateT>(v);
@@ -2210,6 +2264,48 @@ private:
                 const AccT* pb0 = P + static_cast<SizeType>(lf0.b);
                 const AccT* pa1 = P + static_cast<SizeType>(lf1.a);
                 const AccT* pb1 = P + static_cast<SizeType>(lf1.b);
+                if (m_prod_u32) {
+                    if (m_smear) {
+                        const FDMTBoxRound r0 =
+                            m_box_round[static_cast<SizeType>(lf0.s)];
+                        const FDMTBoxRound r1 =
+                            m_box_round[static_cast<SizeType>(lf1.s)];
+                        if constexpr (std::is_integral_v<StateT>) {
+                            const uint32_t m0 = r0.mul;
+                            const uint32_t m1 = r1.mul;
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                const auto s1 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                                out[i] = store32((s0 * m0) + (s1 * m1));
+                            }
+                        } else {
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                const auto s1 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                                out[i] =
+                                    store32(box_round_apply<uint32_t>(s0, r0) +
+                                            box_round_apply<uint32_t>(s1, r1));
+                            }
+                        }
+                    } else {
+#pragma omp simd
+                        for (SizeType i = 0; i < len; ++i) {
+                            const uint32_t v =
+                                static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i])) +
+                                static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                            out[i] = store32(v);
+                        }
+                    }
+                    return;
+                }
                 if (m_smear) {
                     const FDMTBoxRound r0 =
                         m_box_round[static_cast<SizeType>(lf0.s)];
@@ -2242,6 +2338,37 @@ private:
                 const Leaf& lf0 = leaves[0];
                 const AccT* pa0 = P + static_cast<SizeType>(lf0.a);
                 const AccT* pb0 = P + static_cast<SizeType>(lf0.b);
+                if (m_prod_u32) {
+                    if (m_smear) {
+                        const FDMTBoxRound r0 =
+                            m_box_round[static_cast<SizeType>(lf0.s)];
+                        if constexpr (std::is_integral_v<StateT>) {
+                            const uint32_t m0 = r0.mul;
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                out[i] = store32(s0 * m0);
+                            }
+                        } else {
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                out[i] =
+                                    store32(box_round_apply<uint32_t>(s0, r0));
+                            }
+                        }
+                    } else {
+#pragma omp simd
+                        for (SizeType i = 0; i < len; ++i) {
+                            const auto v = static_cast<uint32_t>(
+                                static_cast<AccT>(pa0[i] - pb0[i]));
+                            out[i] = store32(v);
+                        }
+                    }
+                    return;
+                }
                 if (m_smear) {
                     const FDMTBoxRound r0 =
                         m_box_round[static_cast<SizeType>(lf0.s)];
@@ -2456,7 +2583,7 @@ private:
     std::vector<std::vector<SizeType>> m_row_off; ///< per level, per row
     std::vector<SizeType> m_level_len;
     std::vector<SizeType> m_ring_f_off;
-    std::vector<float> m_ring_f;
+    FDMTLargeArray<float> m_ring_f;
     SizeType m_ring_f_floats{0}; ///< m_ring_f's planned size
     std::vector<std::vector<Op>> m_ops;
 
@@ -2478,6 +2605,8 @@ private:
     SizeType m_thread_scratch_bytes{0};
     SizeType m_stream_pos{0};
     SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
+    const uint8_t* m_search_keep{nullptr};
+    float m_search_fill{0.0F};
     Memory m_mem;
     bool m_allocated{false};
 };

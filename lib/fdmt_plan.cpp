@@ -85,10 +85,14 @@ SizeType FDMTPlanContainer::get_memory_usage() const noexcept {
             mem_use += grid.search_rows.size() * sizeof(uint32_t);
         }
     }
-    // coordinates, plus coordinates_sum and coordinates_copy (a partition of
-    // the same operations).
     for (const auto& coord : coordinates) {
-        mem_use += 2 * coord.size() * sizeof(FDMTCoord);
+        mem_use += coord.size() * sizeof(FDMTCoord);
+    }
+    for (const auto& coord : coordinates_sum) {
+        mem_use += coord.size() * sizeof(FDMTCoord);
+    }
+    for (const auto& coord : coordinates_copy) {
+        mem_use += coord.size() * sizeof(FDMTCoord);
     }
     for (const auto& dt_grid : dt_grid_sub_top) {
         mem_use += dt_grid.size() * sizeof(IndexType);

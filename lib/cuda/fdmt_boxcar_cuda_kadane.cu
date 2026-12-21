@@ -59,7 +59,7 @@ template <typename T,
           bool kBlockNoise = false,
           typename C       = T,
           bool kKeep       = false>
-__global__ void __launch_bounds__(kBlockThreads, 4)
+__global__ void __launch_bounds__(kBlockThreads, 2)
     kernel_fdmt_boxcar_kadane(FDMTSearchInput input,
                               const BoxcarRow* rows,
                               SizeType row_base,
@@ -126,14 +126,10 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     auto& shared = kshared.boxcar;
     T* ring      = reinterpret_cast<T*>(storage + sizeof(kshared));
 
-    const BoxcarRow row = rows[row_index];
-    C* carry            = carry_all + (index * max_width);
-    BoxcarPeak* peaks   = peaks_all + (index * peak_count);
-    std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
-    const auto out = make_row_writer<T, kBlockNoise, kKeep>(
-        row, beam, row_index, index, nfilters, widths, inv_sigma, means, unit,
-        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep,
-        plane_slots, plane_cap, use_trapezoid, input.emit_from, pending);
+    const BoxcarRow row  = rows[row_index];
+    const SizeType ring0 = boxcar_ring0(input, row);
+    C* carry             = carry_all + (index * max_width);
+    BoxcarPeak* peaks    = peaks_all + (index * peak_count);
 
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(
@@ -273,7 +269,13 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
         const uint64_t start = input.sample_begin + t0;
 
         T x[kItems];
-        load_tile_samples<T, kBlockThreads>(input, row, beam, t0, n, root, x);
+        if (n == kBlockTile) {
+            load_tile_samples<T, kBlockThreads, true>(shared, input, row, beam,
+                                                      t0, n, root, ring0, x);
+        } else {
+            load_tile_samples<T, kBlockThreads, false>(shared, input, row, beam,
+                                                       t0, n, root, ring0, x);
+        }
 
         float x_f32[kItems]{};
         if constexpr (!kUseIntGate) {
@@ -396,7 +398,8 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                 const T base_tau = ring[pos_tau & mask];
                 T prev_x[kItems];
                 load_tile_samples<T, kBlockThreads, true>(
-                    input, row, beam, ring_synced_t, kBlockTile, root, prev_x);
+                    shared, input, row, beam, ring_synced_t, kBlockTile, root,
+                    ring0, prev_x);
                 prefix_tile<T, kBlockThreads>(shared, ring, mask, prev_x,
                                               pos_tau, base_tau);
                 recenter_prefix_ring<T, kBlockThreads>(
@@ -410,6 +413,12 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
             prefix_tile<T, kBlockThreads>(shared, ring, mask, x, position,
                                           base);
 
+            std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
+            const auto out = make_row_writer<T, kBlockNoise, kKeep>(
+                row, beam, row_index, index, nfilters, widths, inv_sigma, means,
+                unit, mode, candidates, counts, slots, per_dm_all, capacity,
+                dm_cap, keep, plane_slots, plane_cap, use_trapezoid,
+                input.emit_from, pending);
             score_tile_bookkeeping<T, kBlockThreads, kBlockNoise, kKeep>(
                 shared, ring, mask, position, n, start, row, row_index, wtab,
                 ttab, nfilters, noise, block_tables, means, unit, mode,
@@ -447,7 +456,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
 
     // Exact raw carry update directly from input.
     save_row_carry<T, C, kBlockThreads>(input, row, beam, root, max_width,
-                                        carry);
+                                        ring0, carry);
 }
 
 } // namespace
@@ -504,7 +513,46 @@ void FDMTBoxcarCudaEngine::configure_shared_kadane_block(SizeType limit) {
 
 template <typename T, typename SegT>
 bool FDMTBoxcarCudaEngine::try_configure_shared_kadane() {
-    const SizeType limit   = shared_mem_limit();
+    constexpr bool kUseIntGate = std::is_same_v<SegT, kadane::KadaneSegI64>;
+    constexpr std::string_view kLimMsg = "FDMTBoxcar: shared memory limit";
+    const auto real_limit              = [&]() -> SizeType {
+        SizeType lim = gpu_utils::max_shared_mem_per_block(m_device, kLimMsg);
+        const auto query_block = [&]<int K>(std::integral_constant<int, K>) {
+            const auto q = [&](auto kernel) {
+                lim = std::min(lim, gpu_utils::dynamic_smem_limit(
+                                        kernel, m_device, kLimMsg));
+            };
+            q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false, T,
+                                        false>);
+            q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true, T,
+                                        false>);
+            if (m_bright_q != 0) {
+                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false, T,
+                                            true>);
+                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true, T,
+                                            true>);
+            }
+            if constexpr (std::is_integral_v<T>) {
+                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false,
+                                            uint32_t, false>);
+                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
+                                            uint32_t, false>);
+                if (m_bright_q != 0) {
+                    q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
+                                                uint32_t, true>);
+                }
+            }
+        };
+        if constexpr (std::is_integral_v<T>) {
+            query_block(std::integral_constant<int, kKadaneThreads>{});
+        } else {
+            query_block(std::integral_constant<int, 64>{});
+            query_block(std::integral_constant<int, 128>{});
+            query_block(std::integral_constant<int, 256>{});
+        }
+        return lim;
+    };
+    const SizeType limit   = real_limit();
     const auto kadane_need = [&](int threads) {
         return block_shared_need<T>(
             threads, false, []<int K>(std::integral_constant<int, K>) {
@@ -550,6 +598,9 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
         m_kadane_fallback = true;
         if (m_config.input_nbits == 32) {
             configure_shared<float>();
+        } else if (m_prefix32) {
+            configure_shared<uint32_t>();
+            update_level_wrap_flags(use_box_smearing);
         } else {
             configure_shared<uint64_t>();
         }
@@ -606,6 +657,9 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
         m_kadane_int32    = false;
         if (m_config.input_nbits == 32) {
             configure_shared<float>();
+        } else if (m_prefix32) {
+            configure_shared<uint32_t>();
+            update_level_wrap_flags(use_box_smearing);
         } else {
             configure_shared<uint64_t>();
         }

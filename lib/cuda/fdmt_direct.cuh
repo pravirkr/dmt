@@ -26,6 +26,99 @@ inline constexpr int kDirectRowsPerWarp = 2;
 inline constexpr int kPrefixThreads = 256;
 inline constexpr int kPrefixRun     = 8;
 
+/// Double-single Knuth TwoSum device helpers for DirectFloat2 (pure FP32 ops:
+/// avoids the 1/64 FP64 penalty on Ada/Lovelace/RDNA GPUs while preserving
+/// DC-offset and integer exactness for sums < 2^48 and box sums < 2^24).
+__device__ __forceinline__ DirectFloat2 direct_two_sum(float a, float b) {
+    const float s  = gpu_compat::fadd_rn(a, b);
+    const float bb = gpu_compat::fsub_rn(s, a);
+    const float e =
+        gpu_compat::fadd_rn(gpu_compat::fsub_rn(a, gpu_compat::fsub_rn(s, bb)),
+                            gpu_compat::fsub_rn(b, bb));
+    return {s, e};
+}
+
+__device__ __forceinline__ DirectFloat2 direct_ds_add_f32(DirectFloat2 a,
+                                                          float b) {
+    const DirectFloat2 se = direct_two_sum(a.hi, b);
+    const float e         = gpu_compat::fadd_rn(se.lo, a.lo);
+    const float h2        = gpu_compat::fadd_rn(se.hi, e);
+    const float l2 = gpu_compat::fsub_rn(e, gpu_compat::fsub_rn(h2, se.hi));
+    return {h2, l2};
+}
+
+__device__ __forceinline__ DirectFloat2 direct_ds_add(DirectFloat2 a,
+                                                      DirectFloat2 b) {
+    const DirectFloat2 se = direct_two_sum(a.hi, b.hi);
+    const float e = gpu_compat::fadd_rn(se.lo, gpu_compat::fadd_rn(a.lo, b.lo));
+    const float h2 = gpu_compat::fadd_rn(se.hi, e);
+    const float l2 = gpu_compat::fsub_rn(e, gpu_compat::fsub_rn(h2, se.hi));
+    return {h2, l2};
+}
+
+__device__ __forceinline__ float direct_ds_diff_f32(DirectFloat2 b,
+                                                    DirectFloat2 a) {
+    // By Sterbenz's lemma, b.hi - a.hi is exact under cancellation (the
+    // DC-offset regime where double-single matters), so 3 FP32 ops suffice
+    // instead of a full 9-op TwoSum difference.
+    return gpu_compat::fadd_rn(gpu_compat::fsub_rn(b.hi, a.hi),
+                               gpu_compat::fsub_rn(b.lo, a.lo));
+}
+
+template <typename TP> __device__ __forceinline__ TP direct_zero() {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return {0.0F, 0.0F};
+    } else {
+        return TP{0};
+    }
+}
+
+template <typename TP> __device__ __forceinline__ TP direct_from_f32(float v) {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return {v, 0.0F};
+    } else {
+        return static_cast<TP>(v);
+    }
+}
+
+template <typename TP> __device__ __forceinline__ TP direct_acc(TP a, TP b) {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return direct_ds_add(a, b);
+    } else {
+        return a + b;
+    }
+}
+
+template <typename TP>
+__device__ __forceinline__ TP direct_acc_sample(TP a, TP sample) {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return direct_ds_add_f32(a, sample.hi);
+    } else {
+        return a + sample;
+    }
+}
+
+template <typename TP>
+__device__ __forceinline__ TP direct_shfl_up(TP v, unsigned delta) {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return {gpu_compat::shfl_up(v.hi, delta),
+                gpu_compat::shfl_up(v.lo, delta)};
+    } else {
+        return gpu_compat::shfl_up(v, delta);
+    }
+}
+
+template <typename TP>
+__device__ __forceinline__ TP direct_shfl(TP v, int src) {
+    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+        return {gpu_compat::shfl(v.hi, src), gpu_compat::shfl(v.lo, src)};
+    } else {
+        return gpu_compat::shfl(v, src);
+    }
+}
+
+__device__ __forceinline__ int prefix_swiz(int idx) { return idx + (idx >> 5); }
+
 /**
  * @brief Running sums of every channel over [-window, active) of the chunk:
  * prefix[row][j + 1] = sum of x(-window .. -window + j), prefix[row][0] = 0,
@@ -44,13 +137,15 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
     int nchans,
     int active,
     TP* __restrict__ prefix,
-    int pitch) {
-    // TP: float, or uint32_t for packed input (exact integer sums; the
-    // engine checks (window + chunk) * maxval fits).
-    constexpr int kWarp    = gpu_compat::kLogicalWarp;
-    constexpr int kSegment = kPrefixThreads * kPrefixRun;
-    constexpr int kWarps   = kPrefixThreads / kWarp;
-    __shared__ TP seg[kSegment];
+    int pitch,
+    int valid_active = -1) {
+    // TP: DirectFloat2, float, or uint32_t for packed input (exact integer
+    // sums; the engine checks (window + chunk) * maxval fits).
+    constexpr int kWarp      = gpu_compat::kLogicalWarp;
+    constexpr int kSegment   = kPrefixThreads * kPrefixRun;
+    constexpr int kSegStride = kSegment + (kSegment / 32);
+    constexpr int kWarps     = kPrefixThreads / kWarp;
+    __shared__ TP seg[kSegStride];
     __shared__ TP warp_sums[kWarps];
     const int tid  = static_cast<int>(threadIdx.x);
     const int lane = tid % kWarp;
@@ -59,36 +154,40 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
                      static_cast<int64_t>(blockIdx.x);
     TP* p          = prefix + (row * pitch);
     if (tid == 0) {
-        p[0] = TP{0};
+        p[0] = direct_zero<TP>();
     }
-    const int n = window + active;
-    TP carry    = TP{0};
+    const int valid_lim = valid_active < 0 ? active : valid_active;
+    const int n         = window + active;
+    TP carry            = direct_zero<TP>();
     for (int s0 = 0; s0 < n; s0 += kSegment) {
         for (int j = tid; j < kSegment; j += kPrefixThreads) {
             const int tau = s0 + j - window;
-            TP v          = TP{0};
+            TP v          = direct_zero<TP>();
             if (s0 + j < n) {
                 if (tau >= 0) {
-                    v = static_cast<TP>(waterfall.load(row, tau));
+                    if (tau < valid_lim) {
+                        v = direct_from_f32<TP>(waterfall.load(row, tau));
+                    }
                 } else if (win_in != nullptr) {
-                    v = static_cast<TP>(win_in[(row * window) + s0 + j]);
+                    v = direct_from_f32<TP>(win_in[(row * window) + s0 + j]);
                 }
             }
-            seg[j] = v;
+            seg[prefix_swiz(j)] = v;
         }
         __syncthreads();
         // This thread's run, then an exclusive scan of the runs.
-        TP run = TP{0};
+        TP run = direct_zero<TP>();
 #pragma unroll
         for (int k = 0; k < kPrefixRun; ++k) {
-            run += seg[(tid * kPrefixRun) + k];
+            run = direct_acc_sample(run,
+                                    seg[prefix_swiz((tid * kPrefixRun) + k)]);
         }
         TP incl = run;
 #pragma unroll
         for (int o = 1; o < kWarp; o <<= 1) {
-            const TP u = gpu_compat::shfl_up(incl, o);
+            const TP u = direct_shfl_up(incl, o);
             if (lane >= o) {
-                incl += u;
+                incl = direct_acc(incl, u);
             }
         }
         if (lane == kWarp - 1) {
@@ -96,27 +195,30 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
         }
         __syncthreads();
         TP before = carry;
-        TP total  = TP{0};
+        TP total  = direct_zero<TP>();
         for (int w = 0; w < kWarps; ++w) {
-            before += w < warp ? warp_sums[w] : TP{0};
-            total += warp_sums[w];
+            if (w < warp) {
+                before = direct_acc(before, warp_sums[w]);
+            }
+            total = direct_acc(total, warp_sums[w]);
         }
         // Exclusive scan from the lane below (causal: no later sample).
-        TP excl = gpu_compat::shfl_up(incl, 1);
+        TP excl = direct_shfl_up(incl, 1);
         if (lane == 0) {
-            excl = TP{0};
+            excl = direct_zero<TP>();
         }
-        TP acc = before + excl;
+        TP acc = direct_acc(before, excl);
 #pragma unroll
         for (int k = 0; k < kPrefixRun; ++k) {
-            acc += seg[(tid * kPrefixRun) + k];
-            seg[(tid * kPrefixRun) + k] = acc;
+            const int sw = prefix_swiz((tid * kPrefixRun) + k);
+            acc          = direct_acc_sample(acc, seg[sw]);
+            seg[sw]      = acc;
         }
         __syncthreads();
         for (int j = tid; j < kSegment && s0 + j < n; j += kPrefixThreads) {
-            p[s0 + j + 1] = seg[j];
+            p[s0 + j + 1] = seg[prefix_swiz(j)];
         }
-        carry += total;
+        carry = direct_acc(carry, total);
         __syncthreads();
     }
 }
@@ -181,10 +283,11 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
     int cpass,
     int active,
     int ntiles,
-    FDMTDirectRound rnd = {}) {
-    // Float, or packed input: uint32_t running sums, and either integer
-    // leaf weights (the search: the exact dyadic box weights, held exactly
-    // in the float `w`) and uint32_t / uint64_t rows, or (kRound, the
+    FDMTDirectRound rnd = {},
+    int64_t total_z     = 0) {
+    // Float (DirectFloat2), or packed input: uint32_t running sums, and either
+    // integer leaf weights (the search: the exact dyadic box weights, held
+    // exactly in the float `w`) and uint32_t / uint64_t rows, or (kRound, the
     // transform) the rounded box means summed in uint32_t and stored as
     // the level's int_tree type; integer sums are exact.
     static_assert(!kRound || (std::is_same_v<TP, uint32_t> &&
@@ -197,96 +300,114 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
     constexpr int kRows    = kDirectRowsPerWarp * kDirectWarps;
     const FDMTDirectSub sb = subs[blockIdx.y];
     const int r0           = static_cast<int>(blockIdx.x) * kRows;
-    const auto beam        = static_cast<int64_t>(blockIdx.z) / ntiles;
-    const int t0 = (static_cast<int>(blockIdx.z) % ntiles) * kDirectTile;
-    if (r0 >= sb.nrows || t0 >= active) {
+    if (r0 >= sb.nrows) {
         return;
     }
-    const int n     = min(kDirectTile, active - t0);
-    const int width = sb.span + n + 1; // staged running sums per channel
-    const int lane  = static_cast<int>(threadIdx.x) % kWarp;
-    const int warp  = static_cast<int>(threadIdx.x) / kWarp;
-
-    TOut acc[kDirectRowsPerWarp][kPer];
-    int cursor[kDirectRowsPerWarp];
-    int row_end[kDirectRowsPerWarp];
-#pragma unroll
-    for (int q = 0; q < kDirectRowsPerWarp; ++q) {
-        const int r = r0 + warp + (q * kDirectWarps);
-        cursor[q]   = r < sb.nrows ? leaf_off[sb.row0 + r] : 0;
-        row_end[q]  = r < sb.nrows ? leaf_off[sb.row0 + r + 1] : 0;
-#pragma unroll
-        for (int j = 0; j < kPer; ++j) {
-            acc[q][j] = TOut{0};
-        }
-    }
-    for (int cb = 0; cb < sb.nc; cb += cpass) {
-        const int ncp = min(cpass, sb.nc - cb);
-        if (cb > 0) {
-            __syncthreads();
-        }
-        for (int c = 0; c < ncp; ++c) {
-            const TP* src = prefix +
-                            ((beam * nchans + sb.c0 + cb + c) * pitch) +
-                            (window - sb.span) + t0;
-            for (int j = static_cast<int>(threadIdx.x); j < width;
-                 j += static_cast<int>(blockDim.x)) {
-                smem[(c * width) + j] = src[j];
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int q = 0; q < kDirectRowsPerWarp; ++q) {
-            for (; cursor[q] < row_end[q]; ++cursor[q]) {
-                const FDMTDirectLeaf lf = leaves[cursor[q]];
-                if (lf.c >= cb + ncp) {
-                    break;
-                }
-                // Sample t reads the window at e = t + span - shift.
-                const TP* p =
-                    smem + ((lf.c - cb) * width) + sb.span - lf.shift + lane;
-                if constexpr (kRound) {
-#pragma unroll
-                    for (int j = 0; j < kPer; ++j) {
-                        acc[q][j] += direct_round_leaf(
-                            rnd, lf.s,
-                            p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s]);
-                    }
-                } else if constexpr (std::is_same_v<TOut, float>) {
-#pragma unroll
-                    for (int j = 0; j < kPer; ++j) {
-                        acc[q][j] +=
-                            lf.w * static_cast<float>(p[(kWarp * j) + 1] -
-                                                      p[(kWarp * j) - lf.s]);
-                    }
-                } else {
-                    const auto w = static_cast<TOut>(lf.w);
-#pragma unroll
-                    for (int j = 0; j < kPer; ++j) {
-                        acc[q][j] +=
-                            w * static_cast<TOut>(p[(kWarp * j) + 1] -
-                                                  p[(kWarp * j) - lf.s]);
-                    }
-                }
-            }
-        }
-    }
-#pragma unroll
-    for (int q = 0; q < kDirectRowsPerWarp; ++q) {
-        const int r = r0 + warp + (q * kDirectWarps);
-        if (r >= sb.nrows) {
+    const int lane = static_cast<int>(threadIdx.x) % kWarp;
+    const int warp = static_cast<int>(threadIdx.x) / kWarp;
+    const int64_t z_end =
+        total_z > 0 ? total_z : static_cast<int64_t>(gridDim.z);
+    for (int64_t z = static_cast<int64_t>(blockIdx.z); z < z_end;
+         z += static_cast<int64_t>(gridDim.z)) {
+        const int64_t beam = z / ntiles;
+        const int t0       = static_cast<int>(z % ntiles) * kDirectTile;
+        if (t0 >= active) {
             continue;
         }
-        TStore* o = out + (beam * out_beam_stride) +
-                    (static_cast<int64_t>(sb.row0 + r) * row_stride) + t0;
+        if (z != static_cast<int64_t>(blockIdx.z)) {
+            __syncthreads();
+        }
+        const int n     = min(kDirectTile, active - t0);
+        const int width = sb.span + n + 1; // staged running sums per channel
+
+        TOut acc[kDirectRowsPerWarp][kPer];
+        int cursor[kDirectRowsPerWarp];
+        int row_end[kDirectRowsPerWarp];
 #pragma unroll
-        for (int j = 0; j < kPer; ++j) {
-            if (lane + (kWarp * j) < n) {
-                if constexpr (kRound) {
-                    o[lane + (kWarp * j)] =
-                        direct_round_store<TStore>(acc[q][j], rnd.unit);
-                } else {
-                    o[lane + (kWarp * j)] = acc[q][j];
+        for (int q = 0; q < kDirectRowsPerWarp; ++q) {
+            const int r = r0 + warp + (q * kDirectWarps);
+            cursor[q]   = r < sb.nrows ? leaf_off[sb.row0 + r] : 0;
+            row_end[q]  = r < sb.nrows ? leaf_off[sb.row0 + r + 1] : 0;
+#pragma unroll
+            for (int j = 0; j < kPer; ++j) {
+                acc[q][j] = TOut{0};
+            }
+        }
+        for (int cb = 0; cb < sb.nc; cb += cpass) {
+            const int ncp = min(cpass, sb.nc - cb);
+            if (cb > 0) {
+                __syncthreads();
+            }
+            for (int c = 0; c < ncp; ++c) {
+                const TP* src = prefix +
+                                ((beam * nchans + sb.c0 + cb + c) * pitch) +
+                                (window - sb.span) + t0;
+                for (int j = static_cast<int>(threadIdx.x); j < width;
+                     j += static_cast<int>(blockDim.x)) {
+                    smem[(c * width) + j] = src[j];
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int q = 0; q < kDirectRowsPerWarp; ++q) {
+                for (; cursor[q] < row_end[q]; ++cursor[q]) {
+                    const FDMTDirectLeaf lf = leaves[cursor[q]];
+                    if (lf.c >= cb + ncp) {
+                        break;
+                    }
+                    // Sample t reads the window at e = t + span - shift.
+                    const TP* p = smem + ((lf.c - cb) * width) + sb.span -
+                                  lf.shift + lane;
+                    if constexpr (kRound) {
+#pragma unroll
+                        for (int j = 0; j < kPer; ++j) {
+                            acc[q][j] += direct_round_leaf(
+                                rnd, lf.s,
+                                p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s]);
+                        }
+                    } else if constexpr (std::is_same_v<TP, DirectFloat2>) {
+#pragma unroll
+                        for (int j = 0; j < kPer; ++j) {
+                            acc[q][j] += lf.w * direct_ds_diff_f32(
+                                                    p[(kWarp * j) + 1],
+                                                    p[(kWarp * j) - lf.s]);
+                        }
+                    } else if constexpr (std::is_same_v<TOut, float>) {
+#pragma unroll
+                        for (int j = 0; j < kPer; ++j) {
+                            acc[q][j] += lf.w * static_cast<float>(
+                                                    p[(kWarp * j) + 1] -
+                                                    p[(kWarp * j) - lf.s]);
+                        }
+                    } else {
+                        const auto w = static_cast<TOut>(lf.w);
+#pragma unroll
+                        for (int j = 0; j < kPer; ++j) {
+                            acc[q][j] +=
+                                w * static_cast<TOut>(p[(kWarp * j) + 1] -
+                                                      p[(kWarp * j) - lf.s]);
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int q = 0; q < kDirectRowsPerWarp; ++q) {
+            const int r = r0 + warp + (q * kDirectWarps);
+            if (r >= sb.nrows) {
+                continue;
+            }
+            TStore* o = out + (beam * out_beam_stride) +
+                        (static_cast<int64_t>(sb.row0 + r) * row_stride) + t0;
+#pragma unroll
+            for (int j = 0; j < kPer; ++j) {
+                if (lane + (kWarp * j) < n) {
+                    if constexpr (kRound) {
+                        o[lane + (kWarp * j)] =
+                            direct_round_store<TStore>(acc[q][j], rnd.unit);
+                    } else {
+                        o[lane + (kWarp * j)] = static_cast<TStore>(acc[q][j]);
+                    }
                 }
             }
         }
@@ -374,23 +495,32 @@ __global__ void kernel_direct_write_ring(TW* __restrict__ win_ring,
                                          int nchans,
                                          int active,
                                          uint64_t pos,
-                                         int* nonpacked_flag = nullptr) {
+                                         int* nonpacked_flag = nullptr,
+                                         int valid_active    = -1) {
     const int t     = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    const int c     = static_cast<int>(blockIdx.y);
     const auto beam = static_cast<int64_t>(blockIdx.z);
-    if (t >= active || c >= nchans) {
+    if (t >= active) {
         return;
     }
-    const int32_t h = ring_len[c];
-    const auto slot = direct_ring_slot(static_cast<int64_t>(pos) + t, h);
-    const float v   = waterfall.load((beam * nchans) + c, t);
-    if constexpr (!kFDMTPackedInput<Input> && std::is_same_v<TW, float>) {
-        if (nonpacked_flag != nullptr && !fdmt_cuda::is_u16_integer_f32(v)) {
-            *nonpacked_flag = 1;
+    const int valid_lim = valid_active < 0 ? active : valid_active;
+    for (int c = static_cast<int>(blockIdx.y); c < nchans;
+         c += static_cast<int>(gridDim.y)) {
+        const int32_t h = ring_len[c];
+        const auto slot = direct_ring_slot(static_cast<int64_t>(pos) + t, h);
+        float v         = 0.0F;
+        if (t < valid_lim) {
+            v = waterfall.load((beam * nchans) + c, t);
+            if constexpr (!kFDMTPackedInput<Input> &&
+                          std::is_same_v<TW, float>) {
+                if (nonpacked_flag != nullptr &&
+                    !fdmt_cuda::is_u16_integer_f32(v)) {
+                    *nonpacked_flag = 1;
+                }
+            }
         }
+        win_ring[(beam * ring_beam_stride) + ring_off[c] + slot] =
+            static_cast<TW>(v);
     }
-    win_ring[(beam * ring_beam_stride) + ring_off[c] + slot] =
-        static_cast<TW>(v);
 }
 
 /**
@@ -416,7 +546,7 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
     TStore* __restrict__ out,
     int row_stride,
     int64_t out_beam_stride,
-    int cpass,
+    int smem_elems,
     uint64_t pos,
     int active,
     FDMTDirectRound rnd = {}) {
@@ -425,18 +555,26 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
                               std::is_same_v<TStore, float>),
                   "packed rounding: uint32 sums and rows, float output");
     extern __shared__ __align__(16) unsigned char smem_bytes[];
-    TP* smem               = reinterpret_cast<TP*>(smem_bytes);
-    constexpr int kWarp    = gpu_compat::kLogicalWarp;
-    constexpr int kPer     = kDirectTile / kWarp;
-    const FDMTDirectSub sb = subs[blockIdx.x];
-    const int t0           = static_cast<int>(blockIdx.y) * kDirectTile;
-    const auto beam        = static_cast<int64_t>(blockIdx.z);
-    const int n_total      = active + sb.extra;
-    if (sb.nrows == 0 || t0 >= n_total) {
+    TP* smem                    = reinterpret_cast<TP*>(smem_bytes);
+    constexpr int kWarp         = gpu_compat::kLogicalWarp;
+    constexpr int kPer          = kDirectTile / kWarp;
+    const FDMTDirectSub* sb_ptr = subs + blockIdx.x;
+    const int sb_c0             = sb_ptr->c0;
+    const int sb_nc             = sb_ptr->nc;
+    const int sb_row0           = sb_ptr->row0;
+    const int sb_nrows          = sb_ptr->nrows;
+    const int sb_span           = sb_ptr->span;
+    const int sb_extra          = sb_ptr->extra;
+    const int sb_out_off        = sb_ptr->out_off;
+    const int t0                = static_cast<int>(blockIdx.y) * kDirectTile;
+    const auto beam             = static_cast<int64_t>(blockIdx.z);
+    const int n_total           = active + sb_extra;
+    if (sb_nrows == 0 || t0 >= n_total) {
         return;
     }
     const int n           = min(kDirectTile, n_total - t0);
-    const int width       = sb.span + n + 1;
+    const int width       = sb_span + n + 1;
+    const int cpass       = min(sb_nc, max(1, smem_elems / width));
     const int lane        = static_cast<int>(threadIdx.x) % kWarp;
     const int warp        = static_cast<int>(threadIdx.x) / kWarp;
     const int64_t pos_end = static_cast<int64_t>(pos) + active;
@@ -447,25 +585,25 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
 #pragma unroll
     for (int q = 0; q < kDirectRowsPerWarp; ++q) {
         const int r = warp + (q * kDirectWarps);
-        cursor[q]   = r < sb.nrows ? leaf_off[sb.row0 + r] : 0;
-        row_end[q]  = r < sb.nrows ? leaf_off[sb.row0 + r + 1] : 0;
+        cursor[q]   = r < sb_nrows ? leaf_off[sb_row0 + r] : 0;
+        row_end[q]  = r < sb_nrows ? leaf_off[sb_row0 + r + 1] : 0;
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             acc[q][j] = TOut{0};
         }
     }
-    for (int cb = 0; cb < sb.nc; cb += cpass) {
-        const int ncp = min(cpass, sb.nc - cb);
+    for (int cb = 0; cb < sb_nc; cb += cpass) {
+        const int ncp = min(cpass, sb_nc - cb);
         if (cb > 0) {
             __syncthreads();
         }
         for (int c = 0; c < ncp; ++c) {
-            const int ch = sb.c0 + cb + c;
+            const int ch = sb_c0 + cb + c;
             const TW* chan_ring =
                 win_ring + (beam * ring_beam_stride) + ring_off[ch];
-            const int32_t h = ring_len[ch];
-            const int64_t u0 =
-                static_cast<int64_t>(pos) - sb.c_min[cb + c] - sb.span + t0;
+            const int32_t h  = ring_len[ch];
+            const int64_t u0 = static_cast<int64_t>(pos) -
+                               sb_ptr->c_min[cb + c] - sb_span + t0;
             const auto slot0 = static_cast<int32_t>(direct_ring_slot(u0, h));
             // The slice's span is its widest channel's, so a narrower channel
             // stages samples older than its ring keeps (u < pos_end - h, its
@@ -476,7 +614,7 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
             for (int j = static_cast<int>(threadIdx.x); j < width - 1;
                  j += static_cast<int>(blockDim.x)) {
                 const int64_t u = u0 + j;
-                TP val          = TP{0};
+                TP val          = direct_zero<TP>();
                 if (u >= 0 && u < pos_end && u >= u_old) {
                     int64_t slot = static_cast<int64_t>(slot0) + j;
                     if (slot >= h) {
@@ -485,7 +623,11 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
                             slot %= h;
                         }
                     }
-                    val = static_cast<TP>(chan_ring[slot]);
+                    if constexpr (std::is_same_v<TP, DirectFloat2>) {
+                        val = {static_cast<float>(chan_ring[slot]), 0.0F};
+                    } else {
+                        val = static_cast<TP>(chan_ring[slot]);
+                    }
                 }
                 smem[(c * width) + 1 + j] = val;
             }
@@ -494,24 +636,24 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
         for (int c = warp; c < ncp; c += kDirectWarps) {
             TP* s = smem + (c * width);
             if (lane == 0) {
-                s[0] = TP{0};
+                s[0] = direct_zero<TP>();
             }
-            TP carry = TP{0};
+            TP carry = direct_zero<TP>();
             for (int base = 1; base < width; base += kWarp) {
                 const int idx = base + lane;
-                TP v          = idx < width ? s[idx] : TP{0};
+                TP v          = idx < width ? s[idx] : direct_zero<TP>();
 #pragma unroll
                 for (int o = 1; o < kWarp; o <<= 1) {
-                    const TP u = gpu_compat::shfl_up(v, o);
+                    const TP u = direct_shfl_up(v, o);
                     if (lane >= o) {
-                        v += u;
+                        v = direct_acc(v, u);
                     }
                 }
-                v += carry;
+                v = direct_acc(v, carry);
                 if (idx < width) {
                     s[idx] = v;
                 }
-                carry = gpu_compat::shfl(v, kWarp - 1);
+                carry = direct_shfl(v, kWarp - 1);
             }
         }
         __syncthreads();
@@ -523,7 +665,7 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
                     break;
                 }
                 const TP* p =
-                    smem + ((lf.c - cb) * width) + sb.span - lf.shift + lane;
+                    smem + ((lf.c - cb) * width) + sb_span - lf.shift + lane;
                 if constexpr (kRound) {
                     if (rnd.round != nullptr) {
                         const FDMTBoxRound r = rnd.round[lf.s];
@@ -543,6 +685,13 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
                             acc[q][j] +=
                                 p[(kWarp * j) + 1] - p[(kWarp * j) - lf.s];
                         }
+                    }
+                } else if constexpr (std::is_same_v<TP, DirectFloat2>) {
+#pragma unroll
+                    for (int j = 0; j < kPer; ++j) {
+                        acc[q][j] +=
+                            lf.w * direct_ds_diff_f32(p[(kWarp * j) + 1],
+                                                      p[(kWarp * j) - lf.s]);
                     }
                 } else if constexpr (std::is_same_v<TOut, float>) {
 #pragma unroll
@@ -566,11 +715,11 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
 #pragma unroll
     for (int q = 0; q < kDirectRowsPerWarp; ++q) {
         const int r = warp + (q * kDirectWarps);
-        if (r >= sb.nrows) {
+        if (r >= sb_nrows) {
             continue;
         }
-        TStore* o = out + (beam * out_beam_stride) + sb.out_off +
-                    (static_cast<int64_t>(r) * (row_stride + sb.extra)) + t0;
+        TStore* o = out + (beam * out_beam_stride) + sb_out_off +
+                    (static_cast<int64_t>(r) * (row_stride + sb_extra)) + t0;
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
             if (lane + (kWarp * j) < n) {
@@ -609,12 +758,12 @@ __device__ __forceinline__ T direct_top_value(TState v, float unit) {
  * uint16_t, float T) is read as float times `unit`, as the tree's merges
  * and the rings hold it.
  */
-template <typename T = float, typename TState = T>
+template <typename T = float, typename TState = T, typename TRing = T>
 __global__ __launch_bounds__(256) void kernel_direct_top(
     const TState* __restrict__ state,
     int64_t state_beam_stride,
     int row_stride,
-    const T* __restrict__ ring,
+    const TRing* __restrict__ ring,
     int64_t ring_beam_stride,
     const int64_t* __restrict__ ring_off,
     const int32_t* __restrict__ ring_len,
@@ -638,11 +787,15 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
     const auto beam  = static_cast<int64_t>(blockIdx.z);
     const int t0     = static_cast<int>(blockIdx.y) * kWarp * kTopSampsPerLane;
     const TState* st = state + (beam * state_beam_stride);
-    const T* rg      = ring + (beam * ring_beam_stride);
-    T acc[kTopSampsPerLane];
+    const TRing* rg  = ring + (beam * ring_beam_stride);
+    constexpr bool kIntAcc = std::is_same_v<T, float> &&
+                             std::is_integral_v<TState> &&
+                             std::is_same_v<TRing, TState>;
+    using TAcc             = std::conditional_t<kIntAcc, uint32_t, T>;
+    TAcc acc[kTopSampsPerLane];
 #pragma unroll
     for (int j = 0; j < kTopSampsPerLane; ++j) {
-        acc[j] = T{0};
+        acc[j] = TAcc{0};
     }
     for (int m = leaf_off[f]; m < leaf_off[f + 1]; ++m) {
         const FDMTDirectTopLeaf lf = leaves[m];
@@ -653,8 +806,13 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
             for (int j = 0; j < kTopSampsPerLane; ++j) {
                 const int t = t0 + lane + (kWarp * j);
                 if (t < active) {
-                    acc[j] +=
-                        direct_top_value<T>(row[tau0 + (kWarp * j)], unit);
+                    if constexpr (kIntAcc) {
+                        acc[j] +=
+                            static_cast<uint32_t>(row[tau0 + (kWarp * j)]);
+                    } else {
+                        acc[j] +=
+                            direct_top_value<T>(row[tau0 + (kWarp * j)], unit);
+                    }
                 }
             }
             continue;
@@ -662,7 +820,7 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
         // Ring slot of sample tau0, then stepped by a warp's stride: one
         // 64-bit remainder per leaf instead of one per sample.
         const int32_t h = ring_len[lf.row];
-        const T* rr     = rg + ring_off[lf.row];
+        const TRing* rr = rg + ring_off[lf.row];
         auto slot       = static_cast<int32_t>(
             direct_ring_slot(static_cast<int64_t>(pos) + tau0, h));
         const int32_t step = kWarp % h;
@@ -671,8 +829,13 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
             const int t   = t0 + lane + (kWarp * j);
             const int tau = tau0 + (kWarp * j);
             if (t < active) {
-                acc[j] +=
-                    tau >= 0 ? direct_top_value<T>(row[tau], unit) : rr[slot];
+                if constexpr (kIntAcc) {
+                    acc[j] +=
+                        static_cast<uint32_t>(tau >= 0 ? row[tau] : rr[slot]);
+                } else {
+                    acc[j] += tau >= 0 ? direct_top_value<T>(row[tau], unit)
+                                       : direct_top_value<T>(rr[slot], unit);
+                }
             }
             slot += step;
             slot -= slot >= h ? h : 0;
@@ -684,7 +847,11 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
     for (int j = 0; j < kTopSampsPerLane; ++j) {
         const int t = t0 + lane + (kWarp * j);
         if (t < active) {
-            o[t] = acc[j];
+            if constexpr (kIntAcc) {
+                o[t] = static_cast<float>(acc[j]) * unit;
+            } else {
+                o[t] = acc[j];
+            }
         }
     }
 }
@@ -811,8 +978,21 @@ __global__ __launch_bounds__(256) void kernel_direct_top_target(
  * top from the level-k rings, at stream position `pos` (as
  * kernel_direct_rebuild_history does for the low levels).
  */
+template <typename TRing>
+__global__ void kernel_promote_top_ring(const TRing* __restrict__ src,
+                                        float* __restrict__ dst,
+                                        int64_t n,
+                                        float unit) {
+    const int64_t i =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        dst[i] = static_cast<float>(src[i]) * unit;
+    }
+}
+
+template <typename TRing = float>
 __global__ void kernel_direct_top_rebuild_history(
-    const float* __restrict__ top_ring,
+    const TRing* __restrict__ top_ring,
     int64_t top_beam_stride,
     const int64_t* __restrict__ ring_off,
     const int32_t* __restrict__ ring_len,
@@ -822,10 +1002,11 @@ __global__ void kernel_direct_top_rebuild_history(
     float* __restrict__ ring,
     int64_t ring_stride,
     int64_t ring_base,
-    uint64_t pos) {
+    uint64_t pos,
+    float unit = 1.0F) {
     const auto k    = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
     const auto beam = static_cast<int64_t>(blockIdx.z);
-    const float* tr = top_ring + (beam * top_beam_stride);
+    const TRing* tr = top_ring + (beam * top_beam_stride);
     for (int i = static_cast<int>(blockIdx.y); i < ncoords;
          i += static_cast<int>(gridDim.y)) {
         const FDMTDirectHistCoord hc = coords[i];
@@ -834,10 +1015,21 @@ __global__ void kernel_direct_top_rebuild_history(
         }
         const int64_t u = static_cast<int64_t>(pos) + k - hc.delay;
         float value     = 0.0F;
-        for (int m = hc.leaf_lo; m < hc.leaf_hi; ++m) {
-            const FDMTDirectTopLeaf lf = leaves[m];
-            value += tr[ring_off[lf.row] +
-                        direct_ring_slot(u - lf.shift, ring_len[lf.row])];
+        if constexpr (std::is_integral_v<TRing>) {
+            uint32_t acc = 0U;
+            for (int m = hc.leaf_lo; m < hc.leaf_hi; ++m) {
+                const FDMTDirectTopLeaf lf = leaves[m];
+                acc += static_cast<uint32_t>(
+                    tr[ring_off[lf.row] +
+                       direct_ring_slot(u - lf.shift, ring_len[lf.row])]);
+            }
+            value = static_cast<float>(acc) * unit;
+        } else {
+            for (int m = hc.leaf_lo; m < hc.leaf_hi; ++m) {
+                const FDMTDirectTopLeaf lf = leaves[m];
+                value += tr[ring_off[lf.row] +
+                            direct_ring_slot(u - lf.shift, ring_len[lf.row])];
+            }
         }
         int slot = static_cast<int>(pos % static_cast<uint64_t>(hc.delay)) + k;
         slot -= slot >= hc.delay ? hc.delay : 0;

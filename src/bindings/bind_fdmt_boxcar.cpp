@@ -596,8 +596,8 @@ void bind_fdmt_boxcar(py::module_& mod) {
             with the variance of every channel live in their reach (no
             extra false alarms, S/N there slightly low); any block length
             works. The first mask needs its noise tables within
-            ``max_memory_bytes``; otherwise ``ValueError``, with the stream
-            unchanged.
+            ``max_memory_bytes``; otherwise :class:`MemoryBudgetError`, with the
+            stream unchanged.
             )doc")
         .def(
             "drain",
@@ -674,7 +674,17 @@ void bind_fdmt_boxcar(py::module_& mod) {
             "Input samples a stream sample waits for before every searched "
             "row has searched it (the largest subband row lag on the skewed "
             "paths; 0 otherwise).")
-        .def_property_readonly("fuse_levels", &FDMTBoxcar::get_fuse_levels);
+        .def_property_readonly("fuse_levels", &FDMTBoxcar::get_fuse_levels)
+        .def_property_readonly(
+            "max_memory_bytes", &FDMTBoxcar::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly(
+            "selected_path", &FDMTBoxcar::selected_path,
+            "Transform and boxcar path chosen for this instance.")
+        .def_property_readonly(
+            "direct_levels", &FDMTBoxcar::direct_levels,
+            "Number of lowest tree levels computed directly from level-0 sums "
+            "(0 on the plain or fused tree path).");
     bind_boxcar_common(fdmt_boxcar_cls,
                        R"doc(
             End of stream: search the stream up to its last sample and emit

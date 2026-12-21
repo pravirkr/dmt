@@ -157,7 +157,7 @@ __global__ void kernel_flush_boxcar(const BoxcarRow* rows,
 DMT_D inline uint8_t
 keep_key_byte(const BoxcarKeepEntry& e, uint32_t rank, int d) {
     if (d < 4) {
-        uint32_t u = __float_as_uint(e.snr);
+        uint32_t u = std::bit_cast<uint32_t>(e.snr);
         u          = (u & 0x80000000U) != 0 ? ~u : (u | 0x80000000U);
         u          = ~u; // larger S/N first
         return static_cast<uint8_t>(u >> (8 * (3 - d)));
@@ -857,6 +857,28 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         m_integer_carry.resize(tasks * m_width, 0);
     }
 
+    if (m_carry32) {
+        const auto level_max  = int_search_level_max(plan, cfg.use_box_smearing,
+                                                     config.input_nbits);
+        uint64_t max_searched = 0U;
+        for (const auto& g : m_level_groups) {
+            if (g.level < level_max.size()) {
+                max_searched = std::max(max_searched, level_max[g.level]);
+            }
+        }
+        // Prefix ring stays exact in uint32_t (modulo 2^32) whenever every
+        // boxcar or trapezoid sum on every searched level is strictly below
+        // UINT32_MAX (leaving UINT32_MAX as an unreachable sentinel for
+        // clamped 64-bit cutoffs).
+        const uint64_t sum_factor = config.use_trapezoid
+                                        ? (SizeType{2} * m_width)
+                                        : static_cast<uint64_t>(m_width);
+        constexpr uint64_t kMaxExactU32 =
+            static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1ULL;
+        m_prefix32 =
+            sum_factor > 0U && max_searched <= (kMaxExactU32 / sum_factor);
+    }
+
     if (config.screen_mode == BoxcarScreenMode::kKadane) {
         init_kadane(cfg.use_box_smearing, means, cutoffs);
     } else {
@@ -865,6 +887,9 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         }
         if (config.input_nbits == 32) {
             configure_shared<float>();
+        } else if (m_prefix32) {
+            configure_shared<uint32_t>();
+            update_level_wrap_flags(cfg.use_box_smearing);
         } else {
             configure_shared<uint64_t>();
         }
@@ -880,6 +905,23 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         run_kernel_setup();
     }
     m_allocated = !cfg.defer_allocation;
+}
+
+void FDMTBoxcarCudaEngine::update_level_wrap_flags(bool use_box_smearing) {
+    if (!m_prefix32) {
+        return;
+    }
+    const auto level_max =
+        int_search_level_max(m_plan, use_box_smearing, m_config.input_nbits);
+    const uint64_t tile_span = static_cast<uint64_t>(m_width - 1) +
+                               static_cast<uint64_t>(m_block_threads * kItems);
+    constexpr uint64_t kMaxNoWrap =
+        static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1ULL;
+    for (auto& g : m_level_groups) {
+        const uint64_t m =
+            g.level < level_max.size() ? level_max[g.level] : UINT64_MAX;
+        g.ring_may_wrap = tile_span > 0U && m > (kMaxNoWrap / tile_span);
+    }
 }
 
 // Pinned host words (no pinned memory while deferred: estimates make none).
@@ -1387,6 +1429,9 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
         } else {
             if (m_config.input_nbits == 32) {
                 launch_score<float>(input, g, grid, block, raw(m_carry_d));
+            } else if (m_prefix32) {
+                launch_score<uint32_t, uint32_t>(input, g, grid, block,
+                                                 raw(m_integer_carry32));
             } else if (!m_integer_carry32.empty()) {
                 launch_score<uint64_t, uint32_t>(input, g, grid, block,
                                                  raw(m_integer_carry32));
@@ -1401,17 +1446,20 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
 
 FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
     const auto fdmt    = m_driver->memory();
-    SizeType host_plan = (m_rows.size() * sizeof(BoxcarRow)) +
+    SizeType host_plan = m_plan.get_container().get_memory_usage() +
+                         (m_rows.size() * sizeof(BoxcarRow)) +
                          (m_level_groups.size() * sizeof(LevelGroup)) +
                          m_kadane_plan.memory_bytes();
     for (const auto& p : m_planes) {
-        host_plan += sizeof(p) + (p.widths.size() * sizeof(uint32_t)) +
-                     (p.dm_grid.size() * sizeof(float)) +
-                     ((p.warmup_samples.size() + p.integer_thresh_lut.size()) *
-                      sizeof(uint64_t)) +
-                     (p.integer_mean_lut.size() * sizeof(double)) +
-                     ((p.inv_sigma_lut.size() + p.raw_thresh_lut.size()) *
-                      sizeof(float));
+        host_plan +=
+            sizeof(p) +
+            ((p.widths.size() + p.coord_indices.size()) * sizeof(uint32_t)) +
+            (p.dm_grid.size() * sizeof(float)) +
+            ((p.warmup_samples.size() + p.integer_thresh_lut.size()) *
+             sizeof(uint64_t)) +
+            (p.integer_mean_lut.size() * sizeof(double)) +
+            ((p.inv_sigma_lut.size() + p.raw_thresh_lut.size()) *
+             sizeof(float));
     }
     const SizeType kadane_plan_d =
         ((m_kadane_bias_d.size() + m_kadane_cut_d.size()) * sizeof(float)) +
@@ -1481,6 +1529,21 @@ std::string FDMTBoxcarCudaEngine::search_path() const {
                             m_screen_dropped ? ", no width screen" : "");
     }
     return path;
+}
+
+std::string FDMTBoxcarCudaEngine::selected_path() const {
+    std::string path = m_driver->selected_path();
+    if (m_global_ring) {
+        path += " (boxcar: device-memory ring)";
+    } else if (m_screen_dropped || m_block_shrunk) {
+        path += fmt::format(" (boxcar: {}-thread blocks{})", m_block_threads,
+                            m_screen_dropped ? ", no width screen" : "");
+    }
+    return path;
+}
+
+SizeType FDMTBoxcarCudaEngine::direct_levels() const noexcept {
+    return m_driver->direct_levels();
 }
 
 SizeType FDMTBoxcarCudaEngine::fuse_levels() const noexcept {

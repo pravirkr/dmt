@@ -89,12 +89,11 @@ same: the noise model still counts them, so sigma is too high by
 `sqrt(N / (N - k))` (5% S/N for a 10% mask). Rows whose channels are all
 killed (a killed subband) have no noise and never detect.
 
-On the CPU each block is copied once into a staging buffer to zero the
-killed rows; it appears in `memory_usage.staging` and counts against
-`max_memory_bytes`. On a GPU the FDMT reads killed rows as zero itself, from
-one byte per beam and channel, so there is no copy of the block (device
-input under a mask needs no extra block-sized memory). Without a mask there
-is no copy.
+On both CPU and GPU the FDMT engine reads killed rows as zero (or the
+mean code under packed per-call masks) directly from a one-byte-per-beam-and-channel
+keep table, so neither backend copies the input block (device and host input
+under a mask need no block-sized staging buffer; `memory_usage.staging` holds
+only `nbeams * nchans` bytes). Without a mask there is no keep table.
 
 #### A mask per block
 

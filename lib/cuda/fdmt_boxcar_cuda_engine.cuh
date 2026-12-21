@@ -624,6 +624,33 @@ make_row_writer(const BoxcarRow& row,
     }
 }
 
+template <typename T> DMT_D __forceinline__ T clamp_int_thr(uint64_t v) {
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        return v >= static_cast<uint64_t>(UINT32_MAX)
+                   ? UINT32_MAX
+                   : static_cast<uint32_t>(v);
+    } else {
+        return static_cast<T>(v);
+    }
+}
+
+template <typename T> struct ThrView {
+    const T* shared_ptr      = nullptr;
+    const uint64_t* global_i = nullptr;
+    const float* global_f    = nullptr;
+
+    DMT_D __forceinline__ T operator[](SizeType f) const {
+        if (shared_ptr != nullptr) {
+            return shared_ptr[f];
+        }
+        if constexpr (std::is_integral_v<T>) {
+            return clamp_int_thr<T>(global_i[f]);
+        } else {
+            return global_f[f];
+        }
+    }
+};
+
 template <typename T, bool kBlockNoise> struct RowNoise {
     const float* plane_thr     = nullptr;
     const float* plane_inv     = nullptr;
@@ -659,6 +686,10 @@ template <typename T, bool kBlockNoise> struct RowNoise {
         } else {
             return thr_float;
         }
+    }
+
+    DMT_D __forceinline__ ThrView<T> thr_view(const T* s_thr) const {
+        return {s_thr, thr_int, thr_float};
     }
 
     DMT_D __forceinline__ uint64_t min_ithr_at(SizeType f,
@@ -722,7 +753,7 @@ template <typename T, bool kBlockNoise> struct RowNoise {
                                        const BlockTables& bt,
                                        SizeType row_off) const {
         if constexpr (std::is_integral_v<T>) {
-            return min_ithr_at(f, bt, row_off);
+            return clamp_int_thr<T>(min_ithr_at(f, bt, row_off));
         } else {
             return min_fthr_at(f, bt, row_off);
         }
@@ -890,37 +921,62 @@ bootstrap_carry_ring(BoxcarShared<T, kBlockThreads>& shared,
 }
 
 template <typename T, int kBlockThreads, bool kFull = false>
-DMT_D __forceinline__ void load_tile_samples(const FDMTSearchInput& input,
-                                             const BoxcarRow& row,
-                                             SizeType beam,
-                                             SizeType t0,
-                                             int n,
-                                             bool root,
-                                             T (&x)[kItems]) {
+DMT_D __forceinline__ void
+load_tile_samples(BoxcarShared<T, kBlockThreads>& shared,
+                  const FDMTSearchInput& input,
+                  const BoxcarRow& row,
+                  SizeType beam,
+                  SizeType t0,
+                  int n,
+                  bool root,
+                  SizeType ring0,
+                  T (&x)[kItems]) {
+    constexpr int kBlockTile = kBlockThreads * kItems;
+    constexpr int kPadded    = kBlockTile + (kBlockTile >> 5);
+    static_assert(sizeof(shared.runs) >=
+                      static_cast<size_t>(kPadded) * sizeof(T),
+                  "shared.runs must hold coalesced tile staging");
     const int tid = static_cast<int>(threadIdx.x);
+    T* stage      = reinterpret_cast<T*>(shared.runs);
 #pragma unroll
     for (int j = 0; j < kItems; ++j) {
-        const SizeType local = static_cast<SizeType>((tid * kItems) + j);
-        if constexpr (!kFull) {
-            x[j] = 0;
-            if (local >= static_cast<SizeType>(n)) {
-                continue;
+        const int local = tid + (j * kBlockThreads);
+        T v             = T{0};
+        if (kFull || local < n) {
+            if constexpr (std::is_same_v<T, uint32_t>) {
+                v = static_cast<uint32_t>(boxcar_integer_sample_typed<uint32_t>(
+                    input.integer32_state, input.integer32_prev_state,
+                    input.integer32_history, input, row, beam,
+                    t0 + static_cast<SizeType>(local), root, ring0));
+            } else if constexpr (std::is_integral_v<T>) {
+                v = boxcar_integer_sample(input, row, beam,
+                                          t0 + static_cast<SizeType>(local),
+                                          root, ring0);
+            } else {
+                v = boxcar_sample(input, row, beam,
+                                  t0 + static_cast<SizeType>(local), root,
+                                  ring0);
             }
         }
-        if constexpr (std::is_integral_v<T>) {
-            x[j] = boxcar_integer_sample(input, row, beam, t0 + local, root);
-        } else {
-            x[j] = boxcar_sample(input, row, beam, t0 + local, root);
-        }
+        stage[local + (local >> 5)] = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kItems; ++j) {
+        const int local = (tid * kItems) + j;
+        x[j]            = stage[local + (local >> 5)];
     }
 }
 
 // Exact per-width / across-width / all-above-threshold scoring and peak
 // bookkeeping for one tile whose prefix sums already sit in `ring`.
+// Outlined (__noinline__) so the rare hit path does not bloat register
+// pressure or force local-memory spills in the hot tile loop.
 template <typename T,
           int kBlockThreads,
           bool kBlockNoise,
           bool kKeep,
+          typename ThrTable,
           typename Writer,
           typename Pending>
 DMT_D __forceinline__ void
@@ -933,7 +989,7 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
                        const BoxcarRow& row,
                        SizeType row_index,
                        const uint32_t* wtab,
-                       const T* ttab,
+                       const ThrTable& ttab,
                        SizeType nfilters,
                        const RowNoise<T, kBlockNoise>& noise,
                        const BlockTables& block_tables,
@@ -981,9 +1037,9 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
                     if constexpr (std::is_integral_v<T>) {
                         const uint64_t* it =
                             block_pick(block_tables.ithr, e, k);
-                        threshold = it != nullptr
-                                        ? it[(row_index * nfilters) + f]
-                                        : noise.plane_ithr[f];
+                        threshold = clamp_int_thr<T>(
+                            it != nullptr ? it[(row_index * nfilters) + f]
+                                          : noise.plane_ithr[f]);
                     } else {
                         const float* t = block_pick(block_tables.thr, e, k);
                         threshold = t != nullptr ? t[(row_index * nfilters) + f]
@@ -1099,9 +1155,14 @@ DMT_D __forceinline__ void save_row_carry(const FDMTSearchInput& input,
                                           SizeType beam,
                                           bool root,
                                           SizeType max_width,
+                                          SizeType ring0,
                                           C* carry) {
+    const SizeType lookback = max_width - 1;
+    if (lookback == 0) {
+        return;
+    }
     const int tid       = static_cast<int>(threadIdx.x);
-    const SizeType keep = input.nsamps < max_width ? input.nsamps : max_width;
+    const SizeType keep = input.nsamps < lookback ? input.nsamps : lookback;
     // Carry slot of the first kept sample; the kept samples follow it.
     const auto keep0 = static_cast<uint32_t>(
         (input.sample_begin + input.nsamps - keep) % max_width);
@@ -1112,10 +1173,39 @@ DMT_D __forceinline__ void save_row_carry(const FDMTSearchInput& input,
         slot -= slot >= width32 ? width32 : 0U;
         if constexpr (std::is_integral_v<T>) {
             carry[slot] = static_cast<C>(
-                boxcar_integer_sample(input, row, beam, sample, root));
+                boxcar_integer_sample(input, row, beam, sample, root, ring0));
         } else {
-            carry[slot] = boxcar_sample(input, row, beam, sample, root);
+            carry[slot] = boxcar_sample(input, row, beam, sample, root, ring0);
         }
+    }
+}
+
+// Exact integer carry save directly from the prefix ring already in SMEM:
+// avoids re-reading state, prev_state, and history from global memory.
+template <typename T, typename C, int kBlockThreads>
+DMT_D __forceinline__ void save_row_carry_from_ring(const T* ring,
+                                                    uint32_t mask,
+                                                    uint64_t sample_begin,
+                                                    SizeType nsamps,
+                                                    SizeType max_width,
+                                                    C* carry) {
+    const SizeType lookback = max_width - 1;
+    if (lookback == 0) {
+        return;
+    }
+    const int tid       = static_cast<int>(threadIdx.x);
+    const SizeType keep = nsamps < lookback ? nsamps : lookback;
+    const uint32_t end  = static_cast<uint32_t>(lookback + nsamps);
+    const auto keep0 =
+        static_cast<uint32_t>((sample_begin + nsamps - keep) % max_width);
+    const auto width32 = static_cast<uint32_t>(max_width);
+    for (SizeType t = tid; t < keep; t += kBlockThreads) {
+        uint32_t slot = keep0 + static_cast<uint32_t>(t);
+        slot -= slot >= width32 ? width32 : 0U;
+        const uint32_t idx =
+            end - static_cast<uint32_t>(keep) + static_cast<uint32_t>(t);
+        carry[slot] =
+            static_cast<C>(ring[(idx + 1U) & mask] - ring[idx & mask]);
     }
 }
 
@@ -1125,28 +1215,6 @@ template <typename T> inline T* raw(thrust::device_vector<T>& v) {
 
 template <typename T> inline const T* raw(const thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
-}
-
-// Probe matching the boxcar scorer kernels' launch bounds, extern __shared__
-// alignment, block votes (__syncthreads_or, up to 6 inlined call sites in
-// score_tile_bookkeeping + keep_drain + any_open_peaks + outer loop) and
-// 64-bit shuffles so cudaFuncGetAttributes / hipFuncGetAttributes reports any
-// compiler- or runtime-reserved static LDS before layout selection.
-template <int kBlockThreads>
-__global__ void __launch_bounds__(kBlockThreads, 4)
-    kernel_boxcar_smem_probe(uint64_t* out) {
-    extern __shared__ __align__(16) unsigned char storage[];
-    int vote = storage[threadIdx.x] != 0 ? 1 : 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        vote = __syncthreads_or(vote != 0);
-    }
-    const uint64_t v =
-        shfl_up<uint64_t>(static_cast<uint64_t>(vote), 1U) ^
-        gpu_compat::shfl<uint64_t>(static_cast<uint64_t>(vote), 0);
-    if (out != nullptr && threadIdx.x == 0) {
-        *out = v;
-    }
 }
 
 class FDMTBoxcarCudaEngine final : public FDMTBoxcarEngine {
@@ -1209,6 +1277,8 @@ public:
     [[nodiscard]] SizeType chunk_nsamps() const noexcept override;
     [[nodiscard]] FDMTPath path() const noexcept override;
     [[nodiscard]] std::string search_path() const override;
+    [[nodiscard]] std::string selected_path() const override;
+    [[nodiscard]] SizeType direct_levels() const noexcept override;
     [[nodiscard]] SizeType fuse_levels() const noexcept override;
 
 private:
@@ -1216,6 +1286,7 @@ private:
         SizeType level;
         SizeType row_begin;
         SizeType row_count;
+        bool ring_may_wrap = false;
     };
 
     struct TableSlot {
@@ -1266,27 +1337,6 @@ private:
             setup();
         }
         m_kernel_setup.clear();
-    }
-
-    // Dynamic shared memory per block available to the boxcar scorer kernels:
-    // the device limit less compiler/runtime-reserved static shared memory
-    // (padded to storage's 16-byte alignment), queried before layout selection
-    // so HIP kernels with static LDS fall back cleanly instead of failing in
-    // configure_kernel().
-    [[nodiscard]] SizeType shared_mem_limit() const {
-        constexpr std::string_view kMsg = "FDMTBoxcar: shared memory limit";
-        const SizeType raw =
-            gpu_utils::max_shared_mem_per_block(m_device, kMsg);
-        const SizeType lim  = std::min({
-            gpu_utils::dynamic_smem_limit(kernel_boxcar_smem_probe<64>,
-                                          m_device, kMsg),
-            gpu_utils::dynamic_smem_limit(kernel_boxcar_smem_probe<128>,
-                                          m_device, kMsg),
-            gpu_utils::dynamic_smem_limit(kernel_boxcar_smem_probe<256>,
-                                          m_device, kMsg),
-        });
-        const SizeType used = ((raw - lim) + 15) / 16 * 16;
-        return raw > used ? raw - used : 0;
     }
 
     template <typename T, typename HeaderBytes>
@@ -1384,6 +1434,7 @@ private:
 
     // Prefix / kNone / wide-ring path (fdmt_boxcar_cuda_prefix.cu).
     void init_prefix_screen();
+    void update_level_wrap_flags(bool use_box_smearing);
     template <typename T> void configure_shared();
     template <typename T, int kBlockThreads>
     void configure_shared_block(SizeType limit);
@@ -1530,7 +1581,8 @@ private:
     SizeType m_width;
     SizeType m_filters;
     SizeType m_peak_count;
-    bool m_carry32 = false;
+    bool m_carry32  = false;
+    bool m_prefix32 = false;
     std::unique_ptr<BoxcarDriver> m_driver;
     /// Killed channel runs: read as zero by the transform (m_keep_d) or
     /// zeroed in m_input_d.

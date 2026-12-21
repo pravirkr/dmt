@@ -64,6 +64,12 @@ public:
     [[nodiscard]] std::string search_path() const override {
         return m_fdmt->search_path();
     }
+    [[nodiscard]] std::string selected_path() const override {
+        return m_fdmt->selected_path();
+    }
+    [[nodiscard]] SizeType direct_levels() const noexcept override {
+        return m_fdmt->direct_levels();
+    }
     [[nodiscard]] uint64_t search_latency() const noexcept override {
         return m_fdmt->search_latency();
     }

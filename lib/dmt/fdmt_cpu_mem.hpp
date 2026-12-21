@@ -140,9 +140,10 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
 #endif
     } else {
 #if defined(__AVX512F__)
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
-            constexpr SizeType kLanes       = 16;
-            constexpr std::uintptr_t kAlign = kLanes * sizeof(uint32_t);
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
+            constexpr SizeType kLanes       = 64 / sizeof(StateT);
+            constexpr std::uintptr_t kAlign = 64;
             SizeType i                      = 0;
             for (; i < m &&
                    (reinterpret_cast<std::uintptr_t>(out + i) % kAlign) != 0;
@@ -150,13 +151,18 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
                 out[i] = a[i] + b[i];
             }
             for (; i + kLanes <= m; i += kLanes) {
-                _mm512_stream_si512(
-                    reinterpret_cast<__m512i*>(out + i),
-                    _mm512_add_epi32(
-                        _mm512_loadu_si512(
-                            reinterpret_cast<const __m512i*>(a + i)),
-                        _mm512_loadu_si512(
-                            reinterpret_cast<const __m512i*>(b + i))));
+                const __m512i va =
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(a + i));
+                const __m512i vb =
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b + i));
+                const __m512i vs = [&]() {
+                    if constexpr (std::is_same_v<StateT, uint32_t>) {
+                        return _mm512_add_epi32(va, vb);
+                    } else {
+                        return _mm512_add_epi64(va, vb);
+                    }
+                }();
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(out + i), vs);
             }
             for (; i < m; ++i) {
                 out[i] = a[i] + b[i];
@@ -164,9 +170,10 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
             return;
         }
 #elif defined(__AVX2__)
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
-            constexpr SizeType kLanes       = 8;
-            constexpr std::uintptr_t kAlign = kLanes * sizeof(uint32_t);
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
+            constexpr SizeType kLanes       = 32 / sizeof(StateT);
+            constexpr std::uintptr_t kAlign = 32;
             SizeType i                      = 0;
             for (; i < m &&
                    (reinterpret_cast<std::uintptr_t>(out + i) % kAlign) != 0;
@@ -174,13 +181,18 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
                 out[i] = a[i] + b[i];
             }
             for (; i + kLanes <= m; i += kLanes) {
-                _mm256_stream_si256(
-                    reinterpret_cast<__m256i*>(out + i),
-                    _mm256_add_epi32(
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(a + i)),
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(b + i))));
+                const __m256i va =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+                const __m256i vb =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+                const __m256i vs = [&]() {
+                    if constexpr (std::is_same_v<StateT, uint32_t>) {
+                        return _mm256_add_epi32(va, vb);
+                    } else {
+                        return _mm256_add_epi64(va, vb);
+                    }
+                }();
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(out + i), vs);
             }
             for (; i < m; ++i) {
                 out[i] = a[i] + b[i];
@@ -190,7 +202,8 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
 #elif defined(__clang__) && __has_builtin(__builtin_nontemporal_store)
         // ARM64 and other non-x86 targets: Clang's non-temporal stores (as
         // the float path above).
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
             for (SizeType i = 0; i < m; ++i) {
                 __builtin_nontemporal_store(a[i] + b[i], out + i);
             }

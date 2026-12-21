@@ -315,16 +315,59 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
     const bool root        = m_planes[p].level == m_plan.get_niters();
     const SizeType ring0   = boxcar_ring0(in, row);
     const SizeType t_first = in.nsamps - keep;
-    auto slot = static_cast<SizeType>((in.sample_begin + t_first) % m_width);
-    for (SizeType t = t_first; t < in.nsamps; ++t) {
+    const auto slot =
+        static_cast<SizeType>((in.sample_begin + t_first) % m_width);
+    const SizeType first = std::min(keep, m_width - slot);
+    const SizeType rest  = keep - first;
+    if (!(row.unmaterialized || root) || in.materialized_root) {
+        const auto copy_mat = [&](const auto* state_base) {
+            const auto* src = state_base + (beam * in.beam_stride) +
+                              (row.row * in.row_stride) + t_first;
+            using Src = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
+            if constexpr (std::is_same_v<Src, C>) {
+                std::memcpy(carry + slot, src, first * sizeof(C));
+                if (rest > 0) {
+                    std::memcpy(carry, src + first, rest * sizeof(C));
+                }
+            } else {
+#pragma omp simd
+                for (SizeType i = 0; i < first; ++i) {
+                    carry[slot + i] = static_cast<C>(src[i]);
+                }
+#pragma omp simd
+                for (SizeType i = 0; i < rest; ++i) {
+                    carry[i] = static_cast<C>(src[first + i]);
+                }
+            }
+        };
         if constexpr (std::is_integral_v<T>) {
-            carry[slot] = static_cast<C>(
-                boxcar_integer_sample(in, row, beam, t, root, ring0));
+            if (in.integer32_state != nullptr) {
+                copy_mat(in.integer32_state);
+            } else {
+                copy_mat(in.integer_state);
+            }
         } else {
-            carry[slot] =
-                static_cast<C>(boxcar_sample(in, row, beam, t, root, ring0));
+            copy_mat(in.state);
         }
-        slot = (slot + 1 == m_width) ? 0 : (slot + 1);
+        return;
+    }
+    for (SizeType i = 0; i < first; ++i) {
+        if constexpr (std::is_integral_v<T>) {
+            carry[slot + i] = static_cast<C>(
+                boxcar_integer_sample(in, row, beam, t_first + i, root, ring0));
+        } else {
+            carry[slot + i] = static_cast<C>(
+                boxcar_sample(in, row, beam, t_first + i, root, ring0));
+        }
+    }
+    for (SizeType i = 0; i < rest; ++i) {
+        if constexpr (std::is_integral_v<T>) {
+            carry[i] = static_cast<C>(boxcar_integer_sample(
+                in, row, beam, t_first + first + i, root, ring0));
+        } else {
+            carry[i] = static_cast<C>(
+                boxcar_sample(in, row, beam, t_first + first + i, root, ring0));
+        }
     }
 }
 

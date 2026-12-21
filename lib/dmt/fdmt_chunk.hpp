@@ -136,11 +136,6 @@ inline SizeType fdmt_chunk_nsamps(const plans::FDMTPlan& plan,
         chunk = next;
     }
     chunk = std::min(chunk, nsamps);
-    if ((plan.get_history_size() + plan.get_tree_history_size()) *
-            sizeof(float) >
-        kFDMTChunkStateBudget) {
-        return std::min<SizeType>(1024, nsamps);
-    }
     if (elem_bytes == sizeof(uint64_t)) {
         return std::min(nsamps, std::max<SizeType>(64, chunk / 2));
     }
@@ -194,9 +189,32 @@ inline SizeType fdmt_cache_chunk(const plans::FDMTPlan& plan,
  * engine, which uploads the plan's tables as they are.
  */
 inline plans::FDMTPlanContainer fdmt_relayout_container(
-    const plans::FDMTPlanContainer& pc, SizeType niters, SizeType row_len) {
-    plans::FDMTPlanContainer out = pc;
-    const auto rescale           = [&](SizeType offset, SizeType l) {
+    const plans::FDMTPlanContainer& pc,
+    SizeType niters,
+    SizeType row_len,
+    SizeType max_fuse_copy = std::numeric_limits<SizeType>::max()) {
+    plans::FDMTPlanContainer out;
+    out.state_shape        = pc.state_shape;
+    const SizeType nlevels = pc.state_shape.size();
+    const SizeType copy_lim =
+        max_fuse_copy == std::numeric_limits<SizeType>::max()
+            ? nlevels
+            : std::min(nlevels, max_fuse_copy + 1);
+    out.grids.resize(nlevels);
+    for (SizeType l = 0; l < copy_lim; ++l) {
+        out.grids[l] = pc.grids[l];
+    }
+    out.coordinates.resize(nlevels);
+    for (SizeType l = 0; l < copy_lim; ++l) {
+        out.coordinates[l] = pc.coordinates[l];
+    }
+    out.coordinates_sum  = pc.coordinates_sum;
+    out.coordinates_copy = pc.coordinates_copy;
+    if (copy_lim > 0) {
+        out.level0_boxes = pc.level0_boxes;
+        out.level0_order = pc.level0_order;
+    }
+    const auto rescale = [&](SizeType offset, SizeType l) {
         if (offset == SIZE_MAX || l >= niters) {
             return offset;
         }

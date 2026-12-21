@@ -37,9 +37,10 @@ working state is sized by the chunk, not the block.
 
 - **Default chunk.** The longest power of two ≥ 2048 whose state fits in
   2 GiB, capped at `nsamps`, and shorter on a GPU when that keeps the state
-  within a fixed 96 MiB cache target (an L2-sized constant, so the choice
-  does not depend on the device). For `cryopaf_low` with 32 768-sample blocks: 5.5 GiB
-  for the whole block, 1.4 GiB with the automatic 8192-sample chunk.
+  within the device's queried L2 cache target (`cudaDevAttrL2CacheSize` /
+  `hipDeviceAttributeL2CacheSize`, clamped to 16–128 MiB). For `cryopaf_low`
+  with 32 768-sample blocks: 5.5 GiB for the whole block, 1.4 GiB with the
+  automatic 8192-sample chunk.
 - **Output.** Bit-identical for any chunk with packed input (on the GPU
   automatic direct levels while integer sums stay below $2^{24}$ units),
   integer-valued input, explicit fusion depths and the CPU tree. Automatic GPU

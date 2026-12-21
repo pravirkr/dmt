@@ -28,6 +28,13 @@
 
 namespace dmt::algorithms::detail {
 
+/// Double-single (compensated float2, ~48-bit mantissa) running-sum element
+/// used by GPU direct prefix/level kernels (pure FP32 Knuth TwoSum ops).
+struct alignas(8) DirectFloat2 {
+    float hi;
+    float lo;
+};
+
 struct FDMTDirectLeaf {
     int32_t c;     ///< channel (relative to the subband for the level-K table)
     int32_t s;     ///< box length - 1 (0 for a single sample)

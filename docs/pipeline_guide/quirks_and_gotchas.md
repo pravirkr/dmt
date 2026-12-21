@@ -171,6 +171,12 @@ frequency, then `2**k - 1` staggered ones if `subband_depth >= k`.
   (`delay()`, `max_delay`) and only materializes `delay_table` on demand; both
   `DDMT` and `SDMT` accept unsorted custom DM grids on CPU and GPU. See
   [direct dedispersion](direct_dedispersion.md).
+- **GPU direct/skewed float32 running sums.** On GPUs, direct and skewed
+  float32 paths accumulate channel running sums in compensated double-float
+  (`DirectFloat2`, guarded Knuth `TwoSum` using round-to-nearest intrinsics
+  safe under `-use_fast_math`) with Sterbenz-exact 3-op box differences,
+  preserving 48-bit mantissa accuracy at FP32 throughput without FP64
+  pipeline bottlenecks.
 - **32-bit indices on GPUs.** The GPU engines index a beam's waterfall,
   the search's tree history and a standalone FDMT's output with 32-bit
   offsets: blocks of more than about 2^31 / nchans samples per beam (about

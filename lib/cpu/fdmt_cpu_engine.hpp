@@ -136,6 +136,9 @@ struct FDMTInput {
     SizeType row_samps{0}; ///< float samples per channel row of the block
     SizeType t0{0};        ///< first sample of the current chunk (packed:
                            ///< a whole number of bytes into the row)
+    const uint8_t* keep{
+        nullptr};     ///< optional per-channel flag: 0=zero, 1=read, 2=fill
+    float fill{0.0F}; ///< packed fill code when keep[c] == 2
 
     // Samples [t0, t0 + nsamps) of row `i_sub` as type TS: the float
     // waterfall row itself, or the packed row unpacked into `scratch`
@@ -145,6 +148,17 @@ struct FDMTInput {
     [[nodiscard]] const TS* row(SizeType i_sub,
                                 SizeType nsamps,
                                 TS* __restrict__ scratch) const noexcept {
+        if (keep != nullptr) {
+            const uint8_t k = keep[i_sub];
+            if (k == 0) {
+                std::fill_n(scratch, nsamps, TS{0});
+                return scratch;
+            }
+            if (k == 2) {
+                std::fill_n(scratch, nsamps, static_cast<TS>(fill));
+                return scratch;
+            }
+        }
         if (packed == nullptr) {
             if constexpr (std::is_same_v<TS, float>) {
                 return f32 + (i_sub * row_samps) + t0;
@@ -215,6 +229,15 @@ public:
                         SizeType nbits,
                         detail::FDMTSearchSink& sink) override;
 
+    bool set_search_keep(const uint8_t* keep, float fill) override {
+        m_search_keep = keep;
+        m_search_fill = fill;
+        if (m_skew) {
+            m_skew->set_search_keep(keep, fill);
+        }
+        return true;
+    }
+
     template <typename TInt>
     void execute_search_typed(std::span<const uint8_t> waterfall,
                               SizeType nbits,
@@ -264,6 +287,9 @@ public:
                 m_skew->get_leaf_level(), m_skew->get_fuse_level());
         }
         return {};
+    }
+    [[nodiscard]] SizeType direct_levels() const noexcept override {
+        return m_skew ? m_skew->get_leaf_level() : 0;
     }
 
     [[nodiscard]] std::string summary() const override;
@@ -453,6 +479,8 @@ private:
     // Current block / chunk.
     std::vector<LevelBuf> m_levels;
     FDMTInput m_input{};
+    const uint8_t* m_search_keep{nullptr};
+    float m_search_fill{0.0F};
     SizeType m_input_beam_stride{0};
     SizeType m_active{0}; // samples of the current chunk (valid mode)
     SizeType m_current_level{0};

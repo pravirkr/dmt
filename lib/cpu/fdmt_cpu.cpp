@@ -105,6 +105,7 @@ std::string FDMTCpuEngine::summary() const {
         "*** FDMT (cpu) ***\n"
         "Mode: {}, {}, nbeams {}, chunk {} of {} samples, fuse_levels "
         "{}{}, int_tree {}\n"
+        "Path: {}\n"
         "Host memory: plan {:.1f} MiB, state {:.1f} MiB, history {:.1f} "
         "MiB, workspace {:.1f} MiB (total {:.1f} MiB); output buffer "
         "{:.1f} MiB per execute()\n",
@@ -112,8 +113,8 @@ std::string FDMTCpuEngine::summary() const {
         m_nbeams, m_chunk, m_plan.get_nsamps(), m_fuse_levels,
         (m_fuse_tile > 0) ? fmt::format(" (time tiles of {})", m_fuse_tile)
                           : std::string{},
-        m_int_tree ? "on" : "off", mib(mem.plan), mib(mem.state),
-        mib(mem.history), mib(mem.workspace), mib(mem.total()),
+        m_int_tree ? "on" : "off", selected_path(), mib(mem.plan),
+        mib(mem.state), mib(mem.history), mib(mem.workspace), mib(mem.total()),
         mib(mem.output));
     return m_plan.summary() + summary;
 }
@@ -130,9 +131,17 @@ FDMTMemoryUsage FDMTCpuEngine::get_memory_usage() const noexcept {
             .output    = m_nbeams * m_plan.get_dmt_size() * sizeof(float),
         };
     }
+    SizeType tile_pos_bytes = 0;
+    for (const auto& v : m_tile_ring_pos) {
+        tile_pos_bytes += v.size() * sizeof(SizeType);
+    }
+    const SizeType box_bytes =
+        (m_box_w_f32.size() * sizeof(float)) +
+        (m_box_round.size() * sizeof(detail::FDMTBoxRound));
     return {
         .plan  = m_plan.get_container().get_memory_usage() +
-                 (m_ops_elems * sizeof(FDMTMergeOp)),
+                 (m_ops_elems * sizeof(FDMTMergeOp)) + box_bytes +
+                 tile_pos_bytes,
         .state = m_planned.state,
         // history_state_size() (with its header) plus the integer rings.
         .history = planned_history_words() * sizeof(float) +

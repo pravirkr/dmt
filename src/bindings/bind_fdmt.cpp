@@ -355,12 +355,15 @@ void bind_fdmt(py::module_& mod) {
         .def_readonly("host_staging", &FDMTMemoryEstimate::host_staging)
         .def_readonly("host_pinned", &FDMTMemoryEstimate::host_pinned)
         .def_readonly("device_staging", &FDMTMemoryEstimate::device_staging)
+        .def_readonly("selected_path", &FDMTMemoryEstimate::selected_path)
+        .def_readonly("max_memory_bytes", &FDMTMemoryEstimate::max_memory_bytes)
         .def("__repr__", [](const FDMTMemoryEstimate& e) {
-            return fmt::format("FDMTMemoryEstimate(total={}, chunk_nsamps={}, "
-                               "host_staging={}, host_pinned={}, "
-                               "device_staging={})",
-                               e.usage.total(), e.chunk_nsamps, e.host_staging,
-                               e.host_pinned, e.device_staging);
+            return fmt::format(
+                "FDMTMemoryEstimate(total={}, chunk_nsamps={}, "
+                "host_staging={}, host_pinned={}, device_staging={}, "
+                "selected_path='{}', max_memory_bytes={})",
+                e.usage.total(), e.chunk_nsamps, e.host_staging, e.host_pinned,
+                e.device_staging, e.selected_path, e.max_memory_bytes);
         });
 
     py::class_<FDMT>(mod, "FDMT", py::dynamic_attr(),
@@ -449,7 +452,7 @@ void bind_fdmt(py::module_& mod) {
             whose tree history does not fit (e.g. 6656 channels at 64 us to
             DM 2000) runs the skewed-window path with the longest automatic
             chunk that fits.
-            Raises ``ValueError`` when nothing fits.
+            Raises :class:`MemoryBudgetError` when nothing fits.
         backend : {'cpu', 'cuda', 'hip'}, optional
             Keyword-only. Where to run (default ``'cpu'``). See
             :func:`available_backends` for the backends in this build; any
@@ -669,6 +672,90 @@ void bind_fdmt(py::module_& mod) {
             "int_tree"_a = true, "backend"_a = "cpu", "device"_a = 0,
             "chunk_nsamps"_a     = py::none(),
             "max_memory_bytes"_a = kFDMTDefaultMaxMemory)
+        .def_static(
+            "estimate_minimum_memory",
+            [](float f_min, float f_max, SizeType nchans, SizeType nsamps,
+               float tsamp, IndexType dt_max, IndexType dt_min,
+               SizeType dt_step, bool use_box_smearing, std::string_view mode,
+               int nthreads, SizeType nbeams,
+               std::optional<SizeType> fuse_levels, bool int_tree,
+               std::string_view backend, int device,
+               std::optional<SizeType> chunk_nsamps) {
+                const py::gil_scoped_release release;
+                return FDMT::estimate_minimum_memory(
+                    f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
+                    dt_step, use_box_smearing, mode,
+                    make_exec(backend, nthreads, device), nbeams,
+                    fuse_levels.value_or(kFDMTAutoFuse), int_tree,
+                    chunk_nsamps.value_or(0));
+            },
+            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a,
+            "dt_max"_a, "dt_min"_a = 0, "dt_step"_a = 1,
+            "use_box_smearing"_a = true, "mode"_a = "valid", "nthreads"_a = 1,
+            "nbeams"_a = 1, "fuse_levels"_a = py::none(), "int_tree"_a = true,
+            py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
+            "chunk_nsamps"_a = py::none(),
+            R"doc(
+            Smallest ``max_memory_bytes`` an ``FDMT`` instance can be built
+            with (:attr:`FDMTMemoryEstimate.max_memory_bytes`; one byte less
+            raises :class:`MemoryBudgetError`), and that configuration's exact
+            memory estimate.
+            )doc")
+        .def_static(
+            "estimate_minimum_memory",
+            [](float f_min, float f_max, SizeType nchans, SizeType nsamps,
+               float tsamp, const py::object& dt_grid, const py::object& dt_arr,
+               const py::object& dm_grid, const py::object& dm_arr,
+               bool use_box_smearing, std::string_view mode, int nthreads,
+               SizeType nbeams, std::optional<SizeType> fuse_levels,
+               bool int_tree, std::string_view backend, int device,
+               std::optional<SizeType> chunk_nsamps) {
+                const auto [type, obj] =
+                    resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
+                const auto fuse  = fuse_levels.value_or(kFDMTAutoFuse);
+                const auto exec  = make_exec(backend, nthreads, device);
+                const auto chunk = chunk_nsamps.value_or(0);
+                if (type == CustomGridType::kDt) {
+                    const auto dt_grid_v = extract_dt_grid(obj);
+                    const py::gil_scoped_release release;
+                    return FDMT::estimate_minimum_memory(
+                        f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
+                        use_box_smearing, mode, exec, nbeams, fuse, int_tree,
+                        chunk);
+                }
+                const auto dm_grid_v = extract_dm_grid(obj);
+                const py::gil_scoped_release release;
+                return FDMT::estimate_minimum_memory(
+                    f_min, f_max, nchans, nsamps, tsamp, dm_grid_v,
+                    use_box_smearing, mode, exec, nbeams, fuse, int_tree,
+                    chunk);
+            },
+            py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
+            py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
+            py::arg("dt_grid") = py::none(), py::arg("dt_arr") = py::none(),
+            py::arg("dm_grid") = py::none(), py::arg("dm_arr") = py::none(),
+            py::arg("use_box_smearing") = true, py::arg("mode") = "valid",
+            py::arg("nthreads") = 1, py::arg("nbeams") = 1,
+            py::arg("fuse_levels") = py::none(), py::arg("int_tree") = true,
+            py::arg("backend") = "cpu", py::arg("device") = 0,
+            py::arg("chunk_nsamps") = py::none())
+        .def_static(
+            "estimate_minimum_memory",
+            [](const FDMTPlan& plan, bool use_box_smearing, int nthreads,
+               SizeType nbeams, std::optional<SizeType> fuse_levels,
+               bool int_tree, std::string_view backend, int device,
+               std::optional<SizeType> chunk_nsamps) {
+                const py::gil_scoped_release release;
+                return FDMT::estimate_minimum_memory(
+                    plan, use_box_smearing,
+                    make_exec(backend, nthreads, device), nbeams,
+                    fuse_levels.value_or(kFDMTAutoFuse), int_tree,
+                    chunk_nsamps.value_or(0));
+            },
+            "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
+            "nthreads"_a = 1, "nbeams"_a = 1, "fuse_levels"_a = py::none(),
+            "int_tree"_a = true, "backend"_a = "cpu", "device"_a = 0,
+            "chunk_nsamps"_a = py::none())
         .def_property_readonly(
             "plan", &FDMT::get_plan,
             "Get the FDMTPlan object containing transform details.")
@@ -707,6 +794,17 @@ void bind_fdmt(py::module_& mod) {
             "FDMTMemoryUsage: bytes held (host memory on the CPU backend, "
             "device memory on a GPU, including the staging of host-memory "
             "calls once made).")
+        .def_property_readonly(
+            "max_memory_bytes", &FDMT::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly(
+            "selected_path", &FDMT::selected_path,
+            "Transform path chosen for this instance ('tree', 'fused 0-F', "
+            "'direct levels ...', or 'skewed ...').")
+        .def_property_readonly(
+            "direct_levels", &FDMT::direct_levels,
+            "Number of lowest tree levels computed directly from level-0 sums "
+            "(0 on the plain or fused tree path).")
         .def("summary", &FDMT::summary,
              "Human-readable summary: plan, engine configuration and memory.")
         .def_property_readonly(

@@ -89,6 +89,8 @@ public:
     [[nodiscard]] SizeType chunk_nsamps() const noexcept override;
     [[nodiscard]] FDMTPath path() const noexcept override;
     [[nodiscard]] std::string search_path() const override;
+    [[nodiscard]] std::string selected_path() const override;
+    [[nodiscard]] SizeType direct_levels() const noexcept override;
     [[nodiscard]] SizeType fuse_levels() const noexcept override;
 
 private:
@@ -168,6 +170,8 @@ private:
                                            uint64_t support) const noexcept;
     template <typename T>
     std::span<const T> masked(std::span<const T> block, std::vector<T>& buffer);
+    void set_keep(const std::vector<std::pair<SizeType, SizeType>>& runs,
+                  bool call_fill);
     void update_open_begin();
 
     // Prefix-sum screen & exact tile scorer (fdmt_boxcar_cpu_prefix.cpp)
@@ -285,6 +289,10 @@ private:
     /// The driver reads rows it keeps itself (no waterfall): per-call
     /// masks need no staging block.
     bool m_rows_kept = false;
+    std::vector<uint8_t> m_keep_flags;
+    std::vector<std::pair<SizeType, SizeType>> m_keep_runs;
+    bool m_keep_fill  = false;
+    bool m_keep_valid = false;
     std::vector<uint8_t> m_masked_packed;
     std::vector<uint8_t> m_fill_row;
     std::vector<SizeType> m_offsets;

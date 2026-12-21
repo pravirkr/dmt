@@ -86,8 +86,10 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
         zero_vec(m_top->win_top);
         m_top_filled = static_cast<SizeType>(m_top->max_ring);
     }
-    m_top_stale = false;
-    m_parity    = false;
+    m_top_ring_elem  = Elem::kF32;
+    m_top_ring_empty = true;
+    m_top_stale      = false;
+    m_parity         = false;
     // Abandons any unfinished stepper block along with its stream.
     m_is_initialized = false;
     m_chunk_pos      = 0;
@@ -359,8 +361,10 @@ void FDMTCudaEngine::save_history(std::span<float> out) const {
     }
     detail::write_fdmt_tree_history_header(out, m_hist_hash,
                                            m_hist_pos_base + m_next_pos);
-    rebuild_direct_history(nullptr);
-    rebuild_top_history(nullptr);
+    rebuild_direct_history(m_host.stream());
+    rebuild_top_history(m_host.stream());
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
+                              "FDMT::save_history");
     float* dst         = out.data() + detail::kFDMTHistHeader;
     const auto& level0 = next_level0_history();
     if (!level0.empty()) {
@@ -471,7 +475,9 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                     : (pos + static_cast<uint64_t>(m_direct->window) +
                        static_cast<uint64_t>(m_chunk));
         if (m_top) {
-            m_top_filled = static_cast<SizeType>(m_top->max_ring);
+            m_top_filled     = static_cast<SizeType>(m_top->max_ring);
+            m_top_ring_elem  = Elem::kF32;
+            m_top_ring_empty = false;
         }
         return;
     }
@@ -515,6 +521,8 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
     m_top_filled               = 0;
+    m_top_ring_elem            = Elem::kF32;
+    m_top_ring_empty           = true;
     m_top_stale                = false;
 }
 
@@ -793,6 +801,8 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
     m_top_filled               = 0;
+    m_top_ring_elem            = Elem::kF32;
+    m_top_ring_empty           = true;
     m_top_stale                = false;
 }
 

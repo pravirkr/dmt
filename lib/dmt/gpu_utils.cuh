@@ -201,6 +201,17 @@ inline std::size_t max_shared_mem_per_block(
     return static_cast<std::size_t>(std::max({optin, base, 0}));
 }
 
+/// L2 cache size of `device` in bytes, or 0 if unavailable. Read-only query.
+inline std::size_t l2_cache_bytes(int device) noexcept {
+    int l2 = 0;
+    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) !=
+            cudaSuccess ||
+        l2 <= 0) {
+        return 0;
+    }
+    return static_cast<std::size_t>(l2);
+}
+
 /// Dynamic shared memory `kernel` may request per block on `device`:
 /// max_shared_mem_per_block() less the kernel's static __shared__ bytes. A
 /// read-only query (no attribute is set), so engines size their kernels

@@ -117,6 +117,13 @@ struct FDMTMemoryEstimate {
     /// execute_time_major() on packed input adds (its float32 block), outside
     /// the budget. 0 for FDMT and on the CPU.
     SizeType device_staging{0};
+    /// Transform path chosen for this configuration ("tree", "fused 0-F",
+    /// "direct levels ...", or "skewed ..."; empty for FDMTFFT).
+    std::string selected_path{};
+    /// The max_memory_bytes it was made with; from
+    /// FDMT::estimate_minimum_memory(), the smallest that builds (one byte
+    /// less throws MemoryBudgetError).
+    SizeType max_memory_bytes{0};
 };
 
 /**
@@ -430,6 +437,64 @@ public:
                     SizeType chunk_nsamps     = 0,
                     SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
 
+    /**
+     * @brief Smallest max_memory_bytes an FDMT instance can be built with
+     * (returned in max_memory_bytes; one byte less throws MemoryBudgetError),
+     * together with that configuration's exact memory estimate.
+     */
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            IndexType dt_max,
+                            IndexType dt_min      = 0,
+                            SizeType dt_step      = 1,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<IndexType>& dt_grid,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<float>& dm_grid,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(const plans::FDMTPlan& plan,
+                            bool use_box_smearing = true,
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+
     ~FDMT();
     FDMT(FDMT&&) noexcept;
     FDMT& operator=(FDMT&&) noexcept;
@@ -597,6 +662,17 @@ public:
      * output buffer size each execute() call needs.
      */
     [[nodiscard]] FDMTMemoryUsage get_memory_usage() const noexcept;
+
+    /// @brief Memory budget this instance was constructed with (0: unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+
+    /// @brief Transform path chosen for this instance (e.g. "tree",
+    /// "fused 0-4", "direct levels 0-3, direct top 5 -> 9", or "skewed ...").
+    [[nodiscard]] std::string selected_path() const;
+
+    /// @brief Number of lowest levels computed directly from level-0 sums
+    /// (0 on the plain or fused tree path).
+    [[nodiscard]] SizeType direct_levels() const noexcept;
 
     /**
      * @brief Human-readable summary: the plan (see FDMTPlan::summary()),

@@ -1198,7 +1198,8 @@ void fdmt_init_channel_lag(const FDMTInput& input,
             return;
         }
         if constexpr (std::is_same_v<TOut, float>) {
-            const auto* wf = input.row<float>(ch.i_sub, nsamps, nullptr);
+            const auto* wf = input.row<float>(
+                ch.i_sub, nsamps, reinterpret_cast<float*>(ch.unpack));
             fdmt_init_subband_box_lag<Mode>(
                 wf, ch.hist_sub, buf_base, ch.boxes, ch.order, ndt, ch.hist_len,
                 nsamps, ch.stride, reinterpret_cast<float*>(ch.acc_row),
@@ -1283,7 +1284,8 @@ void fdmt_init_channel(const FDMTInput& input,
             return;
         }
         if constexpr (std::is_same_v<TOut, float>) {
-            const auto* wf = input.row<float>(ch.i_sub, nsamps, nullptr);
+            const auto* wf = input.row<float>(
+                ch.i_sub, nsamps, reinterpret_cast<float*>(ch.unpack));
             fdmt_init_subband_box<Mode>(
                 wf, ch.hist_sub, buf_base, dt_grid, ch.hist_len, nsamps,
                 ch.stride, reinterpret_cast<float*>(ch.acc_row),
@@ -1342,7 +1344,9 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
         m_skew->execute_search(waterfall, sink);
         return;
     }
-    const auto input = float_input(waterfall);
+    auto input = float_input(waterfall);
+    input.keep = m_search_keep;
+    input.fill = m_search_fill;
     check_previous_block_finished();
     m_is_initialized    = false;
     const SizeType root = m_plan.get_niters();
@@ -1451,7 +1455,9 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
             return nullptr;
         }
     };
-    const auto input    = packed_input(waterfall, nbits);
+    auto input          = packed_input(waterfall, nbits);
+    input.keep          = m_search_keep;
+    input.fill          = m_search_fill;
     const SizeType root = m_plan.get_niters();
     const SizeType half = m_nbeams * m_half_elems * sizeof(TInt);
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
@@ -1504,48 +1510,52 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                         auto* out      = level_ptr<TOut>(l, b);
                         auto* hist =
                             history + b * m_plan.get_tree_history_size();
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                        for (SizeType k = 0; k < reg_coords; ++k) {
-                            const auto& op  = m_ops[l][k];
-                            const TIn* tail = in + op.tail;
-                            TOut* dst       = out + op.out;
-                            if (op.head == SIZE_MAX) {
-                                std::copy_n(tail, m_active, dst);
-                                continue;
-                            }
-                            // Samples before the delay read the ring (slot
-                            // = stream position mod delay, wrapping once);
-                            // the rest read the head row. The sink reads no
-                            // ring of a regular coordinate, so its ring
-                            // advances here, as the float search's does.
-                            const SizeType split = std::min(op.delay, m_active);
-                            if (split > 0) {
-                                const auto slot = static_cast<SizeType>(
-                                    m_stream_pos % op.delay);
-                                if (split == m_active) {
-                                    ring_swap_add(tail, in + op.head,
-                                                  hist + op.hist, op.delay,
-                                                  slot, dst, split);
-                                } else {
-                                    ring_add(tail, hist + op.hist, op.delay,
-                                             slot, dst, split);
-                                    ring_store(hist + op.hist, op.delay,
-                                               m_stream_pos + m_active - split,
-                                               in + op.head + m_active - split,
-                                               split);
+#pragma omp parallel num_threads(m_nthreads)
+                        {
+#pragma omp for schedule(static) nowait
+                            for (SizeType k = 0; k < reg_coords; ++k) {
+                                const auto& op  = m_ops[l][k];
+                                const TIn* tail = in + op.tail;
+                                TOut* dst       = out + op.out;
+                                if (op.head == SIZE_MAX) {
+                                    std::copy_n(tail, m_active, dst);
+                                    continue;
+                                }
+                                // Samples before the delay read the ring (slot
+                                // = stream position mod delay, wrapping once);
+                                // the rest read the head row. The sink reads no
+                                // ring of a regular coordinate, so its ring
+                                // advances here, as the float search's does.
+                                const SizeType split =
+                                    std::min(op.delay, m_active);
+                                if (split > 0) {
+                                    const auto slot = static_cast<SizeType>(
+                                        m_stream_pos % op.delay);
+                                    if (split == m_active) {
+                                        ring_swap_add(tail, in + op.head,
+                                                      hist + op.hist, op.delay,
+                                                      slot, dst, split);
+                                    } else {
+                                        ring_add(tail, hist + op.hist, op.delay,
+                                                 slot, dst, split);
+                                        ring_store(
+                                            hist + op.hist, op.delay,
+                                            m_stream_pos + m_active - split,
+                                            in + op.head + m_active - split,
+                                            split);
+                                    }
+                                }
+                                // Sample t >= split reads head row sample
+                                // t - delay (split == delay here, so the head
+                                // pointer starts at the row). Streamed, like
+                                // the transform's levels (fdmt_stream_merge).
+                                if (split < m_active) {
+                                    fdmt_stream_merge<TOut>(
+                                        tail + split, in + op.head, dst + split,
+                                        m_active - split, 1.0F);
                                 }
                             }
-                            // Sample t >= split reads head row sample
-                            // t - delay (split == delay here, so the head
-                            // pointer starts at the row). Streamed, like
-                            // the transform's levels (fdmt_stream_merge).
-                            if (split < m_active) {
-                                fdmt_stream_merge<TOut>(
-                                    tail + split, in + op.head, dst + split,
-                                    m_active - split, 1.0F);
-                                // Before the loop's barrier, on this thread.
-                                fdmt_stream_fence();
-                            }
+                            fdmt_stream_fence();
                         }
                     }
                 });
@@ -1720,6 +1730,9 @@ FDMTInput FDMTCpuEngine::beam_input(SizeType beam) const noexcept {
         input_b.packed += beam * m_input_beam_stride;
     } else {
         input_b.f32 += beam * m_input_beam_stride;
+    }
+    if (input_b.keep != nullptr) {
+        input_b.keep += beam * m_plan.get_nchans();
     }
     return input_b;
 }

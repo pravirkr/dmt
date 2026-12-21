@@ -507,6 +507,16 @@ void FDMTPlan::Impl::make_plan_iter0(
     SizeType ncoords      = 0;
     m_container.grids[i_iter].resize(m_nchans);
     SizeType max_dt_overall = 0;
+    SizeType total_l0       = 0;
+    for (SizeType i_sub = 0; i_sub < m_nchans; ++i_sub) {
+        if (active_level0[i_sub].empty()) {
+            total_l0 += 1;
+        } else {
+            total_l0 += static_cast<SizeType>(active_level0[i_sub].back() -
+                                              active_level0[i_sub].front() + 1);
+        }
+    }
+    m_container.coordinates[i_iter].reserve(total_l0);
 
     for (SizeType i_sub = 0; i_sub < m_nchans; ++i_sub) {
         const auto f_start = (m_df * static_cast<float>(i_sub)) + m_f_min;
@@ -753,6 +763,21 @@ void FDMTPlan::Impl::make_plan(
     SizeType buf_offset = 0;
     SizeType ncoords    = 0;
     m_container.grids[i_iter].resize(nsubs_cur);
+    SizeType total_cur  = 0;
+    SizeType total_sum  = 0;
+    SizeType total_copy = 0;
+    for (SizeType i_sub = 0; i_sub < nsubs_cur; ++i_sub) {
+        const SizeType n = active_level[i_sub].size();
+        total_cur += n;
+        if (nodes[i_sub].head == SIZE_MAX) {
+            total_copy += n;
+        } else {
+            total_sum += n;
+        }
+    }
+    coords_cur.reserve(total_cur);
+    coords_sum_cur.reserve(total_sum);
+    coords_copy_cur.reserve(total_copy);
 
     for (SizeType i_sub = 0; i_sub < nsubs_cur; ++i_sub) {
         const auto& node                   = nodes[i_sub];

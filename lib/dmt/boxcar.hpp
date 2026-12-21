@@ -608,6 +608,15 @@ public:
         return FDMTPath::kTree;
     }
     [[nodiscard]] virtual std::string search_path() const { return {}; }
+    [[nodiscard]] virtual std::string selected_path() const {
+        auto p = search_path();
+        if (!p.empty()) {
+            return p;
+        }
+        const SizeType f = fuse_levels();
+        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
+    }
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Input samples a searched sample waits for (FDMTEngine::search_latency).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
 };
@@ -687,6 +696,15 @@ public:
     virtual SizeType fuse_levels() const noexcept        = 0;
     [[nodiscard]] virtual FDMTPath path() const noexcept = 0;
     virtual std::string search_path() const              = 0;
+    [[nodiscard]] virtual std::string selected_path() const {
+        auto p = search_path();
+        if (!p.empty()) {
+            return p;
+        }
+        const SizeType f = fuse_levels();
+        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
+    }
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// drain(): endpoints at or after `stop` are not searched (UINT64_MAX:
     /// none); reset_history() clears it.
     virtual void set_search_stop(uint64_t stop) noexcept = 0;

@@ -130,9 +130,10 @@ public:
                                    cudaStream_t stream);
 
     /// Level K of the packed search from the input (uint32_t running sums).
-    template <typename TInt>
+    /// Writes directly to level K's storage type (uint8_t/uint16_t/TInt).
+    template <typename TInt, typename TStore = TInt>
     void launch_direct_int(const FDMTInputPacked& input,
-                           TInt* out,
+                           TStore* out,
                            cudaStream_t stream);
 
     /// The direct top of the packed search: trials (rows m_chunk apart,
@@ -202,19 +203,17 @@ public:
                  std::span<float> dmt_h) override;
 
     // Host-memory execute() staging: device copies of the input and of the
-    // (nbeams * dmt_size) output, allocated on the first host call and
-    // reused, so
-    // steady-state host calls allocate nothing (device-memory callers never
-    // pay for them). Transfers and the block's kernels run on
-    // m_host.stream() (see gpu_host::ChunkedStager).
+    // (nbeams * dmt_size) output, allocated on the first host call inside
+    // max_memory_bytes (with free-memory precheck) and reused, so steady-state
+    // host calls allocate nothing (device-memory callers never pay for them).
+    // Transfers and the block's kernels run on m_host.stream().
+    void ensure_host_staging(SizeType wf_bytes, bool packed);
+
     template <typename T>
     void stage_to_device(thrust::device_vector<T>& dst, std::span<const T> src);
 
     cuda::std::span<float> stage_dmt_span() {
         const auto size = m_nbeams * m_plan.get_dmt_size();
-        if (m_stage_dmt_d.size() < size) {
-            m_stage_dmt_d.resize(size);
-        }
         return {thrust::raw_pointer_cast(m_stage_dmt_d.data()), size};
     }
 
@@ -299,6 +298,9 @@ public:
         return detail::FDMTPath::kTree;
     }
     [[nodiscard]] std::string search_path() const override;
+    [[nodiscard]] SizeType direct_levels() const noexcept override {
+        return m_direct ? m_direct->levels : 0;
+    }
 
     [[nodiscard]] FDMTMemoryUsage get_memory_usage() const noexcept override;
     void allocate() override;
@@ -361,9 +363,15 @@ public:
 
     /// Replaces the live streaming history with a buffer previously produced
     /// by save_history() (from an instance built with the same plan
-    /// geometry), resuming that stream. Fully asynchronous on `stream` --
-    /// use reset_history() instead to start a stream cold.
+    /// geometry), resuming that stream. Header validation synchronizes
+    /// `stream` on the host before replacing state; the payload copies are
+    /// enqueued asynchronously on `stream`. Use reset_history() to start a
+    /// stream cold.
     void load_history(DeviceSpan<const float> in_d, Stream stream_in) override;
+
+    void set_valid_nsamps(SizeType n_valid) noexcept override {
+        m_valid_nsamps = n_valid;
+    }
 
     // Host-memory history: the device format through a temporary device
     // buffer, after the stepper's queue drains.
@@ -431,6 +439,8 @@ private:
     std::vector<std::vector<int>> m_skew_batch_sum_off;
     std::vector<std::vector<int>> m_skew_batch_copy_off;
     SizeType m_active{0};
+    SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
+    SizeType m_active_valid{0};
     plans::FDMTPlanContainerD m_plan_d; // re-laid out for m_chunk
     // The two state halves (see init_device_structures()).
     gpu_utils::PlannedVector<float> m_state_internal_d;
@@ -534,12 +544,17 @@ private:
         int max_extra{0};
         SizeType total_elems{0};
         int cpass{0};
+        int cpass_u32{0};
         int pitch{0};
         SizeType smem{0};
+        SizeType smem_u32{0};
         int64_t win_ring_size{0};
         uint64_t chan_ring_hash{0};
         std::vector<int32_t> row_off;
         std::vector<int32_t> batch_sub_off;
+        std::vector<int32_t> batch_max_extra;
+        std::vector<SizeType> batch_smem;
+        std::vector<SizeType> batch_smem_u32;
         gpu_utils::PlannedVector<detail::FDMTDirectSub> subs;
         gpu_utils::PlannedVector<int32_t> leaf_off;
         gpu_utils::PlannedVector<detail::FDMTDirectLeaf> leaves;
@@ -548,7 +563,7 @@ private:
             hist_coords;
         std::vector<int32_t> hist_max_delay;
         std::array<gpu_utils::PlannedVector<float>, 2> win;
-        gpu_utils::PlannedVector<double> prefix_f64;
+        gpu_utils::PlannedVector<detail::DirectFloat2> prefix_ds;
         gpu_utils::PlannedVector<uint32_t> prefix_u32;
         gpu_utils::PlannedVector<int32_t> chan_ring_len;
         gpu_utils::PlannedVector<int64_t> chan_ring_off;
@@ -615,6 +630,9 @@ private:
     };
     std::unique_ptr<DirectTopD> m_top;
     bool m_search_upper{false};
+    // Per-level storage bytes for packed integer search (1, 2, or sizeof(TInt))
+    // strictly below the lowest searched/direct-top level.
+    std::vector<SizeType> m_search_level_bytes;
     SizeType m_max_memory{kFDMTDefaultMaxMemory}; // FDMTEngineConfig
     // FDMTEngineConfig::path
     detail::FDMTPath m_path{detail::FDMTPath::kAuto};
@@ -625,6 +643,10 @@ private:
     bool m_top_chunk{false};
     // Samples of the rings' reach streamed since a load_history().
     SizeType m_top_filled{0};
+    // Storage element currently held in m_top->ring for plain FDMT (kU8/kU16
+    // when all streamed chunks are narrow int_tree, else kF32).
+    Elem m_top_ring_elem{Elem::kF32};
+    bool m_top_ring_empty{true};
     // Levels above k: tree histories lag the stream (top chunks ran).
     mutable bool m_top_stale{false};
     // Auto depth: the deepest fusion whose shared memory at a tile of at
@@ -668,7 +690,8 @@ private:
     // Host-memory stepper: the caller's dmt buffer (empty after a
     // device-memory reset) and the host snapshot behind the view_* methods.
     std::span<float> m_host_dmt;
-    gpu_host::ChunkedStager m_host; // pinned pipeline of the host overloads
+    mutable gpu_host::ChunkedStager
+        m_host; // pinned pipeline of the host overloads
     // Deferred construction (FDMTEngineConfig::defer_allocation): the device
     // buffers sized but not yet allocated; allocate() materialises them.
     // Declared last, so it is destroyed first, while the buffers it lists
@@ -872,6 +895,10 @@ private:
 
     [[nodiscard]] SizeType fused_smem_limit() const;
 
+    /// Opts every active fused kernel variant into `smem_bytes` dynamic shared
+    /// memory (called once in run_kernel_setup() at allocate()).
+    void setup_fused_smem(SizeType smem_bytes) const;
+
     /// Shared memory per fused block for kAutoBlocksPerSM resident blocks
     /// (less the ~1 KiB the runtime reserves per block), at most the
     /// no-opt-in limit.
@@ -938,6 +965,13 @@ private:
     /// Automatic fusion of a float valid-mode engine whose tile fusion stops
     /// short of kDirectLevels: compute level kDirectLevels from the input
     /// (replacing the tile fusion), if its shared-memory window fits.
+    /// Populates m_direct_packed[nbits] for a direct plan (unskewed or
+    /// skewed): true when every leaf box sum and level-K rounded sum fits
+    /// uint32_t.
+    void compute_direct_packed_support(
+        const std::vector<int32_t>& leaf_off,
+        const std::vector<detail::FDMTDirectLeaf>& leaves);
+
     void configure_direct(SizeType requested);
 
     /// Whether this chunk computes the direct levels: configured, an input
@@ -1027,6 +1061,33 @@ private:
                    thrust::raw_pointer_cast(m_state_internal_d.data())) +
                ((l % 2) * m_nbeams * m_half_elems);
     }
+    /// Pointer to level l's half in m_state_internal_d for packed integer
+    /// search, where half l%2 always starts at byte offset (l%2)*nbeams*
+    /// m_half_elems*sizeof(TInt) so mixed narrow (u8/u16) and TInt levels
+    /// never overlap.
+    template <typename T, typename TInt>
+    [[nodiscard]] T* search_level_ptr(SizeType l) {
+        if (m_top && m_top->windowed && l == m_top->level) {
+            return reinterpret_cast<T*>(
+                thrust::raw_pointer_cast(m_top->win_top.data()));
+        }
+        auto* base = reinterpret_cast<TInt*>(
+            thrust::raw_pointer_cast(m_state_internal_d.data()));
+        return reinterpret_cast<T*>(base + ((l % 2) * m_nbeams * m_half_elems));
+    }
+    template <typename TInt, typename Fn>
+    void with_search_elem(SizeType l, Fn&& fn) const {
+        const SizeType b = l < m_search_level_bytes.size()
+                               ? m_search_level_bytes[l]
+                               : sizeof(TInt);
+        if (b == sizeof(uint8_t)) {
+            fn(uint8_t{});
+        } else if (b == sizeof(uint16_t)) {
+            fn(uint16_t{});
+        } else {
+            fn(TInt{});
+        }
+    }
 
     /// The windowed top's levels top_k + 1 .. root (merges over the full
     /// skewed windows), calling consume(l, state) after each searched level
@@ -1062,12 +1123,15 @@ private:
                  int out_row_stride,
                  cudaStream_t stream);
 
-    template <typename T, typename TState = T>
+    void ensure_top_ring_elem(Elem st_elem, cudaStream_t stream);
+    void promote_top_ring_to_f32(cudaStream_t stream);
+
+    template <typename TRing, typename TState = TRing>
     void launch_top_ring_update(const TState* level_state,
                                 int64_t level_stride,
                                 cudaStream_t stream);
 
-    template <typename T, typename TState = T>
+    template <typename T, typename TState = T, typename TRing = T>
     void run_top_impl(const TState* level_state,
                       int64_t level_stride,
                       T* out,

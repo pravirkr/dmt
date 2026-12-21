@@ -1921,3 +1921,33 @@ def test_generic_and_copied_dlpack_deferred_release_async(cp: Any) -> None:  # n
     nb.synchronize()
     assert copied_out.deleter_calls == 1
     assert not live_handles
+
+
+@pytest.mark.parametrize("nbits", [1, 4])
+def test_fdmt_boxcar_subbyte_dlpack_parity(nbits: int, cuda: str, xp: Lib) -> None:
+    """1-bit and 4-bit GPU DLPack FDMTBoxcar with kill mask matches CPU."""
+    plan = dmtlib.FDMTPlan(
+        1100.0, 1500.0, 32, 256, 0.001, 64, mode="valid", subband_depth=1
+    )
+    rng = np.random.default_rng(17 + nbits)
+    maxv = (1 << nbits) - 1
+    codes = rng.integers(0, maxv + 1, size=(32, 256), dtype=np.uint8)
+    packed = pack_lsb_first(codes, nbits)
+    kill = np.ones(32, dtype=np.uint8)
+    kill[4:8] = 0
+    cfg = dmtlib.BoxcarConfig(
+        max_boxcar=16,
+        detect_thresh=3.5,
+        noise_sigma=0.5 if nbits == 1 else 2.0,
+        input_nbits=nbits,
+        input_mean=0.5 * maxv,
+    )
+    cpu = dmtlib.FDMTBoxcar(plan, cfg, backend="cpu", kill_mask=kill)
+    gpu = dmtlib.FDMTBoxcar(plan, cfg, backend=cuda, kill_mask=kill)
+    want = cpu.execute(packed)
+    d_packed = xp.asarray(packed)
+    got = gpu.execute(d_packed)
+    assert isinstance(got, dmtlib.BoxcarResult)
+    assert got.emitted_count == want.emitted_count
+    _same_candidates(got.candidates, want.candidates)
+    _same_candidates(gpu.flush().candidates, cpu.flush().candidates)

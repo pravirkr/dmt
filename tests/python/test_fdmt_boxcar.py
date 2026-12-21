@@ -251,7 +251,7 @@ def test_kill_mask_zeroes_channels_and_masks_the_noise() -> None:
             live = var > 0
             np.testing.assert_allclose(1 / inv[live] ** 2, var[live], rtol=1e-5)
             assert np.all(inv[~live] == 0)
-    assert masked.memory_usage.staging == 8 * samples * 4
+    assert masked.memory_usage.staging == 8
     assert FDMTBoxcar(plan, config()).memory_usage.staging == 0
     # The noise model differs from the unmasked search's.
     unmasked = FDMTBoxcar(plan, config())

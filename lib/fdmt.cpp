@@ -39,6 +39,20 @@ make_fdmt_engine(const plans::FDMTPlan& plan,
     detail::throw_unavailable("FDMT", cfg.exec.backend);
 }
 
+detail::FDMTEngineAttempt
+try_make_fdmt_engine(const plans::FDMTPlan& plan,
+                     const detail::FDMTEngineConfig& cfg) {
+    if (cfg.exec.backend == Backend::kCPU) {
+        return detail::try_make_fdmt_cpu(plan, cfg);
+    }
+#ifdef DMT_ENABLE_GPU
+    if (cfg.exec.backend == detail::kGPUBackend) {
+        return detail::try_make_fdmt_gpu(plan, cfg);
+    }
+#endif
+    detail::throw_unavailable("FDMT", cfg.exec.backend);
+}
+
 } // namespace
 
 class FDMT::Impl {
@@ -217,6 +231,24 @@ FDMT::FDMT(plans::FDMTPlan plan,
 
 namespace {
 
+FDMTMemoryEstimate make_fdmt_estimate(const plans::FDMTPlan& plan,
+                                      const detail::FDMTEngine& engine,
+                                      Exec exec,
+                                      SizeType nbeams,
+                                      SizeType max_memory_bytes) {
+    FDMTMemoryEstimate e{.usage            = engine.get_memory_usage(),
+                         .chunk_nsamps     = engine.get_chunk_nsamps(),
+                         .selected_path    = engine.selected_path(),
+                         .max_memory_bytes = max_memory_bytes};
+    if (exec.backend != Backend::kCPU) {
+        e.host_staging =
+            (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
+            e.usage.output;
+        e.host_pinned = detail::host_staging_pinned_bytes(e.usage.output);
+    }
+    return e;
+}
+
 FDMTMemoryEstimate estimate_fdmt(const plans::FDMTPlan& plan,
                                  bool use_box_smearing,
                                  std::string_view mode,
@@ -238,15 +270,75 @@ FDMTMemoryEstimate estimate_fdmt(const plans::FDMTPlan& plan,
         .defer_allocation = true,
     };
     const auto engine = make_fdmt_engine(plan, cfg);
-    FDMTMemoryEstimate e{.usage        = engine->get_memory_usage(),
-                         .chunk_nsamps = engine->get_chunk_nsamps()};
-    if (exec.backend != Backend::kCPU) {
-        e.host_staging =
-            (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
-            e.usage.output;
-        e.host_pinned = detail::host_staging_pinned_bytes(e.usage.output);
+    return make_fdmt_estimate(plan, *engine, exec, nbeams, max_memory_bytes);
+}
+
+FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
+                                         bool use_box_smearing,
+                                         std::string_view mode,
+                                         Exec exec,
+                                         SizeType nbeams,
+                                         SizeType fuse_levels,
+                                         bool int_tree,
+                                         SizeType chunk_nsamps) {
+    detail::FDMTEngineConfig cfg{
+        .use_box_smearing = use_box_smearing,
+        .mode             = parse_fdmt_mode(mode),
+        .nbeams           = nbeams,
+        .fuse_levels      = fuse_levels,
+        .int_tree         = int_tree,
+        .exec             = exec,
+        .chunk_nsamps     = chunk_nsamps,
+        .max_memory_bytes = 1,
+        .defer_allocation = true,
+    };
+    SizeType budget = 1;
+    SizeType failed = 0;
+    std::unique_ptr<detail::FDMTEngine> found;
+    for (int attempt = 0; attempt < 64 && !found; ++attempt) {
+        cfg.max_memory_bytes = budget;
+        auto res             = try_make_fdmt_engine(plan, cfg);
+        if (res.engine) {
+            found = std::move(res.engine);
+            break;
+        }
+        if (res.needed == std::numeric_limits<SizeType>::max()) {
+            throw std::invalid_argument(res.error);
+        }
+        failed = budget;
+        if (res.needed > budget) {
+            budget = res.needed;
+        } else {
+            budget += std::max<SizeType>(budget / 1024, SizeType{1} << 20);
+        }
     }
-    return e;
+    if (!found) {
+        throw std::logic_error("FDMT::estimate_minimum_memory: the budget "
+                               "search did not converge");
+    }
+    const SizeType usage = found->get_memory_usage().total();
+    if (usage < budget && usage > failed) {
+        cfg.max_memory_bytes = usage;
+        auto tighter         = try_make_fdmt_engine(plan, cfg);
+        if (tighter.engine) {
+            found  = std::move(tighter.engine);
+            budget = usage;
+        }
+    }
+    SizeType lo = failed + 1;
+    SizeType hi = budget;
+    while (lo < hi) {
+        const SizeType mid   = lo + ((hi - lo) / 2);
+        cfg.max_memory_bytes = mid;
+        auto res             = try_make_fdmt_engine(plan, cfg);
+        if (res.engine) {
+            found = std::move(res.engine);
+            hi    = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return make_fdmt_estimate(plan, *found, exec, nbeams, hi);
 }
 
 } // namespace
@@ -323,6 +415,79 @@ FDMTMemoryEstimate FDMT::estimate_memory(const plans::FDMTPlan& plan,
                                          SizeType max_memory_bytes) {
     return estimate_fdmt(plan, use_box_smearing, plan.get_mode(), exec, nbeams,
                          fuse_levels, int_tree, chunk_nsamps, max_memory_bytes);
+}
+
+FDMTMemoryEstimate FDMT::estimate_minimum_memory(float f_min,
+                                                 float f_max,
+                                                 SizeType nchans,
+                                                 SizeType nsamps,
+                                                 float tsamp,
+                                                 IndexType dt_max,
+                                                 IndexType dt_min,
+                                                 SizeType dt_step,
+                                                 bool use_box_smearing,
+                                                 std::string_view mode,
+                                                 Exec exec,
+                                                 SizeType nbeams,
+                                                 SizeType fuse_levels,
+                                                 bool int_tree,
+                                                 SizeType chunk_nsamps) {
+    return estimate_minimum_fdmt(plans::FDMTPlan(f_min, f_max, nchans, nsamps,
+                                                 tsamp, dt_max, dt_min, dt_step,
+                                                 mode),
+                                 use_box_smearing, mode, exec, nbeams,
+                                 fuse_levels, int_tree, chunk_nsamps);
+}
+
+FDMTMemoryEstimate
+FDMT::estimate_minimum_memory(float f_min,
+                              float f_max,
+                              SizeType nchans,
+                              SizeType nsamps,
+                              float tsamp,
+                              const std::vector<IndexType>& dt_grid,
+                              bool use_box_smearing,
+                              std::string_view mode,
+                              Exec exec,
+                              SizeType nbeams,
+                              SizeType fuse_levels,
+                              bool int_tree,
+                              SizeType chunk_nsamps) {
+    return estimate_minimum_fdmt(
+        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_grid, mode),
+        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
+        chunk_nsamps);
+}
+
+FDMTMemoryEstimate
+FDMT::estimate_minimum_memory(float f_min,
+                              float f_max,
+                              SizeType nchans,
+                              SizeType nsamps,
+                              float tsamp,
+                              const std::vector<float>& dm_grid,
+                              bool use_box_smearing,
+                              std::string_view mode,
+                              Exec exec,
+                              SizeType nbeams,
+                              SizeType fuse_levels,
+                              bool int_tree,
+                              SizeType chunk_nsamps) {
+    return estimate_minimum_fdmt(
+        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dm_grid, mode),
+        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
+        chunk_nsamps);
+}
+
+FDMTMemoryEstimate FDMT::estimate_minimum_memory(const plans::FDMTPlan& plan,
+                                                 bool use_box_smearing,
+                                                 Exec exec,
+                                                 SizeType nbeams,
+                                                 SizeType fuse_levels,
+                                                 bool int_tree,
+                                                 SizeType chunk_nsamps) {
+    return estimate_minimum_fdmt(plan, use_box_smearing, plan.get_mode(), exec,
+                                 nbeams, fuse_levels, int_tree, chunk_nsamps);
 }
 
 FDMT::~FDMT()                                = default;
@@ -415,6 +580,7 @@ void FDMT::execute_tail(DeviceSpan<const float> d_waterfall,
     m_impl->check_tail(n_tail);
     m_impl->check_device(d_waterfall, "FDMT::execute_tail");
     m_impl->check_device(d_dmt, "FDMT::execute_tail");
+    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
     m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
     m_impl->m_ended = true;
 }
@@ -426,6 +592,7 @@ void FDMT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
     m_impl->check_tail(n_tail);
     m_impl->check_device(d_waterfall_packed, "FDMT::execute_tail");
     m_impl->check_device(d_dmt, "FDMT::execute_tail");
+    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
     m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
     m_impl->m_ended = true;
 }
@@ -439,6 +606,15 @@ SizeType FDMT::get_chunk_nsamps() const noexcept {
 bool FDMT::get_int_tree() const noexcept { return m_impl->m_cfg.int_tree; }
 FDMTMemoryUsage FDMT::get_memory_usage() const noexcept {
     return m_impl->m_engine->get_memory_usage();
+}
+SizeType FDMT::get_max_memory_bytes() const noexcept {
+    return m_impl->m_cfg.max_memory_bytes;
+}
+std::string FDMT::selected_path() const {
+    return m_impl->m_engine->selected_path();
+}
+SizeType FDMT::direct_levels() const noexcept {
+    return m_impl->m_engine->direct_levels();
 }
 std::string FDMT::summary() const { return m_impl->m_engine->summary(); }
 

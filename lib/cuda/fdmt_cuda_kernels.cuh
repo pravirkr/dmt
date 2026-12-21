@@ -3,6 +3,7 @@
 // Private: kernels of the CUDA FDMT engine launched from more than one
 // of its translation units (fdmt_cuda_engine.cuh).
 
+#include <bit>
 #include <cstdint>
 
 #include "dmt/fdmt_int_tree.hpp"
@@ -21,7 +22,7 @@ namespace dmt::algorithms::detail::fdmt_cuda {
 /// running sums on packed blocks after float history). Uses bit inspection so
 /// NaN/Inf and negative zeros are handled cleanly under -use_fast_math.
 __device__ __forceinline__ bool is_u16_integer_f32(float v) {
-    const uint32_t bits = __float_as_uint(v);
+    const uint32_t bits = std::bit_cast<uint32_t>(v);
     if ((bits & 0x7F800000U) == 0x7F800000U) {
         return false; // NaN or Inf
     }
@@ -55,40 +56,54 @@ __global__ void kernel_advance_history_window(float* __restrict__ hist_out,
                                               int nsubs,
                                               int nsamps,
                                               int dt_max_final,
-                                              int* nonpacked_flag = nullptr) {
+                                              int* nonpacked_flag = nullptr,
+                                              int valid_nsamps    = -1) {
     // (dt_max_final: the window length, hist_len.)
     const auto t = static_cast<int>((blockIdx.x * blockDim.x) + threadIdx.x);
-    const auto i_sub = static_cast<int>(blockIdx.y);
     // 64-bit: beam-strided offsets (i_beam * per-beam size) exceed
     // int32 for large blocks with several beams.
     const auto i_beam = static_cast<int64_t>(blockIdx.z);
-    if (t >= dt_max_final || i_sub >= nsubs) {
+    if (t >= dt_max_final) {
         return;
     }
-    const auto hist_offset =
-        (i_beam * nsubs * dt_max_final) + (i_sub * dt_max_final);
-    const auto wf_row = (i_beam * nsubs) + i_sub;
+    const int valid_lim = valid_nsamps < 0 ? nsamps : valid_nsamps;
+    for (int i_sub = static_cast<int>(blockIdx.y); i_sub < nsubs;
+         i_sub += static_cast<int>(gridDim.y)) {
+        const auto hist_offset =
+            (i_beam * nsubs * dt_max_final) + (i_sub * dt_max_final);
+        const auto wf_row = (i_beam * nsubs) + i_sub;
 
-    if (nsamps >= dt_max_final) {
-        const float v = waterfall.load(wf_row, nsamps - dt_max_final + t);
-        if constexpr (!detail::kFDMTPackedInput<Input>) {
-            if (nonpacked_flag != nullptr && !is_u16_integer_f32(v)) {
-                *nonpacked_flag = 1;
-            }
-        }
-        hist_out[hist_offset + t] = v;
-    } else {
-        if (t < dt_max_final - nsamps) {
-            hist_out[hist_offset + t] =
-                (hist_in != nullptr) ? hist_in[hist_offset + t + nsamps] : 0.0F;
-        } else {
-            const float v = waterfall.load(wf_row, t - (dt_max_final - nsamps));
-            if constexpr (!detail::kFDMTPackedInput<Input>) {
-                if (nonpacked_flag != nullptr && !is_u16_integer_f32(v)) {
-                    *nonpacked_flag = 1;
+        if (nsamps >= dt_max_final) {
+            const int src_t = nsamps - dt_max_final + t;
+            float v         = 0.0F;
+            if (src_t < valid_lim) {
+                v = waterfall.load(wf_row, src_t);
+                if constexpr (!detail::kFDMTPackedInput<Input>) {
+                    if (nonpacked_flag != nullptr && !is_u16_integer_f32(v)) {
+                        *nonpacked_flag = 1;
+                    }
                 }
             }
             hist_out[hist_offset + t] = v;
+        } else {
+            if (t < dt_max_final - nsamps) {
+                hist_out[hist_offset + t] =
+                    (hist_in != nullptr) ? hist_in[hist_offset + t + nsamps]
+                                         : 0.0F;
+            } else {
+                const int src_t = t - (dt_max_final - nsamps);
+                float v         = 0.0F;
+                if (src_t < valid_lim) {
+                    v = waterfall.load(wf_row, src_t);
+                    if constexpr (!detail::kFDMTPackedInput<Input>) {
+                        if (nonpacked_flag != nullptr &&
+                            !is_u16_integer_f32(v)) {
+                            *nonpacked_flag = 1;
+                        }
+                    }
+                }
+                hist_out[hist_offset + t] = v;
+            }
         }
     }
 }

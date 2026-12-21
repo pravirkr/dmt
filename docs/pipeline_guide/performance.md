@@ -507,12 +507,16 @@ est = dmtlib.DDMTFFT.estimate_memory(plan, 65536, backend="cuda")
 print(est.usage.total + est.host_staging)  # bytes on the device
 ```
 
-`FDMTBoxcar.estimate_minimum_memory(...)` (same arguments, no budget)
-returns the estimate at the smallest `max_memory_bytes` the search can be
-built with (`est.max_memory_bytes`; one byte less raises), in a few
-estimates' time. Every larger budget builds too: when the faster path a
-budget suggests is over it, the engine takes the smaller path instead.
-The minimum is the boxcar's buffers (mostly rows × `max_boxcar` of carry)
+`FDMT.estimate_minimum_memory(...)` and `FDMTBoxcar.estimate_minimum_memory(...)`
+(same arguments, no budget) return the estimate at the smallest
+`max_memory_bytes` the engine can be built with (`est.max_memory_bytes`; one
+byte less raises `MemoryBudgetError`), in a few estimates' time. Every larger
+budget builds too: when the faster path a budget suggests is over it, the
+engine takes the smaller path instead. Inspect the resolved path and
+parameters on an estimate or built instance with `selected_path`,
+`direct_levels`, `chunk_nsamps`, `fuse_levels`, `max_memory_bytes`,
+`FDMTPlan.memory_usage`, and the `Path:` line of `summary()`. On `FDMTBoxcar`,
+the minimum is the boxcar's buffers (mostly rows × `max_boxcar` of carry)
 plus the FDMT's smallest path at its shortest chunk; `max_boxcar` is the
 main lever.
 
@@ -533,12 +537,11 @@ history traffic.
 - **Default** (`chunk_nsamps=None` in Python, `0` in C++): the longest power
   of two ≥ 2048 whose two state halves (all beams) fit 2 GiB, capped at
   `nsamps`. On a GPU the engine first tries the longest power of two ≥ 512
-  whose state halves fit a fixed 96 MiB cache target (an L2-sized constant,
-  so the choice does not depend on the device), so each merge reads the
-  level below from L2 instead of DRAM; it falls back to the 2 GiB rule when
-  even 512 samples do not fit. This picks 512 for `cryopaf_low` and 1024
-  for `cryopaf_lband`. Read the value used with `fdmt.chunk_nsamps` (C++
-  `get_chunk_nsamps()`); `nsamps` means whole blocks.
+  whose state halves fit the device's queried L2 cache size (clamped to
+  16–128 MiB), so each merge reads the level below from L2 instead of DRAM;
+  it falls back to the 2 GiB rule when even 512 samples do not fit. Read the
+  value used with `fdmt.chunk_nsamps` (C++ `get_chunk_nsamps()`); `nsamps`
+  means whole blocks.
 - **Explicit** values are rounded up to a multiple of 64 and capped at
   `nsamps`. Pass a longer chunk if memory allows, or a shorter one to save
   more.

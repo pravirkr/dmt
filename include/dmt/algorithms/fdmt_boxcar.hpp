@@ -341,6 +341,9 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
     [[nodiscard]] SizeType get_fuse_levels() const noexcept;
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    [[nodiscard]] std::string selected_path() const;
+    [[nodiscard]] SizeType direct_levels() const noexcept;
     [[nodiscard]] Backend backend() const noexcept;
     [[nodiscard]] int device() const noexcept;
     [[nodiscard]] int nthreads() const noexcept;

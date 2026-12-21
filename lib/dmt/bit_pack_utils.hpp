@@ -9,6 +9,11 @@
 #include <string>
 #include <type_traits>
 
+#if !defined(__CUDACC__) && !defined(__HIP__) &&                               \
+    (defined(__AVX512BW__) || defined(__AVX2__))
+#include <immintrin.h>
+#endif
+
 #include "dmt/common/types.hpp"
 
 #include "dmt/device_macros.hpp"
@@ -209,6 +214,111 @@ inline void dispatch_nbits(SizeType nbits, F&& f, const char* caller = "dmt") {
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 namespace detail {
 
+template <unsigned NBITS>
+DMT_H inline void unpack_bytes_u8(const uint8_t* __restrict__ in,
+                                  SizeType nbytes,
+                                  uint8_t* __restrict__ out) noexcept {
+    static_assert(NBITS == 1 || NBITS == 2 || NBITS == 4);
+    [[maybe_unused]] constexpr SizeType kPer = 8 / NBITS;
+    SizeType b                               = 0;
+#if !defined(__CUDACC__) && !defined(__HIP__) && defined(__AVX512BW__)
+    if constexpr (NBITS == 4) {
+        const __m512i lo = _mm512_set1_epi16(0x000F);
+        const __m512i hi = _mm512_set1_epi16(0x00F0);
+        for (; b + 32 <= nbytes; b += 32) {
+            const __m512i x = _mm512_cvtepu8_epi16(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + b)));
+            const __m512i w =
+                _mm512_or_si512(_mm512_and_si512(x, lo),
+                                _mm512_slli_epi16(_mm512_and_si512(x, hi), 4));
+            _mm512_storeu_si512(out + (b * kPer), w);
+        }
+    } else if constexpr (NBITS == 2) {
+        const __m512i m0 = _mm512_set1_epi32(0x03);
+        const __m512i m1 = _mm512_set1_epi32(0x0C);
+        const __m512i m2 = _mm512_set1_epi32(0x30);
+        const __m512i m3 = _mm512_set1_epi32(0xC0);
+        for (; b + 16 <= nbytes; b += 16) {
+            const __m512i x = _mm512_cvtepu8_epi32(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + b)));
+            __m512i w =
+                _mm512_or_si512(_mm512_and_si512(x, m0),
+                                _mm512_slli_epi32(_mm512_and_si512(x, m1), 6));
+            w = _mm512_or_si512(w,
+                                _mm512_slli_epi32(_mm512_and_si512(x, m2), 12));
+            w = _mm512_or_si512(w,
+                                _mm512_slli_epi32(_mm512_and_si512(x, m3), 18));
+            _mm512_storeu_si512(out + (b * kPer), w);
+        }
+    } else {
+        const __m512i one = _mm512_set1_epi8(1);
+        for (; b + 8 <= nbytes; b += 8) {
+            uint64_t m = 0;
+            std::memcpy(&m, in + b, sizeof(m));
+            _mm512_storeu_si512(out + (b * kPer),
+                                _mm512_maskz_mov_epi8(m, one));
+        }
+    }
+#elif !defined(__CUDACC__) && !defined(__HIP__) && defined(__AVX2__)
+    if constexpr (NBITS == 4) {
+        const __m256i lo = _mm256_set1_epi16(0x000F);
+        const __m256i hi = _mm256_set1_epi16(0x00F0);
+        for (; b + 16 <= nbytes; b += 16) {
+            const __m256i x = _mm256_cvtepu8_epi16(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + b)));
+            const __m256i w =
+                _mm256_or_si256(_mm256_and_si256(x, lo),
+                                _mm256_slli_epi16(_mm256_and_si256(x, hi), 4));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
+                                w);
+        }
+    } else if constexpr (NBITS == 2) {
+        const __m256i m0 = _mm256_set1_epi32(0x03);
+        const __m256i m1 = _mm256_set1_epi32(0x0C);
+        const __m256i m2 = _mm256_set1_epi32(0x30);
+        const __m256i m3 = _mm256_set1_epi32(0xC0);
+        for (; b + 8 <= nbytes; b += 8) {
+            const __m256i x = _mm256_cvtepu8_epi32(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + b)));
+            __m256i w =
+                _mm256_or_si256(_mm256_and_si256(x, m0),
+                                _mm256_slli_epi32(_mm256_and_si256(x, m1), 6));
+            w = _mm256_or_si256(w,
+                                _mm256_slli_epi32(_mm256_and_si256(x, m2), 12));
+            w = _mm256_or_si256(w,
+                                _mm256_slli_epi32(_mm256_and_si256(x, m3), 18));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
+                                w);
+        }
+    }
+#endif
+    // Portable 64-bit SWAR fallback (covers AVX2 1-bit, ARM NEON, scalar,
+    // tails).
+    if constexpr (NBITS == 4) {
+        for (; b < nbytes; ++b) {
+            const uint8_t v  = in[b];
+            out[(b * 2) + 0] = static_cast<uint8_t>(v & 0x0FU);
+            out[(b * 2) + 1] = static_cast<uint8_t>(v >> 4U);
+        }
+    } else if constexpr (NBITS == 2) {
+        for (; b < nbytes; ++b) {
+            const uint32_t v = in[b];
+            const uint32_t u = (v & 0x03U) | ((v & 0x0CU) << 6U) |
+                               ((v & 0x30U) << 12U) | ((v & 0xC0U) << 18U);
+            std::memcpy(out + (b * 4), &u, sizeof(u));
+        }
+    } else {
+        for (; b < nbytes; ++b) {
+            const uint64_t x =
+                (static_cast<uint64_t>(in[b]) * 0x0101010101010101ULL) &
+                0x8040201008040201ULL;
+            const uint64_t u =
+                ((x + 0x7F7F7F7F7F7F7F7FULL) >> 7U) & 0x0101010101010101ULL;
+            std::memcpy(out + (b * 8), &u, sizeof(u));
+        }
+    }
+}
+
 template <unsigned NBITS, typename T>
 DMT_H void unpack_row_subbyte(const uint8_t* __restrict__ row,
                               SizeType nsamps,
@@ -218,21 +328,31 @@ DMT_H void unpack_row_subbyte(const uint8_t* __restrict__ row,
     const SizeType tail_start   = nfull * kPerByte;
 
     if constexpr (std::is_same_v<T, uint8_t>) {
-        const auto& lut_rows = UnpackTable<NBITS>::kTable.rows;
-        for (SizeType b = 0; b < nfull; ++b) {
-            std::memcpy(out + (b * kPerByte), lut_rows[row[b]].v.data(),
-                        kPerByte);
-        }
+        unpack_bytes_u8<NBITS>(row, nfull, out);
     } else {
-        constexpr uint32_t kMask = (1U << NBITS) - 1U;
-        for (SizeType b = 0; b < nfull; ++b) {
-            const auto byte = static_cast<uint32_t>(row[b]);
+        constexpr SizeType kStripBytes = 64 / kPerByte;
+        alignas(64) uint8_t tmp[64];
+        SizeType b = 0;
+        for (; b + kStripBytes <= nfull; b += kStripBytes) {
+            unpack_bytes_u8<NBITS>(row + b, kStripBytes, tmp);
+            T* dst = out + (b * kPerByte);
 #if defined(_OPENMP) && !defined(__CUDACC__) && !defined(__HIP__)
 #pragma omp simd
 #endif
-            for (SizeType k = 0; k < kPerByte; ++k) {
-                out[(b * kPerByte) + k] = static_cast<T>(
-                    (byte >> (static_cast<unsigned>(k) * NBITS)) & kMask);
+            for (SizeType k = 0; k < 64; ++k) {
+                dst[k] = static_cast<T>(tmp[k]);
+            }
+        }
+        if (b < nfull) {
+            const SizeType rem_bytes = nfull - b;
+            const SizeType rem_samps = rem_bytes * kPerByte;
+            unpack_bytes_u8<NBITS>(row + b, rem_bytes, tmp);
+            T* dst = out + (b * kPerByte);
+#if defined(_OPENMP) && !defined(__CUDACC__) && !defined(__HIP__)
+#pragma omp simd
+#endif
+            for (SizeType k = 0; k < rem_samps; ++k) {
+                dst[k] = static_cast<T>(tmp[k]);
             }
         }
     }

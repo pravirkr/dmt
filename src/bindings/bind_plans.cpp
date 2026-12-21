@@ -263,6 +263,13 @@ void bind_plans(py::module_& mod) {
             "point (none). Empty (0, 3) when chan_dm == 0.")
         .def_property_readonly("max_fuse_levels",
                                &FDMTPlan::get_max_fuse_levels)
+        .def_property_readonly(
+            "memory_usage",
+            [](const FDMTPlan& plan) {
+                return plan.get_container().get_memory_usage();
+            },
+            "Host memory held by this plan's coordinate and grid tables, in "
+            "bytes.")
         .def_property_readonly("container", &FDMTPlan::get_container)
         .def_property_readonly(
             "dt_grid_final",

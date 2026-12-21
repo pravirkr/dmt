@@ -74,6 +74,7 @@ namespace cuda = ::thrust::hip;
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrMaxSharedMemoryPerBlock                                     \
     hipDeviceAttributeMaxSharedMemoryPerBlock
+#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
 
 // Runtime: functions
 #define cudaGetErrorString hipGetErrorString
@@ -189,6 +190,8 @@ inline hipError_t func_get_attributes(hipFuncAttributes* attr, Kernel kernel) {
 // width argument keeps every shuffle inside its own 32-lane half; the
 // _sync forms are not used (older ROCm lacks them). Callers keep all lanes of
 // a logical warp converged at the shuffle.
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -265,6 +268,60 @@ __device__ __forceinline__ uint32_t funnelshift_r(uint32_t lo,
     return __funnelshift_r(lo, hi, shift);
 #else
     return shift == 0U ? lo : ((lo >> shift) | (hi << (32U - shift)));
+#endif
+}
+
+/// IEEE round-to-nearest-even float32 add/sub guarded against -use_fast_math
+/// and -ffast-math reassociation/contraction (required by Knuth TwoSum).
+__device__ __forceinline__ float fadd_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fadd_rn(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp reassociate(off) contract(off)
+    return a + b;
+#else
+    return a + b;
+#endif
+}
+
+__device__ __forceinline__ float fsub_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fsub_rn(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp reassociate(off) contract(off)
+    return a - b;
+#else
+    return a - b;
+#endif
+}
+
+/// Directed-rounding device conversions (CUDA intrinsics with portable HIP
+/// fallbacks).
+__device__ __forceinline__ float ull2float_rn(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __ull2float_rn(x);
+#else
+    return static_cast<float>(x);
+#endif
+}
+
+__device__ __forceinline__ float ull2float_ru(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __ull2float_ru(x);
+#else
+    const float f = static_cast<float>(x);
+    return (f < 18446744073709551616.0F && static_cast<uint64_t>(f) < x)
+               ? nextafterf(f, 3.402823466e38F)
+               : f;
+#endif
+}
+
+__device__ __forceinline__ float double2float_rd(double x) {
+#if defined(__CUDA_ARCH__)
+    return __double2float_rd(x);
+#else
+    const float f = static_cast<float>(x);
+    return (static_cast<double>(f) > x) ? nextafterf(f, -3.402823466e38F) : f;
 #endif
 }
 
