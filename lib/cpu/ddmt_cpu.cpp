@@ -75,28 +75,37 @@ public:
     void dedisperse(const Segments& seg, SizeType n_out, Acc<NBITS>* out) {
         using A           = Acc<NBITS>;
         using W           = Win<NBITS>;
+        using S           = std::conditional_t<NBITS == 8, uint8_t, W>;
         constexpr bool kU = NBITS <= 8;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<int>(m_t.active.size());
-        const auto tdm    = static_cast<SizeType>(m_t.tdm);
+        const auto ndm    = m_t.ndm;
+        if (nact == 0) {
+            std::fill_n(out, m_nbeams * ndm * n_out, A{0});
+            return;
+        }
+        const auto tdm = static_cast<SizeType>(m_t.tdm);
+        bool need_acc  = false;
+        if constexpr (kU) {
+            need_acc = nact > kU16FlushChans<NBITS>;
+        }
         // Window rows padded to an odd number of cache lines apart: input
         // rows are often a multiple of 4 KiB apart, and reading several in
         // step would thrash L1 sets.
-        constexpr SizeType kLine = 64 / sizeof(W);
+        constexpr SizeType kLine = 64 / sizeof(S);
         const auto wlen = static_cast<SizeType>(kTimeTile + m_t.spread + kPad);
         const auto wstride = (((wlen + kLine - 1) / kLine) | 1) * kLine;
         const auto ntt     = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd     = (m_t.ndm + tdm - 1) / tdm;
         const auto nunits  = m_nbeams * ntt * ntd;
-        const auto ndm     = m_t.ndm;
         const auto nacts   = static_cast<SizeType>(nact);
 
-#pragma omp parallel num_threads(m_nthreads)
+#pragma omp parallel if (m_nthreads > 1) num_threads(m_nthreads)
         {
-            std::vector<W> win(kChanGroup<W> * wstride, W{0});
-            std::vector<W> part((tdm * kTimeTile) + kPad, W{0});
-            std::vector<A> acc(kU ? tdm * kTimeTile : 0);
-            const W* ptr[kChanGroup<W>];
+            std::vector<S> win(kChanGroup<W> * wstride, S{0});
+            std::vector<W> part((tdm * kTimeTile) + kPad);
+            std::vector<A> acc(need_acc ? tdm * kTimeTile : 0);
+            const S* ptr[kChanGroup<W>];
 
 #pragma omp for schedule(dynamic, 1)
             for (SizeType u = 0; u < nunits; ++u) {
@@ -113,11 +122,11 @@ public:
                 const int* spread    = m_t.spreads.data() + (td * nacts);
                 const uint16_t* offs = m_offs.data() + (td * tdm * nacts);
 
-                std::fill_n(part.data(), nd * kTimeTile, W{0});
-                if constexpr (kU) {
-                    std::fill_n(acc.data(), nd * kTimeTile, A{0});
+                if constexpr (NBITS == 32) {
+                    std::fill_n(part.data(), nd * kTimeTile, W{0});
                 }
-                int since_flush = 0;
+                int since_flush  = 0;
+                bool first_flush = true;
                 for (int k0 = 0; k0 < nact; k0 += kChanGroup<W>) {
                     const int ng = std::min(kChanGroup<W>, nact - k0);
                     for (int j = 0; j < ng; ++j) {
@@ -128,22 +137,32 @@ public:
                         stage_window<NBITS>(seg, r, g0, len,
                                             win.data() + (j * wstride));
                     }
+                    const bool accumulate =
+                        (NBITS == 32) ? true : (kU ? (since_flush > 0) : (k0 > 0));
                     for (SizeType d = 0; d < nd; ++d) {
                         const uint16_t* od = offs + (d * nacts) + k0;
                         for (int j = 0; j < ng; ++j) {
                             ptr[j] = win.data() + (j * wstride) + od[j];
                         }
-                        ddmt_cpu::sum_into<kChanGroup<W>>(
-                            part.data() + (d * kTimeTile), ptr, ng, cnt,
-                            /*accumulate=*/true);
+                        if constexpr (NBITS == 8) {
+                            ddmt_cpu::sum_into_u8<kChanGroup<W>>(
+                                part.data() + (d * kTimeTile), ptr, ng, cnt,
+                                accumulate);
+                        } else {
+                            ddmt_cpu::sum_into<kChanGroup<W>>(
+                                part.data() + (d * kTimeTile), ptr, ng, cnt,
+                                accumulate);
+                        }
                     }
                     if constexpr (kU) {
                         since_flush += ng;
-                        if (k0 + kChanGroup<W> >= nact ||
-                            since_flush + kChanGroup<W> >
-                                kU16FlushChans<NBITS>) {
-                            ddmt_cpu::flush(part.data(), acc.data(), nd, cnt,
-                                            kTimeTile);
+                        if (need_acc && (k0 + kChanGroup<W> >= nact ||
+                                         since_flush + kChanGroup<W> >
+                                             kU16FlushChans<NBITS>)) {
+                            ddmt_cpu::flush_no_zero(part.data(), acc.data(), nd,
+                                                    cnt, kTimeTile,
+                                                    first_flush);
+                            first_flush = false;
                             since_flush = 0;
                         }
                     }
@@ -151,10 +170,13 @@ public:
                 auto* ob = out + (beam * ndm * n_out);
                 for (SizeType d = 0; d < nd; ++d) {
                     auto* o = ob + (m_t.order[(td * tdm) + d] * n_out) + t0;
-                    if constexpr (kU) {
+                    if (need_acc) {
                         std::copy_n(acc.data() + (d * kTimeTile), cnt, o);
+                    } else if constexpr (std::is_same_v<A, W>) {
+                        std::copy_n(part.data() + (d * kTimeTile), cnt, o);
                     } else {
-                        const W* p = part.data() + (d * kTimeTile);
+                        const W* __restrict__ p = part.data() + (d * kTimeTile);
+#pragma omp simd
                         for (int s = 0; s < cnt; ++s) {
                             o[s] = static_cast<A>(p[s]);
                         }

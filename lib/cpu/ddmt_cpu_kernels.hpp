@@ -114,7 +114,34 @@ inline void sum_k(T* __restrict__ dst, const T* const* p, int n) {
         for (int k = 0; k < K; ++k) {
             q[k] = p[k];
         }
-        for (int s = 0; s < n; s += kLn) {
+        int s = 0;
+        for (; s + kLn < n; s += 2 * kLn) {
+            typename V::R x0 = V::load(q[0] + s);
+            typename V::R y0 = V::load(q[0] + s + kLn);
+            typename V::R x1 = K > 1 ? V::load(q[1] + s) : V::zero();
+            typename V::R y1 = K > 1 ? V::load(q[1] + s + kLn) : V::zero();
+#pragma GCC unroll 16
+            for (int k = 2; k < K; ++k) {
+                if (k % 2 == 0) {
+                    x0 = V::add(x0, V::load(q[k] + s));
+                    y0 = V::add(y0, V::load(q[k] + s + kLn));
+                } else {
+                    x1 = V::add(x1, V::load(q[k] + s));
+                    y1 = V::add(y1, V::load(q[k] + s + kLn));
+                }
+            }
+            if constexpr (K > 1) {
+                x0 = V::add(x0, x1);
+                y0 = V::add(y0, y1);
+            }
+            if constexpr (ACC) {
+                x0 = V::add(V::load(dst + s), x0);
+                y0 = V::add(V::load(dst + s + kLn), y0);
+            }
+            V::store(dst + s, x0);
+            V::store(dst + s + kLn, y0);
+        }
+        for (; s < n; s += kLn) {
             typename V::R x0 = V::load(q[0] + s);
             typename V::R x1 = K > 1 ? V::load(q[1] + s) : V::zero();
 #pragma GCC unroll 16
@@ -239,6 +266,235 @@ inline void sum_dispatch(T* dst, const T* const* p, int k, int n) {
     }
 }
 
+template <int K, bool ACC>
+inline void
+sum_k_u8(uint16_t* __restrict__ dst, const uint8_t* const* p, int n) {
+#if defined(__AVX512BW__)
+    constexpr int kLn = 32;
+    const uint8_t* __restrict__ q[K];
+    for (int k = 0; k < K; ++k) {
+        q[k] = p[k];
+    }
+    const auto load = [](const uint8_t* ptr) {
+        return _mm512_cvtepu8_epi16(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
+    };
+    int s = 0;
+    for (; s + kLn < n; s += 2 * kLn) {
+        __m512i x0 = load(q[0] + s);
+        __m512i y0 = load(q[0] + s + kLn);
+        __m512i x1 = K > 1 ? load(q[1] + s) : _mm512_setzero_si512();
+        __m512i y1 = K > 1 ? load(q[1] + s + kLn) : _mm512_setzero_si512();
+#pragma GCC unroll 16
+        for (int k = 2; k < K; ++k) {
+            if (k % 2 == 0) {
+                x0 = _mm512_add_epi16(x0, load(q[k] + s));
+                y0 = _mm512_add_epi16(y0, load(q[k] + s + kLn));
+            } else {
+                x1 = _mm512_add_epi16(x1, load(q[k] + s));
+                y1 = _mm512_add_epi16(y1, load(q[k] + s + kLn));
+            }
+        }
+        if constexpr (K > 1) {
+            x0 = _mm512_add_epi16(x0, x1);
+            y0 = _mm512_add_epi16(y0, y1);
+        }
+        if constexpr (ACC) {
+            x0 = _mm512_add_epi16(_mm512_loadu_si512(dst + s), x0);
+            y0 = _mm512_add_epi16(_mm512_loadu_si512(dst + s + kLn), y0);
+        }
+        _mm512_storeu_si512(dst + s, x0);
+        _mm512_storeu_si512(dst + s + kLn, y0);
+    }
+    for (; s < n; s += kLn) {
+        __m512i x0 = load(q[0] + s);
+        __m512i x1 = K > 1 ? load(q[1] + s) : _mm512_setzero_si512();
+#pragma GCC unroll 16
+        for (int k = 2; k < K; ++k) {
+            if (k % 2 == 0) {
+                x0 = _mm512_add_epi16(x0, load(q[k] + s));
+            } else {
+                x1 = _mm512_add_epi16(x1, load(q[k] + s));
+            }
+        }
+        if constexpr (K > 1) {
+            x0 = _mm512_add_epi16(x0, x1);
+        }
+        if constexpr (ACC) {
+            x0 = _mm512_add_epi16(_mm512_loadu_si512(dst + s), x0);
+        }
+        _mm512_storeu_si512(dst + s, x0);
+    }
+    return;
+#elif defined(__AVX2__)
+    constexpr int kLn = 16;
+    const uint8_t* __restrict__ q[K];
+    for (int k = 0; k < K; ++k) {
+        q[k] = p[k];
+    }
+    const auto load = [](const uint8_t* ptr) {
+        return _mm256_cvtepu8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+    };
+    int s = 0;
+    for (; s + kLn < n; s += 2 * kLn) {
+        __m256i x0 = load(q[0] + s);
+        __m256i y0 = load(q[0] + s + kLn);
+        __m256i x1 = K > 1 ? load(q[1] + s) : _mm256_setzero_si256();
+        __m256i y1 = K > 1 ? load(q[1] + s + kLn) : _mm256_setzero_si256();
+#pragma GCC unroll 16
+        for (int k = 2; k < K; ++k) {
+            if (k % 2 == 0) {
+                x0 = _mm256_add_epi16(x0, load(q[k] + s));
+                y0 = _mm256_add_epi16(y0, load(q[k] + s + kLn));
+            } else {
+                x1 = _mm256_add_epi16(x1, load(q[k] + s));
+                y1 = _mm256_add_epi16(y1, load(q[k] + s + kLn));
+            }
+        }
+        if constexpr (K > 1) {
+            x0 = _mm256_add_epi16(x0, x1);
+            y0 = _mm256_add_epi16(y0, y1);
+        }
+        if constexpr (ACC) {
+            x0 = _mm256_add_epi16(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + s)),
+                x0);
+            y0 = _mm256_add_epi16(
+                _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(dst + s + kLn)),
+                y0);
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + s), x0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + s + kLn), y0);
+    }
+    for (; s < n; s += kLn) {
+        __m256i x0 = load(q[0] + s);
+        __m256i x1 = K > 1 ? load(q[1] + s) : _mm256_setzero_si256();
+#pragma GCC unroll 16
+        for (int k = 2; k < K; ++k) {
+            if (k % 2 == 0) {
+                x0 = _mm256_add_epi16(x0, load(q[k] + s));
+            } else {
+                x1 = _mm256_add_epi16(x1, load(q[k] + s));
+            }
+        }
+        if constexpr (K > 1) {
+            x0 = _mm256_add_epi16(x0, x1);
+        }
+        if constexpr (ACC) {
+            x0 = _mm256_add_epi16(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + s)),
+                x0);
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + s), x0);
+    }
+    return;
+#else
+    const uint8_t* __restrict__ q[K];
+    for (int k = 0; k < K; ++k) {
+        q[k] = p[k];
+    }
+#pragma omp simd
+    for (int s = 0; s < n; ++s) {
+        uint16_t v = ACC ? dst[s] : uint16_t{0};
+        for (int k = 0; k < K; ++k) {
+            v = static_cast<uint16_t>(v + static_cast<uint16_t>(q[k][s]));
+        }
+        dst[s] = v;
+    }
+#endif
+}
+
+template <bool ACC, int KMax>
+inline void
+sum_dispatch_u8(uint16_t* dst, const uint8_t* const* p, int k, int n) {
+    switch (k) {
+    case 1:
+        if constexpr (1 <= KMax) {
+            sum_k_u8<1, ACC>(dst, p, n);
+        }
+        break;
+    case 2:
+        if constexpr (2 <= KMax) {
+            sum_k_u8<2, ACC>(dst, p, n);
+        }
+        break;
+    case 3:
+        if constexpr (3 <= KMax) {
+            sum_k_u8<3, ACC>(dst, p, n);
+        }
+        break;
+    case 4:
+        if constexpr (4 <= KMax) {
+            sum_k_u8<4, ACC>(dst, p, n);
+        }
+        break;
+    case 5:
+        if constexpr (5 <= KMax) {
+            sum_k_u8<5, ACC>(dst, p, n);
+        }
+        break;
+    case 6:
+        if constexpr (6 <= KMax) {
+            sum_k_u8<6, ACC>(dst, p, n);
+        }
+        break;
+    case 7:
+        if constexpr (7 <= KMax) {
+            sum_k_u8<7, ACC>(dst, p, n);
+        }
+        break;
+    case 8:
+        if constexpr (8 <= KMax) {
+            sum_k_u8<8, ACC>(dst, p, n);
+        }
+        break;
+    case 9:
+        if constexpr (9 <= KMax) {
+            sum_k_u8<9, ACC>(dst, p, n);
+        }
+        break;
+    case 10:
+        if constexpr (10 <= KMax) {
+            sum_k_u8<10, ACC>(dst, p, n);
+        }
+        break;
+    case 11:
+        if constexpr (11 <= KMax) {
+            sum_k_u8<11, ACC>(dst, p, n);
+        }
+        break;
+    case 12:
+        if constexpr (12 <= KMax) {
+            sum_k_u8<12, ACC>(dst, p, n);
+        }
+        break;
+    case 13:
+        if constexpr (13 <= KMax) {
+            sum_k_u8<13, ACC>(dst, p, n);
+        }
+        break;
+    case 14:
+        if constexpr (14 <= KMax) {
+            sum_k_u8<14, ACC>(dst, p, n);
+        }
+        break;
+    case 15:
+        if constexpr (15 <= KMax) {
+            sum_k_u8<15, ACC>(dst, p, n);
+        }
+        break;
+    case 16:
+        if constexpr (16 <= KMax) {
+            sum_k_u8<16, ACC>(dst, p, n);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 } // namespace detail
 
 /// Maximum number of sources summed by one sum_into() call.
@@ -256,6 +512,24 @@ inline void sum_into(T* dst, const T* const* p, int k, int n, bool accumulate) {
         detail::sum_dispatch<T, true, KMax>(dst, p, k, n);
     } else {
         detail::sum_dispatch<T, false, KMax>(dst, p, k, n);
+    }
+}
+
+/**
+ * @brief dst[s] = (accumulate ? dst[s] : 0) + sum_k uint16_t(p[k][s]) for
+ * s < n, widening 8-bit staged channel windows directly into uint16 lanes.
+ */
+template <int KMax>
+inline void sum_into_u8(uint16_t* dst,
+                        const uint8_t* const* p,
+                        int k,
+                        int n,
+                        bool accumulate) {
+    static_assert(KMax >= 1 && KMax <= kMaxSources);
+    if (accumulate) {
+        detail::sum_dispatch_u8<true, KMax>(dst, p, k, n);
+    } else {
+        detail::sum_dispatch_u8<false, KMax>(dst, p, k, n);
     }
 }
 

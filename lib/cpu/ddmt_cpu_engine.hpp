@@ -79,6 +79,8 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
     if constexpr (NBITS == 32) {
         std::memcpy(out, reinterpret_cast<const float*>(row) + first,
                     count * sizeof(float));
+    } else if constexpr (NBITS == 8 && std::is_same_v<T, uint8_t>) {
+        std::memcpy(out, row + first, count);
     } else if constexpr (NBITS >= 8) {
         bit_pack_utils::unpack_row<NBITS>(row + (first * (NBITS / 8)), count,
                                           out);
@@ -109,12 +111,12 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
 
 /// Writes stream samples [g0, g0 + len) of row @p r into @p out (zeros
 /// past the end of the stream).
-template <unsigned NBITS>
+template <unsigned NBITS, typename T = Win<NBITS>>
 void stage_window(const Segments& seg,
                   SizeType r,
                   SizeType g0,
                   SizeType len,
-                  Win<NBITS>* out) {
+                  T* out) {
     const auto end = g0 + len;
     auto g         = g0;
     if (g < seg.a_len) {
@@ -129,7 +131,7 @@ void stage_window(const Segments& seg,
         g += n;
     }
     if (g < end) {
-        std::fill(out + (g - g0), out + len, Win<NBITS>{0});
+        std::fill(out + (g - g0), out + len, T{0});
     }
 }
 
@@ -287,6 +289,37 @@ inline void flush(P* part, A* acc, SizeType nd, int cnt, SizeType stride) {
         for (int s = 0; s < cnt; ++s) {
             a[s] += static_cast<A>(p[s]);
             p[s] = 0;
+        }
+    }
+}
+
+/// Transfers or adds uint16 partial sums into int32 accumulators without
+/// clearing @p part (callers overwrite @p part on the next accumulate=false
+/// pass).
+template <typename P, typename A>
+inline void flush_no_zero(const P* part,
+                          A* acc,
+                          SizeType nd,
+                          int cnt,
+                          SizeType stride,
+                          bool first_flush) {
+    if (first_flush) {
+        for (SizeType d = 0; d < nd; ++d) {
+            const P* __restrict__ p = part + (d * stride);
+            A* __restrict__ a       = acc + (d * stride);
+#pragma omp simd
+            for (int s = 0; s < cnt; ++s) {
+                a[s] = static_cast<A>(p[s]);
+            }
+        }
+    } else {
+        for (SizeType d = 0; d < nd; ++d) {
+            const P* __restrict__ p = part + (d * stride);
+            A* __restrict__ a       = acc + (d * stride);
+#pragma omp simd
+            for (int s = 0; s < cnt; ++s) {
+                a[s] += static_cast<A>(p[s]);
+            }
         }
     }
 }
