@@ -7,7 +7,6 @@
 #include <map>
 #include <mutex>
 #include <numbers>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -35,10 +34,9 @@ namespace {
 
 constexpr double kHzPerMHz = 1.0E6;
 
-// Automatic mbin: channel FFTs longer than kPreferredMaxMbin cost
-// kLongMbinCost times more per sample. The fused GPU coherent kernel takes
-// mbin <= 4096 and moves 3.35x the bytes per second of the cuFFT path at
-// mbin 8192 (RTX 6000 Ada); the CPU is 1.5x faster per output at 4096.
+// Automatic mbin: channel FFTs longer than kPreferredMaxMbin are weighted by
+// kLongMbinCost per sample to prefer shorter shared-memory / cache-resident
+// channel transforms when efficiency stays above the floor.
 constexpr SizeType kPreferredMaxMbin = 4096;
 constexpr double kLongMbinCost       = 3.4;
 

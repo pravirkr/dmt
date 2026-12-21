@@ -336,9 +336,8 @@ std::unique_ptr<FDMTEngine> make_fdmt_cpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
 std::unique_ptr<FDMTEngine> make_fdmt_gpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
-/// GPU: the automatic chunk whose two state halves fit a fixed 96 MiB cache
-/// target, the L40S's L2 (fdmt_cache_chunk()) for this plan and config; 0 when
-/// none fits.
+/// GPU: the automatic chunk whose two state halves fit the device L2 cache
+/// target (fdmt_cache_chunk()) for this plan and config; 0 when none fits.
 SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
                               const FDMTEngineConfig& cfg);
 
@@ -641,7 +640,7 @@ public:
     /// Human-readable transform path selected for this engine.
     [[nodiscard]] virtual std::string selected_path() const = 0;
     /// True when execute_search_zero() can search an all-zero block without
-    /// allocating or copying a full block of zeros (B37).
+    /// allocating or copying a full block of zeros.
     [[nodiscard]] virtual bool search_zero_supported() const noexcept {
         return false;
     }
@@ -735,43 +734,6 @@ std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_cpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
 std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_gpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
-
-/// Packed input of FDMTFFTBoxcar on a GPU: a float32 device block of `rows`
-/// rows of nsamps samples, filled from packed rows (LSB first, nbits per
-/// sample) as code - mean into a float block the caller owns, with a device
-/// copy of one packed host block.
-class PackedFloatBlock {
-public:
-    PackedFloatBlock()                                   = default;
-    virtual ~PackedFloatBlock()                          = default;
-    PackedFloatBlock(const PackedFloatBlock&)            = delete;
-    PackedFloatBlock& operator=(const PackedFloatBlock&) = delete;
-    PackedFloatBlock(PackedFloatBlock&&)                 = delete;
-    PackedFloatBlock& operator=(PackedFloatBlock&&)      = delete;
-    /// Device bytes (sized at construction; allocate() allocates them).
-    [[nodiscard]] virtual SizeType bytes() const noexcept = 0;
-    virtual void allocate()                               = 0;
-    /// Unpacks a device block into the device float rows @p dst on
-    /// @p stream (samples from n_valid on read zero), after the search that
-    /// last read @p dst (release()).
-    virtual DeviceSpan<const float> unpack(DeviceSpan<const uint8_t> packed,
-                                           SizeType n_valid,
-                                           float* dst,
-                                           Stream stream) = 0;
-    /// Copies a host block to the device, then unpack()s it (legacy stream).
-    virtual DeviceSpan<const float>
-    upload(std::span<const uint8_t> packed, SizeType n_valid, float* dst) = 0;
-    /// The search that read the last result was enqueued on @p stream: the
-    /// next unpack() waits for it.
-    virtual void release(Stream stream) = 0;
-};
-
-std::unique_ptr<PackedFloatBlock> make_packed_float_block_gpu(SizeType rows,
-                                                              SizeType nsamps,
-                                                              SizeType nbits,
-                                                              float mean,
-                                                              int device,
-                                                              bool defer);
 
 // ---------------------------------------------------------------------------
 // CohFDMT

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -20,6 +19,7 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
 
+#include "dmt/baseband_layout.hpp"
 #include "dmt/boxcar.hpp"
 #include "dmt/boxcar_noise.hpp"
 #include "dmt/cfdmt_common.hpp"
@@ -609,24 +609,13 @@ namespace dmt::algorithms {
 
 namespace {
 
-// The engines take raw bytes; complex float samples are their float32
-// elements' bytes (BasebandFormat nbits 32).
 template <BasebandDataType DataType>
 std::span<const uint8_t> bytes_of(std::span<const DataType> s) {
-    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
+    return utils::as_baseband_bytes(s);
 }
 template <BasebandDataType DataType>
 DeviceSpan<const uint8_t> bytes_of(DeviceSpan<const DataType> s) {
-    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
-        throw std::invalid_argument(
-            "CohFDMTBoxcar: device span byte length overflows SizeType");
-    }
-    DeviceSpan<const uint8_t> out;
-    out.handle      = s.handle;
-    out.byte_offset = s.byte_offset;
-    out.count       = s.count * sizeof(DataType);
-    out.device      = s.device;
-    return out;
+    return utils::as_baseband_bytes(s, "CohFDMTBoxcar");
 }
 
 void check_boxcar_inputs(const CohFDMTBoxcarConfig& config) {
@@ -709,15 +698,8 @@ public:
     }
 
     template <BasebandDataType DataType> void check_input_type() const {
-        constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
-        const bool want_float   = m_search->plan().get_format().nbits == 32;
-        if (kIsFloat != want_float) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMTBoxcar: BasebandFormat nbits={} takes {} input",
-                m_search->plan().get_format().nbits,
-                want_float ? "std::complex<float>"
-                           : "byte (char, int8, uint8)"));
-        }
+        utils::check_baseband_input_type<DataType>(
+            m_search->plan().get_format(), "CohFDMTBoxcar");
     }
 
     template <BasebandDataType DataType>

@@ -78,20 +78,6 @@ struct BeamLayoutHasher {
             h *= 0x100000001b3ULL;
         }
     }
-    void mix_f32(float v) noexcept {
-        std::uint32_t bits = 0;
-        std::memcpy(&bits, &v, sizeof(bits));
-        mix_u64(bits);
-    }
-    void mix_f64(double v) noexcept {
-        std::uint64_t bits = 0;
-        std::memcpy(&bits, &v, sizeof(bits));
-        mix_u64(bits);
-    }
-    void mix_str(std::string_view s) noexcept {
-        mix_u64(s.size());
-        mix_bytes(s.data(), s.size());
-    }
 };
 
 // GPU memory helpers implemented in lib/cuda/beam_state_gpu.cu (or CPU stubs).
@@ -105,10 +91,6 @@ void beam_copy_h2d_sync(void* dst,
                         SizeType bytes,
                         int device_id);
 void beam_copy_d2h_sync(void* dst,
-                        const void* src,
-                        SizeType bytes,
-                        int device_id);
-void beam_copy_d2d_sync(void* dst,
                         const void* src,
                         SizeType bytes,
                         int device_id);
@@ -267,9 +249,6 @@ public:
                    const ImportFn& import_fn,
                    const ExecFn& exec_fn,
                    const ExportFn& export_fn);
-
-    [[nodiscard]] SizeType device_bytes() const noexcept;
-    [[nodiscard]] SizeType pinned_bytes() const noexcept;
 
 private:
     struct Impl;

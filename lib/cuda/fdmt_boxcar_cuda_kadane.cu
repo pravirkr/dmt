@@ -20,8 +20,8 @@
 
 #include "fdmt_boxcar_cuda_engine.cuh"
 
-// GPU FDMTBoxcar engine: Design C shared-memory-lean tropical Kadane monoid
-// gate (`BoxcarScreenMode::kKadane`) with lazy carry & prefix-ring bootstrap,
+// GPU FDMTBoxcar engine: shared-memory-lean tropical Kadane monoid gate
+// (`BoxcarScreenMode::kKadane`) with lazy carry & prefix-ring bootstrap,
 // kKeepBrightest support, and wide-boxcar / small-SMEM fallback.
 
 namespace dmt::algorithms::detail::fdmt_boxcar_cuda {
@@ -30,8 +30,7 @@ namespace {
 // kKadane block size for integer (exact-sum) inputs. A row whose tile
 // triggers runs Stage 2 alone in its block, and with one block per row a few
 // such blocks set the length of the whole launch: small blocks keep that
-// latency short and pack more blocks per SM (L40, uint8 input: 2-5% faster
-// than 128 threads).
+// latency short and pack more blocks per SM.
 //
 // Float inputs keep the kPrefix block-size policy instead: the Stage 2
 // prefix sum is associated per block tile (threads * kItems), so only the

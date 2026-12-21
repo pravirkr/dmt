@@ -1,6 +1,7 @@
 #include "dmt/algorithms/baseband_filterbank.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -41,15 +42,12 @@ constexpr uint64_t kWideFrameThreshold = 64;
 constexpr int kFusedFbMinLog2 = 1;  // n_v = 2
 constexpr int kFusedFbMaxLog2 = 12; // n_v = 4096
 
+__host__ __device__ constexpr int fb_threads(int log2n) noexcept {
+    return (log2n >= 10) ? 512 : 256;
+}
+
 int exact_log2(SizeType n) noexcept {
-    if (n == 0 || (n & (n - 1)) != 0) {
-        return -1;
-    }
-    int l = 0;
-    while ((SizeType{1} << l) < n) {
-        ++l;
-    }
-    return l;
+    return std::has_single_bit(n) ? std::countr_zero(n) : -1;
 }
 
 template <int Log2N>
@@ -206,7 +204,7 @@ __global__ void __launch_bounds__(kBlock)
 // (<= 16 KiB SMEM); single-pol for n_v = 2048/4096 (16/32 KiB static SMEM,
 // fitting all NVIDIA and AMD HIP LDS without dynamic opt-in).
 template <int Log2N, bool FastS8>
-__global__ void __launch_bounds__(Log2N >= 10 ? 512 : 256)
+__global__ void __launch_bounds__(fb_threads(Log2N))
     fused_fb_pow2_kernel(const SubbandDesc* __restrict__ desc,
                          const float2* __restrict__ win,
                          const float2* __restrict__ twiddle,
@@ -221,7 +219,7 @@ __global__ void __launch_bounds__(Log2N >= 10 ? 512 : 256)
                          double inv_tscrunch,
                          bool per_pol,
                          float* __restrict__ out) {
-    constexpr int kThreads    = (Log2N >= 10) ? 512 : 256;
+    constexpr int kThreads    = fb_threads(Log2N);
     constexpr uint32_t kN     = 1U << Log2N;
     constexpr bool kSinglePol = (Log2N >= 11);
     constexpr uint32_t kF     = (kN < 256U) ? (256U >> Log2N) : 1U;
@@ -758,7 +756,7 @@ __global__ void __launch_bounds__(kBlock)
 
 enum class ExecMode : uint8_t {
     kDirectNv1 = 0, // n_v == 1: zero scratch, direct detect + scrunch
-    kFusedPow2 = 1, // pow2 n_v in [2, 1024]: zero scratch SMEM FFT + scrunch
+    kFusedPow2 = 1, // pow2 n_v in [2, 4096]: zero scratch SMEM FFT + scrunch
     kCuFFT     = 2, // general / large n_v: 64 MiB chunked cuFFT
 };
 
@@ -1060,50 +1058,12 @@ private:
     }
 
     void allocate_host_staging() {
-        SizeType need = 0;
-        for (SizeType g = 0; g < m_raw.size(); ++g) {
-            if (m_raw[g].capacity() == 0) {
-                need += m_geom.input_bytes[g];
-            }
-        }
-        if (m_out.capacity() == 0) {
-            need += m_geom.output_size * sizeof(float);
-        }
-        if (need == 0) {
-            return;
-        }
-        const auto before = gpu_utils::device_memory_info();
-        constexpr std::string_view kAdvice =
+        gpu_host::allocate_staged_buffers(
+            m_raw, [&](SizeType g) { return m_geom.input_bytes[g]; }, &m_out,
+            m_geom.output_size,
+            "BasebandFilterbank (" DMT_GPU_NAME ") host staging",
             "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-            "shorter block_nsamps";
-        gpu_utils::check_free_memory("BasebandFilterbank (" DMT_GPU_NAME
-                                     ") host staging",
-                                     need, before, kAdvice);
-        std::vector<SizeType> newly_alloc;
-        newly_alloc.reserve(m_raw.size());
-        bool alloc_out = false;
-        try {
-            for (SizeType g = 0; g < m_raw.size(); ++g) {
-                if (m_raw[g].capacity() == 0) {
-                    m_raw[g].reserve(m_geom.input_bytes[g]);
-                    newly_alloc.push_back(g);
-                }
-            }
-            if (m_out.capacity() == 0) {
-                m_out.reserve(m_geom.output_size);
-                alloc_out = true;
-            }
-        } catch (const std::exception& e) {
-            if (alloc_out) {
-                m_out.release();
-            }
-            for (const SizeType g : newly_alloc) {
-                m_raw[g].release();
-            }
-            throw gpu_utils::allocation_failure(
-                "BasebandFilterbank (" DMT_GPU_NAME ") host staging", need,
-                before, e, kAdvice);
-        }
+            "shorter block_nsamps");
     }
 
     void prepare_descriptors(
@@ -1228,7 +1188,8 @@ private:
             return;
         }
         if (m_mode == ExecMode::kFusedPow2) {
-            const unsigned threads = (m_fused_log2n >= 10) ? 512U : 256U;
+            const auto threads =
+                static_cast<unsigned>(fb_threads(m_fused_log2n));
             const dim3 grid(
                 static_cast<unsigned>(std::min<SizeType>(nout, 65535)),
                 fourier_gpu::grid_y(static_cast<int64_t>(nsub)));

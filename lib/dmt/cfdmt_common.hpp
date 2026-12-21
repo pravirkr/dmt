@@ -225,7 +225,7 @@ struct ChannelNorm {
 };
 
 DMT_HD inline bool is_finite_f64_hd(double v) noexcept {
-    const auto bits = std::bit_cast<uint64_t>(v);
+    const volatile uint64_t bits = std::bit_cast<uint64_t>(v);
     return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
 
@@ -255,7 +255,8 @@ channel_norm(double m0, double m1, double c_re, double c_im, bool keep) {
     const float w1         = l1 ? static_cast<float>(inv_sigma / m1) : 0.0F;
     const float off        = static_cast<float>(n * inv_sigma);
     const auto fin_f32     = [](float x) noexcept {
-        return (std::bit_cast<uint32_t>(x) & 0x7F800000U) != 0x7F800000U;
+        const volatile uint32_t bits = std::bit_cast<uint32_t>(x);
+        return (bits & 0x7F800000U) != 0x7F800000U;
     };
     if (!fin_f32(w0) || !fin_f32(w1) || !fin_f32(off)) {
         return {0.0F, 0.0F, 0.0F, false};

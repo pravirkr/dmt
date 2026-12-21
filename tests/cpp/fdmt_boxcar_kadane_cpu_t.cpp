@@ -254,7 +254,7 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
         REQUIRE_FALSE(
             algorithms::detail::int_search_fits_u32(u64_plan, true, 16));
         // The GPU kKeepBrightest uint64-carry plan of
-        // fdmt_boxcar_overflow_t.cpp (B43) does not fit uint32_t either.
+        // fdmt_boxcar_overflow_t.cpp does not fit uint32_t either.
         const plans::FDMTPlan overflow_plan(
             700.0F, 1200.0F, 8, 1024, 0.001F,
             std::vector<IndexType>{0, 32, 16384});

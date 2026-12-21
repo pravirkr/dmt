@@ -33,15 +33,8 @@ endif()
 add_executable(${TARGET_BENCHMARKS} ${BENCH_SOURCES})
 
 target_include_directories(
-  ${TARGET_BENCHMARKS} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
 )
-
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(${TARGET_BENCHMARKS} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl")
-  endif()
-  target_include_directories(${TARGET_BENCHMARKS} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
 
 # DMT_COMPILE_OPTIONS (the CPM fmt) before the benchmark package: a system fmt
 # next to it (Homebrew's /opt/homebrew/include) would otherwise be found first
@@ -76,7 +69,7 @@ set(BENCH_SOURCES_MEM
 add_executable(${TARGET_BENCHMARKS_MEM} ${BENCH_SOURCES_MEM})
 
 target_include_directories(
-  ${TARGET_BENCHMARKS_MEM} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS_MEM} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
 )
 
 target_link_libraries(
@@ -114,18 +107,10 @@ endif()
 
 add_executable(${TARGET_BENCHMARKS_SUITE} ${BENCH_SOURCES_SUITE})
 target_include_directories(
-  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
                                      ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_compile_definitions(${TARGET_BENCHMARKS_SUITE} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(
-      ${TARGET_BENCHMARKS_SUITE} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl"
-    )
-  endif()
-  target_include_directories(${TARGET_BENCHMARKS_SUITE} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
 target_link_libraries(
   ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
                                      benchmark::benchmark

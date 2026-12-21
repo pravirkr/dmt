@@ -19,6 +19,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/baseband_layout.hpp"
 #include "dmt/cfdmt_common.hpp"
 #include "dmt/engines.hpp"
 
@@ -40,39 +41,19 @@ make_cfdmt_engine(const plans::CohFDMTPlan& plan,
     detail::throw_unavailable("CohFDMT", cfg.exec.backend);
 }
 
-// The engines take raw bytes; int8_t and uint8_t views of the same memory
-// are interchangeable (the BasebandFormat decides the decoding), and
-// complex float samples are their float32 elements' bytes (nbits 32).
 template <typename DataType>
 std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
-    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
+    return utils::as_baseband_bytes(s);
 }
 
 template <typename DataType>
 DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
-    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
-        throw std::invalid_argument(
-            "CohFDMT: device span byte length overflows SizeType");
-    }
-    DeviceSpan<const uint8_t> out;
-    out.handle      = s.handle;
-    out.byte_offset = s.byte_offset;
-    out.count       = s.count * sizeof(DataType);
-    out.device      = s.device;
-    return out;
+    return utils::as_baseband_bytes(s, "CohFDMT");
 }
 
-// std::complex<float> input exactly when the format's elements are float32.
 template <typename DataType>
 void check_input_type(const plans::CohFDMTPlan& plan) {
-    constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
-    const bool want_float   = plan.get_format().nbits == 32;
-    if (kIsFloat != want_float) {
-        throw std::invalid_argument(fmt::format(
-            "CohFDMT: BasebandFormat nbits={} takes {} input",
-            plan.get_format().nbits,
-            want_float ? "std::complex<float>" : "byte (char, int8, uint8)"));
-    }
+    utils::check_baseband_input_type<DataType>(plan.get_format(), "CohFDMT");
 }
 
 std::vector<uint8_t> checked_mask(SizeType nchans,

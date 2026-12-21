@@ -769,7 +769,6 @@ void Type1Plan::execute_points(std::span<const std::int32_t> l0,
     m_impl->execute_points(l0.data(), u.data(), ar.data(), ai.data(), np, f,
                            scratch, scale);
 }
-double Type1Plan::beta() const noexcept { return m_impl->m_beta; }
 std::span<const float> Type1Plan::deconvolution() const noexcept {
     return m_impl->m_inv_psi;
 }

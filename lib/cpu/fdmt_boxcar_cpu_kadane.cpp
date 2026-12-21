@@ -11,8 +11,8 @@
 
 #include "fdmt_boxcar_cpu_engine.hpp"
 
-// CPU FDMTBoxcar engine: Design A batched multi-row SIMD Kadane bound gate
-// (kKadane), branchless row staging, and lazy exact prefix + score_tile().
+// CPU FDMTBoxcar engine: batched multi-row SIMD Kadane bound gate (kKadane),
+// branchless row staging, and lazy exact prefix + score_tile().
 
 namespace dmt::algorithms::detail::fdmt_boxcar_cpu {
 
@@ -872,7 +872,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
 
                     // Sanitize any non-finite carry or tile max immediately so
                     // NaN/Inf cannot blind later tiles in this chunk or leak
-                    // across calls through LagWindow (M2). Force Stage 2 on
+                    // across calls through LagWindow. Force Stage 2 on
                     // contaminated lanes so finite pulses in the same tile are
                     // not suppressed.
                     for (SizeType k = 0; k < nb; ++k) {

@@ -1,7 +1,6 @@
 #include "dmt/fdmt_history.hpp"
 
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <span>
 #include <stdexcept>

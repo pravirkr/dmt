@@ -1,8 +1,6 @@
 #include "dmt/kadane_plan.hpp"
 
 #include <algorithm>
-#include <bit>
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <limits>

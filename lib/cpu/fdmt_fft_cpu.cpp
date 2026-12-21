@@ -517,7 +517,7 @@ public:
             work += (m_deferred.size(w.time) + m_deferred.size(w.q) +
                      m_deferred.size(w.w0) + m_deferred.size(w.buf_a) +
                      m_deferred.size(w.buf_b) + m_deferred.size(w.s0) +
-                     m_deferred.size(w.s1) + m_deferred.size(w.p)) *
+                     m_deferred.size(w.s1)) *
                         sizeof(float) +
                     (m_deferred.size(w.cplx) + m_deferred.size(w.batch)) *
                         sizeof(ComplexType);
@@ -787,7 +787,6 @@ private:
         FFTVector<float> buf_b;       // upper tree state, m_upper_max tiles
         FFTVector<float> s0;          // group-local state, m_slice_max tiles
         FFTVector<float> s1;          // group-local state, m_slice_max tiles
-        FFTVector<float> p;           // fractional: one phasor tile
     };
 
     SizeType m_nchans;
@@ -973,7 +972,6 @@ private:
                               ComplexType{});
             if (static_cast<int>(ti) < m_tree_threads) {
                 m_deferred.assign(ws.q, (m_q_max + 1) * kTileFl, 0.0F);
-                m_deferred.assign(ws.p, kTileFl, 0.0F);
                 m_deferred.assign(
                     ws.w0,
                     (m_l0_win.empty() ? m_dt0_max + 1 : m_l0_win.size()) *
@@ -1705,15 +1703,15 @@ private:
                 const auto& ops = group[l - 1];
                 float* dst      = (l == m_fuse) ? upper_in : cur;
                 if (l == 1) {
-                    run_level1<FRAC>(w, ops, spec, w0, q, k0, dst);
+                    run_level1<FRAC>(ops, spec, w0, q, k0, dst);
                 } else {
-                    run_merges<FRAC>(w, ops, prev, dst, q, k0);
+                    run_merges<FRAC>(ops, prev, dst, q, k0);
                 }
                 std::swap(prev, cur);
             }
         }
         for (SizeType l = m_fuse + 1; l < m_levels.size(); ++l) {
-            run_merges<FRAC>(w, m_levels[l], upper_in, upper_out, q, k0);
+            run_merges<FRAC>(m_levels[l], upper_in, upper_out, q, k0);
             std::swap(upper_in, upper_out);
         }
         ComplexType* dst = m_out_spec.data() + k0;
@@ -1729,8 +1727,7 @@ private:
     // Level 1 straight from the spectra: level-0 nodes are formed on the fly
     // (spectrum tile times its window).
     template <bool FRAC>
-    void run_level1(Workspace& /*w*/,
-                    const LevelOps& ops,
+    void run_level1(const LevelOps& ops,
                     const float* spec,
                     const float* w0,
                     const float* q,
@@ -1765,8 +1762,7 @@ private:
     }
 
     template <bool FRAC>
-    void run_merges(Workspace& /*w*/,
-                    const LevelOps& ops,
+    void run_merges(const LevelOps& ops,
                     const float* in,
                     float* out,
                     const float* q,

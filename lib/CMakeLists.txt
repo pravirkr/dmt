@@ -87,14 +87,6 @@ target_include_directories(
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
-# CUDA headers are needed by the library's own GPU sources only.
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(${DMT_LIBRARY_NAME} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl")
-  endif()
-  target_include_directories(${DMT_LIBRARY_NAME} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
-
 # Header-only internal deps (not part of the installed export set, so even a
 # static dmt does not ask consumers for these targets).
 target_link_libraries(${DMT_LIBRARY_NAME} PRIVATE $<BUILD_INTERFACE:${DMT_COMPILE_OPTIONS}>)

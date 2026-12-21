@@ -10,7 +10,6 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -41,33 +40,17 @@ make_filterbank_engine(const detail::BasebandFilterbankGeometry& geom,
 
 template <typename DataType>
 std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
-    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
+    return utils::as_baseband_bytes(s);
 }
 
 template <typename DataType>
 DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
-    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
-        throw std::invalid_argument(
-            "BasebandFilterbank: device span byte length overflows SizeType");
-    }
-    DeviceSpan<const uint8_t> out;
-    out.handle      = s.handle;
-    out.byte_offset = s.byte_offset;
-    out.count       = s.count * sizeof(DataType);
-    out.device      = s.device;
-    return out;
+    return utils::as_baseband_bytes(s, "BasebandFilterbank");
 }
 
 template <typename DataType>
 void check_input_type(const BasebandFormat& format) {
-    constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
-    const bool want_float   = format.nbits == 32;
-    if (kIsFloat != want_float) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: BasebandFormat nbits={} takes {} input",
-            format.nbits,
-            want_float ? "std::complex<float>" : "byte (char, int8, uint8)"));
-    }
+    utils::check_baseband_input_type<DataType>(format, "BasebandFilterbank");
 }
 
 } // namespace

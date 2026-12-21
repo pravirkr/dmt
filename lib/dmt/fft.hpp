@@ -160,8 +160,6 @@ public:
     /// @p in_dist must equal @p out_dist).
     void c2c(ComplexType* data) const noexcept;
 
-    [[nodiscard]] SizeType length() const noexcept;
-
 private:
     class Impl;
     std::unique_ptr<Impl> m_impl;

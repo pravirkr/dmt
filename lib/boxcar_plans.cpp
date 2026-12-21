@@ -1,7 +1,6 @@
 #include "dmt/common/boxcar_plans.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>

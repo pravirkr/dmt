@@ -59,8 +59,6 @@ public:
     /// @brief Mode offset of the centred transform: f(d) is computed as the
     /// centred mode m = d - half().
     [[nodiscard]] SizeType half() const noexcept;
-    /// @brief Kernel shape: psi(t) = exp(beta (sqrt(1 - (2t/w)^2) - 1)).
-    [[nodiscard]] double beta() const noexcept;
     /// @brief 1 / Psi(d - half()) for d < modes(): the deconvolution
     /// factors (other backends reuse them to compute the same transform).
     [[nodiscard]] std::span<const float> deconvolution() const noexcept;

@@ -7,6 +7,12 @@ import numpy as np
 import pytest
 
 import dmtlib
+
+try:
+    from ._helpers import sorted_candidates
+except ImportError:
+    from _helpers import sorted_candidates
+
 from dmtlib import (
     BasebandDechirp,
     BasebandDechirpConfig,
@@ -24,17 +30,6 @@ from dmtlib import (
     pack_baseband,
     simulate_baseband,
 )
-
-
-def _sorted_cands(arr: np.ndarray) -> np.ndarray:
-    order = [
-        "dm_idx",
-        "filter_idx",
-        "begin_sample",
-        "end_sample",
-        "peak_sample",
-    ]
-    return np.sort(arr, order=order)
 
 
 def test_bindings_minimum_memory_eq_and_repr(gpu_backend: str) -> None:
@@ -187,8 +182,8 @@ def test_cfdmt_boxcar_wide_stateless_parity(gpu_backend: str, max_boxcar: int) -
     assert rc.emitted_count > 0
     assert rg.emitted_count == rc.emitted_count
     np.testing.assert_allclose(
-        _sorted_cands(rg.candidates)["snr"],
-        _sorted_cands(rc.candidates)["snr"],
+        sorted_candidates([rg.candidates])["snr"],
+        sorted_candidates([rc.candidates])["snr"],
         rtol=5e-3,
         atol=1e-2,
     )

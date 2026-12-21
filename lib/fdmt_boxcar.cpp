@@ -27,12 +27,7 @@ namespace {
 /// Lightweight driver for deferred boxcar-only memory sizing (no FDMT built).
 class SizingBoxcarDriver final : public detail::BoxcarDriver {
 public:
-    // `keeps_rows`: what the FDMT driver of the backend answers to
-    // set_search_keep() (a GPU FDMT reads killed rows as zero itself).
-    SizingBoxcarDriver(SizeType chunk, uint64_t latency, bool keeps_rows)
-        : m_chunk(chunk),
-          m_latency(latency),
-          m_keeps_rows(keeps_rows) {}
+    explicit SizingBoxcarDriver(SizeType chunk) : m_chunk(chunk) {}
 
     void search(std::span<const float> /*wf*/,
                 detail::FDMTSearchSink& /*sink*/) override {}
@@ -45,7 +40,7 @@ public:
         return true;
     }
     bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) override {
-        return m_keeps_rows;
+        return true;
     }
     [[nodiscard]] FDMTMemoryUsage memory() const noexcept override {
         return {};
@@ -54,14 +49,9 @@ public:
         return m_chunk;
     }
     [[nodiscard]] SizeType fuse_levels() const noexcept override { return 0; }
-    [[nodiscard]] uint64_t search_latency() const noexcept override {
-        return m_latency;
-    }
 
 private:
     SizeType m_chunk;
-    uint64_t m_latency;
-    bool m_keeps_rows;
 };
 
 } // namespace
@@ -478,8 +468,7 @@ public:
             .defer_allocation = true,
         };
         // Both CPU and GPU FDMT engines support set_search_keep().
-        auto driver = std::make_unique<SizingBoxcarDriver>(sizing_chunk, 0,
-                                                           /*keeps_rows=*/true);
+        auto driver = std::make_unique<SizingBoxcarDriver>(sizing_chunk);
         std::unique_ptr<detail::FDMTBoxcarEngine> sizing;
         if (exec.backend == Backend::kCPU) {
             sizing = detail::make_fdmt_boxcar_cpu(plan, config, planes, cfg,
@@ -777,26 +766,30 @@ public:
         }
     }
 
+    struct AuxHdr {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t nchans;
+        uint32_t num_unique;
+        uint32_t num_ring;
+        int32_t catch_all_idx;
+    };
+    struct EntryRec {
+        uint64_t first_sample;
+        int32_t steady_idx;
+        int32_t trans_idx;
+        uint8_t transition;
+        uint8_t pad[3];
+    };
+    static_assert(sizeof(AuxHdr) == 24 && std::is_trivially_copyable_v<AuxHdr>);
+    static_assert(sizeof(EntryRec) == 24 &&
+                  std::is_trivially_copyable_v<EntryRec>);
+
     static void validate_boxcar_aux(std::span<const std::byte> aux,
                                     SizeType nchans) {
         if (aux.empty()) {
             return;
         }
-        struct AuxHdr {
-            uint32_t magic;
-            uint32_t version;
-            uint32_t nchans;
-            uint32_t num_unique;
-            uint32_t num_ring;
-            int32_t catch_all_idx;
-        };
-        struct EntryRec {
-            uint64_t first_sample;
-            int32_t steady_idx;
-            int32_t trans_idx;
-            uint8_t transition;
-            uint8_t pad[3];
-        };
         if (aux.size() < sizeof(AuxHdr)) {
             throw std::invalid_argument(
                 "FDMTBoxcar::load_beam_state: truncated mask history metadata");
@@ -844,21 +837,6 @@ public:
             }
             unique_masks.push_back(&t->mask);
             return static_cast<int32_t>(unique_masks.size() - 1);
-        };
-        struct AuxHdr {
-            uint32_t magic;
-            uint32_t version;
-            uint32_t nchans;
-            uint32_t num_unique;
-            uint32_t num_ring;
-            int32_t catch_all_idx;
-        };
-        struct EntryRec {
-            uint64_t first_sample;
-            int32_t steady_idx;
-            int32_t trans_idx;
-            uint8_t transition;
-            uint8_t pad[3];
         };
         const auto entries = nr->entries();
         std::vector<EntryRec> recs;
@@ -925,21 +903,6 @@ public:
         }
         const SizeType nchans = plan.get_nchans();
         validate_boxcar_aux(st.aux_data, nchans);
-        struct AuxHdr {
-            uint32_t magic;
-            uint32_t version;
-            uint32_t nchans;
-            uint32_t num_unique;
-            uint32_t num_ring;
-            int32_t catch_all_idx;
-        };
-        struct EntryRec {
-            uint64_t first_sample;
-            int32_t steady_idx;
-            int32_t trans_idx;
-            uint8_t transition;
-            uint8_t pad[3];
-        };
         const std::byte* p = st.aux_data.data();
         AuxHdr hdr{};
         std::memcpy(&hdr, p, sizeof(hdr));
@@ -991,6 +954,182 @@ public:
             ca = utables[static_cast<SizeType>(hdr.catch_all_idx)];
         }
         engine->restore_noise_ring(std::move(entries), has_ca, std::move(ca));
+    }
+
+    void check_tail(SizeType n_tail) const {
+        if (n_tail == 0 || n_tail > plan.get_nsamps()) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTBoxcar::drain: n_tail must be 1..nsamps ({}), got {}",
+                plan.get_nsamps(), n_tail));
+        }
+    }
+
+    template <typename SpanT>
+    CandidateResultView drain_legacy_host(SpanT tail,
+                                          SizeType n_tail,
+                                          std::span<const uint8_t> kill_mask) {
+        beam_latch.enter_legacy("FDMTBoxcar::drain");
+        drain_state.check_open("FDMTBoxcar::drain");
+        check_tail(n_tail);
+        return detail::drain_stream(
+            *engine, plan, beams, config, planes, engine->search_latency(),
+            drain_state, n_tail, [&] {
+                return run_masked(kill_mask, tail.size(),
+                                  [&] { return engine->execute(tail); });
+            });
+    }
+
+    template <typename DevSpanT>
+    CandidateResultView drain_legacy_device(DevSpanT tail,
+                                            SizeType n_tail,
+                                            std::span<const uint8_t> kill_mask,
+                                            Stream stream) {
+        beam_latch.enter_legacy("FDMTBoxcar::drain");
+        drain_state.check_open("FDMTBoxcar::drain");
+        check_tail(n_tail);
+        detail::check_device(tail.device, exec.backend, exec.device,
+                             "FDMTBoxcar::drain");
+        return detail::drain_stream(
+            *engine, plan, beams, config, planes, engine->search_latency(),
+            drain_state, n_tail, [&] {
+                static_cast<void>(run_masked(kill_mask, tail.size(), [&] {
+                    return engine->execute(tail, stream);
+                }));
+                return engine->copy_result(stream);
+            });
+    }
+
+    template <typename SpanT>
+    CandidateResultView drain_beam_host(SpanT tail,
+                                        SizeType n_tail,
+                                        BeamState& state,
+                                        std::span<const uint8_t> kill_mask) {
+        check_tail(n_tail);
+        BeamState* ptr = &state;
+        run_beam_batch(
+            std::span<BeamState* const>(&ptr, 1), engine->beam_host_stream(),
+            /*is_drain=*/true, "drain", [&](SizeType /*i*/, Stream /*s*/) {
+                drain_state.reset();
+                const auto view = detail::drain_stream(
+                    *engine, plan, beams, config, planes,
+                    engine->search_latency(), drain_state, n_tail, [&] {
+                        return run_masked(kill_mask, tail.size(), [&] {
+                            return engine->execute(tail);
+                        });
+                    });
+                detail::BeamStateAccess::get(state)->set_result(view);
+            });
+        return *state.result();
+    }
+
+    template <typename DevSpanT>
+    CandidateResultView drain_beam_device(DevSpanT tail,
+                                          SizeType n_tail,
+                                          BeamState& state,
+                                          std::span<const uint8_t> kill_mask,
+                                          Stream stream) {
+        check_tail(n_tail);
+        detail::check_device(tail.device, exec.backend, exec.device,
+                             "FDMTBoxcar::drain");
+        BeamState* ptr = &state;
+        run_beam_batch(
+            std::span<BeamState* const>(&ptr, 1), stream, /*is_drain=*/true,
+            "drain", [&](SizeType /*i*/, Stream s) {
+                drain_state.reset();
+                const auto view = detail::drain_stream(
+                    *engine, plan, beams, config, planes,
+                    engine->search_latency(), drain_state, n_tail, [&] {
+                        static_cast<void>(
+                            run_masked(kill_mask, tail.size(), [&] {
+                                return engine->execute(tail, s);
+                            }));
+                        return engine->copy_result(s);
+                    });
+                detail::BeamStateAccess::get(state)->set_result(view);
+            });
+        return *state.result();
+    }
+
+    static std::span<const uint8_t>
+    slice_batch_kill_mask(std::span<const uint8_t> kill_masks,
+                          SizeType beam_idx,
+                          SizeType nbeams_batch,
+                          SizeType nchans) {
+        if (kill_masks.empty()) {
+            return {};
+        }
+        if (kill_masks.size() == nchans) {
+            return kill_masks;
+        }
+        if (kill_masks.size() == nbeams_batch * nchans) {
+            return kill_masks.subspan(beam_idx * nchans, nchans);
+        }
+        throw std::invalid_argument(fmt::format(
+            "FDMTBoxcar::execute_batch: kill_masks must be empty, nchans ({}), "
+            "or nbeams*nchans ({}), got {}",
+            nchans, nbeams_batch * nchans, kill_masks.size()));
+    }
+
+    template <typename SpanT>
+    void execute_batch_host(SpanT waterfalls,
+                            SizeType beam_in,
+                            std::string_view unit,
+                            std::span<BeamState* const> states,
+                            std::span<const uint8_t> kill_masks) {
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n      = states.size();
+        const SizeType nchans = plan.get_nchans();
+        if (waterfalls.size() != n * beam_in) {
+            throw std::invalid_argument(
+                fmt::format("FDMTBoxcar::execute_batch: expected {} {}, got {}",
+                            n * beam_in, unit, waterfalls.size()));
+        }
+        static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
+        run_beam_batch(
+            states, engine->beam_host_stream(), /*is_drain=*/false,
+            "execute_batch", [&](SizeType i, Stream /*s*/) {
+                const auto mask =
+                    slice_batch_kill_mask(kill_masks, i, n, nchans);
+                const auto wf   = waterfalls.subspan(i * beam_in, beam_in);
+                const auto view = run_masked(
+                    mask, wf.size(), [&] { return engine->execute(wf); });
+                detail::BeamStateAccess::get(*states[i])->set_result(view);
+            });
+    }
+
+    template <typename DevSpanT>
+    void execute_batch_device(DevSpanT waterfalls,
+                              SizeType beam_in,
+                              std::string_view unit,
+                              std::span<BeamState* const> states,
+                              std::span<const uint8_t> kill_masks,
+                              Stream stream) {
+        detail::check_device(waterfalls.device, exec.backend, exec.device,
+                             "FDMTBoxcar::execute_batch");
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n      = states.size();
+        const SizeType nchans = plan.get_nchans();
+        if (waterfalls.size() != n * beam_in) {
+            throw std::invalid_argument(
+                fmt::format("FDMTBoxcar::execute_batch: expected {} {}, got {}",
+                            n * beam_in, unit, waterfalls.size()));
+        }
+        static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
+        run_beam_batch(
+            states, stream, /*is_drain=*/false, "execute_batch",
+            [&](SizeType i, Stream s) {
+                const auto mask =
+                    slice_batch_kill_mask(kill_masks, i, n, nchans);
+                const auto wf = waterfalls.subspan(i * beam_in, beam_in);
+                static_cast<void>(run_masked(
+                    mask, wf.size(), [&] { return engine->execute(wf, s); }));
+                const auto view = engine->copy_result(s);
+                detail::BeamStateAccess::get(*states[i])->set_result(view);
+            });
     }
 
     template <typename ExecFn>
@@ -1244,47 +1383,15 @@ CandidateResultView FDMTBoxcar::drain() {
         m_impl->planes, m_impl->engine->search_latency(), m_impl->drain_state);
 }
 
-namespace {
-
-void check_tail(const plans::FDMTPlan& plan, SizeType n_tail) {
-    if (n_tail == 0 || n_tail > plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar::drain: n_tail must be 1..nsamps ({}), got {}",
-            plan.get_nsamps(), n_tail));
-    }
-}
-
-} // namespace
-
 CandidateResultView FDMTBoxcar::drain(std::span<const float> tail,
                                       SizeType n_tail,
                                       std::span<const uint8_t> kill_mask) {
-    m_impl->beam_latch.enter_legacy("FDMTBoxcar::drain");
-    m_impl->drain_state.check_open("FDMTBoxcar::drain");
-    check_tail(m_impl->plan, n_tail);
-    return detail::drain_stream(
-        *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-        m_impl->planes, m_impl->engine->search_latency(), m_impl->drain_state,
-        n_tail, [&] {
-            return m_impl->run_masked(kill_mask, tail.size(), [&] {
-                return m_impl->engine->execute(tail);
-            });
-        });
+    return m_impl->drain_legacy_host(tail, n_tail, kill_mask);
 }
 CandidateResultView FDMTBoxcar::drain(std::span<const uint8_t> tail,
                                       SizeType n_tail,
                                       std::span<const uint8_t> kill_mask) {
-    m_impl->beam_latch.enter_legacy("FDMTBoxcar::drain");
-    m_impl->drain_state.check_open("FDMTBoxcar::drain");
-    check_tail(m_impl->plan, n_tail);
-    return detail::drain_stream(
-        *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-        m_impl->planes, m_impl->engine->search_latency(), m_impl->drain_state,
-        n_tail, [&] {
-            return m_impl->run_masked(kill_mask, tail.size(), [&] {
-                return m_impl->engine->execute(tail);
-            });
-        });
+    return m_impl->drain_legacy_host(tail, n_tail, kill_mask);
 }
 CandidateResultView FDMTBoxcar::drain(DeviceSpan<const float> tail,
                                       SizeType n_tail,
@@ -1295,19 +1402,7 @@ CandidateResultView FDMTBoxcar::drain(DeviceSpan<const float> tail,
                                       SizeType n_tail,
                                       std::span<const uint8_t> kill_mask,
                                       Stream stream) {
-    m_impl->beam_latch.enter_legacy("FDMTBoxcar::drain");
-    m_impl->drain_state.check_open("FDMTBoxcar::drain");
-    check_tail(m_impl->plan, n_tail);
-    detail::check_device(tail.device, backend(), device(), "FDMTBoxcar::drain");
-    return detail::drain_stream(
-        *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-        m_impl->planes, m_impl->engine->search_latency(), m_impl->drain_state,
-        n_tail, [&] {
-            static_cast<void>(m_impl->run_masked(kill_mask, tail.size(), [&] {
-                return m_impl->engine->execute(tail, stream);
-            }));
-            return m_impl->engine->copy_result(stream);
-        });
+    return m_impl->drain_legacy_device(tail, n_tail, kill_mask, stream);
 }
 CandidateResultView FDMTBoxcar::drain(DeviceSpan<const uint8_t> tail,
                                       SizeType n_tail,
@@ -1318,19 +1413,7 @@ CandidateResultView FDMTBoxcar::drain(DeviceSpan<const uint8_t> tail,
                                       SizeType n_tail,
                                       std::span<const uint8_t> kill_mask,
                                       Stream stream) {
-    m_impl->beam_latch.enter_legacy("FDMTBoxcar::drain");
-    m_impl->drain_state.check_open("FDMTBoxcar::drain");
-    check_tail(m_impl->plan, n_tail);
-    detail::check_device(tail.device, backend(), device(), "FDMTBoxcar::drain");
-    return detail::drain_stream(
-        *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-        m_impl->planes, m_impl->engine->search_latency(), m_impl->drain_state,
-        n_tail, [&] {
-            static_cast<void>(m_impl->run_masked(kill_mask, tail.size(), [&] {
-                return m_impl->engine->execute(tail, stream);
-            }));
-            return m_impl->engine->copy_result(stream);
-        });
+    return m_impl->drain_legacy_device(tail, n_tail, kill_mask, stream);
 }
 uint64_t FDMTBoxcar::get_searched_nsamps() const noexcept {
     return detail::searched_nsamps(*m_impl->engine, m_impl->drain_state,
@@ -1394,28 +1477,6 @@ std::string FDMTBoxcar::summary() const {
         path.empty() ? std::string{} : fmt::format("Transform: {}\n", path),
         static_cast<double>(get_memory_usage().total()) / 1048576.0);
 }
-
-namespace {
-std::span<const uint8_t>
-slice_batch_kill_mask(std::span<const uint8_t> kill_masks,
-                      SizeType beam_idx,
-                      SizeType nbeams_batch,
-                      SizeType nchans) {
-    if (kill_masks.empty()) {
-        return {};
-    }
-    if (kill_masks.size() == nchans) {
-        return kill_masks;
-    }
-    if (kill_masks.size() == nbeams_batch * nchans) {
-        return kill_masks.subspan(beam_idx * nchans, nchans);
-    }
-    throw std::invalid_argument(fmt::format(
-        "FDMTBoxcar::execute_batch: kill_masks must be empty, nchans ({}), or "
-        "nbeams*nchans ({}), got {}",
-        nchans, nbeams_batch * nchans, kill_masks.size()));
-}
-} // namespace
 
 SizeType FDMTBoxcar::beam_state_bytes() const noexcept {
     return m_impl->engine->beam_state_bytes();
@@ -1511,121 +1572,38 @@ CandidateResultView FDMTBoxcar::execute(DeviceSpan<const uint8_t> waterfall,
 void FDMTBoxcar::execute_batch(std::span<const float> waterfalls,
                                std::span<BeamState* const> states,
                                std::span<const uint8_t> kill_masks) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->plan.get_nchans();
-    const SizeType beam_in = nchans * m_impl->plan.get_nsamps();
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar::execute_batch: expected {} waterfall floats, got {}",
-            n * beam_in, waterfalls.size()));
-    }
-    static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
-    m_impl->run_beam_batch(
-        states, m_impl->engine->beam_host_stream(), /*is_drain=*/false,
-        "execute_batch", [&](SizeType i, Stream /*s*/) {
-            const auto mask = slice_batch_kill_mask(kill_masks, i, n, nchans);
-            const auto wf   = waterfalls.subspan(i * beam_in, beam_in);
-            const auto view = m_impl->run_masked(
-                mask, wf.size(), [&] { return m_impl->engine->execute(wf); });
-            detail::BeamStateAccess::get(*states[i])->set_result(view);
-        });
+    m_impl->execute_batch_host(
+        waterfalls, m_impl->plan.get_nchans() * m_impl->plan.get_nsamps(),
+        "waterfall floats", states, kill_masks);
 }
 
 void FDMTBoxcar::execute_batch(DeviceSpan<const float> waterfalls,
                                std::span<BeamState* const> states,
                                std::span<const uint8_t> kill_masks,
                                Stream stream) {
-    detail::check_device(waterfalls.device, backend(), device(),
-                         "FDMTBoxcar::execute_batch");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->plan.get_nchans();
-    const SizeType beam_in = nchans * m_impl->plan.get_nsamps();
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar::execute_batch: expected {} device waterfall floats, "
-            "got {}",
-            n * beam_in, waterfalls.size()));
-    }
-    static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
-    m_impl->run_beam_batch(
-        states, stream, /*is_drain=*/false, "execute_batch",
-        [&](SizeType i, Stream s) {
-            const auto mask = slice_batch_kill_mask(kill_masks, i, n, nchans);
-            const auto wf   = waterfalls.subspan(i * beam_in, beam_in);
-            static_cast<void>(m_impl->run_masked(mask, wf.size(), [&] {
-                return m_impl->engine->execute(wf, s);
-            }));
-            const auto view = m_impl->engine->copy_result(s);
-            detail::BeamStateAccess::get(*states[i])->set_result(view);
-        });
+    m_impl->execute_batch_device(
+        waterfalls, m_impl->plan.get_nchans() * m_impl->plan.get_nsamps(),
+        "device waterfall floats", states, kill_masks, stream);
 }
 
 void FDMTBoxcar::execute_batch(std::span<const uint8_t> waterfalls,
                                std::span<BeamState* const> states,
                                std::span<const uint8_t> kill_masks) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n      = states.size();
-    const SizeType nchans = m_impl->plan.get_nchans();
     const SizeType rbytes = bit_pack_utils::packed_row_bytes(
         m_impl->plan.get_nsamps(), m_impl->config.input_nbits);
-    const SizeType beam_in = nchans * rbytes;
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar::execute_batch: expected {} packed bytes, got {}",
-            n * beam_in, waterfalls.size()));
-    }
-    static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
-    m_impl->run_beam_batch(
-        states, m_impl->engine->beam_host_stream(), /*is_drain=*/false,
-        "execute_batch", [&](SizeType i, Stream /*s*/) {
-            const auto mask = slice_batch_kill_mask(kill_masks, i, n, nchans);
-            const auto wf   = waterfalls.subspan(i * beam_in, beam_in);
-            const auto view = m_impl->run_masked(
-                mask, wf.size(), [&] { return m_impl->engine->execute(wf); });
-            detail::BeamStateAccess::get(*states[i])->set_result(view);
-        });
+    m_impl->execute_batch_host(waterfalls, m_impl->plan.get_nchans() * rbytes,
+                               "packed bytes", states, kill_masks);
 }
 
 void FDMTBoxcar::execute_batch(DeviceSpan<const uint8_t> waterfalls,
                                std::span<BeamState* const> states,
                                std::span<const uint8_t> kill_masks,
                                Stream stream) {
-    detail::check_device(waterfalls.device, backend(), device(),
-                         "FDMTBoxcar::execute_batch");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n      = states.size();
-    const SizeType nchans = m_impl->plan.get_nchans();
     const SizeType rbytes = bit_pack_utils::packed_row_bytes(
         m_impl->plan.get_nsamps(), m_impl->config.input_nbits);
-    const SizeType beam_in = nchans * rbytes;
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTBoxcar::execute_batch: expected {} device packed bytes, got "
-            "{}",
-            n * beam_in, waterfalls.size()));
-    }
-    static_cast<void>(slice_batch_kill_mask(kill_masks, 0, n, nchans));
-    m_impl->run_beam_batch(
-        states, stream, /*is_drain=*/false, "execute_batch",
-        [&](SizeType i, Stream s) {
-            const auto mask = slice_batch_kill_mask(kill_masks, i, n, nchans);
-            const auto wf   = waterfalls.subspan(i * beam_in, beam_in);
-            static_cast<void>(m_impl->run_masked(mask, wf.size(), [&] {
-                return m_impl->engine->execute(wf, s);
-            }));
-            const auto view = m_impl->engine->copy_result(s);
-            detail::BeamStateAccess::get(*states[i])->set_result(view);
-        });
+    m_impl->execute_batch_device(waterfalls, m_impl->plan.get_nchans() * rbytes,
+                                 "device packed bytes", states, kill_masks,
+                                 stream);
 }
 
 CandidateResultView FDMTBoxcar::flush(BeamState& state) {
@@ -1660,48 +1638,14 @@ CandidateResultView FDMTBoxcar::drain(std::span<const float> tail,
                                       SizeType n_tail,
                                       BeamState& state,
                                       std::span<const uint8_t> kill_mask) {
-    check_tail(m_impl->plan, n_tail);
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->engine->beam_host_stream(), /*is_drain=*/true, "drain",
-        [&](SizeType /*i*/, Stream /*s*/) {
-            m_impl->drain_state.reset();
-            const auto view = detail::drain_stream(
-                *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-                m_impl->planes, m_impl->engine->search_latency(),
-                m_impl->drain_state, n_tail, [&] {
-                    return m_impl->run_masked(kill_mask, tail.size(), [&] {
-                        return m_impl->engine->execute(tail);
-                    });
-                });
-            detail::BeamStateAccess::get(state)->set_result(view);
-        });
-    return *state.result();
+    return m_impl->drain_beam_host(tail, n_tail, state, kill_mask);
 }
 
 CandidateResultView FDMTBoxcar::drain(std::span<const uint8_t> tail,
                                       SizeType n_tail,
                                       BeamState& state,
                                       std::span<const uint8_t> kill_mask) {
-    check_tail(m_impl->plan, n_tail);
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->engine->beam_host_stream(), /*is_drain=*/true, "drain",
-        [&](SizeType /*i*/, Stream /*s*/) {
-            m_impl->drain_state.reset();
-            const auto view = detail::drain_stream(
-                *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-                m_impl->planes, m_impl->engine->search_latency(),
-                m_impl->drain_state, n_tail, [&] {
-                    return m_impl->run_masked(kill_mask, tail.size(), [&] {
-                        return m_impl->engine->execute(tail);
-                    });
-                });
-            detail::BeamStateAccess::get(state)->set_result(view);
-        });
-    return *state.result();
+    return m_impl->drain_beam_host(tail, n_tail, state, kill_mask);
 }
 
 CandidateResultView FDMTBoxcar::drain(DeviceSpan<const float> tail,
@@ -1709,26 +1653,7 @@ CandidateResultView FDMTBoxcar::drain(DeviceSpan<const float> tail,
                                       BeamState& state,
                                       std::span<const uint8_t> kill_mask,
                                       Stream stream) {
-    check_tail(m_impl->plan, n_tail);
-    detail::check_device(tail.device, backend(), device(), "FDMTBoxcar::drain");
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, /*is_drain=*/true,
-        "drain", [&](SizeType /*i*/, Stream s) {
-            m_impl->drain_state.reset();
-            const auto view = detail::drain_stream(
-                *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-                m_impl->planes, m_impl->engine->search_latency(),
-                m_impl->drain_state, n_tail, [&] {
-                    static_cast<void>(
-                        m_impl->run_masked(kill_mask, tail.size(), [&] {
-                            return m_impl->engine->execute(tail, s);
-                        }));
-                    return m_impl->engine->copy_result(s);
-                });
-            detail::BeamStateAccess::get(state)->set_result(view);
-        });
-    return *state.result();
+    return m_impl->drain_beam_device(tail, n_tail, state, kill_mask, stream);
 }
 
 CandidateResultView FDMTBoxcar::drain(DeviceSpan<const uint8_t> tail,
@@ -1736,26 +1661,7 @@ CandidateResultView FDMTBoxcar::drain(DeviceSpan<const uint8_t> tail,
                                       BeamState& state,
                                       std::span<const uint8_t> kill_mask,
                                       Stream stream) {
-    check_tail(m_impl->plan, n_tail);
-    detail::check_device(tail.device, backend(), device(), "FDMTBoxcar::drain");
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, /*is_drain=*/true,
-        "drain", [&](SizeType /*i*/, Stream s) {
-            m_impl->drain_state.reset();
-            const auto view = detail::drain_stream(
-                *m_impl->engine, m_impl->plan, m_impl->beams, m_impl->config,
-                m_impl->planes, m_impl->engine->search_latency(),
-                m_impl->drain_state, n_tail, [&] {
-                    static_cast<void>(
-                        m_impl->run_masked(kill_mask, tail.size(), [&] {
-                            return m_impl->engine->execute(tail, s);
-                        }));
-                    return m_impl->engine->copy_result(s);
-                });
-            detail::BeamStateAccess::get(state)->set_result(view);
-        });
-    return *state.result();
+    return m_impl->drain_beam_device(tail, n_tail, state, kill_mask, stream);
 }
 
 } // namespace dmt::algorithms

@@ -1,12 +1,8 @@
 #include <array>
-#include <cstddef>
 #include <cstring>
-#include <exception>
 #include <memory>
-#include <stdexcept>
+#include <optional>
 #include <vector>
-
-#include <fmt/format.h>
 
 #include "dmt/beam_state_internal.hpp"
 #include "dmt/gpu_compat.cuh"
@@ -15,14 +11,9 @@
 namespace dmt::algorithms::detail {
 
 void* beam_alloc_pinned(SizeType bytes, int device_id) {
+    std::optional<gpu_utils::ScopedDevice> dev;
     if (device_id >= 0) {
-        const gpu_utils::ScopedDevice dev(device_id);
-        void* ptr = nullptr;
-        gpu_utils::check_gpu_call(
-            cudaHostAlloc(&ptr, bytes > 0 ? bytes : SizeType{1},
-                          cudaHostAllocDefault),
-            "BeamState (" DMT_GPU_NAME "): allocate pinned host state");
-        return ptr;
+        dev.emplace(device_id);
     }
     void* ptr = nullptr;
     gpu_utils::check_gpu_call(
@@ -93,19 +84,6 @@ void beam_copy_d2h_sync(void* dst,
     gpu_utils::check_gpu_call(
         cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost),
         "BeamState (" DMT_GPU_NAME "): download state");
-}
-
-void beam_copy_d2d_sync(void* dst,
-                        const void* src,
-                        SizeType bytes,
-                        int device_id) {
-    if (bytes == 0) {
-        return;
-    }
-    const gpu_utils::ScopedDevice dev(device_id);
-    gpu_utils::check_gpu_call(
-        cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice),
-        "BeamState (" DMT_GPU_NAME "): copy device state");
 }
 
 struct GpuBeamSwapper::Impl {
@@ -223,15 +201,6 @@ GpuBeamSwapper::GpuBeamSwapper(int device_id, SizeType payload_bytes) noexcept
     : m_impl(std::make_unique<Impl>(device_id, payload_bytes)) {}
 
 GpuBeamSwapper::~GpuBeamSwapper() noexcept = default;
-
-SizeType GpuBeamSwapper::device_bytes() const noexcept {
-    return (m_impl && m_impl->initialized) ? (2 * m_impl->payload_bytes) : 0;
-}
-
-SizeType GpuBeamSwapper::pinned_bytes() const noexcept {
-    return (m_impl && m_impl->pinned_initialized) ? (2 * m_impl->payload_bytes)
-                                                  : 0;
-}
 
 void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
                                Stream compute_stream,

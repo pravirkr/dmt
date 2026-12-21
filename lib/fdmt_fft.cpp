@@ -263,26 +263,82 @@ public:
         }
     }
 
+    struct ValidGuard {
+        detail::FDMTFFTEngine& eng;
+        ValidGuard(detail::FDMTFFTEngine& e, SizeType n) noexcept : eng(e) {
+            eng.set_valid_nsamps(n);
+        }
+        ~ValidGuard() noexcept {
+            eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
+        }
+        ValidGuard(const ValidGuard&)            = delete;
+        ValidGuard& operator=(const ValidGuard&) = delete;
+        ValidGuard(ValidGuard&&)                 = delete;
+        ValidGuard& operator=(ValidGuard&&)      = delete;
+    };
+
     // Runs `call` (the tail block's execute()) with the samples from n_tail
     // on read as zero, then ends the stream.
     template <typename Call> void run_tail(SizeType n_tail, const Call& call) {
         check_tail(n_tail);
-        struct ValidGuard {
-            detail::FDMTFFTEngine& eng;
-            ValidGuard(detail::FDMTFFTEngine& e, SizeType n) noexcept : eng(e) {
-                eng.set_valid_nsamps(n);
-            }
-            ~ValidGuard() noexcept {
-                eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
-            }
-            ValidGuard(const ValidGuard&)            = delete;
-            ValidGuard& operator=(const ValidGuard&) = delete;
-            ValidGuard(ValidGuard&&)                 = delete;
-            ValidGuard& operator=(ValidGuard&&)      = delete;
-        };
         const ValidGuard guard(*m_engine, n_tail);
         call();
         m_ended = true;
+    }
+
+    template <typename Call>
+    void run_beam_tail(SizeType n_tail,
+                       BeamState& state,
+                       Stream stream,
+                       const Call& call) {
+        if (m_cfg.mode != FDMTMode::kValid) {
+            throw std::invalid_argument(
+                "FDMTFFT::execute_tail: needs mode 'valid' (a stream)");
+        }
+        if (n_tail == 0 || n_tail > m_plan.get_nsamps()) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTFFT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
+                m_plan.get_nsamps(), n_tail));
+        }
+        BeamState* ptr = &state;
+        run_beam_batch(std::span<BeamState* const>(&ptr, 1), stream, n_tail,
+                       /*mark_ended=*/true, "execute_tail",
+                       [&](SizeType /*i*/, Stream s) {
+                           const ValidGuard guard(*m_engine, n_tail);
+                           call(s);
+                       });
+    }
+
+    template <typename InSpan, typename OutSpan, typename Call>
+    void run_batch_checked(InSpan in,
+                           OutSpan out,
+                           SizeType beam_in,
+                           std::string_view where,
+                           std::string_view in_unit,
+                           std::string_view out_unit,
+                           std::span<BeamState* const> states,
+                           Stream stream,
+                           const Call& call) {
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n        = states.size();
+        const SizeType beam_out = m_plan.get_dmt_size();
+        if (in.size() != n * beam_in) {
+            throw std::invalid_argument(
+                fmt::format("FDMTFFT::{}: expected {} {}, got {}", where,
+                            n * beam_in, in_unit, in.size()));
+        }
+        if (out.size() < n * beam_out) {
+            throw std::invalid_argument(
+                fmt::format("FDMTFFT::{}: expected at least {} {}, got {}",
+                            where, n * beam_out, out_unit, out.size()));
+        }
+        run_beam_batch(states, stream, m_plan.get_nsamps(),
+                       /*mark_ended=*/false, where, [&](SizeType i, Stream s) {
+                           call(in.subspan(i * beam_in, beam_in),
+                                out.subspan(i * beam_out, beam_out), s);
+                       });
     }
 
     [[nodiscard]] bool on_cpu() const noexcept {
@@ -1039,62 +1095,21 @@ void FDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                              std::span<BeamState* const>(&ptr, 1), stream);
 }
 
-namespace {
-struct FDMTFFTValidGuard {
-    detail::FDMTFFTEngine& eng;
-    FDMTFFTValidGuard(detail::FDMTFFTEngine& e, SizeType n) noexcept : eng(e) {
-        eng.set_valid_nsamps(n);
-    }
-    ~FDMTFFTValidGuard() noexcept {
-        eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
-    }
-    FDMTFFTValidGuard(const FDMTFFTValidGuard&)            = delete;
-    FDMTFFTValidGuard& operator=(const FDMTFFTValidGuard&) = delete;
-};
-} // namespace
-
 void FDMTFFT::execute_tail(std::span<const float> waterfall,
                            SizeType n_tail,
                            std::span<float> dmt,
                            BeamState& state) {
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMTFFT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->m_engine->beam_host_stream(), n_tail, /*mark_ended=*/true,
-        "execute_tail", [&](SizeType /*i*/, Stream /*s*/) {
-            const FDMTFFTValidGuard guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(waterfall, dmt);
-        });
+    m_impl->run_beam_tail(
+        n_tail, state, m_impl->m_engine->beam_host_stream(),
+        [&](Stream) { m_impl->m_engine->execute(waterfall, dmt); });
 }
 void FDMTFFT::execute_tail(std::span<const uint8_t> waterfall_packed,
                            SizeType nbits,
                            SizeType n_tail,
                            std::span<float> dmt,
                            BeamState& state) {
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMTFFT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->m_engine->beam_host_stream(), n_tail, /*mark_ended=*/true,
-        "execute_tail", [&](SizeType /*i*/, Stream /*s*/) {
-            const FDMTFFTValidGuard guard(*m_impl->m_engine, n_tail);
+    m_impl->run_beam_tail(
+        n_tail, state, m_impl->m_engine->beam_host_stream(), [&](Stream) {
             m_impl->m_engine->execute(waterfall_packed, nbits, false, dmt);
         });
 }
@@ -1105,22 +1120,9 @@ void FDMTFFT::execute_tail(DeviceSpan<const float> d_waterfall,
                            Stream stream) {
     m_impl->check_device(d_waterfall, "FDMTFFT::execute_tail");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_tail");
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMTFFT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, n_tail,
-        /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
-            const FDMTFFTValidGuard guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(d_waterfall, d_dmt, s);
-        });
+    m_impl->run_beam_tail(n_tail, state, stream, [&](Stream s) {
+        m_impl->m_engine->execute(d_waterfall, d_dmt, s);
+    });
 }
 void FDMTFFT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                            SizeType nbits,
@@ -1130,53 +1132,20 @@ void FDMTFFT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                            Stream stream) {
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::execute_tail");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_tail");
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMTFFT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, n_tail,
-        /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
-            const FDMTFFTValidGuard guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(d_waterfall_packed, nbits, false, d_dmt,
-                                      s);
-        });
+    m_impl->run_beam_tail(n_tail, state, stream, [&](Stream s) {
+        m_impl->m_engine->execute(d_waterfall_packed, nbits, false, d_dmt, s);
+    });
 }
 
 void FDMTFFT::execute_batch(std::span<const float> waterfalls,
                             std::span<float> dmts,
                             std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
-    const SizeType beam_in =
-        m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps();
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected {} waterfall floats, got {}",
-            n * beam_in, waterfalls.size()));
-    }
-    if (dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected at least {} output floats, got "
-            "{}",
-            n * beam_out, dmts.size()));
-    }
-    m_impl->run_beam_batch(states, m_impl->m_engine->beam_host_stream(),
-                           m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-                           "execute_batch", [&](SizeType i, Stream /*s*/) {
-                               m_impl->m_engine->execute(
-                                   waterfalls.subspan(i * beam_in, beam_in),
-                                   dmts.subspan(i * beam_out, beam_out));
-                           });
+    m_impl->run_batch_checked(
+        waterfalls, dmts,
+        m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps(),
+        "execute_batch", "waterfall floats", "output floats", states,
+        m_impl->m_engine->beam_host_stream(),
+        [&](auto wf, auto out, Stream) { m_impl->m_engine->execute(wf, out); });
 }
 
 void FDMTFFT::execute_batch(DeviceSpan<const float> d_waterfalls,
@@ -1185,64 +1154,26 @@ void FDMTFFT::execute_batch(DeviceSpan<const float> d_waterfalls,
                             Stream stream) {
     m_impl->check_device(d_waterfalls, "FDMTFFT::execute_batch");
     m_impl->check_device(d_dmts, "FDMTFFT::execute_batch");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
-    const SizeType beam_in =
-        m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps();
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (d_waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected {} device waterfall floats, got "
-            "{}",
-            n * beam_in, d_waterfalls.size()));
-    }
-    if (d_dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected at least {} device output "
-            "floats, got {}",
-            n * beam_out, d_dmts.size()));
-    }
-    m_impl->run_beam_batch(states, stream, m_impl->m_plan.get_nsamps(),
-                           /*mark_ended=*/false, "execute_batch",
-                           [&](SizeType i, Stream s) {
-                               m_impl->m_engine->execute(
-                                   d_waterfalls.subspan(i * beam_in, beam_in),
-                                   d_dmts.subspan(i * beam_out, beam_out), s);
-                           });
+    m_impl->run_batch_checked(
+        d_waterfalls, d_dmts,
+        m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps(),
+        "execute_batch", "device waterfall floats", "device output floats",
+        states, stream, [&](auto wf, auto out, Stream s) {
+            m_impl->m_engine->execute(wf, out, s);
+        });
 }
 
 void FDMTFFT::execute_batch(std::span<const uint8_t> waterfalls_packed,
                             SizeType nbits,
                             std::span<float> dmts,
                             std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType rbytes =
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nsamps(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nchans() * rbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected {} packed bytes, got {}",
-            n * beam_in, waterfalls_packed.size()));
-    }
-    if (dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected at least {} output floats, got "
-            "{}",
-            n * beam_out, dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, m_impl->m_engine->beam_host_stream(),
-        m_impl->m_plan.get_nsamps(), /*mark_ended=*/false, "execute_batch",
-        [&](SizeType i, Stream /*s*/) {
-            m_impl->m_engine->execute(
-                waterfalls_packed.subspan(i * beam_in, beam_in), nbits, false,
-                dmts.subspan(i * beam_out, beam_out));
+    m_impl->run_batch_checked(
+        waterfalls_packed, dmts, m_impl->m_plan.get_nchans() * rbytes,
+        "execute_batch", "packed bytes", "output floats", states,
+        m_impl->m_engine->beam_host_stream(), [&](auto wf, auto out, Stream) {
+            m_impl->m_engine->execute(wf, nbits, false, out);
         });
 }
 
@@ -1253,31 +1184,13 @@ void FDMTFFT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
                             Stream stream) {
     m_impl->check_device(d_waterfalls_packed, "FDMTFFT::execute_batch");
     m_impl->check_device(d_dmts, "FDMTFFT::execute_batch");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType rbytes =
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nsamps(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nchans() * rbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (d_waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected {} device packed bytes, got {}",
-            n * beam_in, d_waterfalls_packed.size()));
-    }
-    if (d_dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch: expected at least {} device output "
-            "floats, got {}",
-            n * beam_out, d_dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, stream, m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-        "execute_batch", [&](SizeType i, Stream s) {
-            m_impl->m_engine->execute(
-                d_waterfalls_packed.subspan(i * beam_in, beam_in), nbits, false,
-                d_dmts.subspan(i * beam_out, beam_out), s);
+    m_impl->run_batch_checked(
+        d_waterfalls_packed, d_dmts, m_impl->m_plan.get_nchans() * rbytes,
+        "execute_batch", "device packed bytes", "device output floats", states,
+        stream, [&](auto wf, auto out, Stream s) {
+            m_impl->m_engine->execute(wf, nbits, false, out, s);
         });
 }
 
@@ -1286,33 +1199,13 @@ void FDMTFFT::execute_batch_time_major(
     SizeType nbits,
     std::span<float> dmts,
     std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType sbytes =
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nchans(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nsamps() * sbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (filterbanks_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch_time_major: expected {} packed bytes, got "
-            "{}",
-            n * beam_in, filterbanks_packed.size()));
-    }
-    if (dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch_time_major: expected at least {} output "
-            "floats, got {}",
-            n * beam_out, dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, m_impl->m_engine->beam_host_stream(),
-        m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-        "execute_batch_time_major", [&](SizeType i, Stream /*s*/) {
-            m_impl->m_engine->execute(
-                filterbanks_packed.subspan(i * beam_in, beam_in), nbits, true,
-                dmts.subspan(i * beam_out, beam_out));
+    m_impl->run_batch_checked(
+        filterbanks_packed, dmts, m_impl->m_plan.get_nsamps() * sbytes,
+        "execute_batch_time_major", "packed bytes", "output floats", states,
+        m_impl->m_engine->beam_host_stream(), [&](auto wf, auto out, Stream) {
+            m_impl->m_engine->execute(wf, nbits, true, out);
         });
 }
 
@@ -1325,32 +1218,14 @@ void FDMTFFT::execute_batch_time_major(
     m_impl->check_device(d_filterbanks_packed,
                          "FDMTFFT::execute_batch_time_major");
     m_impl->check_device(d_dmts, "FDMTFFT::execute_batch_time_major");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType sbytes =
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nchans(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nsamps() * sbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (d_filterbanks_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch_time_major: expected {} device packed "
-            "bytes, got {}",
-            n * beam_in, d_filterbanks_packed.size()));
-    }
-    if (d_dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMTFFT::execute_batch_time_major: expected at least {} device "
-            "output floats, got {}",
-            n * beam_out, d_dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, stream, m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-        "execute_batch_time_major", [&](SizeType i, Stream s) {
-            m_impl->m_engine->execute(
-                d_filterbanks_packed.subspan(i * beam_in, beam_in), nbits, true,
-                d_dmts.subspan(i * beam_out, beam_out), s);
+    m_impl->run_batch_checked(
+        d_filterbanks_packed, d_dmts, m_impl->m_plan.get_nsamps() * sbytes,
+        "execute_batch_time_major", "device packed bytes",
+        "device output floats", states, stream,
+        [&](auto wf, auto out, Stream s) {
+            m_impl->m_engine->execute(wf, nbits, true, out, s);
         });
 }
 

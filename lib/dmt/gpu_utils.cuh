@@ -14,7 +14,6 @@
 #include <utility>
 
 #include <fmt/format.h>
-#include <thrust/complex.h>
 #include <thrust/device_vector.h>
 
 #include "dmt/gpu_compat.cuh"
@@ -64,55 +63,15 @@ public:
         cudaError_t code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_runtime_error(code, user_msg, loc)),
-          m_code(static_cast<int>(code)),
-          m_is_runtime(true),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
+        : std::runtime_error(format_runtime_error(code, user_msg, loc)) {}
 
     explicit GPUException(
         cufftResult code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_fft_error(code, user_msg, loc)),
-          m_code(static_cast<int>(code)),
-          m_is_runtime(false),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
-
-    [[nodiscard]] constexpr int code() const noexcept { return m_code; }
-    [[nodiscard]] constexpr bool is_runtime_error() const noexcept {
-        return m_is_runtime;
-    }
-    [[nodiscard]] constexpr const char* file() const noexcept { return m_file; }
-    [[nodiscard]] constexpr uint32_t line() const noexcept { return m_line; }
-    [[nodiscard]] constexpr const char* function() const noexcept {
-        return m_func;
-    }
-    // Not constexpr: libstdc++ 11 (the GCC 11 floor) has no constexpr
-    // std::string, and nvcc host builds with it reject the conversion.
-    [[nodiscard]] std::string_view user_message() const noexcept {
-        return m_user_msg;
-    }
-    [[nodiscard]] std::string error_string() const {
-        return m_is_runtime
-                   ? cudaGetErrorString(static_cast<cudaError_t>(m_code))
-                   : std::string(
-                         fft_error_string(static_cast<cufftResult>(m_code)));
-    }
+        : std::runtime_error(format_fft_error(code, user_msg, loc)) {}
 
 private:
-    int m_code;
-    bool m_is_runtime;
-    const char* m_file;
-    uint32_t m_line;
-    const char* m_func;
-    std::string m_user_msg;
-
     static std::string format_runtime_error(cudaError_t code,
                                             std::string_view user_msg,
                                             const std::source_location& loc) {

@@ -114,7 +114,7 @@ public:
     Impl(Impl&& other) noexcept            = default;
     Impl& operator=(Impl&& other) noexcept = default;
     // Copying shares immutable rates and container (copy-on-write in
-    // set_kill_mask); the copy starts unsealed unless sealed by an engine.
+    // set_kill_mask) and preserves the sealed state.
     Impl(const Impl& other)
         : m_f_min(other.m_f_min),
           m_f_max(other.m_f_max),

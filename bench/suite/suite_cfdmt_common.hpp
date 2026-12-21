@@ -143,9 +143,8 @@ inline void set_counters(benchmark::State& state,
     state.counters["nthreads"] = static_cast<double>(nthreads);
 }
 
-/// The engine's memory (the plan's estimate, compared with the suite budget;
-/// CohFDMT takes no budget of its own) and, for the device check, the engine
-/// with the input and output arrays.
+/// The engine's memory (the plan's estimate, compared with the suite budget)
+/// and, for the device check, the engine with the input and output arrays.
 inline double engine_bytes(const plans::CohFDMTPlan& plan) {
     return static_cast<double>(plan.get_memory_estimate().total());
 }

@@ -57,13 +57,12 @@ namespace dmt::algorithms {
  * timing of the head's channels with the tail's at the node's DM, given the
  * integer delay grids of the children (a least-squares alignment the
  * integer tree approximates by rounding). The shift is band-limited
- * interpolation, which needs a guard of fdmt_fft::kFractionalGuard (64)
- * samples of context on both sides: the overlap-save history grows by the
- * exact support plus the guard, and in valid mode the output lags the input
- * by the guard (get_output_latency()), so that the newest samples of a block
- * serve as look-ahead and streaming equals one long call. Level 0 (the
- * per-channel delay grid) keeps whole-sample boxcars. Output shapes are
- * unchanged.
+ * interpolation, which needs a guard of 64 samples of context on both sides:
+ * the overlap-save history grows by the exact support plus the guard, and in
+ * valid mode the output lags the input by the guard (get_output_latency()), so
+ * that the newest samples of a block serve as look-ahead and streaming equals
+ * one long call. Level 0 (the per-channel delay grid) keeps whole-sample
+ * boxcars. Output shapes are unchanged.
  *
  * `fractional_delays = false` rounds every merge shift as the time-domain
  * FDMT does. That mode exists only for equivalence tests against FDMT
@@ -107,8 +106,8 @@ public:
      * Fourier-domain tree: every merge shifts its head by a real-valued,
      * least-squares delay (a phase ramp, i.e. band-limited interpolation)
      * instead of the rounded integer delay of the time-domain FDMT tree.
-     * Valid mode then lags the input by fdmt_fft::kFractionalGuard samples
-     * (get_output_latency()). `false` rounds the shifts like FDMT and exists
+     * Valid mode then lags the input by 64 samples (get_output_latency()).
+     * `false` rounds the shifts like FDMT and exists
      * only for equivalence tests against FDMT. See the class notes.
      * @param kill_mask Optional per-channel mask (size nchans, 1 = keep,
      * 0 = kill; empty keeps every channel). Killed channels read as zero.
@@ -340,10 +339,9 @@ public:
     /// @brief True if merges use fractional delays (the default; false is
     /// the FDMT-equivalence test mode).
     [[nodiscard]] bool fractional_delays() const noexcept;
-    /// @brief Samples the output lags the input: fdmt_fft::kFractionalGuard
-    /// in valid mode with fractional delays (the interpolation look-ahead),
-    /// else 0. Output sample o of a block is stream time
-    /// block_start - latency + o.
+    /// @brief Samples the output lags the input: 64 samples in valid mode
+    /// with fractional delays (the interpolation look-ahead), else 0. Output
+    /// sample o of a block is stream time block_start - latency + o.
     [[nodiscard]] SizeType get_output_latency() const noexcept;
     /// @brief Leading outputs after construction or reset_history() whose
     /// input history is incomplete (zero-filled), in "valid" and "full"

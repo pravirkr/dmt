@@ -364,15 +364,12 @@ FDMTMemoryUsage FDMTCudaEngine::get_memory_usage() const noexcept {
                 c.tail_buf_offset.size() + c.tail_nsamps.size()) *
                sizeof(int);
     };
-    const auto& sh = m_plan_d.state_shape;
     const auto& g0 = m_plan_d.grids0;
     const SizeType plan_bytes =
         coord_bytes(m_plan_d.coordinates_sum) +
         copy_coord_bytes(m_plan_d.coordinates_copy) +
-        ((sh.nchans.size() + sh.ncoords_sum.size() + sh.ncoords_copy.size() +
-          sh.nsamps.size() + sh.dt_max.size() + g0.dt_grid.size() +
-          g0.ndt.size() + g0.coord_offset.size() + m_level0_box_d.size() +
-          m_level0_order_d.size()) *
+        ((g0.dt_grid.size() + g0.ndt.size() + g0.coord_offset.size() +
+          m_level0_box_d.size() + m_level0_order_d.size()) *
          sizeof(int)) +
         (m_box_w_d.size() * sizeof(float)) +
         (m_box_round_d.size() * sizeof(detail::FDMTBoxRound));
@@ -416,7 +413,8 @@ void FDMTCudaEngine::check_int32_extents(
             throw std::invalid_argument(fmt::format(
                 "FDMT (" DMT_GPU_NAME
                 "): per-beam {} ({} elements) exceeds the 32-bit "
-                "index range of the CUDA backend ({}); use a smaller "
+                "index range of the " DMT_GPU_NAME
+                " backend ({}); use a smaller "
                 "chunk_nsamps or block (nsamps), or fewer DM trials",
                 what, value, kMax));
         }

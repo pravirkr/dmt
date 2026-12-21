@@ -200,6 +200,20 @@ inline constexpr int kLogicalWarp = 32;
 
 // Device code only: the header also reaches host translation units.
 #if defined(__CUDACC__) || defined(__HIPCC__)
+/// Bitwise IEEE-754 representation of a device double via volatile read,
+/// preventing -ffast-math / -ffinite-math-only folding of NaN/Inf checks.
+__device__ __forceinline__ uint64_t double_bits(double x) {
+    const volatile uint64_t bits = std::bit_cast<uint64_t>(x);
+    return bits;
+}
+
+/// Bitwise IEEE-754 float construction via volatile read (HIP -ffast-math
+/// sentinel safety).
+__device__ __forceinline__ float float_from_bits(uint32_t x) {
+    const volatile uint32_t bits = x;
+    return std::bit_cast<float>(static_cast<uint32_t>(bits));
+}
+
 /// Value of lane (lane - delta) of this logical warp (own value below delta).
 /// On HIP, 8-byte values move as two 32-bit shuffles: hip-clang's
 /// 64-bit __shfl overloads are ambiguous for `unsigned long` (LP64

@@ -722,13 +722,7 @@ void bind_plans(py::module_& mod) {
         .def(
             "__eq__",
             [](const plans::CohFDMTMemoryUsage& a,
-               const plans::CohFDMTMemoryUsage& b) {
-                return a.spectrum == b.spectrum && a.waterfall == b.waterfall &&
-                       a.fdmt == b.fdmt && a.workspace == b.workspace &&
-                       a.output == b.output && a.pinned == b.pinned &&
-                       a.host_pinned == b.host_pinned &&
-                       a.host_staging == b.host_staging;
-            },
+               const plans::CohFDMTMemoryUsage& b) { return a == b; },
             py::is_operator())
         .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
             return fmt::format(

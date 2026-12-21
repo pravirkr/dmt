@@ -1,6 +1,5 @@
 #pragma once
 
-#include <algorithm>
 #include <vector>
 
 #include "dmt/common/plans.hpp"
@@ -10,14 +9,6 @@
 #include "dmt/gpu_utils.cuh"
 
 namespace dmt::plans {
-
-struct FDMTShapeD {
-    gpu_utils::PlannedVector<int> nchans;
-    gpu_utils::PlannedVector<int> ncoords_sum;
-    gpu_utils::PlannedVector<int> ncoords_copy;
-    gpu_utils::PlannedVector<int> nsamps;
-    gpu_utils::PlannedVector<int> dt_max;
-};
 
 struct FDMTCoordDPtrs {
     const int* nsamps;
@@ -102,7 +93,6 @@ struct FDMTCoordGridD {
 };
 
 struct FDMTPlanContainerD {
-    FDMTShapeD state_shape;
     FDMTCoordGridD grids0;
     FDMTCoordD coordinates_sum;
     FDMTCoordCopyD coordinates_copy;
@@ -192,25 +182,6 @@ __host__ inline void transfer_fdmt_plan_to_device(const FDMTPlanContainer& plan,
                                                   FDMTPlanContainerD& plan_d) {
     // Built on the host and uploaded once per table (deferrable: see
     // gpu_planned_vector.cuh).
-    const auto niter_size = plan.state_shape.size();
-    std::vector<int> nchans(niter_size);
-    std::vector<int> ncoords_sum(niter_size);
-    std::vector<int> ncoords_copy(niter_size);
-    std::vector<int> nsamps(niter_size);
-    std::vector<int> dt_max(niter_size);
-    for (SizeType i = 0; i < niter_size; ++i) {
-        nchans[i]       = static_cast<int>(plan.state_shape[i].nchans);
-        ncoords_sum[i]  = static_cast<int>(plan.state_shape[i].ncoords_sum);
-        ncoords_copy[i] = static_cast<int>(plan.state_shape[i].ncoords_copy);
-        nsamps[i]       = static_cast<int>(plan.state_shape[i].nsamps);
-        dt_max[i]       = static_cast<int>(plan.state_shape[i].dt_max);
-    }
-    plan_d.state_shape.nchans       = nchans;
-    plan_d.state_shape.ncoords_sum  = ncoords_sum;
-    plan_d.state_shape.ncoords_copy = ncoords_copy;
-    plan_d.state_shape.nsamps       = nsamps;
-    plan_d.state_shape.dt_max       = dt_max;
-    // Grids of the first iteration only.
     const auto& grid_init = plan.grids[0];
     const auto nsubs      = grid_init.size();
     std::vector<int> ndt(nsubs);

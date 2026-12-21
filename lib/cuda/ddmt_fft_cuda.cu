@@ -65,7 +65,6 @@ using fourier_gpu::blocks_for;
 using fourier_gpu::cfma;
 using fourier_gpu::cmul;
 using fourier_gpu::DevBuf;
-using fourier_gpu::fixed_turn;
 using fourier_gpu::grid_y;
 using fourier_gpu::kBlock;
 using fourier_gpu::phase_fixed;
@@ -158,42 +157,8 @@ __global__ void kernel_fill_rows(const HistT* __restrict__ hist,
     }
 }
 
-// Shared-memory 32x32 tiled transpose of one R2C strip:
-// in[cnt_a][n_bins] -> out_t[n_bins][nact] at columns [a0, a0 + cnt_a).
-__global__ void kernel_transpose_spec_strip(const float2* __restrict__ in,
-                                            float2* __restrict__ out_t,
-                                            int64_t a0,
-                                            int64_t cnt_a,
-                                            int64_t nact,
-                                            int64_t n_bins) {
-    __shared__ float2 tile[kTile][kTile + 1];
-    const auto k0       = static_cast<int64_t>(blockIdx.x) * kTile;
-    const auto na_tiles = static_cast<int64_t>((cnt_a + kTile - 1) / kTile);
-    for (int64_t ab = blockIdx.y; ab < na_tiles; ab += gridDim.y) {
-        const auto ar0 = ab * kTile;
-        __syncthreads();
-        for (int r = static_cast<int>(threadIdx.y); r < kTile; r += kTileRows) {
-            const auto a = ar0 + r;
-            const auto k = k0 + static_cast<int64_t>(threadIdx.x);
-            if (a < cnt_a && k < n_bins) {
-                tile[r][threadIdx.x] = in[(a * n_bins) + k];
-            }
-        }
-        __syncthreads();
-        for (int r = static_cast<int>(threadIdx.y); r < kTile; r += kTileRows) {
-            const auto k = k0 + r;
-            const auto a = ar0 + static_cast<int64_t>(threadIdx.x);
-            if (k < n_bins && a < cnt_a) {
-                out_t[(k * nact) + a0 + a] = tile[threadIdx.x][r];
-            }
-        }
-    }
-}
-
 // Fused half-length C2C(N/2) real-FFT unpack + 32x32 mirror-pair transpose +
 // deterministic per-32-channel-tile FP64 L1/DC partial reduction.
-// Eliminates cuFFT's R2C postprocess_kernel, m_r2c_spec_d, and full-spectrum
-// kernel_bin_stats read (leaving only a <0.1 ms reduction over n_a_tiles).
 __global__ void kernel_unpack_transpose_stats(const float2* __restrict__ z_in,
                                               float2* __restrict__ out_t,
                                               double* __restrict__ part_l1,
@@ -344,80 +309,14 @@ __global__ void kernel_bin_stats_reduce(const double* __restrict__ part_l1,
         __syncthreads();
     }
     if (tid == 0) {
-        const double total = s_a[0];
-        if (!isfinite(total)) {
-            bin_exp[k] = isnan(total) ? kBinNaN
-                                      : (total < 0.0 ? kBinNegInf : kBinPosInf);
-        } else if (!(total > 0.0)) {
-            bin_exp[k] = kBinZero;
-        } else {
-            int exp2 = 0;
-            frexp(total, &exp2);
-            bin_exp[k] = 42 - exp2;
-        }
-    }
-}
-
-// One-time per-segment bin statistics over coalesced spec_t[n_bins][nact]:
-//   - k == 0: exact FP64 complex sum -> dc_sum[0]
-//   - k > 0:  exact FP64 L1 norm -> power-of-two exponent e_k = 42 - exp2
-//             (or kBinZero / kBinNaN / kBinPosInf / kBinNegInf) -> bin_exp[k]
-__global__ void kernel_bin_stats(const float2* __restrict__ spec_t,
-                                 int* __restrict__ bin_exp,
-                                 double2* __restrict__ dc_sum,
-                                 int nact,
-                                 int64_t n_bins) {
-    __shared__ double s_a[kStatsThr];
-    __shared__ double s_b[kStatsThr];
-    const auto k  = static_cast<int64_t>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (k >= n_bins) {
-        return;
-    }
-    const float2* __restrict__ row = spec_t + (k * nact);
-    if (k == 0) {
-        double rx = 0.0;
-        double ry = 0.0;
-        for (int a = tid; a < nact; a += kStatsThr) {
-            const float2 xv = row[a];
-            rx += static_cast<double>(xv.x);
-            ry += static_cast<double>(xv.y);
-        }
-        s_a[tid] = rx;
-        s_b[tid] = ry;
-        __syncthreads();
-        for (int o = kStatsThr / 2; o > 0; o >>= 1) {
-            if (tid < o) {
-                s_a[tid] += s_a[tid + o];
-                s_b[tid] += s_b[tid + o];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            dc_sum[0]  = {s_a[0], s_b[0]};
-            bin_exp[0] = 0;
-        }
-        return;
-    }
-    double part = 0.0;
-    for (int a = tid; a < nact; a += kStatsThr) {
-        const float2 xv = row[a];
-        part +=
-            fabs(static_cast<double>(xv.x)) + fabs(static_cast<double>(xv.y));
-    }
-    s_a[tid] = part;
-    __syncthreads();
-    for (int o = kStatsThr / 2; o > 0; o >>= 1) {
-        if (tid < o) {
-            s_a[tid] += s_a[tid + o];
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        const double total = s_a[0];
-        if (!isfinite(total)) {
-            bin_exp[k] = isnan(total) ? kBinNaN
-                                      : (total < 0.0 ? kBinNegInf : kBinPosInf);
+        const double total        = s_a[0];
+        const uint64_t bits       = gpu_compat::double_bits(total);
+        const uint64_t mag        = bits & 0x7FFFFFFFFFFFFFFFULL;
+        constexpr uint64_t kInf64 = 0x7FF0000000000000ULL;
+        if (mag >= kInf64) {
+            bin_exp[k] = mag > kInf64 ? kBinNaN
+                                      : ((bits >> 63U) != 0ULL ? kBinNegInf
+                                                               : kBinPosInf);
         } else if (!(total > 0.0)) {
             bin_exp[k] = kBinZero;
         } else {
@@ -612,11 +511,20 @@ __global__ void __launch_bounds__(kSpreadThr, 1)
 
     const int e_k = bin_exp[k];
     if (e_k >= kBinNegInf) {
+#if defined(DMT_ENABLE_HIP)
+        const float fill = gpu_compat::float_from_bits(
+            e_k == kBinZero
+                ? 0x00000000U
+                : (e_k == kBinNaN
+                       ? 0x7FC00000U
+                       : (e_k == kBinPosInf ? 0x7F800000U : 0xFF800000U)));
+#else
         const float fill =
             (e_k == kBinZero)
                 ? 0.0F
                 : (e_k == kBinNaN ? nanf("")
                                   : (e_k == kBinPosInf ? INFINITY : -INFINITY));
+#endif
         for (int j = tid; j < nf; j += nthr) {
             dst[j] = {fill, fill};
         }
@@ -956,11 +864,10 @@ struct GpuGeometry {
     SizeType n_bins{};
     SizeType ch_slab{};
     SizeType strip_elems{utils::kTargetFFTStripElems};
-    utils::BatchedCUFFT r2c;      // padded-strip R2C (odd N fallback)
     utils::BatchedCUFFT half;     // even N: in-place C2CForward(N/2)
     utils::BatchedCUFFT half_inv; // even N NUFFT: in-place C2CBackward(N/2)
-    utils::BatchedCUFFT c2r; // padded-strip C2R (odd N / brute / tiny b_nu)
-    unsigned long long s1{}; // phase_fixed(1, N)
+    utils::BatchedCUFFT c2r;      // padded-strip C2R (brute / tiny b_nu)
+    unsigned long long s1{};      // phase_fixed(1, N)
     // One strip-mined batched C2C over the n_bins fine grids per distinct nf.
     std::map<SizeType, utils::BatchedCUFFT> nu;
     std::vector<DevBuf<unsigned long long>> xr; // per run: [nact]
@@ -972,7 +879,6 @@ struct GpuGeometry {
         if (bytes == 0 || ptr == nullptr) {
             return;
         }
-        r2c.set_work_area(ptr, bytes);
         half.set_work_area(ptr, bytes);
         half_inv.set_work_area(ptr, bytes);
         c2r.set_work_area(ptr, bytes);
@@ -1114,11 +1020,10 @@ public:
         for (const auto& r : m_runs) {
             plan += r->inv_psi.bytes() + r->coef.bytes();
         }
-        SizeType transform = m_rows_d.bytes() + m_r2c_spec_d.bytes() +
-                             m_spec_d.bytes() + m_out_spec_d.bytes() +
-                             m_grids_d.bytes() + m_bin_exp_d.bytes() +
-                             m_dc_sum_d.bytes() + m_stat_l1_d.bytes() +
-                             m_stat_dc_d.bytes() + m_cufft_work.bytes();
+        SizeType transform =
+            m_rows_d.bytes() + m_spec_d.bytes() + m_out_spec_d.bytes() +
+            m_grids_d.bytes() + m_bin_exp_d.bytes() + m_dc_sum_d.bytes() +
+            m_stat_l1_d.bytes() + m_stat_dc_d.bytes() + m_cufft_work.bytes();
         for (const auto& [n, g] : m_geos) {
             transform += g.table_bytes();
         }
@@ -1637,7 +1542,6 @@ private:
     DevBuf<unsigned> m_active_d;
     DevBuf<uint8_t> m_kill_d;
     DevBuf<float> m_rows_d;       // strip-mined fill rows, then C2R output
-    DevBuf<float2> m_r2c_spec_d;  // strip-mined R2C output before transpose
     DevBuf<float2> m_spec_d;      // transposed [n_bins][nact] channel spectra
     DevBuf<float2> m_out_spec_d;  // per-run / brute-batch [out_rows][n_bins]
     DevBuf<float2> m_grids_d;     // bin-chunked NUFFT fine grids [B_nu][nf]
@@ -1948,12 +1852,10 @@ private:
         buf.reserve(n);
     }
 
-    static SizeType nu_batch_rows(SizeType nb,
-                                  SizeType nf,
-                                  SizeType strip_elems,
-                                  bool use_half) noexcept {
+    static SizeType
+    nu_batch_rows(SizeType nb, SizeType nf, SizeType strip_elems) noexcept {
         const SizeType raw = utils::strip_batch_rows(nb, nf, strip_elems);
-        if (use_half && raw < nb && raw >= 2) {
+        if (raw < nb && raw >= 2) {
             return (raw / 2) * 2;
         }
         return raw;
@@ -1962,20 +1864,20 @@ private:
     static SizeType
     fwd_batch_rows(SizeType slab, SizeType n, SizeType strip_elems) noexcept {
         const SizeType raw = utils::strip_batch_rows(slab, n, strip_elems);
-        if (n % 2 == 0) {
-            if (raw >= slab) {
-                return slab;
-            }
-            return std::max<SizeType>(kTile,
-                                      (raw / static_cast<SizeType>(kTile)) *
-                                          static_cast<SizeType>(kTile));
+        if (raw >= slab) {
+            return slab;
         }
-        return raw;
+        return std::max<SizeType>(kTile, (raw / static_cast<SizeType>(kTile)) *
+                                             static_cast<SizeType>(kTile));
     }
 
     GpuGeometry& geometry(SizeType n,
                           SizeType ch_slab     = 0,
                           SizeType strip_elems = utils::kTargetFFTStripElems) {
+        if (n % 2 != 0) {
+            throw std::logic_error("DDMTFFT (" DMT_GPU_NAME
+                                   "): requires an even FFT length");
+        }
         constexpr SizeType kMaxGeometries = 4;
         const SizeType want_slab =
             (ch_slab > 0 && ch_slab < m_nact) ? ch_slab : m_nact;
@@ -2004,18 +1906,16 @@ private:
                 g.n_bins            = (n / 2) + 1;
                 g.ch_slab           = want_slab;
                 g.strip_elems       = strip_elems;
-                const bool use_half = (n % 2 == 0);
                 const SizeType rbat = fwd_batch_rows(want_slab, n, strip_elems);
                 const SizeType c2r_b =
                     std::min(m_out_rows, utils::strip_batch_rows(m_out_rows, n,
                                                                  strip_elems));
                 bool any_half_inv = false;
-                bool need_c2r     = !use_half || !m_brute_rows.empty();
+                bool need_c2r     = !m_brute_rows.empty();
                 for (const auto& run : m_runs) {
-                    const SizeType b_nu =
-                        nu_batch_rows(g.n_bins, run->plan->fine_grid(),
-                                      strip_elems, use_half);
-                    if (use_half && b_nu >= 2) {
+                    const SizeType b_nu = nu_batch_rows(
+                        g.n_bins, run->plan->fine_grid(), strip_elems);
+                    if (b_nu >= 2) {
                         any_half_inv = true;
                     } else {
                         need_c2r = true;
@@ -2023,14 +1923,9 @@ private:
                 }
                 SizeType need_grid = 0;
                 if (defer) {
-                    const SizeType fwd_work =
-                        use_half ? utils::query_batched_workspace_bytes(
-                                       utils::FFTKind::kC2CForward, n / 2, rbat,
-                                       rbat, m_device_id)
-                                 : utils::query_batched_workspace_bytes(
-                                       utils::FFTKind::kR2C, n, rbat, rbat,
-                                       m_device_id);
-                    g.max_fft_work = fwd_work;
+                    g.max_fft_work = utils::query_batched_workspace_bytes(
+                        utils::FFTKind::kC2CForward, n / 2, rbat, rbat,
+                        m_device_id);
                     if (any_half_inv) {
                         g.max_fft_work =
                             std::max(g.max_fft_work,
@@ -2049,7 +1944,7 @@ private:
                     for (const auto& run : m_runs) {
                         const auto nf = run->plan->fine_grid();
                         const SizeType b_nu =
-                            nu_batch_rows(g.n_bins, nf, strip_elems, use_half);
+                            nu_batch_rows(g.n_bins, nf, strip_elems);
                         if (!seen_nf.contains(nf)) {
                             const SizeType w =
                                 utils::query_batched_workspace_bytes(
@@ -2066,17 +1961,11 @@ private:
                         g.brute.reserve(m_brute_rows.size() * m_nact);
                     }
                 } else {
-                    if (use_half) {
-                        g.half = utils::BatchedCUFFT(
-                            utils::FFTKind::kC2CForward, n / 2, rbat, rbat,
-                            m_device_id, 0, n / 2);
-                        g.s1 = phase_fixed(1.0, n);
-                    } else {
-                        g.r2c = utils::BatchedCUFFT(utils::FFTKind::kR2C, n,
-                                                    rbat, rbat, m_device_id);
-                    }
-                    g.max_fft_work = use_half ? g.half.max_workspace_bytes()
-                                              : g.r2c.max_workspace_bytes();
+                    g.half =
+                        utils::BatchedCUFFT(utils::FFTKind::kC2CForward, n / 2,
+                                            rbat, rbat, m_device_id, 0, n / 2);
+                    g.s1           = phase_fixed(1.0, n);
+                    g.max_fft_work = g.half.max_workspace_bytes();
                     if (any_half_inv) {
                         g.half_inv = utils::BatchedCUFFT(
                             utils::FFTKind::kC2CBackward, n / 2, c2r_b, c2r_b,
@@ -2095,8 +1984,8 @@ private:
                     for (const auto& run : m_runs) {
                         const auto nf = run->plan->fine_grid();
                         if (!g.nu.contains(nf)) {
-                            const SizeType b_nu = nu_batch_rows(
-                                g.n_bins, nf, strip_elems, use_half);
+                            const SizeType b_nu =
+                                nu_batch_rows(g.n_bins, nf, strip_elems);
                             g.nu.emplace(nf,
                                          utils::BatchedCUFFT(
                                              utils::FFTKind::kC2CBackward, nf,
@@ -2137,8 +2026,7 @@ private:
                 // growing any of them so an OOM rolls back cleanly.
                 const SizeType need_rows =
                     (need_c2r ? std::max(rbat, c2r_b) : rbat) * n;
-                const SizeType need_r2c_spec = use_half ? 0 : (rbat * g.n_bins);
-                const SizeType need_spec     = want_slab * g.n_bins;
+                const SizeType need_spec = want_slab * g.n_bins;
                 const SizeType out_rows_pad =
                     ((m_out_rows + c2r_b - 1) / c2r_b) * c2r_b;
                 const SizeType need_out =
@@ -2149,9 +2037,8 @@ private:
                     (want_slab + static_cast<SizeType>(kTile) - 1) /
                     static_cast<SizeType>(kTile);
                 const SizeType need_sl1 =
-                    (!m_runs.empty() && use_half) ? (g.n_bins * n_a_tiles) : 0;
-                const SizeType need_sdc =
-                    (!m_runs.empty() && use_half) ? n_a_tiles : 0;
+                    !m_runs.empty() ? (g.n_bins * n_a_tiles) : 0;
+                const SizeType need_sdc = !m_runs.empty() ? n_a_tiles : 0;
                 const SizeType need_work =
                     std::max(m_cufft_work.bytes(), g.max_fft_work);
                 const auto delta = [](SizeType req, SizeType cap,
@@ -2160,8 +2047,6 @@ private:
                 };
                 const SizeType extra_bytes =
                     delta(need_rows, m_rows_d.capacity(), sizeof(float)) +
-                    delta(need_r2c_spec, m_r2c_spec_d.capacity(),
-                          sizeof(float2)) +
                     delta(need_spec, m_spec_d.capacity(), sizeof(float2)) +
                     delta(need_out, m_out_spec_d.capacity(), sizeof(float2)) +
                     delta(need_grid, m_grids_d.capacity(), sizeof(float2)) +
@@ -2177,9 +2062,6 @@ private:
                         extra_bytes, before, gpu_utils::kAdviceBudget);
                 }
                 m_rows_d.reserve_zeroed(need_rows);
-                if (need_r2c_spec > 0) {
-                    m_r2c_spec_d.reserve(need_r2c_spec);
-                }
                 m_spec_d.reserve(need_spec);
                 m_out_spec_d.reserve_zeroed(need_out);
                 if (need_grid > 0) {
@@ -2238,17 +2120,16 @@ private:
             const SizeType slab =
                 cached ? m_geos.at(n).ch_slab : std::min(ch_slab, m_nact);
             const SizeType se = cached ? m_geos.at(n).strip_elems : strip_elems;
-            const bool use_half = (n % 2 == 0);
-            const SizeType nb   = (n / 2) + 1;
+            const SizeType nb = (n / 2) + 1;
             const SizeType rbat = fwd_batch_rows(slab, n, se);
             const SizeType cbat = std::min(
                 m_out_rows, utils::strip_batch_rows(m_out_rows, n, se));
             bool any_half_inv = false;
-            bool need_c2r     = !use_half || !m_brute_rows.empty();
+            bool need_c2r     = !m_brute_rows.empty();
             for (const auto& run : m_runs) {
                 const SizeType b_nu =
-                    nu_batch_rows(nb, run->plan->fine_grid(), se, use_half);
-                if (use_half && b_nu >= 2) {
+                    nu_batch_rows(nb, run->plan->fine_grid(), se);
+                if (b_nu >= 2) {
                     any_half_inv = true;
                 } else {
                     need_c2r = true;
@@ -2256,8 +2137,7 @@ private:
             }
             const SizeType rows =
                 (need_c2r ? std::max(rbat, cbat) : rbat) * n * sizeof(float);
-            const SizeType r2csp = use_half ? 0 : (rbat * nb * sizeof(float2));
-            const SizeType spec  = slab * nb * sizeof(float2);
+            const SizeType spec    = slab * nb * sizeof(float2);
             const SizeType out_pad = ((m_out_rows + cbat - 1) / cbat) * cbat;
             const SizeType outsp =
                 out_pad * (need_c2r ? nb : (n / 2)) * sizeof(float2);
@@ -2265,13 +2145,11 @@ private:
             const SizeType dcs  = m_runs.empty() ? 0 : sizeof(double2);
             const SizeType n_at = (slab + static_cast<SizeType>(kTile) - 1) /
                                   static_cast<SizeType>(kTile);
-            const SizeType sl1  = (!m_runs.empty() && use_half)
-                                      ? (nb * n_at * sizeof(double))
-                                      : 0;
-            const SizeType sdc =
-                (!m_runs.empty() && use_half) ? (n_at * sizeof(double2)) : 0;
-            SizeType grids       = 0;
-            const auto u         = memory_usage();
+            const SizeType sl1 =
+                !m_runs.empty() ? (nb * n_at * sizeof(double)) : 0;
+            const SizeType sdc = !m_runs.empty() ? (n_at * sizeof(double2)) : 0;
+            SizeType grids     = 0;
+            const auto u       = memory_usage();
             SizeType prev_tables = 0;
             for (const auto& [k, g] : m_geos) {
                 prev_tables += g.table_bytes();
@@ -2279,13 +2157,9 @@ private:
             SizeType new_tables = 0;
             SizeType new_work   = m_cufft_work.bytes();
             if (!cached) {
-                const SizeType fwd_work =
-                    use_half
-                        ? utils::query_batched_workspace_bytes(
-                              utils::FFTKind::kC2CForward, n / 2, rbat, rbat,
-                              m_device_id)
-                        : utils::query_batched_workspace_bytes(
-                              utils::FFTKind::kR2C, n, rbat, rbat, m_device_id);
+                const SizeType fwd_work = utils::query_batched_workspace_bytes(
+                    utils::FFTKind::kC2CForward, n / 2, rbat, rbat,
+                    m_device_id);
                 new_work = std::max(new_work, fwd_work);
                 if (any_half_inv) {
                     new_work =
@@ -2302,7 +2176,7 @@ private:
                 std::map<SizeType, SizeType> seen_nf;
                 for (const auto& run : m_runs) {
                     const auto nf       = run->plan->fine_grid();
-                    const SizeType b_nu = nu_batch_rows(nb, nf, se, use_half);
+                    const SizeType b_nu = nu_batch_rows(nb, nf, se);
                     grids = std::max(grids, b_nu * nf * sizeof(float2));
                     if (!seen_nf.contains(nf)) {
                         seen_nf[nf] = utils::query_batched_workspace_bytes(
@@ -2317,12 +2191,11 @@ private:
             } else {
                 for (const auto& run : m_runs) {
                     const auto nf       = run->plan->fine_grid();
-                    const SizeType b_nu = nu_batch_rows(nb, nf, se, use_half);
+                    const SizeType b_nu = nu_batch_rows(nb, nf, se);
                     grids = std::max(grids, b_nu * nf * sizeof(float2));
                 }
             }
             const SizeType max_bufs = std::max(m_rows_d.bytes(), rows) +
-                                      std::max(m_r2c_spec_d.bytes(), r2csp) +
                                       std::max(m_spec_d.bytes(), spec) +
                                       std::max(m_out_spec_d.bytes(), outsp) +
                                       std::max(m_grids_d.bytes(), grids) +
@@ -2633,8 +2506,7 @@ private:
                      cudaStream_t st) {
         const auto nb       = static_cast<int64_t>(g.n_bins);
         const float inv_n   = 1.0F / static_cast<float>(g.n_fft);
-        const bool use_half = static_cast<bool>(g.half);
-        const SizeType rbat = use_half ? g.half.batch_rows : g.r2c.batch_rows;
+        const SizeType rbat = g.half.batch_rows;
         const SizeType slab_step =
             g.ch_slab > 0 ? g.ch_slab : std::max<SizeType>(m_nact, 1);
 
@@ -2705,57 +2577,30 @@ private:
                         }
                     },
                     "DDMTFFT (" DMT_GPU_NAME ")");
-                if (use_half) {
-                    g.half.execute_strip(
-                        cuda::std::span<ComplexTypeGPU>(
-                            reinterpret_cast<ComplexTypeGPU*>(m_rows_d.data()),
-                            rbat * (g.n_fft / 2)),
-                        rbat, st);
-                    const dim3 tgrid(
-                        blocks_for(n_pairs, kTile),
-                        grid_y((static_cast<int64_t>(cnt_a) + kTile - 1) /
-                               kTile));
-                    const dim3 tblock(kTile, kTileRows);
-                    kernel_unpack_transpose_stats<<<tgrid, tblock, 0, st>>>(
-                        reinterpret_cast<const float2*>(m_rows_d.data()),
-                        m_spec_d.data(),
-                        m_runs.empty() ? nullptr : m_stat_l1_d.data(),
-                        m_runs.empty() ? nullptr : m_stat_dc_d.data(),
-                        static_cast<int64_t>(a0), static_cast<int64_t>(cnt_a),
-                        static_cast<int64_t>(slab_nact), half_m, n_a_tiles,
-                        g.s1);
-                } else {
-                    g.r2c.execute_strip(
-                        cuda::std::span<float>(m_rows_d.data(), rbat * g.n_fft),
-                        cuda::std::span<ComplexTypeGPU>(
-                            reinterpret_cast<ComplexTypeGPU*>(
-                                m_r2c_spec_d.data()),
-                            rbat * g.n_bins),
-                        rbat, st);
-                    const dim3 tgrid(
-                        blocks_for(nb, kTile),
-                        grid_y((static_cast<int64_t>(cnt_a) + kTile - 1) /
-                               kTile));
-                    const dim3 tblock(kTile, kTileRows);
-                    kernel_transpose_spec_strip<<<tgrid, tblock, 0, st>>>(
-                        m_r2c_spec_d.data(), m_spec_d.data(),
-                        static_cast<int64_t>(a0), static_cast<int64_t>(cnt_a),
-                        static_cast<int64_t>(slab_nact), nb);
-                }
+                g.half.execute_strip(
+                    cuda::std::span<ComplexTypeGPU>(
+                        reinterpret_cast<ComplexTypeGPU*>(m_rows_d.data()),
+                        rbat * (g.n_fft / 2)),
+                    rbat, st);
+                const dim3 tgrid(
+                    blocks_for(n_pairs, kTile),
+                    grid_y((static_cast<int64_t>(cnt_a) + kTile - 1) / kTile));
+                const dim3 tblock(kTile, kTileRows);
+                kernel_unpack_transpose_stats<<<tgrid, tblock, 0, st>>>(
+                    reinterpret_cast<const float2*>(m_rows_d.data()),
+                    m_spec_d.data(),
+                    m_runs.empty() ? nullptr : m_stat_l1_d.data(),
+                    m_runs.empty() ? nullptr : m_stat_dc_d.data(),
+                    static_cast<int64_t>(a0), static_cast<int64_t>(cnt_a),
+                    static_cast<int64_t>(slab_nact), half_m, n_a_tiles, g.s1);
             }
             // 2. Finalize per-bin power-of-two scale + DC sum.
             if (!m_runs.empty()) {
                 const dim3 stgrid(static_cast<unsigned>(g.n_bins));
                 gpu_utils::check_kernel_launch_params(stgrid, dim3(kStatsThr));
-                if (use_half) {
-                    kernel_bin_stats_reduce<<<stgrid, kStatsThr, 0, st>>>(
-                        m_stat_l1_d.data(), m_stat_dc_d.data(),
-                        m_bin_exp_d.data(), m_dc_sum_d.data(), n_a_tiles, nb);
-                } else {
-                    kernel_bin_stats<<<stgrid, kStatsThr, 0, st>>>(
-                        m_spec_d.data(), m_bin_exp_d.data(), m_dc_sum_d.data(),
-                        static_cast<int>(slab_nact), nb);
-                }
+                kernel_bin_stats_reduce<<<stgrid, kStatsThr, 0, st>>>(
+                    m_stat_l1_d.data(), m_stat_dc_d.data(), m_bin_exp_d.data(),
+                    m_dc_sum_d.data(), n_a_tiles, nb);
             }
             // 3. Per-run bin-chunked NUFFT -> deconv -> immediate C2R + trim.
             for (SizeType q = 0; q < m_runs.size(); ++q) {
@@ -2766,7 +2611,39 @@ private:
                 const SizeType b_nu     = nu_plan.batch_rows;
                 const auto tile_cells   = std::min(nf, spread_tile_cells());
                 const auto smem_bytes   = spread_smem_bytes(nf);
-                const bool use_half_c2r = use_half && b_nu >= 2;
+                const bool use_half_c2r = b_nu >= 2;
+                const bool is_u64       = use_u64_spread();
+                const auto launch_sp    = [&](dim3 sgrid, int64_t k_base,
+                                              int64_t np_arg, int64_t hm_arg) {
+                    gpu_utils::check_kernel_launch_params(sgrid,
+                                                          dim3(kSpreadThr));
+                    dispatch_width(p.width(), [&](auto w) {
+                        constexpr int kW = decltype(w)::value;
+                        if (is_u64) {
+                            kernel_nufft_spread<kW, true>
+                                <<<sgrid, kSpreadThr, smem_bytes, st>>>(
+                                    m_spec_d.data(), m_bin_exp_d.data(),
+                                    m_dc_sum_d.data(), g.xr[q].data() + c0,
+                                    g.sr[q].data() + c0, run.coef.data(),
+                                    m_grids_d.data(),
+                                    static_cast<int>(slab_nact), k_base,
+                                    static_cast<int>(nf),
+                                    static_cast<int>(tile_cells), np_arg,
+                                    hm_arg);
+                        } else {
+                            kernel_nufft_spread<kW, false>
+                                <<<sgrid, kSpreadThr, smem_bytes, st>>>(
+                                    m_spec_d.data(), m_bin_exp_d.data(),
+                                    m_dc_sum_d.data(), g.xr[q].data() + c0,
+                                    g.sr[q].data() + c0, run.coef.data(),
+                                    m_grids_d.data(),
+                                    static_cast<int>(slab_nact), k_base,
+                                    static_cast<int>(nf),
+                                    static_cast<int>(tile_cells), np_arg,
+                                    hm_arg);
+                        }
+                    });
+                };
                 if (use_half_c2r) {
                     const SizeType p_batch =
                         (b_nu >= g.n_bins) ? static_cast<SizeType>(n_pairs)
@@ -2779,38 +2656,9 @@ private:
                             (kp0 + np == static_cast<SizeType>(n_pairs)) &&
                             (half_m % 2 == 0);
                         const SizeType kb = has_mid ? (2 * np - 1) : (2 * np);
-                        const dim3 sgrid(static_cast<unsigned>(kb));
-                        gpu_utils::check_kernel_launch_params(sgrid,
-                                                              dim3(kSpreadThr));
-                        const bool is_u64 = use_u64_spread();
-                        dispatch_width(p.width(), [&](auto w) {
-                            constexpr int kW = decltype(w)::value;
-                            if (is_u64) {
-                                kernel_nufft_spread<kW, true>
-                                    <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                        m_spec_d.data(), m_bin_exp_d.data(),
-                                        m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                        g.sr[q].data() + c0, run.coef.data(),
-                                        m_grids_d.data(),
-                                        static_cast<int>(slab_nact),
-                                        static_cast<int64_t>(kp0),
-                                        static_cast<int>(nf),
-                                        static_cast<int>(tile_cells),
-                                        static_cast<int64_t>(np), half_m);
-                            } else {
-                                kernel_nufft_spread<kW, false>
-                                    <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                        m_spec_d.data(), m_bin_exp_d.data(),
-                                        m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                        g.sr[q].data() + c0, run.coef.data(),
-                                        m_grids_d.data(),
-                                        static_cast<int>(slab_nact),
-                                        static_cast<int64_t>(kp0),
-                                        static_cast<int>(nf),
-                                        static_cast<int>(tile_cells),
-                                        static_cast<int64_t>(np), half_m);
-                            }
-                        });
+                        launch_sp(dim3(static_cast<unsigned>(kb)),
+                                  static_cast<int64_t>(kp0),
+                                  static_cast<int64_t>(np), half_m);
                         nu_plan.execute_strip(
                             cuda::std::span<ComplexTypeGPU>(
                                 reinterpret_cast<ComplexTypeGPU*>(
@@ -2834,36 +2682,8 @@ private:
                 } else {
                     for (SizeType k0 = 0; k0 < g.n_bins; k0 += b_nu) {
                         const SizeType kb = std::min(b_nu, g.n_bins - k0);
-                        const dim3 sgrid(static_cast<unsigned>(kb));
-                        gpu_utils::check_kernel_launch_params(sgrid,
-                                                              dim3(kSpreadThr));
-                        const bool is_u64 = use_u64_spread();
-                        dispatch_width(p.width(), [&](auto w) {
-                            constexpr int kW = decltype(w)::value;
-                            if (is_u64) {
-                                kernel_nufft_spread<kW, true>
-                                    <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                        m_spec_d.data(), m_bin_exp_d.data(),
-                                        m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                        g.sr[q].data() + c0, run.coef.data(),
-                                        m_grids_d.data(),
-                                        static_cast<int>(slab_nact),
-                                        static_cast<int64_t>(k0),
-                                        static_cast<int>(nf),
-                                        static_cast<int>(tile_cells), 0, 0);
-                            } else {
-                                kernel_nufft_spread<kW, false>
-                                    <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                        m_spec_d.data(), m_bin_exp_d.data(),
-                                        m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                        g.sr[q].data() + c0, run.coef.data(),
-                                        m_grids_d.data(),
-                                        static_cast<int>(slab_nact),
-                                        static_cast<int64_t>(k0),
-                                        static_cast<int>(nf),
-                                        static_cast<int>(tile_cells), 0, 0);
-                            }
-                        });
+                        launch_sp(dim3(static_cast<unsigned>(kb)),
+                                  static_cast<int64_t>(k0), 0, 0);
                         nu_plan.execute_strip(
                             cuda::std::span<ComplexTypeGPU>(
                                 reinterpret_cast<ComplexTypeGPU*>(

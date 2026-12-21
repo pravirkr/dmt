@@ -58,9 +58,6 @@ struct DelayModel {
     std::vector<double> rate;          // per channel, samples per pc/cm^3
     std::vector<std::uint32_t> active; // unmasked channel indices
     std::vector<UniformRun> runs;      // cover dm in order
-    bool uniform{false};               // one run covers the whole grid
-    double dm0{0.0};                   // uniform: first trial
-    double ddm{0.0};                   // uniform: spacing
     double max_tau{0.0};               // samples: largest |tau|
     SizeType offset{0};                // DDMTPlan::get_time_offset()
     SizeType guard{0};
@@ -208,11 +205,6 @@ private:
             }
             runs.push_back(r);
             i = j + 1;
-        }
-        uniform = runs.size() == 1;
-        if (uniform) {
-            dm0 = runs[0].dm0;
-            ddm = runs[0].ddm;
         }
     }
 };

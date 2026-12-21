@@ -17,9 +17,6 @@
 #include <fmt/format.h>
 #include <omp.h>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
 #if defined(__AVX__)
 #include "dmt/x86_intrinsics.hpp"
 #endif

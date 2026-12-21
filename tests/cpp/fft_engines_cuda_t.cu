@@ -697,6 +697,16 @@ TEST_CASE("FDMTFFT GPU execute_tail ends the stream", "[fdmt_fft_gpu][gpu]") {
         CHECK(to_host(out_a) == to_host(out_b));
         CHECK_THROWS_AS(a.execute(dcspan(d_zero), dspan(out_a)),
                         std::logic_error);
+        // reset_history() clears the tail EOF position so a new stream matches
+        // a fresh engine.
+        a.reset_history();
+        b.reset_history();
+        const auto fresh = noise(64 * 1024, 17);
+        thrust::device_vector<float> d_fresh(fresh.begin(), fresh.end());
+        a.execute(dcspan(d_fresh), dspan(out_a));
+        b.execute(dcspan(d_fresh), dspan(out_b));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(to_host(out_a) == to_host(out_b));
     }
 }
 

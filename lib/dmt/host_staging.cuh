@@ -257,4 +257,54 @@ private:
     cudaEvent_t m_done[kBuffers]{};
 };
 
+/// Lazily and transactionally allocates device copies of per-group host input
+/// buffers and an optional output buffer, rolling back newly allocated buffers
+/// on OOM so partial allocations never leak or skew host-staging accounting.
+template <typename RawVec, typename OutBuf, typename GroupBytesFn>
+inline void allocate_staged_buffers(RawVec& raw,
+                                    const GroupBytesFn& group_bytes,
+                                    OutBuf* out_buf,
+                                    SizeType out_elems,
+                                    std::string_view what,
+                                    std::string_view advice) {
+    SizeType need = 0;
+    for (SizeType g = 0; g < raw.size(); ++g) {
+        if (raw[g].capacity() == 0) {
+            need += group_bytes(g);
+        }
+    }
+    if (out_buf != nullptr && out_buf->capacity() == 0) {
+        using OutElem = std::remove_pointer_t<decltype(out_buf->data())>;
+        need += out_elems * sizeof(OutElem);
+    }
+    if (need == 0) {
+        return;
+    }
+    const auto before = gpu_utils::device_memory_info();
+    gpu_utils::check_free_memory(what, need, before, advice);
+    std::vector<SizeType> newly_alloc;
+    newly_alloc.reserve(raw.size());
+    bool alloc_out = false;
+    try {
+        for (SizeType g = 0; g < raw.size(); ++g) {
+            if (raw[g].capacity() == 0) {
+                raw[g].reserve(group_bytes(g));
+                newly_alloc.push_back(g);
+            }
+        }
+        if (out_buf != nullptr && out_buf->capacity() == 0) {
+            out_buf->reserve(out_elems);
+            alloc_out = true;
+        }
+    } catch (const std::exception& e) {
+        if (alloc_out) {
+            out_buf->release();
+        }
+        for (const SizeType g : newly_alloc) {
+            raw[g].release();
+        }
+        throw gpu_utils::allocation_failure(what, need, before, e, advice);
+    }
+}
+
 } // namespace dmt::gpu_host

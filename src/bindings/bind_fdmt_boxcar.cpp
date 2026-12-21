@@ -1,10 +1,11 @@
-#include <algorithm>
-#include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
+#include <string_view>
+#include <utility>
 
+#include <fmt/format.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -57,23 +58,96 @@ BoxcarResult boxcar_execute_device(Search& search,
     CandidateResultView view;
     {
         const py::gil_scoped_release release;
-        // `run` returns a device result (copied to the host here) or a
-        // host one (drain()).
-        const auto finish = [&](auto&& result) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(result)>,
-                                         CandidateResultView>) {
-                view = result;
-            } else {
-                view = search.copy_result(call.native_stream());
-            }
-        };
         if (packed) {
-            finish(run(call.span<const uint8_t>(input), call.native_stream()));
+            view = run(call.span<const uint8_t>(input), call.native_stream());
         } else {
-            finish(run(call.span<const float>(input), call.native_stream()));
+            view = run(call.span<const float>(input), call.native_stream());
         }
     }
     return own_result(view);
+}
+
+// Host packed/float span dispatch with GIL release for FDMTBoxcar /
+// FDMTFFTBoxcar execute() and drain(). Caller validates state, mask, and input
+// first.
+template <typename Search, typename Run>
+BoxcarResult
+boxcar_host_call(const Search& search, const py::array& arr, Run&& run) {
+    const bool packed = search.get_config().input_nbits != 32;
+    CandidateResultView view;
+    {
+        const py::gil_scoped_release release;
+        if (packed) {
+            view = run(std::span(static_cast<const uint8_t*>(arr.data()),
+                                 static_cast<SizeType>(arr.size())));
+        } else {
+            view = run(std::span(static_cast<const float*>(arr.data()),
+                                 static_cast<SizeType>(arr.size())));
+        }
+    }
+    return own_result(view);
+}
+
+template <typename Search>
+bool check_boxcar_batch_host_input(const Search& search,
+                                   std::string_view what,
+                                   const py::array& waterfalls,
+                                   SizeType n) {
+    const auto& plan   = search.get_plan();
+    const auto& cfg    = search.get_config();
+    const bool packed  = cfg.input_nbits != 32;
+    const SizeType row = packed
+                             ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                             : plan.get_nsamps();
+    if (packed) {
+        static_cast<void>(
+            require_contiguous_array<uint8_t>(waterfalls, what, "uint8"));
+    } else {
+        static_cast<void>(
+            require_contiguous_array<float>(waterfalls, what, "float32"));
+    }
+    if (waterfalls.ndim() != 3 || std::cmp_not_equal(waterfalls.shape(0), n) ||
+        std::cmp_not_equal(waterfalls.shape(1), plan.get_nchans()) ||
+        std::cmp_not_equal(waterfalls.shape(2), row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
+                        plan.get_nchans(), row));
+    }
+    return packed;
+}
+
+template <typename Search>
+DeviceTensor consume_boxcar_batch_device_input(const Search& search,
+                                               const DeviceCall& call,
+                                               const DeviceArray& waterfalls,
+                                               SizeType n) {
+    const auto& plan   = search.get_plan();
+    const auto& cfg    = search.get_config();
+    const bool packed  = cfg.input_nbits != 32;
+    const SizeType row = packed
+                             ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                             : plan.get_nsamps();
+    auto input = packed ? call.consume<uint8_t>(waterfalls.obj, "waterfalls",
+                                                /*writable=*/false)
+                        : call.consume<float>(waterfalls.obj, "waterfalls",
+                                              /*writable=*/false);
+    const auto& dl = input.tensor();
+    if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
+        std::cmp_not_equal(dl.shape[1], plan.get_nchans()) ||
+        std::cmp_not_equal(dl.shape[2], row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})",
+                        call.what, n, plan.get_nchans(), row));
+    }
+    return input;
+}
+
+py::list collect_boxcar_batch_results(std::span<BeamState* const> ptrs) {
+    py::list results;
+    for (auto* st : ptrs) {
+        results.append(py::cast(own_result(*st->result())));
+    }
+    return results;
 }
 
 // Host input validation shared by FDMTBoxcar and FDMTFFTBoxcar execute() and
@@ -381,11 +455,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def(
             "__eq__",
             [](const FDMTBoxcarMemoryUsage& a, const FDMTBoxcarMemoryUsage& b) {
-                return a.plan == b.plan && a.state == b.state &&
-                       a.history == b.history && a.peaks == b.peaks &&
-                       a.workspace == b.workspace &&
-                       a.candidates == b.candidates && a.staging == b.staging &&
-                       a.host == b.host;
+                return a == b;
             },
             py::is_operator());
     py::class_<FDMTBoxcarMemoryEstimate>(mod, "FDMTBoxcarMemoryEstimate", R"doc(
@@ -571,36 +641,16 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::object& kill, const py::object& state_obj) {
                 BeamState* state = extract_optional_beam_state(
                     state_obj, "FDMTBoxcar.execute");
-                const auto mask   = extract_kill_mask(kill);
-                const bool packed = search.get_config().input_nbits != 32;
+                const auto mask = extract_kill_mask(kill);
                 check_boxcar_host_input(search, "FDMTBoxcar.execute",
                                         "waterfall", input);
-                CandidateResultView view;
-                {
-                    py::gil_scoped_release release;
-                    if (packed) {
-                        const auto sp =
-                            std::span(static_cast<const uint8_t*>(input.data()),
-                                      static_cast<SizeType>(input.size()));
-                        view =
-                            state != nullptr
-                                ? search.execute(sp, *state,
-                                                 std::span<const uint8_t>(mask))
-                                : search.execute(
-                                      sp, std::span<const uint8_t>(mask));
-                    } else {
-                        const auto sp =
-                            std::span(static_cast<const float*>(input.data()),
-                                      static_cast<SizeType>(input.size()));
-                        view =
-                            state != nullptr
-                                ? search.execute(sp, *state,
-                                                 std::span<const uint8_t>(mask))
-                                : search.execute(
-                                      sp, std::span<const uint8_t>(mask));
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, input, [&](auto sp) {
+                    return state != nullptr
+                               ? search.execute(sp, *state,
+                                                std::span<const uint8_t>(mask))
+                               : search.execute(sp,
+                                                std::span<const uint8_t>(mask));
+                });
             },
             "waterfall"_a.noconvert(), "kill_mask"_a = py::none(),
             py::kw_only(), "state"_a                 = py::none(),
@@ -613,36 +663,16 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::object& kill, const py::object& state_obj) {
                 BeamState* state =
                     extract_optional_beam_state(state_obj, "FDMTBoxcar.drain");
-                const auto mask   = extract_kill_mask(kill);
-                const bool packed = search.get_config().input_nbits != 32;
+                const auto mask = extract_kill_mask(kill);
                 check_boxcar_host_input(search, "FDMTBoxcar.drain", "tail",
                                         tail);
-                CandidateResultView view;
-                {
-                    const py::gil_scoped_release release;
-                    if (packed) {
-                        const auto sp =
-                            std::span(static_cast<const uint8_t*>(tail.data()),
-                                      static_cast<SizeType>(tail.size()));
-                        view =
-                            state != nullptr
-                                ? search.drain(sp, n_tail, *state,
-                                               std::span<const uint8_t>(mask))
-                                : search.drain(sp, n_tail,
-                                               std::span<const uint8_t>(mask));
-                    } else {
-                        const auto sp =
-                            std::span(static_cast<const float*>(tail.data()),
-                                      static_cast<SizeType>(tail.size()));
-                        view =
-                            state != nullptr
-                                ? search.drain(sp, n_tail, *state,
-                                               std::span<const uint8_t>(mask))
-                                : search.drain(sp, n_tail,
-                                               std::span<const uint8_t>(mask));
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, tail, [&](auto sp) {
+                    return state != nullptr
+                               ? search.drain(sp, n_tail, *state,
+                                              std::span<const uint8_t>(mask))
+                               : search.drain(sp, n_tail,
+                                              std::span<const uint8_t>(mask));
+                });
             },
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
             "kill_mask"_a = py::none(), "state"_a = py::none(),
@@ -701,33 +731,12 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::sequence& states_seq, const py::object& kill_masks) {
                 auto ex =
                     extract_beam_states(states_seq, "FDMTBoxcar.execute_batch");
-                const SizeType n  = ex.ptrs.size();
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const SizeType row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                if (packed) {
-                    static_cast<void>(require_contiguous_array<uint8_t>(
-                        waterfalls, "FDMTBoxcar.execute_batch", "uint8"));
-                } else {
-                    static_cast<void>(require_contiguous_array<float>(
-                        waterfalls, "FDMTBoxcar.execute_batch", "float32"));
-                }
-                if (waterfalls.ndim() != 3 ||
-                    std::cmp_not_equal(waterfalls.shape(0), n) ||
-                    std::cmp_not_equal(waterfalls.shape(1),
-                                       plan.get_nchans()) ||
-                    std::cmp_not_equal(waterfalls.shape(2), row)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTBoxcar.execute_batch: waterfalls must have shape "
-                        "({}, {}, {})",
-                        n, plan.get_nchans(), row));
-                }
-                const auto masks =
-                    extract_batch_kill_masks(kill_masks, n, plan.get_nchans(),
-                                             "FDMTBoxcar.execute_batch");
+                const bool packed = check_boxcar_batch_host_input(
+                    search, "FDMTBoxcar.execute_batch", waterfalls,
+                    ex.ptrs.size());
+                const auto masks = extract_batch_kill_masks(
+                    kill_masks, ex.ptrs.size(), search.get_plan().get_nchans(),
+                    "FDMTBoxcar.execute_batch");
                 {
                     const py::gil_scoped_release release;
                     if (packed) {
@@ -744,11 +753,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                             ex.ptrs, masks);
                     }
                 }
-                py::list results;
-                for (auto* st : ex.ptrs) {
-                    results.append(py::cast(own_result(*st->result())));
-                }
-                return results;
+                return collect_boxcar_batch_results(ex.ptrs);
             },
             "waterfalls"_a.noconvert(), "states"_a, "kill_masks"_a = py::none(),
             "Search a batch of waterfalls ``(B, nchans, nsamps|row_bytes)`` "
@@ -764,30 +769,12 @@ void bind_fdmt_boxcar(py::module_& mod) {
                                 search.device(), waterfalls, stream);
                 auto ex =
                     extract_beam_states(states_seq, "FDMTBoxcar.execute_batch");
-                const SizeType n  = ex.ptrs.size();
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const SizeType row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                auto input =
-                    packed ? call.consume<uint8_t>(waterfalls.obj, "waterfalls",
-                                                   /*writable=*/false)
-                           : call.consume<float>(waterfalls.obj, "waterfalls",
-                                                 /*writable=*/false);
-                const auto& dl = input.tensor();
-                if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
-                    std::cmp_not_equal(dl.shape[1], plan.get_nchans()) ||
-                    std::cmp_not_equal(dl.shape[2], row)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTBoxcar.execute_batch: waterfalls must have shape "
-                        "({}, {}, {})",
-                        n, plan.get_nchans(), row));
-                }
-                const auto masks =
-                    extract_batch_kill_masks(kill_masks, n, plan.get_nchans(),
-                                             "FDMTBoxcar.execute_batch");
+                const auto input = consume_boxcar_batch_device_input(
+                    search, call, waterfalls, ex.ptrs.size());
+                const bool packed = search.get_config().input_nbits != 32;
+                const auto masks  = extract_batch_kill_masks(
+                    kill_masks, ex.ptrs.size(), search.get_plan().get_nchans(),
+                    "FDMTBoxcar.execute_batch");
                 {
                     const py::gil_scoped_release release;
                     if (packed) {
@@ -800,11 +787,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                                              call.native_stream());
                     }
                 }
-                py::list results;
-                for (auto* st : ex.ptrs) {
-                    results.append(py::cast(own_result(*st->result())));
-                }
-                return results;
+                return collect_boxcar_batch_results(ex.ptrs);
             },
             "waterfalls"_a, "states"_a, "kill_masks"_a = py::none(),
             py::kw_only(), "stream"_a = py::none(),
@@ -930,27 +913,12 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state = extract_optional_beam_state(
                     state_obj, "FDMTFFTBoxcar.execute");
-                const bool packed = search.get_config().input_nbits != 32;
                 check_boxcar_host_input(search, "FDMTFFTBoxcar.execute",
                                         "waterfall", input);
-                CandidateResultView view;
-                {
-                    py::gil_scoped_release release;
-                    if (packed) {
-                        const auto sp =
-                            std::span(static_cast<const uint8_t*>(input.data()),
-                                      static_cast<SizeType>(input.size()));
-                        view = state != nullptr ? search.execute(sp, *state)
-                                                : search.execute(sp);
-                    } else {
-                        const auto sp =
-                            std::span(static_cast<const float*>(input.data()),
-                                      static_cast<SizeType>(input.size()));
-                        view = state != nullptr ? search.execute(sp, *state)
-                                                : search.execute(sp);
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, input, [&](auto sp) {
+                    return state != nullptr ? search.execute(sp, *state)
+                                            : search.execute(sp);
+                });
             },
             "waterfall"_a.noconvert(), py::kw_only(), "state"_a = py::none(),
             R"doc(
@@ -981,29 +949,12 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state = extract_optional_beam_state(
                     state_obj, "FDMTFFTBoxcar.drain");
-                const bool packed = search.get_config().input_nbits != 32;
                 check_boxcar_host_input(search, "FDMTFFTBoxcar.drain", "tail",
                                         tail);
-                CandidateResultView view;
-                {
-                    const py::gil_scoped_release release;
-                    if (packed) {
-                        const auto sp =
-                            std::span(static_cast<const uint8_t*>(tail.data()),
-                                      static_cast<SizeType>(tail.size()));
-                        view = state != nullptr
-                                   ? search.drain(sp, n_tail, *state)
-                                   : search.drain(sp, n_tail);
-                    } else {
-                        const auto sp =
-                            std::span(static_cast<const float*>(tail.data()),
-                                      static_cast<SizeType>(tail.size()));
-                        view = state != nullptr
-                                   ? search.drain(sp, n_tail, *state)
-                                   : search.drain(sp, n_tail);
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, tail, [&](auto sp) {
+                    return state != nullptr ? search.drain(sp, n_tail, *state)
+                                            : search.drain(sp, n_tail);
+                });
             },
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
             "state"_a = py::none(), "End of stream with a short last block.")
@@ -1031,30 +982,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
                const py::sequence& states_seq) {
                 auto ex = extract_beam_states(states_seq,
                                               "FDMTFFTBoxcar.execute_batch");
-                const SizeType n  = ex.ptrs.size();
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const SizeType row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                if (packed) {
-                    static_cast<void>(require_contiguous_array<uint8_t>(
-                        waterfalls, "FDMTFFTBoxcar.execute_batch", "uint8"));
-                } else {
-                    static_cast<void>(require_contiguous_array<float>(
-                        waterfalls, "FDMTFFTBoxcar.execute_batch", "float32"));
-                }
-                if (waterfalls.ndim() != 3 ||
-                    std::cmp_not_equal(waterfalls.shape(0), n) ||
-                    std::cmp_not_equal(waterfalls.shape(1),
-                                       plan.get_nchans()) ||
-                    std::cmp_not_equal(waterfalls.shape(2), row)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTFFTBoxcar.execute_batch: waterfalls must have "
-                        "shape ({}, {}, {})",
-                        n, plan.get_nchans(), row));
-                }
+                const bool packed = check_boxcar_batch_host_input(
+                    search, "FDMTFFTBoxcar.execute_batch", waterfalls,
+                    ex.ptrs.size());
                 {
                     const py::gil_scoped_release release;
                     if (packed) {
@@ -1071,11 +1001,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                             ex.ptrs);
                     }
                 }
-                py::list results;
-                for (auto* st : ex.ptrs) {
-                    results.append(py::cast(own_result(*st->result())));
-                }
-                return results;
+                return collect_boxcar_batch_results(ex.ptrs);
             },
             "waterfalls"_a.noconvert(), "states"_a,
             "Search a batch of waterfalls using external :class:`BeamState` "
@@ -1089,27 +1015,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
                                 search.device(), waterfalls, stream);
                 auto ex = extract_beam_states(states_seq,
                                               "FDMTFFTBoxcar.execute_batch");
-                const SizeType n  = ex.ptrs.size();
-                const auto& plan  = search.get_plan();
-                const auto& cfg   = search.get_config();
-                const bool packed = cfg.input_nbits != 32;
-                const SizeType row =
-                    packed ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
-                           : plan.get_nsamps();
-                auto input =
-                    packed ? call.consume<uint8_t>(waterfalls.obj, "waterfalls",
-                                                   /*writable=*/false)
-                           : call.consume<float>(waterfalls.obj, "waterfalls",
-                                                 /*writable=*/false);
-                const auto& dl = input.tensor();
-                if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
-                    std::cmp_not_equal(dl.shape[1], plan.get_nchans()) ||
-                    std::cmp_not_equal(dl.shape[2], row)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTFFTBoxcar.execute_batch: waterfalls must have "
-                        "shape ({}, {}, {})",
-                        n, plan.get_nchans(), row));
-                }
+                const auto input = consume_boxcar_batch_device_input(
+                    search, call, waterfalls, ex.ptrs.size());
+                const bool packed = search.get_config().input_nbits != 32;
                 {
                     const py::gil_scoped_release release;
                     if (packed) {
@@ -1120,11 +1028,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
                                              ex.ptrs, call.native_stream());
                     }
                 }
-                py::list results;
-                for (auto* st : ex.ptrs) {
-                    results.append(py::cast(own_result(*st->result())));
-                }
-                return results;
+                return collect_boxcar_batch_results(ex.ptrs);
             },
             "waterfalls"_a, "states"_a, py::kw_only(), "stream"_a = py::none(),
             "Device-memory execute_batch() for FDMTFFTBoxcar.")

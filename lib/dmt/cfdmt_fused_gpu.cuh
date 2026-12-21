@@ -17,14 +17,13 @@
 
 #include <cstdint>
 
-#include "dmt/cfdmt_common.hpp"
 #include "dmt/fourier_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
 
 namespace dmt::cfdmt_gpu {
 
-/// Threads per block of the fused kernel (512 for 64 KiB single-CTA-per-SM
-/// lengths 4096/8192 to double warp latency hiding at zero extra SMEM).
+/// Threads per block of the fused kernel (512 for 64 KiB lengths 4096/8192
+/// to improve warp latency hiding at zero extra SMEM).
 __host__ __device__ constexpr int fused_threads(int log2n) noexcept {
     return log2n >= 12 ? 512 : 256;
 }
@@ -117,7 +116,7 @@ __device__ __forceinline__ void bfly2(float2& a, float2& b, float2 w) {
 
 /**
  * Coherent stage of one coarse trial, fused. Grid: nchans * ngroups thread
- * blocks of kFusedThreads; thread block (c, g) handles FFT blocks
+ * blocks of fused_threads(Log2N); thread block (c, g) handles FFT blocks
  * [g * blocks_per_cta, (g + 1) * blocks_per_cta) of channel c's window and
  * (g == 0) zero-fills the window samples outside the block.
  */
@@ -418,39 +417,5 @@ __global__ void __launch_bounds__(fused_threads(Log2N))
         __syncthreads();
     }
 }
-
-namespace {
-
-/// chirp[c, b] = taper[b] * exp(i 2 pi frac(base[c, b] + k inc[c, b] +
-/// (b - mbin / 2) ramp[k, c])): the trial's exact fixed-point phases
-/// (lib/dmt/cfdmt_common.hpp). 2D grid (b tiles, channels) avoids 64-bit
-/// divisions and loads ramp_k[c] uniformly per channel.
-__global__ void chirp_kernel(const uint64_t* __restrict__ base,
-                             const uint64_t* __restrict__ inc,
-                             const uint64_t* __restrict__ ramp,
-                             const float* __restrict__ taper,
-                             uint64_t k,
-                             uint64_t nchans,
-                             uint64_t mbin,
-                             float2* __restrict__ chirp) {
-    const uint64_t* ramp_k = ramp + (k * nchans);
-    for (uint64_t c = blockIdx.y; c < nchans; c += gridDim.y) {
-        const uint64_t ramp_c = ramp_k[c];
-        const uint64_t row    = c * mbin;
-        for (uint64_t b =
-                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-             b < mbin; b += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
-            const uint64_t idx = row + b;
-            const uint64_t ph =
-                cfdmt::chirp_turns(base[idx], inc[idx], ramp_c, k, b, mbin);
-            const float2 e =
-                fourier_gpu::phasor(static_cast<unsigned long long>(ph), 1ULL);
-            const float w = taper[b];
-            chirp[idx]    = {w * e.x, w * e.y};
-        }
-    }
-}
-
-} // namespace
 
 } // namespace dmt::cfdmt_gpu

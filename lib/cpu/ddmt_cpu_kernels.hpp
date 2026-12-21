@@ -1,9 +1,7 @@
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <type_traits>
 
 #if defined(__AVX512F__) || defined(__AVX2__)
@@ -18,9 +16,6 @@
  * p_{K-1}[s]` for s in [0, n), K in 1..16, over float, uint16_t or uint32_t
  * lanes. Explicit AVX-512 (float, uint32_t; uint16_t needs AVX-512BW) and AVX2
  * paths are chosen at compile time, with an `omp simd` fallback.
- *
- * unpack_bytes_u16() widens whole bytes of 1/2/4-bit samples (LSB first) to
- * uint16_t lanes for the staged windows.
  *
  * Every buffer the engine passes has at least kPad elements of readable (and,
  * for @p dst, writable) slack past @p n: the vector paths round n up to whole
@@ -61,14 +56,6 @@ template <> struct Vec<uint16_t> {
     static void store(uint16_t* p, R v) { _mm512_storeu_si512(p, v); }
     static R add(R a, R b) { return _mm512_add_epi16(a, b); }
 };
-template <> struct Vec<uint8_t> {
-    using R                  = __m512i;
-    static constexpr int kLn = 64;
-    static R zero() { return _mm512_setzero_si512(); }
-    static R load(const uint8_t* p) { return _mm512_loadu_si512(p); }
-    static void store(uint8_t* p, R v) { _mm512_storeu_si512(p, v); }
-    static R add(R a, R b) { return _mm512_add_epi8(a, b); }
-};
 #endif
 #elif defined(__AVX2__)
 template <typename T> struct Vec;
@@ -103,18 +90,6 @@ template <> struct Vec<uint16_t> {
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
     }
     static R add(R a, R b) { return _mm256_add_epi16(a, b); }
-};
-template <> struct Vec<uint8_t> {
-    using R                  = __m256i;
-    static constexpr int kLn = 32;
-    static R zero() { return _mm256_setzero_si256(); }
-    static R load(const uint8_t* p) {
-        return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-    }
-    static void store(uint8_t* p, R v) {
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v);
-    }
-    static R add(R a, R b) { return _mm256_add_epi8(a, b); }
 };
 #endif
 
@@ -585,218 +560,6 @@ inline void
 sum_u8_into_u16(uint16_t* dst, const uint8_t* const* p, int k, int n) {
     static_assert(KMax >= 1 && KMax <= kMaxSources);
     detail::sum_u8_into_u16_dispatch<KMax>(dst, p, k, n);
-}
-
-namespace detail {
-
-template <unsigned NBITS> struct ByteLut {
-    static constexpr unsigned kPer = 8 / NBITS;
-    static constexpr auto kTable   = [] {
-        std::array<std::array<uint16_t, kPer>, 256> t{};
-        for (unsigned b = 0; b < 256; ++b) {
-            for (unsigned k = 0; k < kPer; ++k) {
-                t[b][k] = static_cast<uint16_t>((b >> (k * NBITS)) &
-                                                ((1U << NBITS) - 1U));
-            }
-        }
-        return t;
-    }();
-};
-
-} // namespace detail
-
-/**
- * @brief Unpacks @p nbytes whole bytes of NBITS-bit samples (NBITS = 1, 2
- * or 4, LSB first) into 8 / NBITS * nbytes uint16_t samples at @p out.
- */
-template <unsigned NBITS>
-inline void
-unpack_bytes_u16(const uint8_t* in, std::size_t nbytes, uint16_t* out) {
-    static_assert(NBITS == 1 || NBITS == 2 || NBITS == 4);
-    constexpr std::size_t kPer = 8 / NBITS;
-    std::size_t b              = 0;
-#if defined(__AVX512BW__)
-    if constexpr (NBITS == 4) {
-        const __m512i lo = _mm512_set1_epi32(0x0F);
-        for (; b + 16 <= nbytes; b += 16) {
-            const __m512i x = _mm512_cvtepu8_epi32(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + b)));
-            const __m512i w =
-                _mm512_or_si512(_mm512_and_si512(x, lo),
-                                _mm512_slli_epi32(_mm512_srli_epi32(x, 4), 16));
-            _mm512_storeu_si512(out + (b * kPer), w);
-        }
-    } else if constexpr (NBITS == 2) {
-        const __m512i m = _mm512_set1_epi64(3);
-        for (; b + 8 <= nbytes; b += 8) {
-            const __m512i x = _mm512_cvtepu8_epi64(
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + b)));
-            __m512i w = _mm512_and_si512(x, m);
-            w         = _mm512_or_si512(
-                w, _mm512_slli_epi64(
-                       _mm512_and_si512(_mm512_srli_epi64(x, 2), m), 16));
-            w = _mm512_or_si512(
-                w, _mm512_slli_epi64(
-                       _mm512_and_si512(_mm512_srli_epi64(x, 4), m), 32));
-            w = _mm512_or_si512(w,
-                                _mm512_slli_epi64(_mm512_srli_epi64(x, 6), 48));
-            _mm512_storeu_si512(out + (b * kPer), w);
-        }
-    } else {
-        const __m512i one = _mm512_set1_epi16(1);
-        for (; b + 4 <= nbytes; b += 4) {
-            uint32_t m = 0;
-            std::memcpy(&m, in + b, sizeof(m));
-            _mm512_storeu_si512(out + (b * kPer),
-                                _mm512_maskz_mov_epi16(m, one));
-        }
-    }
-#elif defined(__AVX2__)
-    if constexpr (NBITS == 4) {
-        const __m256i lo = _mm256_set1_epi32(0x0F);
-        for (; b + 8 <= nbytes; b += 8) {
-            const __m256i x = _mm256_cvtepu8_epi32(
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + b)));
-            const __m256i w =
-                _mm256_or_si256(_mm256_and_si256(x, lo),
-                                _mm256_slli_epi32(_mm256_srli_epi32(x, 4), 16));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
-                                w);
-        }
-    } else if constexpr (NBITS == 2) {
-        const __m256i m = _mm256_set1_epi64x(3);
-        for (; b + 4 <= nbytes; b += 4) {
-            int32_t v = 0;
-            std::memcpy(&v, in + b, sizeof(v));
-            const __m256i x = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(v));
-            __m256i w       = _mm256_and_si256(x, m);
-            w               = _mm256_or_si256(
-                w, _mm256_slli_epi64(
-                       _mm256_and_si256(_mm256_srli_epi64(x, 2), m), 16));
-            w = _mm256_or_si256(
-                w, _mm256_slli_epi64(
-                       _mm256_and_si256(_mm256_srli_epi64(x, 4), m), 32));
-            w = _mm256_or_si256(w,
-                                _mm256_slli_epi64(_mm256_srli_epi64(x, 6), 48));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
-                                w);
-        }
-    }
-#endif
-    const auto& lut = detail::ByteLut<NBITS>::kTable;
-    for (; b < nbytes; ++b) {
-        std::memcpy(out + (b * kPer), lut[in[b]].data(),
-                    kPer * sizeof(uint16_t));
-    }
-}
-
-/**
- * @brief Unpacks @p nbytes whole bytes of NBITS-bit samples (NBITS = 1, 2
- * or 4, LSB first) directly into 8 / NBITS * nbytes uint8_t samples at @p out.
- * Uses AVX-512BW / AVX2 where available and portable 64-bit SWAR fallback
- * (covering AVX2 1-bit, ARM NEON, and scalar targets).
- */
-template <unsigned NBITS>
-inline void
-unpack_bytes_u8(const uint8_t* in, std::size_t nbytes, uint8_t* out) {
-    static_assert(NBITS == 1 || NBITS == 2 || NBITS == 4);
-    [[maybe_unused]] constexpr std::size_t kPer = 8 / NBITS;
-    std::size_t b                               = 0;
-#if defined(__AVX512BW__)
-    if constexpr (NBITS == 4) {
-        const __m512i lo = _mm512_set1_epi16(0x000F);
-        const __m512i hi = _mm512_set1_epi16(0x00F0);
-        for (; b + 32 <= nbytes; b += 32) {
-            const __m512i x = _mm512_cvtepu8_epi16(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + b)));
-            const __m512i w =
-                _mm512_or_si512(_mm512_and_si512(x, lo),
-                                _mm512_slli_epi16(_mm512_and_si512(x, hi), 4));
-            _mm512_storeu_si512(out + (b * kPer), w);
-        }
-    } else if constexpr (NBITS == 2) {
-        const __m512i m0 = _mm512_set1_epi32(0x03);
-        const __m512i m1 = _mm512_set1_epi32(0x0C);
-        const __m512i m2 = _mm512_set1_epi32(0x30);
-        const __m512i m3 = _mm512_set1_epi32(0xC0);
-        for (; b + 16 <= nbytes; b += 16) {
-            const __m512i x = _mm512_cvtepu8_epi32(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + b)));
-            __m512i w =
-                _mm512_or_si512(_mm512_and_si512(x, m0),
-                                _mm512_slli_epi32(_mm512_and_si512(x, m1), 6));
-            w = _mm512_or_si512(w,
-                                _mm512_slli_epi32(_mm512_and_si512(x, m2), 12));
-            w = _mm512_or_si512(w,
-                                _mm512_slli_epi32(_mm512_and_si512(x, m3), 18));
-            _mm512_storeu_si512(out + (b * kPer), w);
-        }
-    } else {
-        const __m512i one = _mm512_set1_epi8(1);
-        for (; b + 8 <= nbytes; b += 8) {
-            uint64_t m = 0;
-            std::memcpy(&m, in + b, sizeof(m));
-            _mm512_storeu_si512(out + (b * kPer),
-                                _mm512_maskz_mov_epi8(m, one));
-        }
-    }
-#elif defined(__AVX2__)
-    if constexpr (NBITS == 4) {
-        const __m256i lo = _mm256_set1_epi16(0x000F);
-        const __m256i hi = _mm256_set1_epi16(0x00F0);
-        for (; b + 16 <= nbytes; b += 16) {
-            const __m256i x = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + b)));
-            const __m256i w =
-                _mm256_or_si256(_mm256_and_si256(x, lo),
-                                _mm256_slli_epi16(_mm256_and_si256(x, hi), 4));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
-                                w);
-        }
-    } else if constexpr (NBITS == 2) {
-        const __m256i m0 = _mm256_set1_epi32(0x03);
-        const __m256i m1 = _mm256_set1_epi32(0x0C);
-        const __m256i m2 = _mm256_set1_epi32(0x30);
-        const __m256i m3 = _mm256_set1_epi32(0xC0);
-        for (; b + 8 <= nbytes; b += 8) {
-            const __m256i x = _mm256_cvtepu8_epi32(
-                _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + b)));
-            __m256i w =
-                _mm256_or_si256(_mm256_and_si256(x, m0),
-                                _mm256_slli_epi32(_mm256_and_si256(x, m1), 6));
-            w = _mm256_or_si256(w,
-                                _mm256_slli_epi32(_mm256_and_si256(x, m2), 12));
-            w = _mm256_or_si256(w,
-                                _mm256_slli_epi32(_mm256_and_si256(x, m3), 18));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + (b * kPer)),
-                                w);
-        }
-    }
-#endif
-    // Portable SWAR fallback (covers AVX2 1-bit, ARM NEON, and all tails).
-    if constexpr (NBITS == 4) {
-        for (; b < nbytes; ++b) {
-            const uint8_t v  = in[b];
-            out[(b * 2) + 0] = static_cast<uint8_t>(v & 0x0FU);
-            out[(b * 2) + 1] = static_cast<uint8_t>(v >> 4U);
-        }
-    } else if constexpr (NBITS == 2) {
-        for (; b < nbytes; ++b) {
-            const uint32_t v = in[b];
-            const uint32_t u = (v & 0x03U) | ((v & 0x0CU) << 6U) |
-                               ((v & 0x30U) << 12U) | ((v & 0xC0U) << 18U);
-            std::memcpy(out + (b * 4), &u, sizeof(u));
-        }
-    } else {
-        for (; b < nbytes; ++b) {
-            const uint64_t x =
-                (static_cast<uint64_t>(in[b]) * 0x0101010101010101ULL) &
-                0x8040201008040201ULL;
-            const uint64_t u =
-                ((x + 0x7F7F7F7F7F7F7F7FULL) >> 7U) & 0x0101010101010101ULL;
-            std::memcpy(out + (b * 8), &u, sizeof(u));
-        }
-    }
 }
 
 } // namespace dmt::algorithms::ddmt_cpu

@@ -784,7 +784,7 @@ TEST_CASE("DDMTFFT DelayModel offset never goes negative when guard == 0",
 
 TEST_CASE("DDMTFFT DelayModel backward scan keeps longest valid uniform prefix",
           "[ddmt_fft_cpu][cpu]") {
-    // Non-monotonic endpoint-line tolerance jitter (B12): j=8 fails at i=5 and
+    // Non-monotonic endpoint-line tolerance jitter: j=8 fails at i=5 and
     // j=4 fails at i=2, while j=7 (count=8) fits all 8 points within 1e-3*step.
     // Binary search discards [5..7] after failing at mid=4 (returning count=2),
     // whereas the backward scan finds the true longest valid prefix (count=8).

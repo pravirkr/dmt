@@ -434,50 +434,12 @@ private:
     }
 
     void allocate_host_staging() {
-        SizeType need = 0;
-        for (SizeType g = 0; g < m_raw.size(); ++g) {
-            if (m_raw[g].capacity() == 0) {
-                need += m_geom.input_bytes[g];
-            }
-        }
-        if (m_out.capacity() == 0) {
-            need += m_geom.output_size * sizeof(ComplexType);
-        }
-        if (need == 0) {
-            return;
-        }
-        const auto before = gpu_utils::device_memory_info();
-        constexpr std::string_view kAdvice =
+        gpu_host::allocate_staged_buffers(
+            m_raw, [&](SizeType g) { return m_geom.input_bytes[g]; }, &m_out,
+            m_geom.output_size,
+            "BasebandDechirp (" DMT_GPU_NAME ") host staging",
             "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-            "shorter block_nsamps";
-        gpu_utils::check_free_memory("BasebandDechirp (" DMT_GPU_NAME
-                                     ") host staging",
-                                     need, before, kAdvice);
-        std::vector<SizeType> newly_alloc;
-        newly_alloc.reserve(m_raw.size());
-        bool alloc_out = false;
-        try {
-            for (SizeType g = 0; g < m_raw.size(); ++g) {
-                if (m_raw[g].capacity() == 0) {
-                    m_raw[g].reserve(m_geom.input_bytes[g]);
-                    newly_alloc.push_back(g);
-                }
-            }
-            if (m_out.capacity() == 0) {
-                m_out.reserve(m_geom.output_size);
-                alloc_out = true;
-            }
-        } catch (const std::exception& e) {
-            if (alloc_out) {
-                m_out.release();
-            }
-            for (const SizeType g : newly_alloc) {
-                m_raw[g].release();
-            }
-            throw gpu_utils::allocation_failure("BasebandDechirp (" DMT_GPU_NAME
-                                                ") host staging",
-                                                need, before, e, kAdvice);
-        }
+            "shorter block_nsamps");
     }
 
     void initialise() {

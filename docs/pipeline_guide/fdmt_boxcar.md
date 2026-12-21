@@ -820,9 +820,8 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   variance therefore depends only on its channels' level-0 boxes, as for
   `FDMTBoxcar`, and the same analytical sigma applies. Channels with
   `kill_mask[c] = 0` read as zero and are left out of it.
-- **Latency.** With fractional delays the transform needs
-  `fdmt_fft::kFractionalGuard` (64) samples of look-ahead, so a block searches
-  input samples `[block_start - 64, block_end - 64)`. Candidate sample indices
+- **Latency.** With fractional delays the transform needs 64 samples of
+  look-ahead, so a block searches input samples `[block_start - 64, block_end - 64)`. Candidate sample indices
   are input-stream indices, comparable with `FDMTBoxcar`'s; `output_latency`
   reports the lag (0 with `fractional_delays=False`). Cold windows also wait
   for the interpolation guard behind each row's support.

@@ -208,8 +208,7 @@ public:
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
      * `Exec::cpu(8)` or `Exec::cuda(0)`. GPU backends ignore
      * `exec.nthreads`: compute runs on the device and the host-side work on
-     * one thread. It takes the place of the old `nthreads` / `device_id`
-     * argument; an `int` does not convert to it.
+     * one thread.
      * @throws std::invalid_argument if `exec.backend` is not in this build
      * (see available_backends()).
      * @param nbeams Number of independent beams to process together
@@ -277,7 +276,7 @@ public:
      * 0 (default) = automatic: the
      * longest power of two >= 2048 whose state fits 2 GiB, capped at nsamps
      * (GPU: the longest power of two >= 512 whose state fits a fixed 96 MiB
-     * cache target, the L40S's L2, when one does; see get_chunk_nsamps());
+     * cache target when one does; see get_chunk_nsamps());
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.
      * @param max_memory_bytes Budget for everything the instance allocates

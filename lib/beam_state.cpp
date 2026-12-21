@@ -453,13 +453,6 @@ void beam_copy_d2h_sync(void* /*dst*/,
     throw std::invalid_argument(
         "BeamState: kDevice storage requires a GPU build");
 }
-void beam_copy_d2d_sync(void* /*dst*/,
-                        const void* /*src*/,
-                        SizeType /*bytes*/,
-                        int /*device_id*/) {
-    throw std::invalid_argument(
-        "BeamState: kDevice storage requires a GPU build");
-}
 
 struct GpuBeamSwapper::Impl {};
 GpuBeamSwapper::GpuBeamSwapper(int /*device_id*/,
@@ -477,8 +470,6 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
         export_fn(impl->data_ptr(), *impl, compute_stream);
     }
 }
-SizeType GpuBeamSwapper::device_bytes() const noexcept { return 0; }
-SizeType GpuBeamSwapper::pinned_bytes() const noexcept { return 0; }
 #endif
 
 } // namespace algorithms::detail

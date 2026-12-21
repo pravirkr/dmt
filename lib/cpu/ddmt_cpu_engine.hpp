@@ -103,22 +103,16 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
             if constexpr (std::is_same_v<T, uint8_t>) {
                 const auto* bytes = row + ((first + i) / kPer);
                 const auto nfull  = (count - i) / kPer;
-                ddmt_cpu::unpack_bytes_u8<NBITS>(bytes, nfull, out + i);
-                for (SizeType s = i + (nfull * kPer); s < count; ++s) {
-                    out[s] = static_cast<T>(
-                        bit_pack_utils::read_packed_sample<NBITS>(row,
-                                                                  first + s));
-                }
-            } else if constexpr (std::is_same_v<T, uint16_t>) {
-                const auto* bytes = row + ((first + i) / kPer);
-                const auto nfull  = (count - i) / kPer;
-                ddmt_cpu::unpack_bytes_u16<NBITS>(bytes, nfull, out + i);
+                bit_pack_utils::detail::unpack_bytes_u8<NBITS>(bytes, nfull,
+                                                               out + i);
                 for (SizeType s = i + (nfull * kPer); s < count; ++s) {
                     out[s] = static_cast<T>(
                         bit_pack_utils::read_packed_sample<NBITS>(row,
                                                                   first + s));
                 }
             } else {
+                static_assert(!std::is_same_v<T, uint16_t>,
+                              "sub-byte staging uses uint8_t");
                 bit_pack_utils::unpack_row<NBITS>(row + ((first + i) / kPer),
                                                   count - i, out + i);
             }
@@ -187,13 +181,9 @@ void update_history_inplace(uint8_t* hist,
         } else {
             const SizeType keep = a_len - start;
             if (start > 0) {
-                if constexpr (NBITS == 32) {
-                    std::memmove(drow, drow + (start * sizeof(float)),
-                                 keep * sizeof(float));
-                } else if constexpr (NBITS == 16) {
-                    std::memmove(drow, drow + (start * 2), keep * 2);
-                } else if constexpr (NBITS == 8) {
-                    std::memmove(drow, drow + start, keep);
+                if constexpr (NBITS >= 8) {
+                    constexpr SizeType kBytes = NBITS / 8;
+                    std::memmove(drow, drow + (start * kBytes), keep * kBytes);
                 } else {
                     constexpr SizeType kPer = 8 / NBITS;
                     if (start % kPer == 0) {
@@ -477,66 +467,53 @@ public:
                (rows * m_hist_row_bytes);
     }
 
-    void save_history(std::span<float> out) const override {
-        check_float("save_history(float)");
+    template <typename T> void save_history_impl(std::span<T> out) const {
+        constexpr SizeType kHdr =
+            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
+                                     : algorithms::detail::kDDMTHistHeaderBytes;
         check_size(out.size(), history_state_size(), "save_history");
         algorithms::detail::write_ddmt_history_header(
-            out.first(algorithms::detail::kDDMTHistHeaderFloats), m_hist_hash,
-            m_history_len, m_hist_row_bytes);
-        const SizeType payload =
-            out.size() - algorithms::detail::kDDMTHistHeaderFloats;
+            out.first(kHdr), m_hist_hash, m_history_len, m_hist_row_bytes);
+        const SizeType payload = out.size() - kHdr;
         if (payload > 0) {
-            std::memcpy(out.data() + algorithms::detail::kDDMTHistHeaderFloats,
-                        m_hist.data(), payload * sizeof(float));
+            std::memcpy(out.data() + kHdr, m_hist.data(), payload * sizeof(T));
         }
+    }
+
+    template <typename T> void load_history_impl(std::span<const T> in) {
+        constexpr SizeType kHdr =
+            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
+                                     : algorithms::detail::kDDMTHistHeaderBytes;
+        check_size(in.size(), history_state_size(), "load_history");
+        const SizeType loaded_len =
+            algorithms::detail::check_ddmt_history_header(
+                in.first(kHdr), m_hist_hash, m_max_delay, m_hist_row_bytes,
+                Algo::kName);
+        const SizeType payload = in.size() - kHdr;
+        if (payload > 0) {
+            std::memcpy(m_hist.data(), in.data() + kHdr, payload * sizeof(T));
+        }
+        m_history_len = loaded_len;
+    }
+
+    void save_history(std::span<float> out) const override {
+        check_float("save_history(float)");
+        save_history_impl(out);
     }
 
     void save_history(std::span<uint8_t> out) const override {
         check_packed("save_history(uint8_t)");
-        check_size(out.size(), history_state_size(), "save_history");
-        algorithms::detail::write_ddmt_history_header(
-            out.first(algorithms::detail::kDDMTHistHeaderBytes), m_hist_hash,
-            m_history_len, m_hist_row_bytes);
-        const SizeType payload =
-            out.size() - algorithms::detail::kDDMTHistHeaderBytes;
-        if (payload > 0) {
-            std::memcpy(out.data() + algorithms::detail::kDDMTHistHeaderBytes,
-                        m_hist.data(), payload);
-        }
+        save_history_impl(out);
     }
 
     void load_history(std::span<const float> in) override {
         check_float("load_history(float)");
-        check_size(in.size(), history_state_size(), "load_history");
-        const SizeType loaded_len =
-            algorithms::detail::check_ddmt_history_header(
-                in.first(algorithms::detail::kDDMTHistHeaderFloats),
-                m_hist_hash, m_max_delay, m_hist_row_bytes, Algo::kName);
-        const SizeType payload =
-            in.size() - algorithms::detail::kDDMTHistHeaderFloats;
-        if (payload > 0) {
-            std::memcpy(m_hist.data(),
-                        in.data() + algorithms::detail::kDDMTHistHeaderFloats,
-                        payload * sizeof(float));
-        }
-        m_history_len = loaded_len;
+        load_history_impl(in);
     }
 
     void load_history(std::span<const uint8_t> in) override {
         check_packed("load_history(uint8_t)");
-        check_size(in.size(), history_state_size(), "load_history");
-        const SizeType loaded_len =
-            algorithms::detail::check_ddmt_history_header(
-                in.first(algorithms::detail::kDDMTHistHeaderBytes), m_hist_hash,
-                m_max_delay, m_hist_row_bytes, Algo::kName);
-        const SizeType payload =
-            in.size() - algorithms::detail::kDDMTHistHeaderBytes;
-        if (payload > 0) {
-            std::memcpy(m_hist.data(),
-                        in.data() + algorithms::detail::kDDMTHistHeaderBytes,
-                        payload);
-        }
-        m_history_len = loaded_len;
+        load_history_impl(in);
     }
 
     void execute(std::span<const float> waterfall,
@@ -697,14 +674,6 @@ private:
                 "{}::{}: plan nbits={} is not a supported packed width "
                 "(1,2,4,8,16); use the float overload for nbits==32",
                 Algo::kName, what, m_plan.get_nbits()));
-        }
-    }
-    void check_warm() const {
-        if (m_history_len != m_max_delay) {
-            throw std::logic_error(
-                fmt::format("{}::save_history: stream is not fully "
-                            "warmed up yet ({} of {} history samples/channel)",
-                            Algo::kName, m_history_len, m_max_delay));
         }
     }
     static void

@@ -107,76 +107,9 @@ decode_baseband_elem(const uint8_t* __restrict__ data,
     return select_2bit(p.levels_2bit, (byte >> sh) & 3U);
 }
 
-__device__ __forceinline__ void
-decode_baseband_sample_slow(const uint8_t* __restrict__ data,
-                            uint64_t e0,
-                            uint64_t pol_stride,
-                            uint64_t ri_stride,
-                            const BasebandDecodeParams& p,
-                            float& a0,
-                            float& b0,
-                            float& a1,
-                            float& b1) noexcept {
-    if (ri_stride == 1U && pol_stride == 2U) {
-        if (p.nbits == 2U && (e0 & 3U) == 0U) {
-            const uint8_t byte = data[e0 >> 2U];
-            if (p.msb_first) {
-                a0 = select_2bit(p.levels_2bit, (byte >> 6U) & 3U);
-                b0 = select_2bit(p.levels_2bit, (byte >> 4U) & 3U);
-                a1 = select_2bit(p.levels_2bit, (byte >> 2U) & 3U);
-                b1 = select_2bit(p.levels_2bit, byte & 3U);
-            } else {
-                a0 = select_2bit(p.levels_2bit, byte & 3U);
-                b0 = select_2bit(p.levels_2bit, (byte >> 2U) & 3U);
-                a1 = select_2bit(p.levels_2bit, (byte >> 4U) & 3U);
-                b1 = select_2bit(p.levels_2bit, (byte >> 6U) & 3U);
-            }
-            return;
-        }
-        if (p.nbits == 4U && (e0 & 1U) == 0U) {
-            const uint8_t* ptr = data + (e0 >> 1U);
-            const uint8_t x0   = ptr[0];
-            const uint8_t x1   = ptr[1];
-            if (p.msb_first) {
-                a0 = decode4_code(x0 >> 4U, p.is_signed);
-                b0 = decode4_code(x0 & 15U, p.is_signed);
-                a1 = decode4_code(x1 >> 4U, p.is_signed);
-                b1 = decode4_code(x1 & 15U, p.is_signed);
-            } else {
-                a0 = decode4_code(x0 & 15U, p.is_signed);
-                b0 = decode4_code(x0 >> 4U, p.is_signed);
-                a1 = decode4_code(x1 & 15U, p.is_signed);
-                b1 = decode4_code(x1 >> 4U, p.is_signed);
-            }
-            return;
-        }
-        if (p.nbits == 32U) {
-            const auto* fp = reinterpret_cast<const float*>(data) + e0;
-            if ((reinterpret_cast<uintptr_t>(fp) & 15U) == 0U) {
-                const float4 v = __ldg(reinterpret_cast<const float4*>(fp));
-                a0             = v.x;
-                b0             = v.y;
-                a1             = v.z;
-                b1             = v.w;
-            } else {
-                a0 = __ldg(fp);
-                b0 = __ldg(fp + 1);
-                a1 = __ldg(fp + 2);
-                b1 = __ldg(fp + 3);
-            }
-            return;
-        }
-    }
-    const uint64_t e1 = e0 + pol_stride;
-    a0                = decode_baseband_elem(data, e0, p);
-    b0                = decode_baseband_elem(data, e0 + ri_stride, p);
-    a1                = decode_baseband_elem(data, e1, p);
-    b1                = decode_baseband_elem(data, e1 + ri_stride, p);
-}
-
 // Compile-time specialized fast decoder for single-kernel launch dispatch
-// (BasebandUnpackerCUDA): zero runtime nbits/layout branches and zero
-// unused registers.
+// (BasebandUnpackerCUDA, BasebandFilterbank FastS8): zero runtime nbits/layout
+// branches and zero unused registers.
 template <BasebandDec D>
 __device__ __forceinline__ void
 decode_baseband_sample_t(const uint8_t* __restrict__ data,
@@ -267,9 +200,41 @@ decode_baseband_sample_t(const uint8_t* __restrict__ data,
     }
 }
 
-// Inline 8-bit fast path + out-of-line slow path for multi-instantiation
-// fused kernels (e.g. BasebandFilterbank pow2 templates) so 8-bit kernels
-// keep minimal register pressure without multiplying template instantiations.
+// Runtime-dispatched decoder for multi-instantiation kernels (e.g.
+// BasebandFilterbank pow2 templates): keeps the 8-bit fast path inline without
+// extra alignment branching, and delegates remaining formats to
+// decode_baseband_sample_t.
+__device__ __forceinline__ void
+decode_baseband_sample_slow(const uint8_t* __restrict__ data,
+                            uint64_t e0,
+                            uint64_t pol_stride,
+                            uint64_t ri_stride,
+                            const BasebandDecodeParams& p,
+                            float& a0,
+                            float& b0,
+                            float& a1,
+                            float& b1) noexcept {
+    if (ri_stride == 1U && pol_stride == 2U) {
+        if (p.nbits == 2U && (e0 & 3U) == 0U) {
+            decode_baseband_sample_t<BasebandDec::kB2>(
+                data, e0, pol_stride, ri_stride, p, a0, b0, a1, b1);
+            return;
+        }
+        if (p.nbits == 4U && (e0 & 1U) == 0U) {
+            decode_baseband_sample_t<BasebandDec::kB4>(
+                data, e0, pol_stride, ri_stride, p, a0, b0, a1, b1);
+            return;
+        }
+        if (p.nbits == 32U) {
+            decode_baseband_sample_t<BasebandDec::kF32>(
+                data, e0, pol_stride, ri_stride, p, a0, b0, a1, b1);
+            return;
+        }
+    }
+    decode_baseband_sample_t<BasebandDec::kGeneric>(
+        data, e0, pol_stride, ri_stride, p, a0, b0, a1, b1);
+}
+
 __device__ __forceinline__ void
 decode_baseband_sample(const uint8_t* __restrict__ data,
                        uint64_t e0,

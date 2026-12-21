@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -867,12 +868,6 @@ inline void check_disjoint_device(const DeviceTensor& in,
     check_disjoint_bytes(a_ptr, a_bytes, b_ptr, b_bytes, name);
 }
 
-/// The shape of a DLPack tensor.
-inline std::vector<SizeType> shape_of(const DeviceTensor& t) {
-    const auto& dl = t.tensor();
-    return std::vector<SizeType>(dl.shape, dl.shape + dl.ndim);
-}
-
 /// Device-memory save_history(): the engine's streaming history into `out`
 /// (T elements), asynchronously on the stream. Returns `out`.
 template <typename T, typename Engine>
@@ -939,23 +934,59 @@ void check_ddmt_packed_shape(const Engine& eng,
     }
 }
 
+/// Host-memory save_history(), returning a 1D C-contiguous NumPy array.
+template <typename T, typename Engine>
+py::array_t<T, py::array::c_style> save_history_host(const Engine& eng) {
+    py::array_t<T, py::array::c_style> hist(
+        static_cast<py::ssize_t>(eng.history_state_size()));
+    const std::span<T> out(hist.mutable_data(), hist.size());
+    {
+        const py::gil_scoped_release release;
+        eng.save_history(out);
+    }
+    return hist;
+}
+
+/// Host-memory load_history() from a C-contiguous NumPy array of exact dtype.
+template <typename T, typename Engine>
+void load_history_host(Engine& eng,
+                       std::string_view what,
+                       const char* dtype_name,
+                       const py::array& hist_obj) {
+    const auto hist = require_contiguous_array<T>(hist_obj, what, dtype_name);
+    const std::span<const T> in(hist.data(), hist.size());
+    const py::gil_scoped_release release;
+    eng.load_history(in);
+}
+
+/// Host output shape of the DDMT family: (nbeams, ndm, nout) when beam_axis,
+/// else (ndm, nout).
+inline std::vector<py::ssize_t>
+ddmt_out_shape(bool beam_axis, SizeType nbeams, SizeType ndm, SizeType nout) {
+    if (beam_axis) {
+        return {static_cast<py::ssize_t>(nbeams), static_cast<py::ssize_t>(ndm),
+                static_cast<py::ssize_t>(nout)};
+    }
+    return {static_cast<py::ssize_t>(ndm), static_cast<py::ssize_t>(nout)};
+}
+
 /// Device-memory execute() of the DDMT family (DDMT, SDMT, DDMTFFT): `In`
-/// input, `Out` output of shape (n_dm, output_nsamps), or (nbeams, n_dm,
-/// output_nsamps) when `beam_axis`; `like` is the input array. `run(in, out,
-/// stream)` calls the engine with the GIL released.
+/// input, `Out` output of shape (n_dm, nsamps_out), or
+/// (lead_extent, n_dm, nsamps_out) when `lead_extent > 0`; `like` is the input
+/// array. `run(in, out, stream)` calls the engine with the GIL released.
 template <typename In, typename Out, typename Engine, typename Run>
 py::object ddmt_execute_device(Engine& eng,
                                const DeviceCall& call,
                                py::handle like,
                                const DeviceTensor& input,
-                               SizeType nsamps,
-                               bool beam_axis,
+                               SizeType nsamps_out,
+                               SizeType lead_extent,
                                const py::object& out,
                                Run&& run) {
     std::vector<SizeType> shape{eng.get_plan().get_container().dm_arr.size(),
-                                eng.get_output_nsamps(nsamps)};
-    if (beam_axis) {
-        shape.insert(shape.begin(), eng.get_nbeams());
+                                nsamps_out};
+    if (lead_extent > 0) {
+        shape.insert(shape.begin(), lead_extent);
     }
     auto result = device_output<Out>(call, like, out, shape);
     check_disjoint_device(input, result.tensor, call.what);

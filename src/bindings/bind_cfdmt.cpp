@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <complex>
@@ -35,8 +34,6 @@ namespace py = pybind11;
 using namespace pybind11::literals; // NOLINT
 
 namespace {
-
-using ByteArray = py::array_t<uint8_t, py::array::c_style>;
 
 // Baseband samples as given: bytes (uint8 or int8, decoded per the
 // config's BasebandFormat) or complex64 (BasebandFormat nbits = 32).
@@ -105,6 +102,8 @@ PyMask extract_mask(const py::object& mask,
                         "pairs in MHz",
                         name));
     }
+    // Bit-level IEEE-754 exponent check so -ffast-math / -ffinite-math-only
+    // cannot elide the finiteness validation of user-provided notch edges.
     const auto is_finite_d = [](double v) noexcept {
         return (std::bit_cast<uint64_t>(v) & 0x7FF0000000000000ULL) !=
                0x7FF0000000000000ULL;
@@ -168,8 +167,6 @@ DeviceGroups consume_groups(const DeviceCall& call,
                             const char* name) {
     DeviceGroups g;
     g.tensors.reserve(items.size());
-    auto& tensors = g.tensors;
-    bool& complex = g.complex;
     for (const auto& item : items) {
         auto t             = call.consume(item, "every baseband block");
         const auto dtype   = t.tensor().dtype;
@@ -178,21 +175,93 @@ DeviceGroups consume_groups(const DeviceCall& call,
         const bool is_complex =
             dtype.code == kDLComplex && dtype.bits == 64 && dtype.lanes == 1;
         if ((!is_byte && !is_complex) ||
-            (!tensors.empty() && complex != is_complex)) {
+            (!g.tensors.empty() && g.complex != is_complex)) {
             throw py::type_error(fmt::format(
                 "{}: baseband blocks must be uint8 or int8 arrays (the "
                 "config's BasebandFormat decides the decoding), or complex64 "
                 "for nbits = 32, all groups alike; got {}",
                 name, dl_dtype_name(dtype)));
         }
-        complex = is_complex;
+        g.complex = is_complex;
         if (!t.is_c_contiguous()) {
             throw py::value_error(
                 fmt::format("{}: baseband blocks must be C-contiguous", name));
         }
-        tensors.push_back(std::move(t));
+        g.tensors.push_back(std::move(t));
     }
     return g;
+}
+
+template <typename T>
+std::vector<DeviceSpan<const T>>
+device_group_spans(const DeviceCall& call,
+                   const std::vector<DeviceTensor>& tensors) {
+    std::vector<DeviceSpan<const T>> groups;
+    groups.reserve(tensors.size());
+    for (const auto& t : tensors) {
+        groups.push_back(call.span<const T>(t));
+    }
+    return groups;
+}
+
+template <typename T>
+std::vector<std::span<const T>>
+host_group_spans(const std::vector<py::array>& arrays, const char* name) {
+    std::vector<std::span<const T>> groups;
+    groups.reserve(arrays.size());
+    for (const auto& a : arrays) {
+        groups.push_back(host_view<T>(a, name));
+    }
+    return groups;
+}
+
+std::optional<py::array> host_out_array(const py::object& out,
+                                        const char* name) {
+    if (out.is_none()) {
+        return std::nullopt;
+    }
+    if (!py::isinstance<py::array>(out)) {
+        throw py::type_error(
+            fmt::format("{}: out must be a NumPy array for host data", name));
+    }
+    return out.cast<py::array>();
+}
+
+template <typename Usage>
+void bind_baseband_memory_usage(py::module_& mod,
+                                const char* name,
+                                const char* doc) {
+    py::class_<Usage>(mod, name, doc)
+        .def_readonly("workspace", &Usage::workspace,
+                      "Scratch buffers, tables and FFT work areas (GPU: also "
+                      "the device copies of host input and output once "
+                      "allocated by the first host-memory call).")
+        .def_readonly("output", &Usage::output,
+                      "Caller-provided output bytes per execute() (not part of "
+                      "total).")
+        .def_readonly("pinned", &Usage::pinned,
+                      "GPU: pinned host bytes currently held for host-memory "
+                      "calls (not in total).")
+        .def_readonly("host_pinned", &Usage::host_pinned,
+                      "GPU: pinned host bytes a host-memory call allocates "
+                      "when output reaches the staging threshold (not in "
+                      "total; 0 on CPU).")
+        .def_readonly("host_staging", &Usage::host_staging,
+                      "GPU: device bytes the first host-memory call allocates "
+                      "for input and output copies (not in total; 0 once "
+                      "allocated, and on CPU).")
+        .def_property_readonly("total", &Usage::total,
+                               "Total allocated where the instance runs.")
+        .def(
+            "__eq__", [](const Usage& a, const Usage& b) { return a == b; },
+            py::is_operator())
+        .def("__repr__", [name](const Usage& m) {
+            return fmt::format(
+                "{}(total={}, workspace={}, output={}, pinned={}, "
+                "host_pinned={}, host_staging={})",
+                name, m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
+                m.host_staging);
+        });
 }
 
 // The groups of `data`: a list or tuple (one array per subband group), or
@@ -257,11 +326,7 @@ coh_execute_device(const CohFDMT& coh,
         check_disjoint_device(t, result.tensor, c.name);
     }
     const auto run = [&]<typename T>() {
-        std::vector<DeviceSpan<const T>> groups;
-        groups.reserve(g.tensors.size());
-        for (const auto& t : g.tensors) {
-            groups.push_back(call.span<const T>(t));
-        }
+        const auto groups = device_group_spans<T>(call, g.tensors);
         return coh_run(coh, c, std::span<const DeviceSpan<const T>>(groups),
                        call.span<float>(result.tensor), call.native_stream());
     };
@@ -283,25 +348,15 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
         }
     }
     const auto arrays = host_groups(items, stream, c.name);
-    if (!out.is_none() && !py::isinstance<py::array>(out)) {
-        throw py::type_error(
-            fmt::format("{}: out must be a NumPy array for host data", c.name));
-    }
-    auto buf = float_output_buffer(
-        coh.get_dmt_size(), "CohFDMT", "dmt_size",
-        out.is_none() ? std::nullopt
-                      : std::optional<py::array>(out.cast<py::array>()));
+    auto buf = float_output_buffer(coh.get_dmt_size(), "CohFDMT", "dmt_size",
+                                   host_out_array(out, c.name));
     const std::span<float> dmt(buf.mutable_data(), buf.size());
     for (const auto& a : arrays) {
         check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
                              dmt.data(), dmt.size_bytes(), c.name);
     }
     const auto run = [&]<typename T>() {
-        std::vector<std::span<const T>> groups;
-        groups.reserve(arrays.size());
-        for (const auto& a : arrays) {
-            groups.push_back(host_view<T>(a, c.name));
-        }
+        const auto groups = host_group_spans<T>(arrays, c.name);
         return coh_run(coh, c, std::span<const std::span<const T>>(groups), dmt,
                        Stream{});
     };
@@ -405,11 +460,7 @@ BoxcarResult box_execute_any(CohFDMTBoxcar& search,
                 DeviceArray{.obj = items.front(), .device = *device}, stream);
             const DeviceGroups g = consume_groups(call, items, c.name);
             const auto run       = [&]<typename T>() {
-                std::vector<DeviceSpan<const T>> groups;
-                groups.reserve(g.tensors.size());
-                for (const auto& t : g.tensors) {
-                    groups.push_back(call.span<const T>(t));
-                }
+                const auto groups = device_group_spans<T>(call, g.tensors);
                 return box_run(search, c,
                                std::span<const DeviceSpan<const T>>(groups),
                                call.native_stream());
@@ -421,11 +472,7 @@ BoxcarResult box_execute_any(CohFDMTBoxcar& search,
     }
     const auto arrays = host_groups(items, stream, c.name);
     const auto run    = [&]<typename T>() {
-        std::vector<std::span<const T>> groups;
-        groups.reserve(arrays.size());
-        for (const auto& a : arrays) {
-            groups.push_back(host_view<T>(a, c.name));
-        }
+        const auto groups = host_group_spans<T>(arrays, c.name);
         return box_run(search, c, std::span<const std::span<const T>>(groups),
                        Stream{});
     };
@@ -459,11 +506,7 @@ py::object fb_execute(const BasebandFilterbank& fb,
                 check_disjoint_device(t, result.tensor, kName);
             }
             const auto run = [&]<typename T>() {
-                std::vector<DeviceSpan<const T>> groups;
-                groups.reserve(g.tensors.size());
-                for (const auto& t : g.tensors) {
-                    groups.push_back(call.span<const T>(t));
-                }
+                const auto groups = device_group_spans<T>(call, g.tensors);
                 const py::gil_scoped_release release;
                 fb.execute(std::span<const DeviceSpan<const T>>(groups),
                            call.span<float>(result.tensor),
@@ -479,25 +522,15 @@ py::object fb_execute(const BasebandFilterbank& fb,
     }
 
     const auto arrays = host_groups(items, stream, kName);
-    if (!out.is_none() && !py::isinstance<py::array>(out)) {
-        throw py::type_error(
-            fmt::format("{}: out must be a NumPy array for host data", kName));
-    }
-    auto buf = float_output_buffer(
-        fb.get_output_size(), "BasebandFilterbank", "output_size",
-        out.is_none() ? std::nullopt
-                      : std::optional<py::array>(out.cast<py::array>()));
+    auto buf = float_output_buffer(fb.get_output_size(), "BasebandFilterbank",
+                                   "output_size", host_out_array(out, kName));
     const std::span<float> dst(buf.mutable_data(), buf.size());
     for (const auto& a : arrays) {
         check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
                              dst.data(), dst.size_bytes(), kName);
     }
     const auto run = [&]<typename T>() {
-        std::vector<std::span<const T>> groups;
-        groups.reserve(arrays.size());
-        for (const auto& a : arrays) {
-            groups.push_back(host_view<T>(a, kName));
-        }
+        const auto groups = host_group_spans<T>(arrays, kName);
         const py::gil_scoped_release release;
         fb.execute(std::span<const std::span<const T>>(groups), dst);
     };
@@ -541,11 +574,7 @@ py::object dc_execute(const BasebandDechirp& dc,
                 check_disjoint_device(t, result.tensor, kName);
             }
             const auto run = [&]<typename T>() {
-                std::vector<DeviceSpan<const T>> groups;
-                groups.reserve(g.tensors.size());
-                for (const auto& t : g.tensors) {
-                    groups.push_back(call.span<const T>(t));
-                }
+                const auto groups = device_group_spans<T>(call, g.tensors);
                 const py::gil_scoped_release release;
                 dc.execute(std::span<const DeviceSpan<const T>>(groups),
                            call.span<ComplexType>(result.tensor),
@@ -561,16 +590,10 @@ py::object dc_execute(const BasebandDechirp& dc,
     }
 
     const auto arrays = host_groups(items, stream, kName);
-    if (!out.is_none() && !py::isinstance<py::array>(out)) {
-        throw py::type_error(
-            fmt::format("{}: out must be a NumPy array for host data", kName));
-    }
-    auto buf = shaped_output<std::complex<float>>(
+    auto buf          = shaped_output<std::complex<float>>(
         {static_cast<py::ssize_t>(nsub), static_cast<py::ssize_t>(nout),
          py::ssize_t{2}},
-        kName,
-        out.is_none() ? std::nullopt
-                      : std::optional<py::array>(out.cast<py::array>()));
+        kName, host_out_array(out, kName));
     const std::span<ComplexType> dst(buf.mutable_data(),
                                      static_cast<SizeType>(buf.size()));
     for (const auto& a : arrays) {
@@ -578,11 +601,7 @@ py::object dc_execute(const BasebandDechirp& dc,
                              dst.data(), dst.size_bytes(), kName);
     }
     const auto run = [&]<typename T>() {
-        std::vector<std::span<const T>> groups;
-        groups.reserve(arrays.size());
-        for (const auto& a : arrays) {
-            groups.push_back(host_view<T>(a, kName));
-        }
+        const auto groups = host_group_spans<T>(arrays, kName);
         const py::gil_scoped_release release;
         dc.execute(std::span<const std::span<const T>>(groups), dst);
     };
@@ -1472,47 +1491,12 @@ void bind_cfdmt(py::module_& mod) {
                 c.per_pol ? "True" : "False");
         });
 
-    py::class_<BasebandFilterbankMemoryUsage>(mod,
-                                              "BasebandFilterbankMemoryUsage",
-                                              R"doc(
+    bind_baseband_memory_usage<BasebandFilterbankMemoryUsage>(
+        mod, "BasebandFilterbankMemoryUsage", R"doc(
         Memory of a :class:`BasebandFilterbank`, in bytes
         (:attr:`BasebandFilterbank.memory_usage`,
         :meth:`BasebandFilterbank.estimate_memory`).
-        )doc")
-        .def_readonly("workspace", &BasebandFilterbankMemoryUsage::workspace,
-                      "Scratch buffers, tables and FFT work areas (GPU: also "
-                      "the device copies of host input and output once "
-                      "allocated by the first host-memory call).")
-        .def_readonly("output", &BasebandFilterbankMemoryUsage::output,
-                      "Caller-provided output bytes per execute() (not part of "
-                      "total).")
-        .def_readonly("pinned", &BasebandFilterbankMemoryUsage::pinned,
-                      "GPU: pinned host bytes currently held for host-memory "
-                      "calls (not in total).")
-        .def_readonly("host_pinned",
-                      &BasebandFilterbankMemoryUsage::host_pinned,
-                      "GPU: pinned host bytes a host-memory call allocates "
-                      "when output reaches the staging threshold (not in "
-                      "total; 0 on CPU).")
-        .def_readonly("host_staging",
-                      &BasebandFilterbankMemoryUsage::host_staging,
-                      "GPU: device bytes the first host-memory call allocates "
-                      "for input and output copies (not in total; 0 once "
-                      "allocated, and on CPU).")
-        .def_property_readonly("total", &BasebandFilterbankMemoryUsage::total,
-                               "Total allocated where the instance runs.")
-        .def(
-            "__eq__",
-            [](const BasebandFilterbankMemoryUsage& a,
-               const BasebandFilterbankMemoryUsage& b) { return a == b; },
-            py::is_operator())
-        .def("__repr__", [](const BasebandFilterbankMemoryUsage& m) {
-            return fmt::format(
-                "BasebandFilterbankMemoryUsage(total={}, workspace={}, "
-                "output={}, pinned={}, host_pinned={}, host_staging={})",
-                m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
-                m.host_staging);
-        });
+        )doc");
 
     py::class_<BasebandFilterbank>(mod, "BasebandFilterbank", R"doc(
         Channelises raw baseband voltage blocks into detected float32 intensity
@@ -1721,44 +1705,12 @@ void bind_cfdmt(py::module_& mod) {
                 c.f_center, c.bw_sub, c.nsub, c.dm_ref, c.block_nsamps, c.nbin);
         });
 
-    py::class_<BasebandDechirpMemoryUsage>(mod, "BasebandDechirpMemoryUsage",
-                                           R"doc(
+    bind_baseband_memory_usage<BasebandDechirpMemoryUsage>(
+        mod, "BasebandDechirpMemoryUsage", R"doc(
         Memory of a :class:`BasebandDechirp`, in bytes
         (:attr:`BasebandDechirp.memory_usage`,
         :meth:`BasebandDechirp.estimate_memory`).
-        )doc")
-        .def_readonly("workspace", &BasebandDechirpMemoryUsage::workspace,
-                      "Scratch buffers, tables and FFT work areas (GPU: also "
-                      "the device copies of host input and output once "
-                      "allocated by the first host-memory call).")
-        .def_readonly("output", &BasebandDechirpMemoryUsage::output,
-                      "Caller-provided output bytes per execute() (not part of "
-                      "total).")
-        .def_readonly("pinned", &BasebandDechirpMemoryUsage::pinned,
-                      "GPU: pinned host bytes currently held for host-memory "
-                      "calls (not in total).")
-        .def_readonly("host_pinned", &BasebandDechirpMemoryUsage::host_pinned,
-                      "GPU: pinned host bytes a host-memory call allocates "
-                      "when output reaches the staging threshold (not in "
-                      "total; 0 on CPU).")
-        .def_readonly("host_staging", &BasebandDechirpMemoryUsage::host_staging,
-                      "GPU: device bytes the first host-memory call allocates "
-                      "for input and output copies (not in total; 0 once "
-                      "allocated, and on CPU).")
-        .def_property_readonly("total", &BasebandDechirpMemoryUsage::total,
-                               "Total allocated where the instance runs.")
-        .def(
-            "__eq__",
-            [](const BasebandDechirpMemoryUsage& a,
-               const BasebandDechirpMemoryUsage& b) { return a == b; },
-            py::is_operator())
-        .def("__repr__", [](const BasebandDechirpMemoryUsage& m) {
-            return fmt::format(
-                "BasebandDechirpMemoryUsage(total={}, workspace={}, output={}, "
-                "pinned={}, host_pinned={}, host_staging={})",
-                m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
-                m.host_staging);
-        });
+        )doc");
 
     py::class_<BasebandDechirp>(mod, "BasebandDechirp", R"doc(
         Coherent per-subband pre-dechirp stage at a fixed reference DM.

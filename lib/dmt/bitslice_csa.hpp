@@ -212,39 +212,6 @@ template <> struct WordOps<Vec512> {
     }
 };
 #endif
-
-#if defined(__AVX2__)
-/// Attribute-free wrapper around __m256i.
-struct Vec256 {
-    __m256i v;
-};
-
-template <> struct WordOps<Vec256> {
-    static Vec256 zero() noexcept { return Vec256{_mm256_setzero_si256()}; }
-    static Vec256 splat32(std::uint32_t v) noexcept {
-        return Vec256{_mm256_set1_epi32(static_cast<int>(v))};
-    }
-    static Vec256 bit_xor(Vec256 a, Vec256 b) noexcept {
-        return Vec256{_mm256_xor_si256(a.v, b.v)};
-    }
-    static Vec256 bit_and(Vec256 a, Vec256 b) noexcept {
-        return Vec256{_mm256_and_si256(a.v, b.v)};
-    }
-    static Vec256 shr32(Vec256 a, int s) noexcept {
-        return Vec256{_mm256_srli_epi32(a.v, s)};
-    }
-    static Vec256 shl32(Vec256 a, int s) noexcept {
-        return Vec256{_mm256_slli_epi32(a.v, s)};
-    }
-    static void
-    csa(Vec256 a, Vec256 b, Vec256 c, Vec256& sum, Vec256& carry) noexcept {
-        const __m256i ab = _mm256_xor_si256(a.v, b.v);
-        sum.v            = _mm256_xor_si256(ab, c.v);
-        carry.v          = _mm256_or_si256(_mm256_and_si256(a.v, b.v),
-                                           _mm256_and_si256(c.v, ab));
-    }
-};
-#endif
 #endif // !device
 
 // ---------------------------------------------------------------------------

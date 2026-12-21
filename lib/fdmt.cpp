@@ -56,6 +56,21 @@ try_make_fdmt_engine(const plans::FDMTPlan& plan,
     detail::throw_unavailable("FDMT", cfg.exec.backend);
 }
 
+struct ValidSamplesGuard {
+    detail::FDMTEngine& eng;
+    ValidSamplesGuard(detail::FDMTEngine& e, SizeType n_valid) noexcept
+        : eng(e) {
+        eng.set_valid_nsamps(n_valid);
+    }
+    ~ValidSamplesGuard() noexcept {
+        eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
+    }
+    ValidSamplesGuard(const ValidSamplesGuard&)            = delete;
+    ValidSamplesGuard& operator=(const ValidSamplesGuard&) = delete;
+    ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
+    ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
+};
+
 } // namespace
 
 class FDMT::Impl {
@@ -188,8 +203,7 @@ public:
         }
     }
 
-    void check_tail(SizeType n_tail) const {
-        check_open("execute_tail");
+    void check_tail_args(SizeType n_tail) const {
         if (m_cfg.mode != FDMTMode::kValid) {
             throw std::invalid_argument(
                 "FDMT::execute_tail: needs mode 'valid' (a stream)");
@@ -199,6 +213,56 @@ public:
                 "FDMT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
                 m_plan.get_nsamps(), n_tail));
         }
+    }
+
+    void check_tail(SizeType n_tail) const {
+        check_open("execute_tail");
+        check_tail_args(n_tail);
+    }
+
+    template <typename ExecFn>
+    void dispatch_beam_tail(SizeType n_tail,
+                            BeamState& state,
+                            Stream stream,
+                            const ExecFn& exec_fn) {
+        check_tail_args(n_tail);
+        BeamState* ptr = &state;
+        run_beam_batch(
+            std::span<BeamState* const>(&ptr, 1), stream, n_tail,
+            /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
+                const ValidSamplesGuard valid_guard(*m_engine, n_tail);
+                exec_fn(s);
+            });
+    }
+
+    template <typename ExecFn>
+    void dispatch_batch(SizeType in_size,
+                        SizeType beam_in,
+                        SizeType out_size,
+                        std::span<BeamState* const> states,
+                        Stream stream,
+                        std::string_view in_desc,
+                        std::string_view out_desc,
+                        const ExecFn& exec_fn) {
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n        = states.size();
+        const SizeType beam_out = m_plan.get_dmt_size();
+        if (in_size != n * beam_in) {
+            throw std::invalid_argument(
+                fmt::format("FDMT::execute_batch: expected {} {}, got {}",
+                            n * beam_in, in_desc, in_size));
+        }
+        if (out_size < n * beam_out) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::execute_batch: expected at least {} {}, got {}",
+                n * beam_out, out_desc, out_size));
+        }
+        run_beam_batch(
+            states, stream, m_plan.get_nsamps(),
+            /*mark_ended=*/false, "execute_batch",
+            [&](SizeType i, Stream s) { exec_fn(i, beam_in, beam_out, s); });
     }
 };
 
@@ -613,24 +677,6 @@ void FDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
     m_impl->check_device(d_dmt, "FDMT::execute");
     m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
 }
-namespace {
-
-struct ValidSamplesGuard {
-    detail::FDMTEngine& eng;
-    ValidSamplesGuard(detail::FDMTEngine& e, SizeType n_valid) noexcept
-        : eng(e) {
-        eng.set_valid_nsamps(n_valid);
-    }
-    ~ValidSamplesGuard() noexcept {
-        eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
-    }
-    ValidSamplesGuard(const ValidSamplesGuard&)            = delete;
-    ValidSamplesGuard& operator=(const ValidSamplesGuard&) = delete;
-    ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
-    ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
-};
-
-} // namespace
 
 // The tail is a whole block whose samples from n_tail on are padding: the
 // transform runs as usual (causal in f_min, the first n_tail outputs of
@@ -917,44 +963,17 @@ void FDMT::execute_tail(std::span<const float> waterfall,
                         SizeType n_tail,
                         std::span<float> dmt,
                         BeamState& state) {
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->m_engine->beam_host_stream(), n_tail, /*mark_ended=*/true,
-        "execute_tail", [&](SizeType /*i*/, Stream /*s*/) {
-            const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(waterfall, dmt);
-        });
+    m_impl->dispatch_beam_tail(
+        n_tail, state, m_impl->m_engine->beam_host_stream(),
+        [&](Stream /*s*/) { m_impl->m_engine->execute(waterfall, dmt); });
 }
 void FDMT::execute_tail(std::span<const uint8_t> waterfall_packed,
                         SizeType nbits,
                         SizeType n_tail,
                         std::span<float> dmt,
                         BeamState& state) {
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1),
-        m_impl->m_engine->beam_host_stream(), n_tail, /*mark_ended=*/true,
-        "execute_tail", [&](SizeType /*i*/, Stream /*s*/) {
-            const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
+    m_impl->dispatch_beam_tail(
+        n_tail, state, m_impl->m_engine->beam_host_stream(), [&](Stream /*s*/) {
             m_impl->m_engine->execute(waterfall_packed, nbits, dmt);
         });
 }
@@ -965,22 +984,9 @@ void FDMT::execute_tail(DeviceSpan<const float> d_waterfall,
                         Stream stream) {
     m_impl->check_device(d_waterfall, "FDMT::execute_tail");
     m_impl->check_device(d_dmt, "FDMT::execute_tail");
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, n_tail,
-        /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
-            const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(d_waterfall, d_dmt, s);
-        });
+    m_impl->dispatch_beam_tail(n_tail, state, stream, [&](Stream s) {
+        m_impl->m_engine->execute(d_waterfall, d_dmt, s);
+    });
 }
 void FDMT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                         SizeType nbits,
@@ -990,51 +996,24 @@ void FDMT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                         Stream stream) {
     m_impl->check_device(d_waterfall_packed, "FDMT::execute_tail");
     m_impl->check_device(d_dmt, "FDMT::execute_tail");
-    if (m_impl->m_cfg.mode != FDMTMode::kValid) {
-        throw std::invalid_argument(
-            "FDMT::execute_tail: needs mode 'valid' (a stream)");
-    }
-    if (n_tail == 0 || n_tail > m_impl->m_plan.get_nsamps()) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_tail: n_tail must be 1..nsamps ({}), got {}",
-            m_impl->m_plan.get_nsamps(), n_tail));
-    }
-    BeamState* ptr = &state;
-    m_impl->run_beam_batch(
-        std::span<BeamState* const>(&ptr, 1), stream, n_tail,
-        /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
-            const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-            m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, s);
-        });
+    m_impl->dispatch_beam_tail(n_tail, state, stream, [&](Stream s) {
+        m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, s);
+    });
 }
 
 void FDMT::execute_batch(std::span<const float> waterfalls,
                          std::span<float> dmts,
                          std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType beam_in =
         m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps();
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected {} waterfall floats, got {}",
-            n * beam_in, waterfalls.size()));
-    }
-    if (dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected at least {} output floats, got {}",
-            n * beam_out, dmts.size()));
-    }
-    m_impl->run_beam_batch(states, m_impl->m_engine->beam_host_stream(),
-                           m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-                           "execute_batch", [&](SizeType i, Stream /*s*/) {
-                               m_impl->m_engine->execute(
-                                   waterfalls.subspan(i * beam_in, beam_in),
-                                   dmts.subspan(i * beam_out, beam_out));
-                           });
+    m_impl->dispatch_batch(
+        waterfalls.size(), beam_in, dmts.size(), states,
+        m_impl->m_engine->beam_host_stream(), "waterfall floats",
+        "output floats",
+        [&](SizeType i, SizeType bi, SizeType bo, Stream /*s*/) {
+            m_impl->m_engine->execute(waterfalls.subspan(i * bi, bi),
+                                      dmts.subspan(i * bo, bo));
+        });
 }
 
 void FDMT::execute_batch(std::span<const uint8_t> waterfalls_packed,
@@ -1044,28 +1023,15 @@ void FDMT::execute_batch(std::span<const uint8_t> waterfalls_packed,
     if (states.empty()) {
         return;
     }
-    const SizeType n = states.size();
-    const SizeType rbytes =
+    const SizeType beam_in =
+        m_impl->m_plan.get_nchans() *
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nsamps(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nchans() * rbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(
-            fmt::format("FDMT::execute_batch: expected {} packed bytes, got {}",
-                        n * beam_in, waterfalls_packed.size()));
-    }
-    if (dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected at least {} output floats, got {}",
-            n * beam_out, dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, m_impl->m_engine->beam_host_stream(),
-        m_impl->m_plan.get_nsamps(), /*mark_ended=*/false, "execute_batch",
-        [&](SizeType i, Stream /*s*/) {
-            m_impl->m_engine->execute(
-                waterfalls_packed.subspan(i * beam_in, beam_in), nbits,
-                dmts.subspan(i * beam_out, beam_out));
+    m_impl->dispatch_batch(
+        waterfalls_packed.size(), beam_in, dmts.size(), states,
+        m_impl->m_engine->beam_host_stream(), "packed bytes", "output floats",
+        [&](SizeType i, SizeType bi, SizeType bo, Stream /*s*/) {
+            m_impl->m_engine->execute(waterfalls_packed.subspan(i * bi, bi),
+                                      nbits, dmts.subspan(i * bo, bo));
         });
 }
 
@@ -1075,31 +1041,15 @@ void FDMT::execute_batch(DeviceSpan<const float> d_waterfalls,
                          Stream stream) {
     m_impl->check_device(d_waterfalls, "FDMT::execute_batch");
     m_impl->check_device(d_dmts, "FDMT::execute_batch");
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n = states.size();
     const SizeType beam_in =
         m_impl->m_plan.get_nchans() * m_impl->m_plan.get_nsamps();
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (d_waterfalls.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected {} device waterfall floats, got {}",
-            n * beam_in, d_waterfalls.size()));
-    }
-    if (d_dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected at least {} device output floats, "
-            "got {}",
-            n * beam_out, d_dmts.size()));
-    }
-    m_impl->run_beam_batch(states, stream, m_impl->m_plan.get_nsamps(),
-                           /*mark_ended=*/false, "execute_batch",
-                           [&](SizeType i, Stream s) {
-                               m_impl->m_engine->execute(
-                                   d_waterfalls.subspan(i * beam_in, beam_in),
-                                   d_dmts.subspan(i * beam_out, beam_out), s);
-                           });
+    m_impl->dispatch_batch(
+        d_waterfalls.size(), beam_in, d_dmts.size(), states, stream,
+        "device waterfall floats", "device output floats",
+        [&](SizeType i, SizeType bi, SizeType bo, Stream s) {
+            m_impl->m_engine->execute(d_waterfalls.subspan(i * bi, bi),
+                                      d_dmts.subspan(i * bo, bo), s);
+        });
 }
 
 void FDMT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
@@ -1112,28 +1062,15 @@ void FDMT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
     if (states.empty()) {
         return;
     }
-    const SizeType n = states.size();
-    const SizeType rbytes =
+    const SizeType beam_in =
+        m_impl->m_plan.get_nchans() *
         bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nsamps(), nbits);
-    const SizeType beam_in  = m_impl->m_plan.get_nchans() * rbytes;
-    const SizeType beam_out = m_impl->m_plan.get_dmt_size();
-    if (d_waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected {} device packed bytes, got {}",
-            n * beam_in, d_waterfalls_packed.size()));
-    }
-    if (d_dmts.size() < n * beam_out) {
-        throw std::invalid_argument(fmt::format(
-            "FDMT::execute_batch: expected at least {} device output floats, "
-            "got {}",
-            n * beam_out, d_dmts.size()));
-    }
-    m_impl->run_beam_batch(
-        states, stream, m_impl->m_plan.get_nsamps(), /*mark_ended=*/false,
-        "execute_batch", [&](SizeType i, Stream s) {
-            m_impl->m_engine->execute(
-                d_waterfalls_packed.subspan(i * beam_in, beam_in), nbits,
-                d_dmts.subspan(i * beam_out, beam_out), s);
+    m_impl->dispatch_batch(
+        d_waterfalls_packed.size(), beam_in, d_dmts.size(), states, stream,
+        "device packed bytes", "device output floats",
+        [&](SizeType i, SizeType bi, SizeType bo, Stream s) {
+            m_impl->m_engine->execute(d_waterfalls_packed.subspan(i * bi, bi),
+                                      nbits, d_dmts.subspan(i * bo, bo), s);
         });
 }
 

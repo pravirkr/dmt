@@ -661,7 +661,7 @@ using BoxcarDriverWrap =
     std::unique_ptr<BoxcarDriver> (*)(std::unique_ptr<BoxcarDriver>);
 inline BoxcarDriverWrap g_boxcar_driver_wrap = nullptr; // NOLINT
 
-/// Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
+// Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
 
 class FDMTBoxcarEngine : public FDMTSearchSink {
 public:

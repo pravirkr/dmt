@@ -1,6 +1,7 @@
 #include "dmt/algorithms/cfdmt.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -8,7 +9,6 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -38,7 +38,7 @@
 // The coherent stage (gather x chirp with exact fixed-point phases identical
 // to the CPU, inverse channel FFT, detect, normalise, trim, delay-aligned
 // write) is one fused kernel (cfdmt_fused_gpu.cuh) for power-of-two channel
-// FFTs up to 4096, else gather -> batched inverse cuFFT -> detect through a
+// FFTs up to 8192, else gather -> batched inverse cuFFT -> detect through a
 // work buffer.
 //
 // Host-memory calls upload chunk by chunk on a copy stream while the front
@@ -65,8 +65,8 @@ unsigned grid_for(uint64_t n) {
         std::clamp<uint64_t>((n + kBlock - 1) / kBlock, 1, uint64_t{1} << 20));
 }
 
-// Front-end chunk target: ~1/4 of queried device L2 cache (clamped [8, 32] MiB;
-// 24 MiB on 96 MiB L2 RTX 6000 Ada / L40S, falling back to 24 MiB if unknown).
+// Front-end chunk target: 1/4 of queried device L2 cache, clamped to [8, 32]
+// MiB (24 MiB fallback if unknown).
 SizeType front_end_chunk_bytes(int device_id) noexcept {
     constexpr SizeType kFallback = SizeType{24} << 20;
     constexpr SizeType kMin      = SizeType{8} << 20;
@@ -230,6 +230,36 @@ __device__ __forceinline__ Window channel_window(
     return w;
 }
 
+/// chirp[c, b] = taper[b] * exp(i 2 pi frac(base[c, b] + k inc[c, b] +
+/// (b - mbin / 2) ramp[k, c])): the trial's exact fixed-point phases
+/// (lib/dmt/cfdmt_common.hpp). 2D grid (b tiles, channels) avoids 64-bit
+/// divisions and loads ramp_k[c] uniformly per channel.
+__global__ void chirp_kernel(const uint64_t* __restrict__ base,
+                             const uint64_t* __restrict__ inc,
+                             const uint64_t* __restrict__ ramp,
+                             const float* __restrict__ taper,
+                             uint64_t k,
+                             uint64_t nchans,
+                             uint64_t mbin,
+                             float2* __restrict__ chirp) {
+    const uint64_t* ramp_k = ramp + (k * nchans);
+    for (uint64_t c = blockIdx.y; c < nchans; c += gridDim.y) {
+        const uint64_t ramp_c = ramp_k[c];
+        const uint64_t row    = c * mbin;
+        for (uint64_t b =
+                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+             b < mbin; b += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+            const uint64_t idx = row + b;
+            const uint64_t ph =
+                cfdmt::chirp_turns(base[idx], inc[idx], ramp_c, k, b, mbin);
+            const float2 e =
+                fourier_gpu::phasor(static_cast<unsigned long long>(ph), 1ULL);
+            const float w = taper[b];
+            chirp[idx]    = {w * e.x, w * e.y};
+        }
+    }
+}
+
 // cuFFT path. Thread per (channel of the chunk, bin): the trial's chirp
 // (chirp_kernel) applied to the channel's bins of every FFT block of its
 // window (both pols).
@@ -360,14 +390,7 @@ template <int L> FusedKernel fused_kernel_for(int log2n) {
 
 // log2(n) if n is a power of two, else -1.
 int exact_log2(SizeType n) {
-    if (n == 0 || (n & (n - 1)) != 0) {
-        return -1;
-    }
-    int l = 0;
-    while ((SizeType{1} << l) < n) {
-        ++l;
-    }
-    return l;
+    return std::has_single_bit(n) ? std::countr_zero(n) : -1;
 }
 
 class CohFDMTCudaEngine final : public detail::CohFDMTEngine {
@@ -463,7 +486,7 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
         check_output(dmt.size());
-        validate_host_groups(groups);
+        validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
@@ -483,7 +506,7 @@ public:
     void prepare(std::span<const std::span<const uint8_t>> groups,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
-        validate_host_groups(groups);
+        validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
@@ -502,7 +525,7 @@ public:
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid,
                  Stream stream) override {
-        validate_device_groups(groups);
+        validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         std::vector<cuda::std::span<const uint8_t>> d_groups;
@@ -549,25 +572,8 @@ public:
 
     // Validate group count and per-group byte sizes against the plan before
     // mutating any engine state or staging device buffers.
-    void validate_host_groups(
-        std::span<const std::span<const uint8_t>> groups) const {
-        const auto& sizes = m_plan.get_subband_groups();
-        if (groups.size() != sizes.size()) {
-            throw std::invalid_argument(
-                fmt::format("CohFDMT: expected {} input group(s), got {}",
-                            sizes.size(), groups.size()));
-        }
-        for (SizeType g = 0; g < groups.size(); ++g) {
-            if (groups[g].size() != m_plan.get_input_size(g)) {
-                throw std::invalid_argument(fmt::format(
-                    "CohFDMT: input group {} has {} bytes, expected {}", g,
-                    groups[g].size(), m_plan.get_input_size(g)));
-            }
-        }
-    }
-
-    void validate_device_groups(
-        std::span<const DeviceSpan<const uint8_t>> groups) const {
+    template <typename GroupSpan>
+    void validate_groups(std::span<const GroupSpan> groups) const {
         const auto& sizes = m_plan.get_subband_groups();
         if (groups.size() != sizes.size()) {
             throw std::invalid_argument(
@@ -584,7 +590,7 @@ public:
     }
 
     // Host groups' bytes in the engine's device copies (allocated by the
-    // first host call); callers validate_host_groups() first.
+    // first host call); callers validate_groups() first.
     std::vector<cuda::std::span<const uint8_t>>
     stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
         std::vector<cuda::std::span<const uint8_t>> d_groups;
@@ -602,7 +608,7 @@ public:
                  std::span<const SizeType> valid,
                  Stream stream) override {
         check_output(dmt.size());
-        validate_device_groups(groups);
+        validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         std::vector<cuda::std::span<const uint8_t>> d_groups;
@@ -1201,48 +1207,12 @@ private:
     // need them. Transactional: rolls back on OOM so partial buffers never
     // leak or corrupt host_staging accounting.
     void allocate_host_staging() {
-        SizeType need = 0;
-        for (SizeType g = 0; g < m_raw.size(); ++g) {
-            if (m_raw[g].capacity() == 0) {
-                need += m_plan.get_input_size(g);
-            }
-        }
-        if (!m_stepwise && m_out.capacity() == 0) {
-            need += m_plan.get_dmt_size() * sizeof(float);
-        }
-        if (need == 0) {
-            return;
-        }
-        const auto before = gpu_utils::device_memory_info();
-        gpu_utils::check_free_memory(
-            "CohFDMT (" DMT_GPU_NAME ") host staging", need, before,
+        gpu_host::allocate_staged_buffers(
+            m_raw, [&](SizeType g) { return m_plan.get_input_size(g); },
+            m_stepwise ? nullptr : &m_out, m_plan.get_dmt_size(),
+            "CohFDMT (" DMT_GPU_NAME ") host staging",
             "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
             "shorter block");
-        std::vector<SizeType> newly_alloc;
-        bool alloc_out = false;
-        try {
-            for (SizeType g = 0; g < m_raw.size(); ++g) {
-                if (m_raw[g].capacity() == 0) {
-                    m_raw[g].reserve(m_plan.get_input_size(g));
-                    newly_alloc.push_back(g);
-                }
-            }
-            if (!m_stepwise && m_out.capacity() == 0) {
-                m_out.reserve(m_plan.get_dmt_size());
-                alloc_out = true;
-            }
-        } catch (const std::exception& e) {
-            if (alloc_out) {
-                m_out.release();
-            }
-            for (const SizeType g : newly_alloc) {
-                m_raw[g].release();
-            }
-            throw gpu_utils::allocation_failure(
-                "CohFDMT (" DMT_GPU_NAME ") host staging", need, before, e,
-                "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-                "shorter block");
-        }
     }
     void allocate_host_output() {
         if (m_out.capacity() == 0) {
@@ -1472,7 +1442,7 @@ private:
                 fourier_gpu::blocks_for(static_cast<int64_t>(mbin), kBlock),
                 65535U),
             fourier_gpu::grid_y(static_cast<int64_t>(nchans)));
-        cfdmt_gpu::chirp_kernel<<<chirp_grid, kBlock, 0, stream>>>(
+        chirp_kernel<<<chirp_grid, kBlock, 0, stream>>>(
             m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
             static_cast<uint64_t>(k), nchans, mbin,
             reinterpret_cast<float2*>(m_chirp.data()));

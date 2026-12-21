@@ -1,9 +1,7 @@
 #include "dmt/algorithms/baseband_filterbank.hpp"
 
 #include <algorithm>
-#include <complex>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -44,10 +42,11 @@ public:
           // doubles + 64-byte guard) to eliminate adjacent-line false sharing.
           m_acc_stride((((geom.npol * geom.n_v) + 7U) & ~SizeType{7}) + 8U),
           m_allocated(!cfg.defer_allocation) {
-        if (geom.n_v > 1 && geom.n_v != 8) {
+        const bool direct_nv8 = (geom.n_v == 8 && geom.hop == 4);
+        if (geom.n_v > 1 && !direct_nv8) {
             m_fft_full.emplace(utils::FFTKind::kC2CForward, geom.n_v,
                                2 * m_batch, m_stride, m_stride);
-            // Build remainder plans lazily or for chunked tscrunch: cover
+            // Build remainder plans eagerly for chunked tscrunch: cover
             // tscrunch % m_batch when chunked by m_batch.
             if (const SizeType rem = geom.tscrunch % m_batch; rem != 0) {
                 m_fft_rem.emplace(utils::FFTKind::kC2CForward, geom.n_v,
@@ -66,7 +65,7 @@ public:
         }
         m_deferred.defer(cfg.defer_allocation);
         const auto nt = static_cast<SizeType>(m_nthreads);
-        if (geom.n_v > 1 && geom.n_v != 8) {
+        if (geom.n_v > 1 && !direct_nv8) {
             m_deferred.resize(m_scratch, nt * m_batch * 2 * m_stride);
             m_deferred.resize(m_acc, nt * m_acc_stride);
         }
@@ -222,8 +221,26 @@ public:
             }
         };
 
-        // Deterministic geometry-only frame chunking when total_tasks <
-        // nthreads.
+        const auto write_row = [&](SizeType pos_out, const double* r0,
+                                   const double* r1) {
+            float* dst0 = out_ptr + pos_out;
+            if (per_pol) {
+                float* dst1 = out_ptr + plane + pos_out;
+#pragma omp simd
+                for (SizeType u = 0; u < n_v; ++u) {
+                    dst0[u] = static_cast<float>(r0[u] * inv_tscrunch);
+                    dst1[u] = static_cast<float>(r1[u] * inv_tscrunch);
+                }
+            } else {
+#pragma omp simd
+                for (SizeType u = 0; u < n_v; ++u) {
+                    dst0[u] = static_cast<float>(r0[u] * inv_tscrunch);
+                }
+            }
+        };
+
+        // Frame chunking when total_tasks < nthreads (chunk count capped by
+        // m_nthreads).
         if (m_frame_chunks > 1) {
             const SizeType nc = m_frame_chunks;
             for (SizeType task = 0; task < total_tasks; ++task) {
@@ -262,21 +279,7 @@ public:
                         }
                     }
                 }
-                const SizeType pos = (t * nchans) + (isub * n_v);
-                float* dst0        = out_ptr + pos;
-                if (per_pol) {
-                    float* dst1 = out_ptr + plane + pos;
-#pragma omp simd
-                    for (SizeType u = 0; u < n_v; ++u) {
-                        dst0[u] = static_cast<float>(a0[u] * inv_tscrunch);
-                        dst1[u] = static_cast<float>(a1[u] * inv_tscrunch);
-                    }
-                } else {
-#pragma omp simd
-                    for (SizeType u = 0; u < n_v; ++u) {
-                        dst0[u] = static_cast<float>(a0[u] * inv_tscrunch);
-                    }
-                }
+                write_row((t * nchans) + (isub * n_v), a0, a1);
             }
             return;
         }
@@ -303,21 +306,7 @@ public:
                 run_frame_range(data, sub_base, st, f0, tscrunch, scratch, acc0,
                                 acc1);
 
-                const SizeType pos = (t * nchans) + (isub * n_v);
-                float* dst0        = out_ptr + pos;
-                if (per_pol) {
-                    float* dst1 = out_ptr + plane + pos;
-#pragma omp simd
-                    for (SizeType u = 0; u < n_v; ++u) {
-                        dst0[u] = static_cast<float>(acc0[u] * inv_tscrunch);
-                        dst1[u] = static_cast<float>(acc1[u] * inv_tscrunch);
-                    }
-                } else {
-#pragma omp simd
-                    for (SizeType u = 0; u < n_v; ++u) {
-                        dst0[u] = static_cast<float>(acc0[u] * inv_tscrunch);
-                    }
-                }
+                write_row((t * nchans) + (isub * n_v), acc0, acc1);
             }
         }
     }
@@ -690,6 +679,45 @@ private:
         acc1 = s1;
     }
 
+    template <bool RealWindow, bool IsSigned>
+    static void decode_windowed_8bit(const uint8_t* __restrict__ src,
+                                     const ComplexType* __restrict__ w,
+                                     float* __restrict__ d0,
+                                     float* __restrict__ d1,
+                                     SizeType n_v,
+                                     float im_sign) noexcept {
+        if constexpr (RealWindow) {
+#pragma omp simd
+            for (SizeType i = 0; i < n_v; ++i) {
+                const float wr = w[i].real();
+                d0[2 * i]      = wr * utils::decode8_cpu<IsSigned>(src[4 * i]);
+                d0[(2 * i) + 1] =
+                    wr * im_sign *
+                    utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
+                d1[2 * i] = wr * utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
+                d1[(2 * i) + 1] =
+                    wr * im_sign *
+                    utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
+            }
+        } else {
+#pragma omp simd
+            for (SizeType i = 0; i < n_v; ++i) {
+                const float wr = w[i].real();
+                const float wi = w[i].imag();
+                const float a0 = utils::decode8_cpu<IsSigned>(src[4 * i]);
+                const float b0 =
+                    im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
+                const float a1 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
+                const float b1 =
+                    im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
+                d0[2 * i]       = (wr * a0) - (wi * b0);
+                d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
+                d1[2 * i]       = (wr * a1) - (wi * b1);
+                d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
+            }
+        }
+    }
+
     void decode_windowed(const uint8_t* data,
                          SizeType base,
                          const utils::BasebandStrides& st,
@@ -708,69 +736,19 @@ private:
             const uint8_t* __restrict__ src = data + base;
             if (m_real_window) {
                 if (fmt.is_signed) {
-#pragma omp simd
-                    for (SizeType i = 0; i < n_v; ++i) {
-                        const float wr = w[i].real();
-                        d0[2 * i] = wr * utils::decode8_cpu<true>(src[4 * i]);
-                        d0[(2 * i) + 1] =
-                            wr * im_sign *
-                            utils::decode8_cpu<true>(src[(4 * i) + 1]);
-                        d1[2 * i] =
-                            wr * utils::decode8_cpu<true>(src[(4 * i) + 2]);
-                        d1[(2 * i) + 1] =
-                            wr * im_sign *
-                            utils::decode8_cpu<true>(src[(4 * i) + 3]);
-                    }
+                    decode_windowed_8bit<true, true>(src, w, d0, d1, n_v,
+                                                     im_sign);
                 } else {
-#pragma omp simd
-                    for (SizeType i = 0; i < n_v; ++i) {
-                        const float wr = w[i].real();
-                        d0[2 * i] = wr * utils::decode8_cpu<false>(src[4 * i]);
-                        d0[(2 * i) + 1] =
-                            wr * im_sign *
-                            utils::decode8_cpu<false>(src[(4 * i) + 1]);
-                        d1[2 * i] =
-                            wr * utils::decode8_cpu<false>(src[(4 * i) + 2]);
-                        d1[(2 * i) + 1] =
-                            wr * im_sign *
-                            utils::decode8_cpu<false>(src[(4 * i) + 3]);
-                    }
+                    decode_windowed_8bit<true, false>(src, w, d0, d1, n_v,
+                                                      im_sign);
                 }
             } else {
                 if (fmt.is_signed) {
-#pragma omp simd
-                    for (SizeType i = 0; i < n_v; ++i) {
-                        const float wr = w[i].real();
-                        const float wi = w[i].imag();
-                        const float a0 = utils::decode8_cpu<true>(src[4 * i]);
-                        const float b0 = im_sign * utils::decode8_cpu<true>(
-                                                       src[(4 * i) + 1]);
-                        const float a1 =
-                            utils::decode8_cpu<true>(src[(4 * i) + 2]);
-                        const float b1  = im_sign * utils::decode8_cpu<true>(
-                                                        src[(4 * i) + 3]);
-                        d0[2 * i]       = (wr * a0) - (wi * b0);
-                        d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
-                        d1[2 * i]       = (wr * a1) - (wi * b1);
-                        d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
-                    }
+                    decode_windowed_8bit<false, true>(src, w, d0, d1, n_v,
+                                                      im_sign);
                 } else {
-#pragma omp simd
-                    for (SizeType i = 0; i < n_v; ++i) {
-                        const float wr = w[i].real();
-                        const float wi = w[i].imag();
-                        const float a0 = utils::decode8_cpu<false>(src[4 * i]);
-                        const float b0 = im_sign * utils::decode8_cpu<false>(
-                                                       src[(4 * i) + 1]);
-                        const float a1 =
-                            utils::decode8_cpu<false>(src[(4 * i) + 2]);
-                        const float b1  = im_sign * utils::decode8_cpu<false>(
-                                                        src[(4 * i) + 3]);
-                        d0[2 * i]       = (wr * a0) - (wi * b0);
-                        d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
-                        d1[2 * i]       = (wr * a1) - (wi * b1);
-                        d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
-                    }
+                    decode_windowed_8bit<false, false>(src, w, d0, d1, n_v,
+                                                       im_sign);
                 }
             }
             return;

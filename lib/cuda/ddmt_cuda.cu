@@ -263,13 +263,14 @@ public:
 
     // ---- History snapshots -----------------------------------------------
 
-    void save_history(std::span<float> out) const override {
-        check_float("save_history(float)");
+    template <typename T> void save_history_host_impl(std::span<T> out) const {
+        constexpr SizeType kHdr = std::is_same_v<T, float>
+                                      ? detail::kDDMTHistHeaderFloats
+                                      : detail::kDDMTHistHeaderBytes;
         check_size(out.size(), history_state_size(), "save_history");
-        detail::write_ddmt_history_header(
-            out.first(detail::kDDMTHistHeaderFloats), m_hist_hash,
-            m_history_len, m_hist_row_bytes);
-        const SizeType payload = out.size() - detail::kDDMTHistHeaderFloats;
+        detail::write_ddmt_history_header(out.first(kHdr), m_hist_hash,
+                                          m_history_len, m_hist_row_bytes);
+        const SizeType payload = out.size() - kHdr;
         if (payload == 0) {
             return;
         }
@@ -277,60 +278,31 @@ public:
         gpu_utils::check_gpu_call(
             cudaStreamWaitEvent(m_dtoh_stream, m_hist_ready, 0));
         gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(out.data() + detail::kDDMTHistHeaderFloats,
-                            hist_cur(), payload * sizeof(float),
+            cudaMemcpyAsync(out.data() + kHdr, hist_cur(), payload * sizeof(T),
                             cudaMemcpyDeviceToHost, m_dtoh_stream),
             fmt::format("{}::save_history D2H copy failed", name()));
         gpu_utils::check_gpu_call(cudaStreamSynchronize(m_dtoh_stream));
     }
-    void save_history(std::span<uint8_t> out) const override {
-        check_packed("save_history(uint8_t)");
-        check_size(out.size(), history_state_size(), "save_history");
-        detail::write_ddmt_history_header(
-            out.first(detail::kDDMTHistHeaderBytes), m_hist_hash, m_history_len,
-            m_hist_row_bytes);
-        const SizeType payload = out.size() - detail::kDDMTHistHeaderBytes;
-        if (payload == 0) {
-            return;
-        }
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        gpu_utils::check_gpu_call(
-            cudaStreamWaitEvent(m_dtoh_stream, m_hist_ready, 0));
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(out.data() + detail::kDDMTHistHeaderBytes,
-                            hist_cur(), payload, cudaMemcpyDeviceToHost,
-                            m_dtoh_stream),
-            fmt::format("{}::save_history D2H copy failed", name()));
-        gpu_utils::check_gpu_call(cudaStreamSynchronize(m_dtoh_stream));
-    }
-    void load_history(std::span<const float> in) override {
-        check_float("load_history(float)");
+    template <typename T> void load_history_host_impl(std::span<const T> in) {
+        constexpr SizeType kHdr = std::is_same_v<T, float>
+                                      ? detail::kDDMTHistHeaderFloats
+                                      : detail::kDDMTHistHeaderBytes;
         check_size(in.size(), history_state_size(), "load_history");
         const SizeType loaded_len = detail::check_ddmt_history_header(
-            in.first(detail::kDDMTHistHeaderFloats), m_hist_hash, m_max_delay,
-            m_hist_row_bytes, name());
-        const SizeType payload = in.size() - detail::kDDMTHistHeaderFloats;
-        load_history_bytes(reinterpret_cast<const uint8_t*>(
-                               in.data() + detail::kDDMTHistHeaderFloats),
-                           payload * sizeof(float), loaded_len,
+            in.first(kHdr), m_hist_hash, m_max_delay, m_hist_row_bytes, name());
+        const SizeType payload = in.size() - kHdr;
+        load_history_bytes(reinterpret_cast<const uint8_t*>(in.data() + kHdr),
+                           payload * sizeof(T), loaded_len,
                            cudaMemcpyHostToDevice, m_htod_stream);
         gpu_utils::check_gpu_call(cudaStreamSynchronize(m_htod_stream));
     }
-    void load_history(std::span<const uint8_t> in) override {
-        check_packed("load_history(uint8_t)");
-        check_size(in.size(), history_state_size(), "load_history");
-        const SizeType loaded_len = detail::check_ddmt_history_header(
-            in.first(detail::kDDMTHistHeaderBytes), m_hist_hash, m_max_delay,
-            m_hist_row_bytes, name());
-        const SizeType payload = in.size() - detail::kDDMTHistHeaderBytes;
-        load_history_bytes(in.data() + detail::kDDMTHistHeaderBytes, payload,
-                           loaded_len, cudaMemcpyHostToDevice, m_htod_stream);
-        gpu_utils::check_gpu_call(cudaStreamSynchronize(m_htod_stream));
-    }
-    void save_history(DeviceSpan<float> d_out, Stream stream) const override {
-        check_float("save_history(device float)");
+    template <typename T>
+    void save_history_device_impl(DeviceSpan<T> d_out, Stream stream) const {
+        constexpr SizeType kHdr = std::is_same_v<T, float>
+                                      ? detail::kDDMTHistHeaderFloats
+                                      : detail::kDDMTHistHeaderBytes;
         check_size(d_out.size(), history_state_size(), "save_history");
-        std::array<float, detail::kDDMTHistHeaderFloats> hdr{};
+        std::array<T, kHdr> hdr{};
         detail::write_ddmt_history_header(hdr, m_hist_hash, m_history_len,
                                           m_hist_row_bytes);
         const auto s = to_cuda(stream);
@@ -340,45 +312,25 @@ public:
             cudaMemcpyAsync(d_out.data(), hdr.data(), sizeof(hdr),
                             cudaMemcpyHostToDevice, s),
             fmt::format("{}::save_history header copy failed", name()));
-        const SizeType payload = d_out.size() - detail::kDDMTHistHeaderFloats;
+        const SizeType payload = d_out.size() - kHdr;
         if (payload > 0) {
             gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(d_out.data() + detail::kDDMTHistHeaderFloats,
-                                hist_cur(), payload * sizeof(float),
-                                cudaMemcpyDeviceToDevice, s),
-                fmt::format("{}::save_history D2D copy failed", name()));
-        }
-        gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
-    }
-    void save_history(DeviceSpan<uint8_t> d_out, Stream stream) const override {
-        check_packed("save_history(device uint8_t)");
-        check_size(d_out.size(), history_state_size(), "save_history");
-        std::array<uint8_t, detail::kDDMTHistHeaderBytes> hdr{};
-        detail::write_ddmt_history_header(hdr, m_hist_hash, m_history_len,
-                                          m_hist_row_bytes);
-        const auto s = to_cuda(stream);
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        gpu_utils::check_gpu_call(cudaStreamWaitEvent(s, m_hist_ready, 0));
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(d_out.data(), hdr.data(), sizeof(hdr),
-                            cudaMemcpyHostToDevice, s),
-            fmt::format("{}::save_history header copy failed", name()));
-        const SizeType payload = d_out.size() - detail::kDDMTHistHeaderBytes;
-        if (payload > 0) {
-            gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(d_out.data() + detail::kDDMTHistHeaderBytes,
-                                hist_cur(), payload, cudaMemcpyDeviceToDevice,
+                cudaMemcpyAsync(d_out.data() + kHdr, hist_cur(),
+                                payload * sizeof(T), cudaMemcpyDeviceToDevice,
                                 s),
                 fmt::format("{}::save_history D2D copy failed", name()));
         }
         gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
     }
-    void load_history(DeviceSpan<const float> d_in, Stream stream) override {
-        check_float("load_history(device float)");
+    template <typename T>
+    void load_history_device_impl(DeviceSpan<const T> d_in, Stream stream) {
+        constexpr SizeType kHdr = std::is_same_v<T, float>
+                                      ? detail::kDDMTHistHeaderFloats
+                                      : detail::kDDMTHistHeaderBytes;
         check_size(d_in.size(), history_state_size(), "load_history");
         const auto s = to_cuda(stream);
         const gpu_utils::ScopedDevice dev(m_device_id);
-        std::array<float, detail::kDDMTHistHeaderFloats> hdr{};
+        std::array<T, kHdr> hdr{};
         gpu_utils::check_gpu_call(
             cudaMemcpyAsync(hdr.data(), d_in.data(), sizeof(hdr),
                             cudaMemcpyDeviceToHost, s),
@@ -386,28 +338,43 @@ public:
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s));
         const SizeType loaded_len = detail::check_ddmt_history_header(
             hdr, m_hist_hash, m_max_delay, m_hist_row_bytes, name());
-        const SizeType payload = d_in.size() - detail::kDDMTHistHeaderFloats;
-        load_history_bytes(reinterpret_cast<const uint8_t*>(
-                               d_in.data() + detail::kDDMTHistHeaderFloats),
-                           payload * sizeof(float), loaded_len,
+        const SizeType payload = d_in.size() - kHdr;
+        load_history_bytes(reinterpret_cast<const uint8_t*>(d_in.data() + kHdr),
+                           payload * sizeof(T), loaded_len,
                            cudaMemcpyDeviceToDevice, s);
+    }
+
+    void save_history(std::span<float> out) const override {
+        check_float("save_history(float)");
+        save_history_host_impl(out);
+    }
+    void save_history(std::span<uint8_t> out) const override {
+        check_packed("save_history(uint8_t)");
+        save_history_host_impl(out);
+    }
+    void load_history(std::span<const float> in) override {
+        check_float("load_history(float)");
+        load_history_host_impl(in);
+    }
+    void load_history(std::span<const uint8_t> in) override {
+        check_packed("load_history(uint8_t)");
+        load_history_host_impl(in);
+    }
+    void save_history(DeviceSpan<float> d_out, Stream stream) const override {
+        check_float("save_history(device float)");
+        save_history_device_impl(d_out, stream);
+    }
+    void save_history(DeviceSpan<uint8_t> d_out, Stream stream) const override {
+        check_packed("save_history(device uint8_t)");
+        save_history_device_impl(d_out, stream);
+    }
+    void load_history(DeviceSpan<const float> d_in, Stream stream) override {
+        check_float("load_history(device float)");
+        load_history_device_impl(d_in, stream);
     }
     void load_history(DeviceSpan<const uint8_t> d_in, Stream stream) override {
         check_packed("load_history(device uint8_t)");
-        check_size(d_in.size(), history_state_size(), "load_history");
-        const auto s = to_cuda(stream);
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        std::array<uint8_t, detail::kDDMTHistHeaderBytes> hdr{};
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(hdr.data(), d_in.data(), sizeof(hdr),
-                            cudaMemcpyDeviceToHost, s),
-            fmt::format("{}::load_history header copy failed", name()));
-        gpu_utils::check_gpu_call(cudaStreamSynchronize(s));
-        const SizeType loaded_len = detail::check_ddmt_history_header(
-            hdr, m_hist_hash, m_max_delay, m_hist_row_bytes, name());
-        const SizeType payload = d_in.size() - detail::kDDMTHistHeaderBytes;
-        load_history_bytes(d_in.data() + detail::kDDMTHistHeaderBytes, payload,
-                           loaded_len, cudaMemcpyDeviceToDevice, s);
+        load_history_device_impl(d_in, stream);
     }
 
     // ---- Execute: device memory ------------------------------------------

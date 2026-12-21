@@ -1,7 +1,6 @@
 #include "dmt/boxcar_noise.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>

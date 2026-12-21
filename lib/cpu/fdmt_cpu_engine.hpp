@@ -23,10 +23,6 @@
 
 #include <fmt/format.h>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
-
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
@@ -185,28 +181,15 @@ public:
 
     /**
      * (chunk, leaf level) candidates of the skewed-window engine, fastest
-     * first. Measured on parkes_uwl (6656 channels, 8 threads one per CCD
-     * on an EPYC 9654, s per 2.1 s block): float ring K=1 4.96 at chunk
-     * 4096, 7.4 at 2048, 13.6 at 1024 (levels 1..K-1 of a direct leaf cost
-     * double running-sum gathers, the binary merges above them are cheap);
-     * 8-bit ring K=2 4.08 and K=4 4.69 at 4096, K=4 5.99 at 2048. Leaf 0:
-     * the automatic level (<= 4).
+     * first. Leaf 0 selects the automatic level (<= 4).
      */
     static std::vector<std::pair<SizeType, SizeType>>
     skew_candidates(SizeType ring_elem);
 
     /**
      * Shortest skewed chunk that packed (integer search) input takes before
-     * the tree path; a skewed chunk also goes first only when it is no
-     * shorter than the automatic chunk of a 4-byte-state tree. EPYC 9654,
-     * 8 threads, fused integer tree (2026-11-28, ms per block, skewed vs
-     * tree): meerkat 8-bit 286 vs 231 (2-bit 281 vs 243), cryopaf_lband
-     * 165 vs 106 (subband depth 1: 198 vs 128), cryopaf_low 201 vs 198,
-     * parkes_uwl 512 us 102 vs 90 (skewed 2048, tree 4096); 16-bit (uint64
-     * state, tree chunk 4096) meerkat 610 vs 449, cryopaf_low 782 vs 383.
-     * parkes_uwl 256 us (skewed 4096 352 vs tree 4096 404; tree chunk 2048)
-     * and 64 us (the tree does not fit 10 GiB) keep the skewed path. Float
-     * keeps the tree first. Chunks below 2048 come after the tree.
+     * the tree path (and only when no shorter than the 4-byte-state tree's
+     * automatic chunk). Float keeps the tree first; shorter chunks follow it.
      */
     static constexpr SizeType kSkewFirstMinChunk = 2048;
 
@@ -595,29 +578,12 @@ private:
 
     // Automatic fusion depth (kFDMTAutoFuse): the deepest depth whose two
     // per-thread scratch buffers fit max(kFuseBudgetTotal / nthreads,
-    // kFuseBudgetPerThread) -- a rule on the plan and thread count only, no
-    // hardware detection. Fitted on an ARM64 (NEON) laptop and a Xeon Gold
-    // 6348H (4096 channels, dt_max 2048, 4K-64K samples, 1-8 threads): within
-    // 5% of the best fixed depth except 4K-sample blocks on the Xeon (6-8.5%).
-    // The per-thread floor of 8 MB keeps the same choices there and lets a
-    // high-DM plan (1024 channels at 512 us, DM 2000: ~22 rows per channel,
-    // 2-8K-sample chunks) fuse at 8 threads, within 1% of its best depth
-    // on the ARM64 laptop, where 5 MB fell back to no fusion (+18%).
-    //
+    // kFuseBudgetPerThread) -- determined by plan and thread count only.
     // Valid mode fuses in time tiles instead (initialise_fused_tiled): the
     // deepest depth whose mean per-group working set (fused_tile_working_set)
-    // over kFuseDepthTile samples is at most kFuseTileBudget, with at least
-    // kFuseGroupsPerThread groups per thread for load balance -- again from
-    // the plan and thread count only. The depth was fitted on a Xeon Gold
-    // 6348H at 8 threads (1 MiB L2 per core): float input, 512 us, 1024
-    // channels to DM 2000 (F=4, -31% against the untiled F=1) and 4096
-    // channels to DM 1000 (F=7, -27%). The tile is always kFuseTile samples
-    // (capped at the chunk): on an EPYC 9654 at 4 and 8 threads, at the
-    // automatic depth of every benchmark plan where a working-set rule
-    // picked 256-sample tiles, 512 samples were 1.10-1.47x faster (float and
-    // 4-bit; meerkat_lband, cryopaf_lband, cryopaf_low), and shorter tiles
-    // lose more to per-merge overhead than they gain in locality.
-    // (Constants defined in the public section above.)
+    // over kFuseDepthTile samples fits kFuseTileBudget with at least
+    // kFuseGroupsPerThread groups per thread; tile length stays kFuseTile
+    // (capped at the chunk). (Constants defined in the public section above.)
 
     static constexpr SizeType round_up_64(SizeType n) noexcept {
         return ((n + 63) / 64) * 64;

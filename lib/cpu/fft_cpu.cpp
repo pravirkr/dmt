@@ -496,8 +496,7 @@ public:
          SizeType length,
          SizeType howmany,
          SizeType in_dist,
-         SizeType out_dist)
-        : m_length(length) {
+         SizeType out_dist) {
         if (length == 0 || howmany == 0) {
             throw std::invalid_argument(
                 "FFTWRowPlan: length and howmany must be positive");
@@ -570,10 +569,8 @@ public:
     }
 
     [[nodiscard]] fftwf_plan get() const noexcept { return m_plan.get(); }
-    [[nodiscard]] SizeType length() const noexcept { return m_length; }
 
 private:
-    SizeType m_length;
     FFTWPlan m_plan{nullptr};
 };
 
@@ -600,7 +597,6 @@ void FFTWRowPlan::c2c(ComplexType* data) const noexcept {
     auto* p = reinterpret_cast<fftwf_complex*>(data);
     fftwf_execute_dft(m_impl->get(), p, p);
 }
-SizeType FFTWRowPlan::length() const noexcept { return m_impl->length(); }
 
 } // namespace dmt::utils
 

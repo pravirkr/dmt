@@ -101,24 +101,6 @@ std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
                                            double f_ref);
 
 /**
- * @brief Per-channel derivative of the delay table with respect to DM, in
- * bins / (pc cm^-3): K (f_c^-2 - f_ref^-2) / tsamp, with channel c centred
- * at f_min + (c + 1/2) df. Negative for channels above f_ref.
- *
- * delay(d, c) = offset + nearbyint(dm[d] * fractional_delay_table[c]) (up to
- * the float rounding of the rate).
- *
- * @param nchans Number of channels.
- * @param f_min Bottom band edge (MHz).
- * @param df Channel width (MHz), > 0.
- * @param tsamp Sampling time (s).
- * @param f_ref Reference frequency (MHz), finite and > 0 (DDMTPlan allows
- *        only f_min or f_max).
- */
-std::vector<float> generate_fractional_delay_table(
-    SizeType nchans, float f_min, double df, float tsamp, double f_ref);
-
-/**
  * @brief Exact binary64 per-channel delay rates d(delay)/d(DM) in samples per
  * pc cm^-3: K (f_c^-2 - f_ref^-2) / tsamp.
  */
