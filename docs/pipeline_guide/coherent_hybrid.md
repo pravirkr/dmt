@@ -61,8 +61,12 @@ dmt::algorithms::CohFDMT search(cfg, dmt::Exec::cpu(8));
 | `filter_leakage` | Share of the channel filter's impulse-response energy allowed past each FFT block's overlap (default `1e-4`). It sets the filter's part of `plan.noverlap`. |
 | `dt_step` | Stride between fine delay trials (default 1). |
 | `normalize` | Normalise every channel to zero mean and unit variance (default on). |
-| `format` | Input layout and encoding (below). |
+| `remove_dc` | Zero baseband DC bin 0 of each subband before power stats and dedispersion (default off). |
+| `min_notch_bw_frac` | Minimum surviving unnotched power fraction in `[0, 1]` to keep a partially notched channel live (default `0.5`; `0` disables auto-kill). |
+| `skewed_input` | Read each subband from `plan.subband_read_offsets` so the block only needs the sweep of `dm_max - dm_min` (default off). |
+| `format` | Input layout and encoding (below; supports `nbits` 2, 4, 8, 32 and mirrored `descending`/`lower_sideband` flags). |
 | `subband_groups` | Subbands per input array, e.g. `[64] * 8` for eight GUPPI node files. |
+| `max_memory_bytes` | Engine memory budget in bytes (default 10 GiB; `0` = unlimited). |
 
 ## Input formats
 
@@ -72,9 +76,10 @@ accepted.
 
 | Data | `order` | `nbits` | Notes |
 | :--- | :--- | :--- | :--- |
-| GUPPI raw (GBT, Parkes, BL) | `FTPRI` | 8 or 4 | signed; 4-bit has the real part in the high nibble (`msb_first=True`) |
+| GUPPI raw (GBT, Parkes, BL) | `FTPRI` | 8, 4, or 2 | signed; 4-bit has real in the high nibble (`msb_first=True`); set `descending=True, lower_sideband=True` when `CHAN_BW < 0` |
 | LOFAR (separate Xr, Xi, Yr, Yi) | `PRITF` | 8 | concatenate the four streams |
 | PSRDADA time-major | `TFPRI` | 8 | |
+| Pre-dechirped / float32 voltages | `FTPRI` | 32 | `complex64` (`RI` innermost), e.g. `BasebandDechirp.output_format()` |
 
 Interleaved T-inner layouts (such as GUPPI `FTPRI`) take a vectorised fast
 path. Other orders are decoded with strided loads.
@@ -119,6 +124,10 @@ for s0 in range(0, nsamps_file - plan.block_nsamps + 1, plan.stride_nsamps):
 - **Input size.** The byte size of a block is `search.input_size()` (per group:
   `input_size(g)`). The array may have any shape, as long as it is
   C-contiguous and its bytes are in the configured `order`.
+- **Last block (`execute_tail`).** Zero-pad a short final block to
+  `block_nsamps` and call `arr, n_valid_out = search.execute_tail(block, n_valid)`.
+  Only the `n_valid` raw samples are used for power stats and normalisation,
+  and `n_valid_out` leading output samples depend solely on real data.
 - **Output buffer.** `execute(out=...)` reuses a result buffer.
 - **Concurrency.** One instance owns one set of working buffers. Calls from several threads
   take turns. On the GPU, device-memory calls on different streams are
@@ -143,9 +152,11 @@ most when there are few coarse trials, and memory grows with the block:
 and exact memory breakdown (`CohFDMTPlanEstimate`, with `.plan` and `.memory`)
 without allocating buffers. `CohFDMT.estimate_memory(config, backend=...)`
 returns the `CohFDMTMemoryUsage` breakdown alone, equal to `search.memory_usage`
-after construction (`plan.memory_estimate()` is only a rough lower bound). Set
-`max_memory_bytes=0` for an unlimited budget; over-budget configurations raise
-`MemoryBudgetError`.
+after construction (`plan.memory_estimate()` is only a rough lower bound).
+`CohFDMT.estimate_minimum_memory(config, backend=...)` reports the smallest
+budget that builds: any `max_memory_bytes >= min_mem.total` succeeds without
+gaps, while tighter budgets raise `MemoryBudgetError`. Set `max_memory_bytes=0`
+for an unlimited budget.
 The automatic choice aims for four times as many valid samples as the sweep
 costs, within 1 GiB of spectrum.
 
@@ -258,17 +269,17 @@ box length, about `nchans` (no longer the number of channel samples summed).
   Both run at the speed of FFTW and the FDMT; the chirp, detection and
   alignment are fused into the per-channel inverse-FFT pass.
 - **GPU front end.** On the GPU, the block's front end (unpack, forward cuFFT, channel powers)
-  runs in fixed 24 MiB chunks of subbands (an L2-sized constant, the same on
-  any device), so each chunk's passes can stay on chip. The chunks also pace the
+  runs in L2-sized subband chunks (queried from the device, capped cleanly),
+  so each chunk's passes can stay on chip. The chunks also pace the
   host-array upload.
 - **GPU coherent stage.** The GPU coherent stage is one fused kernel per coarse trial: gather times
   chirp, an in-shared-memory inverse FFT, detection, normalisation and the
   delay-aligned write. It reads the spectrum once and writes the waterfall once.
-  This covers power-of-two channel transforms of 16–4096 bins (`plan.mbin`),
-  which is what the automatic `nbin` gives (0.72 ms per trial in the GUPPI
-  reference search; study `gpu_cfdmt_stages`). Other lengths fall back to
-  batched cuFFT through a work buffer, which is slower. The output matches
-  the CPU engine to 1e-4 relative.
+  This covers power-of-two channel transforms of 16–8192 bins (`plan.mbin`),
+  which is what the automatic `nbin` gives (within 64 KiB shared memory for
+  both NVIDIA and AMD HIP). Other lengths fall back to batched cuFFT through a
+  shared work buffer, which is slower. The output matches the CPU engine to
+  1e-4 relative.
 - **Fine FDMT.** With many coarse trials, the fine FDMT becomes the largest GPU cost per
   trial: 1.9 ms per trial for DM 50–250, against 1.0 ms for the coherent
   stage (study `gpu_cfdmt_stages`).

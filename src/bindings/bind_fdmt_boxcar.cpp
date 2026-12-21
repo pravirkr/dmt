@@ -377,7 +377,17 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def_property_readonly(
             "budgeted", &FDMTBoxcarMemoryUsage::budgeted,
             "The part of total that max_memory_bytes bounds: device memory "
-            "on a GPU, everything on the CPU.");
+            "on a GPU, everything on the CPU.")
+        .def(
+            "__eq__",
+            [](const FDMTBoxcarMemoryUsage& a, const FDMTBoxcarMemoryUsage& b) {
+                return a.plan == b.plan && a.state == b.state &&
+                       a.history == b.history && a.peaks == b.peaks &&
+                       a.workspace == b.workspace &&
+                       a.candidates == b.candidates && a.staging == b.staging &&
+                       a.host == b.host;
+            },
+            py::is_operator());
     py::class_<FDMTBoxcarMemoryEstimate>(mod, "FDMTBoxcarMemoryEstimate", R"doc(
         What an instance built with the same arguments would allocate, from
         :meth:`FDMTBoxcar.estimate_memory` (computed without allocating it).

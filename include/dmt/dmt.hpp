@@ -15,8 +15,12 @@
  * dmt::algorithms::FDMTBoxcar (and @ref dmt::algorithms::FDMTFFTBoxcar),
  * configured by @ref dmt::BoxcarConfig and returning @ref dmt::RawCandidate
  * - Direct Dedispersion Transform (DDMT): @ref dmt::algorithms::DDMT
+ * - Subband Direct Dedispersion Transform (SDMT): @ref dmt::algorithms::SDMT
  * - Coherent Fast Dispersion Measure Transform (CFDMT): @ref
- * dmt::algorithms::CohFDMT
+ * dmt::algorithms::CohFDMT (and boxcar candidate search @ref
+ * dmt::algorithms::CohFDMTBoxcar)
+ * - Coherent baseband pre-dechirp and channelisation stages: @ref
+ * dmt::algorithms::BasebandDechirp and @ref dmt::algorithms::BasebandFilterbank
  * - Fourier-Shift FDMT with exact fractional delays (FDMT-FFT): @ref
  * dmt::algorithms::FDMTFFT
  * - Fourier-Shift direct dedispersion with exact fractional delays

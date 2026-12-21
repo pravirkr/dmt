@@ -67,7 +67,10 @@ public:
         // the FFT wrapper, whatever nbin.
         m_deferred.resize(m_spec,
                           plan.get_nsub() * plan.get_nfft() * 2 * m_fstride);
-        m_phases          = cfdmt::make_chirp_phases(plan);
+        m_phases_count = (2 * nchans * mbin) + (plan.get_ndm_coh() * nchans);
+        if (!cfg.defer_allocation) {
+            m_phases = cfdmt::make_chirp_phases(plan);
+        }
         const auto& taper = plan.get_channel_taper();
         const float scale = 1.0F / static_cast<float>(plan.get_nbin());
         m_taper.resize(mbin);
@@ -118,6 +121,9 @@ public:
         }
         const auto planned = memory_usage();
         m_deferred.materialize();
+        if (m_phases.base.empty()) {
+            m_phases = cfdmt::make_chirp_phases(m_plan);
+        }
         m_fdmt.emplace(fdmt_plan(), true, fdmt_exec());
         const auto got = memory_usage();
         if (got.spectrum != planned.spectrum ||
@@ -198,9 +204,7 @@ public:
                 .waterfall = d.size(m_waterfall) * sizeof(float),
                 .fdmt = fdmt_mem.total() + (d.size(m_fdmt_out) * sizeof(float)),
                 .workspace =
-                    ((m_phases.base.size() + m_phases.inc.size() +
-                      m_phases.ramp.size()) *
-                     sizeof(uint64_t)) +
+                    (m_phases_count * sizeof(uint64_t)) +
                     (d.size(m_scratch) * sizeof(ComplexType)) +
                     ((d.size(m_power) + m_w0.size() + m_w1.size() +
                       m_off.size() + m_chpow.size() + m_taper.size()) *
@@ -274,6 +278,7 @@ private:
     utils::FFTVector<ComplexType> m_spec; // (sub, ifft, pol, m_fstride)
     std::vector<float> m_power; // (sub, ifft, chan, kPowerSlots) partials
     cfdmt::ChirpPhases m_phases;
+    SizeType m_phases_count{0};
     std::vector<float> m_taper;  // channel response / nbin
     std::vector<uint8_t> m_kill; // constructor mask (empty: keep all)
     // Per channel of the last block: out = w0 |y0|^2 + w1 |y1|^2 - off

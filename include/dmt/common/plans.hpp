@@ -664,6 +664,8 @@ struct CohFDMTMemoryUsage {
     [[nodiscard]] constexpr SizeType total() const noexcept {
         return spectrum + waterfall + fdmt + workspace;
     }
+
+    bool operator==(const CohFDMTMemoryUsage&) const = default;
 };
 
 /**

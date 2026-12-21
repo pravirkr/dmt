@@ -962,7 +962,7 @@ bootstrap_carry_ring(BoxcarShared<T, kBlockThreads>& shared,
                      uint64_t sample_begin) {
     constexpr int kBlockTile = kBlockThreads * kItems;
     const int tid            = static_cast<int>(threadIdx.x);
-    if (sample_begin == 0) {
+    if (sample_begin == 0 || carry == nullptr) {
         for (uint32_t j = tid; j <= lookback; j += kBlockThreads) {
             ring[j & mask] = T{0};
         }
@@ -1215,7 +1215,7 @@ DMT_D __forceinline__ void save_row_carry(const FDMTSearchInput& input,
                                           SizeType ring0,
                                           C* carry) {
     const SizeType lookback = max_width - 1;
-    if (lookback == 0) {
+    if (lookback == 0 || carry == nullptr) {
         return;
     }
     const int tid       = static_cast<int>(threadIdx.x);
@@ -1247,7 +1247,7 @@ DMT_D __forceinline__ void save_row_carry_from_ring(const T* ring,
                                                     SizeType max_width,
                                                     C* carry) {
     const SizeType lookback = max_width - 1;
-    if (lookback == 0) {
+    if (lookback == 0 || carry == nullptr) {
         return;
     }
     const int tid       = static_cast<int>(threadIdx.x);
@@ -1273,6 +1273,15 @@ template <typename T> inline T* raw(thrust::device_vector<T>& v) {
 template <typename T> inline const T* raw(const thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
 }
+
+inline constexpr SizeType kResultBatchSlots = 16;
+
+struct TrialBatchHeader {
+    CandidateCounts counts[kResultBatchSlots];
+    uint32_t offsets[kResultBatchSlots];
+    uint32_t used;
+    uint32_t overflow;
+};
 
 class FDMTBoxcarCudaEngine final : public FDMTBoxcarEngine {
 public:
@@ -1310,6 +1319,14 @@ public:
     CandidateResultView execute_zero() override;
     CandidateDeviceResultView flush_device(Stream queue) override;
     CandidateResultView copy_result(Stream queue) override;
+    [[nodiscard]] SizeType result_batch_slots() const noexcept override;
+    void begin_result_batch(SizeType nslots, Stream queue) override;
+    void stash_result(SizeType slot, Stream queue) override;
+    bool drain_result_batch(SizeType nslots,
+                            Stream queue,
+                            std::vector<CandidateCounts>& counts,
+                            std::vector<uint32_t>& offsets,
+                            std::vector<RawCandidate>& cands) override;
 
     void set_search_stop(uint64_t stop) noexcept override;
     void set_valid_nsamps(SizeType n_valid) noexcept override;
@@ -1658,8 +1675,9 @@ private:
     SizeType m_width;
     SizeType m_filters;
     SizeType m_peak_count;
-    bool m_carry32  = false;
-    bool m_prefix32 = false;
+    bool m_carry32          = false;
+    bool m_prefix32         = false;
+    bool m_stateless_scorer = false;
     std::unique_ptr<BoxcarDriver> m_driver;
     /// Killed channel runs: read as zero by the transform (m_keep_d) or
     /// zeroed in m_input_d.
@@ -1759,6 +1777,9 @@ private:
     uint64_t m_result_begin    = 0;
     SizeType m_result_samples  = 0;
     SizeType m_group_offset    = 0;
+    gpu_utils::PlannedVector<TrialBatchHeader> m_batch_hdr_d;
+    gpu_utils::PlannedVector<RawCandidate> m_batch_cands_d;
+    gpu_host::PinnedBuffer<TrialBatchHeader> m_batch_hdr_h;
     gpu_utils::PlannedVector<uint64_t> m_oldest_d; ///< candidate frontier
     gpu_host::PinnedBuffer<uint64_t> m_oldest_h;
     // Per-call kill masks: off until the first one.

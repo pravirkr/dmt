@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <complex>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -45,6 +46,10 @@ std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
 
 template <typename DataType>
 DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
+    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
+        throw std::invalid_argument(
+            "BasebandFilterbank: device span byte length overflows SizeType");
+    }
     DeviceSpan<const uint8_t> out;
     out.handle      = s.handle;
     out.byte_offset = s.byte_offset;
@@ -197,6 +202,10 @@ BasebandFilterbank::estimate_memory(const BasebandFilterbankConfig& config,
                                     Exec exec) {
     const Impl impl(config, exec, true);
     return impl.m_engine->memory_usage();
+}
+BasebandFilterbankMemoryUsage BasebandFilterbank::estimate_minimum_memory(
+    const BasebandFilterbankConfig& config, Exec exec) {
+    return estimate_memory(config, exec);
 }
 std::string BasebandFilterbank::summary() const {
     const auto& g  = m_impl->m_geom;

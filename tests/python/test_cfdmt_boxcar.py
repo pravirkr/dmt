@@ -162,7 +162,7 @@ def _masks(backend: str) -> None:
     plain.reset_history()
     with pytest.raises(ValueError, match="mask"):
         plain.execute(raw, mask=np.ones(nchans - 1, dtype=np.uint8))
-    with pytest.raises(TypeError, match="CohFDMTBoxcar.execute: notch"):
+    with pytest.raises(ValueError, match="CohFDMTBoxcar.execute: notch"):
         plain.execute(raw, notch=[1.0, 2.0, 3.0])
     with pytest.raises(ValueError, match="kill_mask"):
         CohFDMTBoxcar(cfg, backend=backend, kill_mask=kill[:-1])

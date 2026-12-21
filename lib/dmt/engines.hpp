@@ -147,6 +147,12 @@ struct FDMTEngineConfig {
     /// (get_memory_usage()), but allocate the buffers only on allocate().
     /// Memory estimates and budget searches build engines this way.
     bool defer_allocation{false};
+    /// Private (CohFDMTBoxcar): every driven search starts at sample 0 after
+    /// reset_history() and flushes at end of call, so inter-call carry history
+    /// is never read and can be omitted (along with per-trial frontier
+    /// tracking), and GPU results can be stashed into a bounded multi-trial
+    /// batch.
+    bool stateless_scorer{false};
 };
 
 class FDMTEngine {

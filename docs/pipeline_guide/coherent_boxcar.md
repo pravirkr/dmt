@@ -128,7 +128,9 @@ construction.
 plan and memory estimate (`CohFDMTBoxcarPlan`, with `.plan` and `.memory`)
 without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
 returns the memory breakdown alone, and `search.memory_usage` reports the same
-right after construction. Both give a
+right after construction. `CohFDMTBoxcar.estimate_minimum_memory(cfg, ...)`
+gives the exact minimum budget that builds (`any max_memory_bytes >= budgeted`
+succeeds monotonically with no gaps). Both give a
 `CohFDMTBoxcarMemoryUsage`: the transform (`transform`, a
 `CohFDMTMemoryUsage`), the search (`search`), the per-block noise tables
 (`tables`) and the candidate store (`candidates`). On a GPU, `host` is the part
@@ -170,11 +172,24 @@ cuFFT with multi-GiB spectrum buffers.
    `n_p = 2` (0.68 µs on GBT 820 MHz).
 
 On a GPU backend, `BasebandDechirp.execute` returns a device `complex64` array
-that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. For
-coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
+that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. When
+sizing VRAM for two-stage runs, budget for `BasebandDechirp.memory_usage.total`
+(bounded scratch + chirp cache) plus the intermediate `complex64` buffer
+(`output_size * 8` bytes) plus Stage 2's `CohFDMTBoxcar.memory_usage.budgeted`.
+For coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
 single-stage skewed `CohFDMTBoxcar` is faster. Two-stage is 1.4× faster at
 `n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.7–5.4× faster and
 uses 3.7–10× less engine memory.
+
+## Pre-search RFI inspection (`BasebandFilterbank`)
+
+`BasebandFilterbank` channelises raw baseband blocks directly into detected
+float32 dynamic spectra (`(output_nsamps, nchans)` Stokes I, or `(2, output_nsamps,
+nchans)` with `per_pol=True`) on the exact same ascending channel frequency grid
+as `CohFDMTPlan.channel_frequencies`. Use it ahead of `CohFDMTBoxcar` to build
+per-block `mask=` / `notch=` RFI masks on host or device arrays without leaving
+the GPU; power-of-two `n_v` up to 4096 and `n_v == 1` run in zero-scratch fused
+kernels on the GPU.
 
 ## Measured GUPPI 820 MHz runtime matrix
 

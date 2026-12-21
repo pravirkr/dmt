@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <source_location>
@@ -555,5 +557,115 @@ private:
     DeviceWorkFence& m_fence;
     cudaStream_t m_stream;
     bool m_marked{false};
+};
+
+/// 4-slot event-ordered pinned-host ring for small asynchronous H2D metadata
+/// uploads (subband descriptors, masks, valid counts). Avoids implicit stream
+/// synchronization of pageable cudaMemcpyAsync without risking slot overwrite
+/// when callers queue several back-to-back device calls.
+template <typename T> class PinnedStage {
+public:
+    static constexpr std::size_t kSlots = 4;
+
+    explicit PinnedStage(int device_id = 0) noexcept : m_device_id(device_id) {}
+    ~PinnedStage() { release(); }
+    PinnedStage(const PinnedStage&)            = delete;
+    PinnedStage& operator=(const PinnedStage&) = delete;
+    PinnedStage(PinnedStage&&)                 = delete;
+    PinnedStage& operator=(PinnedStage&&)      = delete;
+
+    void upload(T* dst_device,
+                const T* src_host,
+                std::size_t count,
+                cudaStream_t stream,
+                std::string_view msg = "PinnedStage: upload failed") {
+        if (count == 0) {
+            return;
+        }
+        const ScopedDevice dev(m_device_id);
+        ensure_slot(count);
+        const std::size_t idx = m_next;
+        m_next                = (m_next + 1) % kSlots;
+        if (m_in_flight[idx]) {
+            check_gpu_call(cudaEventSynchronize(m_events[idx]), msg);
+            m_in_flight[idx] = false;
+        }
+        T* slot_ptr = m_ptr + (idx * m_slot_cap);
+        std::memcpy(slot_ptr, src_host, count * sizeof(T));
+        check_gpu_call(cudaMemcpyAsync(dst_device, slot_ptr, count * sizeof(T),
+                                       cudaMemcpyHostToDevice, stream),
+                       msg);
+        check_gpu_call(cudaEventRecord(m_events[idx], stream), msg);
+        m_in_flight[idx] = true;
+    }
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return m_ptr != nullptr ? kSlots * m_slot_cap * sizeof(T) : 0;
+    }
+
+private:
+    void ensure_slot(std::size_t count) {
+        if (m_ptr != nullptr && count <= m_slot_cap) {
+            return;
+        }
+        // Drain any in-flight copies before reallocating the ring.
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (m_in_flight[i]) {
+                check_gpu_call(cudaEventSynchronize(m_events[i]),
+                               "PinnedStage: sync failed");
+                m_in_flight[i] = false;
+            }
+        }
+        if (m_ptr != nullptr) {
+            (void)cudaFreeHost(m_ptr);
+            m_ptr      = nullptr;
+            m_slot_cap = 0;
+        }
+        const std::size_t cap   = std::max<std::size_t>(count, 1);
+        const std::size_t bytes = kSlots * cap * sizeof(T);
+        check_allocation(cudaHostAlloc(reinterpret_cast<void**>(&m_ptr), bytes,
+                                       cudaHostAllocDefault),
+                         bytes, "PinnedStage: host allocation");
+        m_slot_cap = cap;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (m_events[i] == nullptr) {
+                check_gpu_call(cudaEventCreateWithFlags(&m_events[i],
+                                                        cudaEventDisableTiming),
+                               "PinnedStage: event creation failed");
+            }
+        }
+    }
+
+    void release() noexcept {
+        bool has_events = false;
+        for (const auto e : m_events) {
+            has_events = has_events || (e != nullptr);
+        }
+        if (has_events || m_ptr != nullptr) {
+            const ScopedDevice dev(m_device_id, ScopedDevice::kNoThrow);
+            for (std::size_t i = 0; i < kSlots; ++i) {
+                if (m_in_flight[i] && m_events[i] != nullptr) {
+                    (void)cudaEventSynchronize(m_events[i]);
+                    m_in_flight[i] = false;
+                }
+                if (m_events[i] != nullptr) {
+                    (void)cudaEventDestroy(m_events[i]);
+                    m_events[i] = nullptr;
+                }
+            }
+            if (m_ptr != nullptr) {
+                (void)cudaFreeHost(m_ptr);
+                m_ptr      = nullptr;
+                m_slot_cap = 0;
+            }
+        }
+    }
+
+    int m_device_id{0};
+    T* m_ptr{nullptr};
+    std::size_t m_slot_cap{0};
+    std::size_t m_next{0};
+    std::array<cudaEvent_t, kSlots> m_events{};
+    std::array<bool, kSlots> m_in_flight{};
 };
 } // namespace dmt::gpu_utils

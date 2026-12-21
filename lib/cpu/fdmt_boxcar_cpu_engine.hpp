@@ -351,6 +351,7 @@ private:
     std::vector<uint64_t> m_integer_prefix, m_integer_carry;
     std::vector<uint32_t> m_integer_carry32;
     bool m_carry32{false};
+    bool m_stateless_scorer{false};
     std::vector<double> m_integer_means, m_integer_scales;
     double m_integer_unit = 1;
     std::vector<float> m_best;

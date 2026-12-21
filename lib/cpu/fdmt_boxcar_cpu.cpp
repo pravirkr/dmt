@@ -44,7 +44,8 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
                        ? m_filters
                        : 1),
       m_driver(std::move(driver)),
-      m_kill_runs(std::move(kill_runs)) {
+      m_kill_runs(std::move(kill_runs)),
+      m_stateless_scorer(cfg.stateless_scorer) {
     // Deferred: the buffers below are sized, not allocated, until
     // allocate().
     m_deferred.defer(cfg.defer_allocation);
@@ -81,12 +82,14 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     m_carry32 =
         config.input_nbits != 32 &&
         int_search_fits_u32(plan, cfg.use_box_smearing, config.input_nbits);
-    if (config.input_nbits == 32) {
-        m_deferred.resize(m_carry, rows * m_width);
-    } else if (m_carry32) {
-        m_deferred.resize(m_integer_carry32, rows * m_width);
-    } else {
-        m_deferred.resize(m_integer_carry, rows * m_width);
+    if (!m_stateless_scorer) {
+        if (config.input_nbits == 32) {
+            m_deferred.resize(m_carry, rows * m_width);
+        } else if (m_carry32) {
+            m_deferred.resize(m_integer_carry32, rows * m_width);
+        } else {
+            m_deferred.resize(m_integer_carry, rows * m_width);
+        }
     }
     m_deferred.resize(m_peaks, rows * m_peak_count);
     m_deferred.resize(m_per_dm, rows);

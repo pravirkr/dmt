@@ -674,8 +674,23 @@ public:
     virtual CandidateResultView flush()                           = 0;
     virtual CandidateDeviceResultView flush_device(Stream)        = 0;
     virtual CandidateResultView copy_result(Stream)               = 0;
-    virtual void reset_history(Stream)                            = 0;
-    virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept   = 0;
+    /// Batched async result collector (GPU stateless_scorer): stash up to
+    /// result_batch_slots() consecutive trials on-device and drain them with a
+    /// single host sync. Returns 0 when batching is not enabled.
+    [[nodiscard]] virtual SizeType result_batch_slots() const noexcept {
+        return 0;
+    }
+    virtual void begin_result_batch(SizeType /*nslots*/, Stream /*stream*/) {}
+    virtual void stash_result(SizeType /*slot*/, Stream /*stream*/) {}
+    virtual bool drain_result_batch(SizeType /*nslots*/,
+                                    Stream /*stream*/,
+                                    std::vector<CandidateCounts>& /*counts*/,
+                                    std::vector<uint32_t>& /*offsets*/,
+                                    std::vector<RawCandidate>& /*cands*/) {
+        return false;
+    }
+    virtual void reset_history(Stream)                          = 0;
+    virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept = 0;
     /// Allocates what a construction with
     /// FDMTEngineConfig::defer_allocation planned (the transform's too);
     /// `extra_budgeted` adds companion budgeted bytes (e.g. a packed stager)

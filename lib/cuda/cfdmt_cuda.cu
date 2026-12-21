@@ -65,12 +65,18 @@ unsigned grid_for(uint64_t n) {
         std::clamp<uint64_t>((n + kBlock - 1) / kBlock, 1, uint64_t{1} << 20));
 }
 
-// Fixed front-end chunk target: memory and chunking depend only on the
-// arguments, never on device properties, while keeping chunk uploads
-// overlapped with the front end. 24 MiB matches the former 0.25 x L2 on
-// the L40S (96 MiB L2); 16 MiB doubled the chunk count and cost 13-18% on
-// small blocks there.
-constexpr SizeType kFrontEndChunkBytes = SizeType{24} << 20;
+// Front-end chunk target: ~1/4 of queried device L2 cache (clamped [8, 32] MiB;
+// 24 MiB on 96 MiB L2 RTX 6000 Ada / L40S, falling back to 24 MiB if unknown).
+SizeType front_end_chunk_bytes(int device_id) noexcept {
+    constexpr SizeType kFallback = SizeType{24} << 20;
+    constexpr SizeType kMin      = SizeType{8} << 20;
+    constexpr SizeType kMax      = SizeType{32} << 20;
+    const SizeType l2            = gpu_utils::l2_cache_bytes(device_id);
+    if (l2 == 0) {
+        return kFallback;
+    }
+    return std::clamp<SizeType>(l2 / 4, kMin, kMax);
+}
 // Default cuFFT-path work buffer (a fixed size: memory depends on the
 // arguments only, never on the device's free memory).
 constexpr SizeType kWorkBytes = SizeType{1} << 30;
@@ -135,38 +141,39 @@ __global__ void channel_stats_kernel(const float* __restrict__ power,
                                      float4* __restrict__ weights,
                                      uint8_t* __restrict__ live,
                                      float* __restrict__ chpow) {
-    const uint64_t c =
+    const uint64_t total_warps =
+        (static_cast<uint64_t>(gridDim.x) * blockDim.x) / 32U;
+    const uint64_t warp0 =
         ((static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x) / 32U;
-    if (c >= nchans) {
-        return;
-    }
-    const unsigned lane   = threadIdx.x % 32U;
-    const uint64_t isub   = c / n_p;
-    const uint64_t ichan  = c % n_p;
-    const auto* pw        = reinterpret_cast<const float4*>(power);
-    double m[kPowerSlots] = {};
-    for (uint64_t j = lane; j < nfft; j += 32U) {
-        const float4 p = pw[(((isub * nfft) + j) * n_p) + ichan];
-        m[0] += static_cast<double>(p.x);
-        m[1] += static_cast<double>(p.y);
-        m[2] += static_cast<double>(p.z);
-        m[3] += static_cast<double>(p.w);
-    }
-    const double nb = nblocks[isub]; // nfft for a whole block
-    for (auto& v : m) {
-        for (unsigned o = 16; o > 0; o /= 2) {
-            v += gpu_compat::shfl_xor(v, o);
+    const unsigned lane = threadIdx.x % 32U;
+    const auto* pw      = reinterpret_cast<const float4*>(power);
+    for (uint64_t c = warp0; c < nchans; c += total_warps) {
+        const uint64_t isub   = c / n_p;
+        const uint64_t ichan  = c % n_p;
+        double m[kPowerSlots] = {};
+        for (uint64_t j = lane; j < nfft; j += 32U) {
+            const float4 p = pw[(((isub * nfft) + j) * n_p) + ichan];
+            m[0] += static_cast<double>(p.x);
+            m[1] += static_cast<double>(p.y);
+            m[2] += static_cast<double>(p.z);
+            m[3] += static_cast<double>(p.w);
         }
-        v = nb > 0.0 ? v / nb : 0.0;
+        const double nb = nblocks[isub]; // nfft for a whole block
+        for (auto& v : m) {
+            for (unsigned o = 16; o > 0; o /= 2) {
+                v += gpu_compat::shfl_xor(v, o);
+            }
+            v = nb > 0.0 ? v / nb : 0.0;
+        }
+        if (lane == 0) {
+            const auto cn =
+                cfdmt::channel_norm(m[0], m[1], m[2], m[3], keep[c] != 0);
+            weights[c]         = {cn.w0, cn.w1, cn.off, 0.0F};
+            live[c]            = cn.live ? 1 : 0;
+            chpow[2 * c]       = static_cast<float>(m[0]);
+            chpow[(2 * c) + 1] = static_cast<float>(m[1]);
+        }
     }
-    if (lane != 0) {
-        return;
-    }
-    const auto cn = cfdmt::channel_norm(m[0], m[1], m[2], m[3], keep[c] != 0);
-    weights[c]    = {cn.w0, cn.w1, cn.off, 0.0F};
-    live[c]       = cn.live ? 1 : 0;
-    chpow[2 * c]  = static_cast<float>(m[0]);
-    chpow[(2 * c) + 1] = static_cast<float>(m[1]);
 }
 
 // Zero baseband DC bin 0 of every FFT block in subbands [sub_begin, sub_begin
@@ -370,7 +377,10 @@ public:
         : m_plan(plan),
           m_device_id(cfg.exec.device),
           m_kill(cfg.kill_mask),
-          m_host(cfg.exec.device) {
+          m_host(cfg.exec.device),
+          m_keep_stage(cfg.exec.device),
+          m_notch_stage(cfg.exec.device),
+          m_nblocks_stage(cfg.exec.device) {
         const gpu_utils::ScopedDevice dev(m_device_id);
         {
             // Deferred: every device buffer, table upload and cuFFT work
@@ -402,6 +412,8 @@ public:
                                      gpu_utils::kAdviceBlocks);
         try {
             m_deferred.materialize();
+            upload_chirp_phases();
+            create_fft_plans();
             m_fdmt.emplace(fdmt_plan(), true, fdmt_exec());
         } catch (const std::logic_error&) {
             throw; // a plan check, not an allocation
@@ -613,18 +625,13 @@ public:
         const auto fdmt_mem =
             m_fdmt ? m_fdmt->get_memory_usage() : m_fdmt_planned;
         SizeType workspace =
-            m_work.bytes() + m_chirp.bytes() + m_twiddle.bytes() +
-            m_base.bytes() + m_inc.bytes() + m_ramp.bytes() + m_power.bytes() +
-            m_shifts.bytes() + m_offsets.bytes() + m_search_off.bytes() +
-            m_search_lag.bytes() + m_weights.bytes() + m_keep.bytes() +
-            m_live.bytes() + m_chpow.bytes() + m_notch.bytes() +
-            m_taper.bytes() + m_unpacker->memory_bytes();
-        for (const auto& f : m_fwd) {
-            workspace += f->workspace_bytes();
-        }
-        if (m_inv) {
-            workspace += m_inv->workspace_bytes();
-        }
+            m_work.bytes() + m_fft_work.bytes() + m_chirp.bytes() +
+            m_twiddle.bytes() + m_base.bytes() + m_inc.bytes() +
+            m_ramp.bytes() + m_power.bytes() + m_shifts.bytes() +
+            m_offsets.bytes() + m_search_off.bytes() + m_search_lag.bytes() +
+            m_weights.bytes() + m_keep.bytes() + m_live.bytes() +
+            m_chpow.bytes() + m_notch.bytes() + m_taper.bytes() +
+            m_unpacker->memory_bytes();
         // Host entry point: device copies of the input and the result,
         // once the first host call has allocated them.
         SizeType input = m_out.bytes();
@@ -640,9 +647,11 @@ public:
                 .waterfall = m_waterfall.capacity() * sizeof(float),
                 .fdmt =
                     fdmt_mem.total() + (m_fdmt_out.capacity() * sizeof(float)),
-                .workspace    = workspace + input,
-                .output       = output_bytes,
-                .pinned       = m_host.pinned_bytes(),
+                .workspace = workspace + input,
+                .output    = output_bytes,
+                .pinned = m_host.pinned_bytes() + m_keep_stage.pinned_bytes() +
+                          m_notch_stage.pinned_bytes() +
+                          m_nblocks_stage.pinned_bytes(),
                 .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
                 .host_staging = input == 0 ? host_staging_bytes() : 0};
     }
@@ -712,7 +721,7 @@ private:
     struct Chunk {
         SizeType sub_begin;
         SizeType sub_end;
-        const utils::CUFFTManager* fwd;
+        SizeType fwd_idx;
     };
 
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
@@ -736,6 +745,7 @@ private:
     }
 
     std::vector<Chunk> m_chunks;
+    std::vector<SizeType> m_fwd_batches; // unique subband counts for m_fwd
     std::vector<std::unique_ptr<utils::CUFFTManager>> m_fwd; // per chunk size
     bool m_f_outer{false}; // subbands are contiguous bytes in host baseband
 
@@ -745,9 +755,12 @@ private:
     uint64_t m_fused_ctas{0};
     uint64_t m_fused_smem{0};
     int m_log2n{0}; ///< log2(mbin) of the fused kernel
-    std::unique_ptr<utils::CUFFTManager> m_inv; // cuFFT path
+    std::unique_ptr<utils::CUFFTManager> m_inv;     // cuFFT path (full chunk)
+    std::unique_ptr<utils::CUFFTManager> m_inv_rem; // cuFFT path (tail chunk)
     SizeType m_nwin{};
     SizeType m_chunk{};
+    SizeType m_inv_rem_chunk{0};
+    DevBuf<uint8_t> m_fft_work; // shared external workspace for m_fwd & m_inv
 
     DevBuf<ComplexTypeGPU> m_spec;    // (sub, ifft, pol, nbin)
     DevBuf<ComplexTypeGPU> m_work;    // cuFFT path: (chan, block, pol, mbin)
@@ -760,10 +773,10 @@ private:
     DevBuf<float> m_chpow;            // (nchans, 2): mean power per pol
     DevBuf<cfdmt::NotchInterval> m_notch; // the call's notch intervals
     DevBuf<float> m_taper;
-    DevBuf<unsigned long long> m_base;
-    DevBuf<unsigned long long> m_inc;
-    DevBuf<unsigned long long> m_ramp; // (ndm_coh, nchans)
-    DevBuf<int64_t> m_shifts;          // (ndm_coh, nchans)
+    DevBuf<uint64_t> m_base;
+    DevBuf<uint64_t> m_inc;
+    DevBuf<uint64_t> m_ramp;  // (ndm_coh, nchans)
+    DevBuf<int64_t> m_shifts; // (ndm_coh, nchans)
     DevBuf<uint64_t> m_offsets;
     DevBuf<SizeType> m_search_off; // stepwise: search_row_offsets()
     DevBuf<uint64_t> m_search_lag; // stepwise: zeros
@@ -787,6 +800,9 @@ private:
     std::vector<std::pair<SizeType, SizeType>> m_chunk_notch;
 
     gpu_host::ChunkedStager m_host; // compute stream + result download
+    gpu_utils::PinnedStage<uint8_t> m_keep_stage;
+    gpu_utils::PinnedStage<cfdmt::NotchInterval> m_notch_stage;
+    gpu_utils::PinnedStage<double> m_nblocks_stage;
     cudaStream_t m_copy_stream{nullptr};
     std::vector<cudaEvent_t> m_chunk_ready;
     gpu_utils::DeviceWorkFence m_fence;
@@ -819,17 +835,19 @@ private:
         // Front-end chunks of equal size (plus a remainder).
         const SizeType sub_bytes =
             SizeType{2} * nfft * nbin * sizeof(ComplexTypeGPU);
-        const SizeType per =
-            std::clamp<SizeType>(kFrontEndChunkBytes / sub_bytes, 1, nsub);
+        const SizeType per = std::clamp<SizeType>(
+            front_end_chunk_bytes(m_device_id) / sub_bytes, 1, nsub);
+        SizeType max_fft_ws = 0;
         for (SizeType s0 = 0; s0 < nsub; s0 += per) {
             const SizeType n = std::min(per, nsub - s0);
-            if (m_fwd.empty() ||
-                m_chunks.back().sub_end - m_chunks.back().sub_begin != n) {
-                m_fwd.push_back(std::make_unique<utils::CUFFTManager>(
-                    utils::FFTKind::kC2CForward, nbin, n * nfft * 2,
-                    m_device_id));
+            if (m_fwd_batches.empty() || m_fwd_batches.back() != n) {
+                m_fwd_batches.push_back(n);
+                max_fft_ws = std::max(
+                    max_fft_ws, utils::CUFFTManager::query_workspace_bytes(
+                                    utils::FFTKind::kC2CForward, nbin,
+                                    n * nfft * 2, m_device_id));
             }
-            m_chunks.push_back({s0, s0 + n, m_fwd.back().get()});
+            m_chunks.push_back({s0, s0 + n, m_fwd_batches.size() - 1});
         }
         m_f_outer = utils::parse_baseband_order(m_plan.get_format().order)[0] ==
                     utils::BasebandAxis::kFreq;
@@ -848,13 +866,12 @@ private:
         m_fdmt_out.reserve(fdmt_plan().get_dmt_size());
         m_chirp.reserve(nchans * mbin);
 
-        const auto ph = cfdmt::make_chirp_phases(m_plan);
-        std::vector<unsigned long long> base(ph.base.begin(), ph.base.end());
-        std::vector<unsigned long long> inc(ph.inc.begin(), ph.inc.end());
-        std::vector<unsigned long long> ramp(ph.ramp.begin(), ph.ramp.end());
-        m_base.upload(base);
-        m_inc.upload(inc);
-        m_ramp.upload(ramp);
+        m_base.reserve(nchans * mbin);
+        m_inc.reserve(nchans * mbin);
+        m_ramp.reserve(m_plan.get_ndm_coh() * nchans);
+        if (!cfg.defer_allocation) {
+            upload_chirp_phases();
+        }
         const auto& taper = m_plan.get_channel_taper();
         std::vector<float> scaled(mbin);
         for (SizeType b = 0; b < mbin; ++b) {
@@ -886,7 +903,10 @@ private:
 
         const bool fused = choose_fused(cfg.coherent_path);
         if (!fused) {
-            init_cufft_path(cfg.work_bytes);
+            max_fft_ws = std::max(max_fft_ws, init_cufft_path(cfg.work_bytes));
+        }
+        if (max_fft_ws > 0) {
+            m_fft_work.reserve(max_fft_ws);
         }
 
         // Host entry point: device copies of the input and the result,
@@ -897,8 +917,56 @@ private:
             m_nblocks.upload(m_nblocks_h);
         }
         if (!cfg.defer_allocation) {
+            create_fft_plans();
             configure_fused_launch();
             create_streams();
+        }
+    }
+
+    void upload_chirp_phases() {
+        const auto ph = cfdmt::make_chirp_phases(m_plan);
+        m_base.upload(ph.base);
+        m_inc.upload(ph.inc);
+        m_ramp.upload(ph.ramp);
+    }
+
+    // Create cuFFT plans and bind them to the single shared external workspace
+    // m_fft_work (skipped during estimate_memory() / deferred planning).
+    void create_fft_plans() {
+        if (!m_fwd.empty()) {
+            return;
+        }
+        const auto nfft   = m_plan.get_nfft();
+        const auto nbin   = m_plan.get_nbin();
+        const auto mbin   = m_plan.get_mbin();
+        void* ws_ptr      = m_fft_work.data();
+        const SizeType ws = m_fft_work.bytes();
+        m_fwd.reserve(m_fwd_batches.size());
+        for (const SizeType n : m_fwd_batches) {
+            auto p = std::make_unique<utils::CUFFTManager>(
+                utils::FFTKind::kC2CForward, nbin, n * nfft * 2, m_device_id,
+                /*external_workspace=*/true);
+            if (p->workspace_bytes() > 0) {
+                p->set_work_area(ws_ptr, ws);
+            }
+            m_fwd.push_back(std::move(p));
+        }
+        if (m_fused == nullptr) {
+            m_inv = std::make_unique<utils::CUFFTManager>(
+                utils::FFTKind::kC2CBackward, mbin, m_chunk * m_nwin * 2,
+                m_device_id, /*external_workspace=*/true);
+            if (m_inv->workspace_bytes() > 0) {
+                m_inv->set_work_area(ws_ptr, ws);
+            }
+            if (m_inv_rem_chunk != 0) {
+                m_inv_rem = std::make_unique<utils::CUFFTManager>(
+                    utils::FFTKind::kC2CBackward, mbin,
+                    m_inv_rem_chunk * m_nwin * 2, m_device_id,
+                    /*external_workspace=*/true);
+                if (m_inv_rem->workspace_bytes() > 0) {
+                    m_inv_rem->set_work_area(ws_ptr, ws);
+                }
+            }
         }
     }
 
@@ -923,8 +991,8 @@ private:
         const bool shape = log2n >= cfdmt_gpu::kFusedMinLog2 &&
                            log2n <= cfdmt_gpu::kFusedMaxLog2;
         // Feasibility, not tuning: the kernel's shared memory must fit the
-        // device's per-block limit (4096 bins need ~66 KiB). A read-only
-        // query: the opt-in itself waits for allocation.
+        // device's per-block limit (4096 and 8192 bins both need 64 KiB).
+        // A read-only query: the opt-in itself waits for allocation.
         const auto limit =
             shape ? gpu_utils::dynamic_smem_limit(
                         fused_kernel_for<cfdmt_gpu::kFusedMinLog2>(log2n),
@@ -938,7 +1006,7 @@ private:
         if (!fits) {
             throw std::invalid_argument(fmt::format(
                 "CohFDMT (" DMT_GPU_NAME "): the fused coherent kernel needs a "
-                "power-of-two channel FFT of 16-4096 bins fitting in the "
+                "power-of-two channel FFT of 16-8192 bins fitting in the "
                 "device's shared memory ({} bytes per block); mbin={}",
                 limit, mbin));
         }
@@ -977,7 +1045,7 @@ private:
             "CohFDMT: device attribute query failed");
         gpu_utils::check_gpu_call(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                                       &resident, m_fused,
-                                      cfdmt_gpu::kFusedThreads,
+                                      cfdmt_gpu::fused_threads(m_log2n),
                                       static_cast<SizeType>(m_fused_smem)),
                                   "CohFDMT: occupancy query failed");
         const auto round =
@@ -993,22 +1061,31 @@ private:
         m_fused_ctas = m_plan.get_nchans() * m_fused_args.ngroups;
     }
 
-    void init_cufft_path(SizeType work_bytes) {
+    SizeType init_cufft_path(SizeType work_bytes) {
         const auto nchans       = m_plan.get_nchans();
         const auto mbin         = m_plan.get_mbin();
         const SizeType per_chan = m_nwin * 2 * mbin * sizeof(ComplexTypeGPU);
         if (work_bytes == 0) {
             work_bytes = kWorkBytes;
         }
-        // Channels per chunk: the grid's y extent (<= kMaxGridY) and the
-        // work buffer budget.
-        m_chunk = std::clamp<SizeType>(
+        // Channels per chunk: bounded by grid.y (<= kMaxGridY) and work
+        // budget, balanced across chunks to avoid tiny wasted remainders.
+        const SizeType max_ch = std::clamp<SizeType>(
             work_bytes / per_chan, 1,
             std::min<SizeType>(nchans, fourier_gpu::kMaxGridY));
-        m_inv = std::make_unique<utils::CUFFTManager>(
+        const SizeType nchunks = (nchans + max_ch - 1) / max_ch;
+        m_chunk                = (nchans + nchunks - 1) / nchunks;
+        m_inv_rem_chunk        = nchans % m_chunk;
+        m_work.reserve(m_chunk * m_nwin * 2 * mbin);
+        SizeType ws = utils::CUFFTManager::query_workspace_bytes(
             utils::FFTKind::kC2CBackward, mbin, m_chunk * m_nwin * 2,
             m_device_id);
-        m_work.reserve(m_chunk * m_nwin * 2 * mbin);
+        if (m_inv_rem_chunk != 0) {
+            ws = std::max(ws, utils::CUFFTManager::query_workspace_bytes(
+                                  utils::FFTKind::kC2CBackward, mbin,
+                                  m_inv_rem_chunk * m_nwin * 2, m_device_id));
+        }
+        return ws;
     }
 
     // Bytes of subbands [s0, s1) of group g when its subbands are
@@ -1104,11 +1181,9 @@ private:
             return;
         }
         m_nblocks_h = std::move(nb);
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(m_nblocks.data(), m_nblocks_h.data(),
-                            m_nblocks_h.size() * sizeof(double),
-                            cudaMemcpyHostToDevice, stream),
-            "CohFDMT: valid-sample upload failed");
+        m_nblocks_stage.upload(m_nblocks.data(), m_nblocks_h.data(),
+                               m_nblocks_h.size(), stream,
+                               "CohFDMT: valid-sample upload failed");
     }
 
     // Device bytes of a host call's input and result copies (stepwise: the
@@ -1123,19 +1198,60 @@ private:
 
     // The first host call allocates the device copies of its input and
     // (execute()) result, outside max_memory_bytes; device calls never
-    // need them.
+    // need them. Transactional: rolls back on OOM so partial buffers never
+    // leak or corrupt host_staging accounting.
     void allocate_host_staging() {
+        SizeType need = 0;
         for (SizeType g = 0; g < m_raw.size(); ++g) {
             if (m_raw[g].capacity() == 0) {
-                m_raw[g].reserve(m_plan.get_input_size(g));
+                need += m_plan.get_input_size(g);
             }
         }
-        if (!m_stepwise) {
-            allocate_host_output();
+        if (!m_stepwise && m_out.capacity() == 0) {
+            need += m_plan.get_dmt_size() * sizeof(float);
+        }
+        if (need == 0) {
+            return;
+        }
+        const auto before = gpu_utils::device_memory_info();
+        gpu_utils::check_free_memory(
+            "CohFDMT (" DMT_GPU_NAME ") host staging", need, before,
+            "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
+            "shorter block");
+        std::vector<SizeType> newly_alloc;
+        bool alloc_out = false;
+        try {
+            for (SizeType g = 0; g < m_raw.size(); ++g) {
+                if (m_raw[g].capacity() == 0) {
+                    m_raw[g].reserve(m_plan.get_input_size(g));
+                    newly_alloc.push_back(g);
+                }
+            }
+            if (!m_stepwise && m_out.capacity() == 0) {
+                m_out.reserve(m_plan.get_dmt_size());
+                alloc_out = true;
+            }
+        } catch (const std::exception& e) {
+            if (alloc_out) {
+                m_out.release();
+            }
+            for (const SizeType g : newly_alloc) {
+                m_raw[g].release();
+            }
+            throw gpu_utils::allocation_failure(
+                "CohFDMT (" DMT_GPU_NAME ") host staging", need, before, e,
+                "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
+                "shorter block");
         }
     }
     void allocate_host_output() {
         if (m_out.capacity() == 0) {
+            const SizeType need = m_plan.get_dmt_size() * sizeof(float);
+            const auto before   = gpu_utils::device_memory_info();
+            gpu_utils::check_free_memory(
+                "CohFDMT (" DMT_GPU_NAME ") host output", need, before,
+                "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
+                "shorter block");
             m_out.reserve(m_plan.get_dmt_size());
         }
     }
@@ -1160,21 +1276,17 @@ private:
     void upload_mask(PreparedMask pm, cudaStream_t stream) {
         if (pm.keep != m_keep_h) {
             m_keep_h = std::move(pm.keep);
-            gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(m_keep.data(), m_keep_h.data(), m_keep_h.size(),
-                                cudaMemcpyHostToDevice, stream),
-                "CohFDMT: mask upload failed");
+            m_keep_stage.upload(m_keep.data(), m_keep_h.data(), m_keep_h.size(),
+                                stream, "CohFDMT: mask upload failed");
         }
         if (pm.notch == m_notch_h) {
             return;
         }
         m_notch_h = std::move(pm.notch);
         if (!m_notch_h.empty()) {
-            gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(m_notch.data(), m_notch_h.data(),
-                                m_notch_h.size() * sizeof(cfdmt::NotchInterval),
-                                cudaMemcpyHostToDevice, stream),
-                "CohFDMT: notch upload failed");
+            m_notch_stage.upload(m_notch.data(), m_notch_h.data(),
+                                 m_notch_h.size(), stream,
+                                 "CohFDMT: notch upload failed");
         }
         m_chunk_notch.assign(m_chunks.size(), {0, 0});
         for (SizeType ic = 0; ic < m_chunks.size(); ++ic) {
@@ -1200,9 +1312,10 @@ private:
                                                    m_unpacker->output_size());
         m_unpacker->unpack(spec, ch.sub_begin, ch.sub_end, stream);
         const auto rows = SizeType{2} * nfft * nbin;
-        ch.fwd->execute(spec.subspan(ch.sub_begin * rows,
-                                     (ch.sub_end - ch.sub_begin) * rows),
-                        stream);
+        m_fwd[ch.fwd_idx]->execute(
+            spec.subspan(ch.sub_begin * rows,
+                         (ch.sub_end - ch.sub_begin) * rows),
+            stream);
         if (m_plan.get_config().remove_dc) {
             const auto ntasks = (ch.sub_end - ch.sub_begin) * nfft;
             remove_dc_kernel<<<grid_for(ntasks), kBlock, 0, stream>>>(
@@ -1305,7 +1418,8 @@ private:
         args.nf        = static_cast<int64_t>(m_plan.get_fdmt_nsamps());
         args.msamp     = static_cast<int64_t>(m_plan.get_msamp());
         args.norm      = m_plan.get_config().normalize;
-        m_fused<<<static_cast<unsigned>(m_fused_ctas), cfdmt_gpu::kFusedThreads,
+        m_fused<<<static_cast<unsigned>(m_fused_ctas),
+                  static_cast<unsigned>(cfdmt_gpu::fused_threads(m_log2n)),
                   m_fused_smem, stream>>>(args);
     }
 
@@ -1326,18 +1440,21 @@ private:
         const cuda::std::span<ComplexTypeGPU> work_span(
             m_work.data(), m_chunk * m_nwin * 2 * mbin);
         for (SizeType c0 = 0; c0 < nchans; c0 += m_chunk) {
+            const SizeType nc = std::min(m_chunk, nchans - c0);
             const dim3 g_gather(
                 static_cast<unsigned>((mbin + kBlock - 1) / kBlock),
-                static_cast<unsigned>(m_chunk));
+                static_cast<unsigned>(nc));
             gather_chirp_kernel<<<g_gather, kBlock, 0, stream>>>(
                 reinterpret_cast<const float2*>(m_spec.data()),
                 reinterpret_cast<const float2*>(m_chirp.data()), shifts, c0,
                 nchans, n_p, nfft, nbin, mbin, m_nwin, a, nf, msamp, l, work);
-            m_inv->execute(work_span, stream);
+            const auto& inv_plan = (nc == m_chunk) ? *m_inv : *m_inv_rem;
+            inv_plan.execute(work_span.subspan(0, nc * m_nwin * 2 * mbin),
+                             stream);
             const dim3 g_detect(
                 static_cast<unsigned>((static_cast<uint64_t>(nf) + kBlock - 1) /
                                       kBlock),
-                static_cast<unsigned>(std::min(m_chunk, nchans - c0)));
+                static_cast<unsigned>(nc));
             detect_kernel<<<g_detect, kBlock, 0, stream>>>(
                 work, shifts, m_weights.data(), live_flags(), norm, c0, nchans,
                 mbin, m_nwin, novc, a, nf, msamp, l, m_waterfall.data());
@@ -1350,9 +1467,14 @@ private:
         const auto nchans = m_plan.get_nchans();
         const auto mbin   = m_plan.get_mbin();
         const auto nf     = m_plan.get_fdmt_nsamps();
-        cfdmt_gpu::chirp_kernel<<<grid_for(nchans * mbin), kBlock, 0, stream>>>(
+        const dim3 chirp_grid(
+            std::min<unsigned>(
+                fourier_gpu::blocks_for(static_cast<int64_t>(mbin), kBlock),
+                65535U),
+            fourier_gpu::grid_y(static_cast<int64_t>(nchans)));
+        cfdmt_gpu::chirp_kernel<<<chirp_grid, kBlock, 0, stream>>>(
             m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
-            static_cast<unsigned long long>(k), nchans, mbin,
+            static_cast<uint64_t>(k), nchans, mbin,
             reinterpret_cast<float2*>(m_chirp.data()));
         if (m_fused != nullptr) {
             coherent_fused(k, stream);

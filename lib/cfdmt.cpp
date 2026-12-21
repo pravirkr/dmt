@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <complex>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -49,6 +50,10 @@ std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
 
 template <typename DataType>
 DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
+    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
+        throw std::invalid_argument(
+            "CohFDMT: device span byte length overflows SizeType");
+    }
     DeviceSpan<const uint8_t> out;
     out.handle      = s.handle;
     out.byte_offset = s.byte_offset;
@@ -87,7 +92,8 @@ public:
     Impl(const CohFDMTConfig& config,
          Exec exec,
          std::span<const uint8_t> kill_mask,
-         bool estimate_only = false) {
+         bool estimate_only = false,
+         bool minimum_only  = false) {
         m_cfg.exec             = exec;
         m_cfg.defer_allocation = true;
         struct Built {
@@ -110,25 +116,31 @@ public:
             Built& operator=(const Built&) = delete;
             ~Built()                       = default;
         };
-        auto built = cfdmt::fit_auto_block(
-            config, 0, exec.backend, "CohFDMT",
-            [&](plans::CohFDMTPlan plan, const Built* /*reuse*/) -> Built {
-                if (m_cfg.kill_mask.empty() && !kill_mask.empty()) {
-                    m_cfg.kill_mask =
-                        checked_mask(plan.get_nchans(), kill_mask);
-                }
-                auto ptr =
-                    std::make_unique<plans::CohFDMTPlan>(std::move(plan));
-                auto eng = make_cfdmt_engine(*ptr, m_cfg);
-                return {std::move(ptr), std::move(eng)};
-            },
-            [](const Built& b) { return b.engine->memory_usage().total(); },
-            [](const Built& b) -> const plans::CohFDMTPlan& {
-                return *b.plan;
-            });
+        const auto build = [&](plans::CohFDMTPlan plan, const Built* /*reuse*/,
+                               SizeType work_bytes) -> Built {
+            if (m_cfg.kill_mask.empty() && !kill_mask.empty()) {
+                m_cfg.kill_mask = checked_mask(plan.get_nchans(), kill_mask);
+            }
+            auto cfg_w       = m_cfg;
+            cfg_w.work_bytes = work_bytes;
+            auto ptr = std::make_unique<plans::CohFDMTPlan>(std::move(plan));
+            auto eng = make_cfdmt_engine(*ptr, cfg_w);
+            return {std::move(ptr), std::move(eng)};
+        };
+        const auto budgeted = [](const Built& b) {
+            return b.engine->memory_usage().total();
+        };
+        const auto plan_of = [](const Built& b) -> const plans::CohFDMTPlan& {
+            return *b.plan;
+        };
+        auto built =
+            minimum_only
+                ? cfdmt::fit_minimum_block(config, 0, build, budgeted, plan_of)
+                : cfdmt::fit_auto_block(config, 0, exec.backend, "CohFDMT",
+                                        build, budgeted, plan_of);
         m_plan   = std::move(built.plan);
         m_engine = std::move(built.engine);
-        if (!estimate_only) {
+        if (!estimate_only && !minimum_only) {
             m_engine->allocate();
         }
     }
@@ -227,6 +239,14 @@ CohFDMTPlanEstimate CohFDMT::estimate_plan(const CohFDMTConfig& config,
                                            std::span<const uint8_t> kill_mask) {
     const Impl impl(config, exec, kill_mask, true);
     return {.plan = *impl.m_plan, .memory = impl.m_engine->memory_usage()};
+}
+
+plans::CohFDMTMemoryUsage
+CohFDMT::estimate_minimum_memory(const CohFDMTConfig& config,
+                                 Exec exec,
+                                 std::span<const uint8_t> kill_mask) {
+    const Impl impl(config, exec, kill_mask, true, true);
+    return impl.m_engine->memory_usage();
 }
 
 CohFDMTBlockStats CohFDMT::get_block_stats() const {

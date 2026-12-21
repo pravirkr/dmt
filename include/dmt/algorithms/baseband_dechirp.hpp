@@ -85,6 +85,8 @@ struct BasebandDechirpMemoryUsage {
     [[nodiscard]] constexpr SizeType total() const noexcept {
         return workspace;
     }
+
+    bool operator==(const BasebandDechirpMemoryUsage&) const = default;
 };
 
 } // namespace dmt
@@ -218,6 +220,12 @@ public:
      */
     [[nodiscard]] static BasebandDechirpMemoryUsage
     estimate_memory(const BasebandDechirpConfig& config, Exec exec = {});
+
+    /// @brief Minimum working memory for these arguments (equal to
+    /// estimate_memory(), since BasebandDechirp uses fixed bounded scratch).
+    [[nodiscard]] static BasebandDechirpMemoryUsage
+    estimate_minimum_memory(const BasebandDechirpConfig& config,
+                            Exec exec = {});
 
     /**
      * @brief Dechirps one baseband block (single group, host memory).

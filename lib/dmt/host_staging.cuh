@@ -160,13 +160,18 @@ public:
             total += sg.bytes;
         }
         if (total < pinned_min_bytes()) {
-            for (const auto& sg : segs) {
-                gpu_utils::check_gpu_call(
-                    cudaMemcpyAsync(sg.dst, sg.src, sg.bytes,
-                                    cudaMemcpyDeviceToHost, m_stream),
-                    "host staging: D2H copy failed");
+            try {
+                for (const auto& sg : segs) {
+                    gpu_utils::check_gpu_call(
+                        cudaMemcpyAsync(sg.dst, sg.src, sg.bytes,
+                                        cudaMemcpyDeviceToHost, m_stream),
+                        "host staging: D2H copy failed");
+                }
+                gpu_utils::check_gpu_call(cudaStreamSynchronize(m_stream));
+            } catch (...) {
+                (void)cudaStreamSynchronize(m_stream);
+                throw;
             }
-            gpu_utils::check_gpu_call(cudaStreamSynchronize(m_stream));
             return;
         }
         pin_buffers();

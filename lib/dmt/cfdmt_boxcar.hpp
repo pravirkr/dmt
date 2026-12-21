@@ -72,13 +72,13 @@ public:
     /// only by allocate(). Non-empty `prebuilt_planes` reuses planes built
     /// for another plan with the same channel FFT geometry (mbin, nchans,
     /// fine FDMT rows, config and kill_mask).
-    CohFDMTBlockSearch(
-        plans::CohFDMTPlan plan,
-        const BoxcarConfig& config,
-        Exec exec,
-        std::span<const uint8_t> kill_mask                  = {},
-        bool defer                                          = false,
-        std::vector<plans::BoxcarPlanePlan> prebuilt_planes = {});
+    CohFDMTBlockSearch(plans::CohFDMTPlan plan,
+                       const BoxcarConfig& config,
+                       Exec exec,
+                       std::span<const uint8_t> kill_mask = {},
+                       bool defer                         = false,
+                       std::vector<plans::BoxcarPlanePlan> prebuilt_planes = {},
+                       SizeType work_bytes                                 = 0);
     ~CohFDMTBlockSearch();
     CohFDMTBlockSearch(const CohFDMTBlockSearch&)            = delete;
     CohFDMTBlockSearch& operator=(const CohFDMTBlockSearch&) = delete;
@@ -154,6 +154,9 @@ private:
     CohFDMTRowsDriver* m_driver = nullptr; // owned by m_scorer
     std::unique_ptr<FDMTBoxcarEngine> m_scorer;
     std::vector<RawCandidate> m_cands;
+    std::vector<CandidateCounts> m_batch_counts;
+    std::vector<uint32_t> m_batch_offsets;
+    std::vector<RawCandidate> m_batch_cands;
     CandidateCounts m_counts;
     CandidateCounts m_plane_counts;
     // Per-block noise: the constructor's live channels, the block's, its

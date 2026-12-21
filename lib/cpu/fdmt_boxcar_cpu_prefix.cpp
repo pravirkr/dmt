@@ -191,13 +191,17 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
     const SizeType index = (beam * m_rows.size()) + row_idx;
     if constexpr (std::is_same_v<C, uint32_t>) {
         prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry32.data() + (index * m_width);
+        carry  = m_integer_carry32.empty()
+                     ? nullptr
+                     : m_integer_carry32.data() + (index * m_width);
     } else if constexpr (std::is_integral_v<T>) {
         prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry.data() + (index * m_width);
+        carry  = m_integer_carry.empty()
+                     ? nullptr
+                     : m_integer_carry.data() + (index * m_width);
     } else {
         prefix = m_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_carry.data() + (index * m_width);
+        carry  = m_carry.empty() ? nullptr : m_carry.data() + (index * m_width);
     }
     auto* peaks          = m_peaks.data() + (index * m_peak_count);
     const auto& row      = m_rows[row_idx];
@@ -224,12 +228,16 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
         for (SizeType j = 0; j < cold; ++j) {
             prefix[j + 1] = prefix[j];
         }
-        if (cold < lookback) {
+        if (cold < lookback && carry != nullptr) {
             auto slot =
                 static_cast<SizeType>((first - (lookback - cold)) % m_width);
             for (SizeType j = cold; j < lookback; ++j) {
                 prefix[j + 1] = prefix[j] + carry[slot];
                 slot          = slot + 1 == m_width ? 0 : slot + 1;
+            }
+        } else if (cold < lookback) {
+            for (SizeType j = cold; j < lookback; ++j) {
+                prefix[j + 1] = prefix[j];
             }
         }
     }
@@ -365,7 +373,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
     }
     // Carry the last max_width - 1 samples (at most) to the next call.
     const SizeType keep = std::min(input.nsamps, lookback);
-    if (keep > 0) {
+    if (keep > 0 && carry != nullptr) {
         const SizeType t_first = input.nsamps - keep;
         auto slot =
             static_cast<SizeType>((input.sample_begin + t_first) % m_width);

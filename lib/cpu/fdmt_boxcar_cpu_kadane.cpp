@@ -304,11 +304,18 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
     const SizeType index = (beam * m_rows.size()) + row_idx;
     C* carry             = nullptr;
     if constexpr (std::is_same_v<C, uint32_t>) {
-        carry = m_integer_carry32.data() + (index * m_width);
+        carry = m_integer_carry32.empty()
+                    ? nullptr
+                    : m_integer_carry32.data() + (index * m_width);
     } else if constexpr (std::is_integral_v<T>) {
-        carry = m_integer_carry.data() + (index * m_width);
+        carry = m_integer_carry.empty()
+                    ? nullptr
+                    : m_integer_carry.data() + (index * m_width);
     } else {
-        carry = m_carry.data() + (index * m_width);
+        carry = m_carry.empty() ? nullptr : m_carry.data() + (index * m_width);
+    }
+    if (carry == nullptr) {
+        return;
     }
     const auto& row        = m_rows[row_idx];
     const SizeType p       = m_row_plane[row_idx];
@@ -388,13 +395,17 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
     const SizeType index = (beam * m_rows.size()) + row_idx;
     if constexpr (std::is_same_v<C, uint32_t>) {
         prefix = m_integer_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_integer_carry32.data() + (index * m_width);
+        carry  = m_integer_carry32.empty()
+                     ? nullptr
+                     : m_integer_carry32.data() + (index * m_width);
     } else if constexpr (std::is_integral_v<T>) {
         prefix = m_integer_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_integer_carry.data() + (index * m_width);
+        carry  = m_integer_carry.empty()
+                     ? nullptr
+                     : m_integer_carry.data() + (index * m_width);
     } else {
         prefix = m_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_carry.data() + (index * m_width);
+        carry  = m_carry.empty() ? nullptr : m_carry.data() + (index * m_width);
     }
 
     const SizeType p        = m_row_plane[row_idx];
@@ -427,13 +438,17 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
                 for (SizeType j = 0; j < cold; ++j) {
                     prefix[j + 1] = Prefix{0};
                 }
-                if (cold < pre_in) {
+                if (cold < pre_in && carry != nullptr) {
                     const SizeType from_carry = pre_in - cold;
                     auto slot                 = static_cast<SizeType>(
                         (in.sample_begin - from_carry) % m_width);
                     for (SizeType j = cold; j < pre_in; ++j) {
                         prefix[j + 1] = prefix[j] + carry[slot];
                         slot          = (slot + 1 == m_width) ? 0 : (slot + 1);
+                    }
+                } else if (cold < pre_in) {
+                    for (SizeType j = cold; j < pre_in; ++j) {
+                        prefix[j + 1] = prefix[j];
                     }
                 }
                 prefix_tile<T>(in, row, beam, root, ring0, 0, t0 + n,
@@ -472,12 +487,16 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
             for (SizeType j = 0; j < cold; ++j) {
                 prefix[j + 1] = 0.0;
             }
-            if (cold < lookback) {
+            if (cold < lookback && carry != nullptr) {
                 auto slot = static_cast<SizeType>((first - (lookback - cold)) %
                                                   m_width);
                 for (SizeType j = cold; j < lookback; ++j) {
                     prefix[j + 1] = prefix[j] + carry[slot];
                     slot          = (slot + 1 == m_width) ? 0 : (slot + 1);
+                }
+            } else if (cold < lookback) {
+                for (SizeType j = cold; j < lookback; ++j) {
+                    prefix[j + 1] = prefix[j];
                 }
             }
             st.buf_base    = 0;

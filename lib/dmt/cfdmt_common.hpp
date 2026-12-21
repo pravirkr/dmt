@@ -9,6 +9,7 @@
 // with integer arithmetic only.
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -71,10 +72,15 @@ namespace dmt::cfdmt {
 
 /// frac(x) as a 0.64 fixed-point number of turns.
 inline uint64_t fixed_turns(double x) noexcept {
-    const double f  = x - std::floor(x); // [0, 1)
-    const double hi = std::floor(std::ldexp(f, 32));
-    const double lo = std::floor(std::ldexp(std::ldexp(f, 32) - hi, 32));
-    return (static_cast<uint64_t>(hi) << 32U) + static_cast<uint64_t>(lo);
+    double f = x - std::floor(x); // [0, 1)
+    if (f >= 1.0) {
+        f = 0.0; // negative sub-ulp rounding of x - floor(x)
+    }
+    const double s    = f * 4294967296.0; // exact exponent shift (+32)
+    const uint64_t hi = static_cast<uint64_t>(s);
+    const uint64_t lo =
+        static_cast<uint64_t>((s - static_cast<double>(hi)) * 4294967296.0);
+    return (hi << 32U) | lo;
 }
 
 /// Signed turn in [-1/2, 1/2) of a 0.64 fixed-point phase.
@@ -218,20 +224,43 @@ struct ChannelNorm {
     bool live;
 };
 
+DMT_HD inline bool is_finite_f64_hd(double v) noexcept {
+    const auto bits = std::bit_cast<uint64_t>(v);
+    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
 DMT_HD inline ChannelNorm
 channel_norm(double m0, double m1, double c_re, double c_im, bool keep) {
-    const bool l0 = keep && m0 > 0.0;
-    const bool l1 = keep && m1 > 0.0;
+    const bool l0 = keep && is_finite_f64_hd(m0) && m0 > 0.0;
+    const bool l1 = keep && is_finite_f64_hd(m1) && m1 > 0.0;
     if (!l0 && !l1) {
         return {0.0F, 0.0F, 0.0F, false};
     }
     const double n = (l0 ? 1.0 : 0.0) + (l1 ? 1.0 : 0.0);
-    const double rho2 =
-        (l0 && l1) ? ((c_re * c_re) + (c_im * c_im)) / (m0 * m1) : 0.0;
+    double rho2    = 0.0;
+    if (l0 && l1 && is_finite_f64_hd(c_re) && is_finite_f64_hd(c_im)) {
+        const double denom = m0 * m1;
+        if (is_finite_f64_hd(denom) && denom > 0.0) {
+            const double num = (c_re * c_re) + (c_im * c_im);
+            if (is_finite_f64_hd(num) && num >= 0.0) {
+                const double ratio = num / denom;
+                if (is_finite_f64_hd(ratio) && ratio >= 0.0) {
+                    rho2 = ratio > 1.0 ? 1.0 : ratio;
+                }
+            }
+        }
+    }
     const double inv_sigma = 1.0 / sqrt(n + (2.0 * rho2));
-    return {l0 ? static_cast<float>(inv_sigma / m0) : 0.0F,
-            l1 ? static_cast<float>(inv_sigma / m1) : 0.0F,
-            static_cast<float>(n * inv_sigma), true};
+    const float w0         = l0 ? static_cast<float>(inv_sigma / m0) : 0.0F;
+    const float w1         = l1 ? static_cast<float>(inv_sigma / m1) : 0.0F;
+    const float off        = static_cast<float>(n * inv_sigma);
+    const auto fin_f32     = [](float x) noexcept {
+        return (std::bit_cast<uint32_t>(x) & 0x7F800000U) != 0x7F800000U;
+    };
+    if (!fin_f32(w0) || !fin_f32(w1) || !fin_f32(off)) {
+        return {0.0F, 0.0F, 0.0F, false};
+    }
+    return {w0, w1, off, true};
 }
 
 /// FFT blocks' worth of data in a subband of which only the first @p valid
@@ -554,20 +583,53 @@ auto fit_auto_block(const CohFDMTConfig& config,
     const auto gib        = [](SizeType bytes) {
         return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
     };
+    // Build plans budget-blind inside fit_auto_block() so CohFDMTPlan's rough
+    // lower-bound loop never prematurely rejects or alters an admissible mbin
+    // family; exact deferred engine accounting decides feasibility below.
+    CohFDMTConfig cfg0    = config;
+    cfg0.max_memory_bytes = 0;
 
-    auto first        = build(Access::make(config, lead_nsamps), nullptr);
+    constexpr SizeType kDefaultWorkCap = SizeType{1} << 30U;
+
+    auto first        = build(Access::make(cfg0, lead_nsamps), nullptr, 0);
     using State       = decltype(first);
     const auto needed = budgeted(first);
     if (budget == 0 || needed <= budget) {
         return first;
     }
-    if (config.block_nsamps != 0) {
-        throw MemoryBudgetError(
-            fmt::format("{}: this configuration needs {:.3f} GiB on {}, over "
-                        "max_memory_bytes ({:.3f} GiB)",
-                        what, gib(needed), to_string(backend), gib(budget)),
-            needed, budget);
-    }
+
+    // Try shrinking the GPU cuFFT work buffer (work_bytes in [1, 1 GiB])
+    // without shortening the block. Returns the largest fitting work_bytes on
+    // success, or std::nullopt while updating min_state_out with the minimum
+    // (1-channel) work state when work shrinking lowers memory.
+    const auto fit_work =
+        [&](const State& base,
+            SizeType& best_min_bytes) -> std::optional<State> {
+        if (budgeted(base) <= budget) {
+            return std::nullopt;
+        }
+        auto s_min           = build(plan_of(base), &base, SizeType{1});
+        const SizeType min_b = budgeted(s_min);
+        best_min_bytes       = std::min(best_min_bytes, min_b);
+        if (min_b >= budgeted(base) || min_b > budget) {
+            return std::nullopt;
+        }
+        // Binary search work_bytes in [1, kDefaultWorkCap] for largest fit.
+        SizeType w_lo = 1;
+        SizeType w_hi = kDefaultWorkCap;
+        State best    = std::move(s_min);
+        for (int it = 0; it < 12 && w_lo + (SizeType{1} << 20U) < w_hi; ++it) {
+            const SizeType w_mid = w_lo + ((w_hi - w_lo) / 2);
+            auto cand            = build(plan_of(best), &best, w_mid);
+            if (budgeted(cand) <= budget) {
+                w_lo = w_mid;
+                best = std::move(cand);
+            } else {
+                w_hi = w_mid;
+            }
+        }
+        return best;
+    };
 
     SizeType best_fail_bytes = needed;
     SizeType best_fail_block = plan_of(first).get_block_nsamps();
@@ -582,33 +644,67 @@ auto fit_auto_block(const CohFDMTConfig& config,
         }
     };
 
+    if (config.block_nsamps != 0) {
+        SizeType min_b = needed;
+        if (auto shrunk = fit_work(first, min_b)) {
+            return std::move(*shrunk);
+        }
+        note_fail(first, min_b);
+        throw MemoryBudgetError(
+            fmt::format("{}: this configuration needs {:.3f} GiB on {}, over "
+                        "max_memory_bytes ({:.3f} GiB)",
+                        what, gib(best_fail_bytes), to_string(backend),
+                        gib(budget)),
+            best_fail_bytes, budget);
+    }
+
     const auto search_mbin =
         [&](const State& initial,
             bool allow_prefer_short) -> std::optional<State> {
+        // First try shrinking work_bytes at the full automatic block length.
+        SizeType full_min = budgeted(initial);
+        if (auto shrunk = fit_work(initial, full_min)) {
+            return std::move(*shrunk);
+        }
         const auto& p0 = plan_of(initial);
         SizeType lo    = Access::floor_base_nfft(p0);
         SizeType hi    = Access::base_nfft(p0);
         if (lo >= hi) {
+            note_fail(initial, full_min);
             return std::nullopt;
         }
-        auto best =
-            build(Access::make(config, lead_nsamps, lo, allow_prefer_short),
-                  &initial);
-        const SizeType need_lo = budgeted(best);
-        if (need_lo > budget) {
-            note_fail(best, need_lo);
+        auto best_lo =
+            build(Access::make(cfg0, lead_nsamps, lo, allow_prefer_short),
+                  &initial, 0);
+        SizeType lo_min_b = budgeted(best_lo);
+        bool lo_fits      = lo_min_b <= budget;
+        if (!lo_fits) {
+            if (auto shrunk = fit_work(best_lo, lo_min_b)) {
+                best_lo = std::move(*shrunk);
+                lo_fits = true;
+            }
+        }
+        if (!lo_fits) {
+            note_fail(best_lo, lo_min_b);
             return std::nullopt;
         }
+        State best = std::move(best_lo);
         while (lo + 1 < hi) {
             const SizeType mid = lo + ((hi - lo) / 2);
-            auto cand          = build(
-                Access::make(config, lead_nsamps, mid, allow_prefer_short),
-                &best);
+            auto cand =
+                build(Access::make(cfg0, lead_nsamps, mid, allow_prefer_short),
+                      &best, 0);
             if (budgeted(cand) <= budget) {
                 lo   = mid;
                 best = std::move(cand);
             } else {
-                hi = mid;
+                SizeType dummy = budgeted(cand);
+                if (auto shrunk = fit_work(cand, dummy)) {
+                    lo   = mid;
+                    best = std::move(*shrunk);
+                } else {
+                    hi = mid;
+                }
             }
         }
         return best;
@@ -620,9 +716,9 @@ auto fit_auto_block(const CohFDMTConfig& config,
     if (Access::used_mbin_preference(plan_of(first))) {
         try {
             auto alt =
-                build(Access::make(config, lead_nsamps,
+                build(Access::make(cfg0, lead_nsamps,
                                    std::numeric_limits<SizeType>::max(), false),
-                      nullptr);
+                      nullptr, 0);
             const SizeType alt_need = budgeted(alt);
             if (alt_need <= budget) {
                 return alt;
@@ -632,8 +728,6 @@ auto fit_auto_block(const CohFDMTConfig& config,
                 return std::move(*fitted);
             }
         } catch (const std::invalid_argument& e) {
-            // The non-preferred mbin cannot meet the plan-level budget or
-            // min_useful_fraction either; report the best bound below.
             static_cast<void>(e);
         }
     }
@@ -654,6 +748,48 @@ auto fit_auto_block(const CohFDMTConfig& config,
                     what, best_fail_block, gib(best_fail_bytes),
                     to_string(backend), gib(budget)),
         best_fail_bytes, budget);
+}
+
+/**
+ * Smallest feasible engine state for @p config (ignoring max_memory_bytes)
+ * across all admissible mbin families at their floor block length and minimum
+ * cuFFT work buffer: guaranteed hole-free with fit_auto_block().
+ */
+template <typename Build, typename Budgeted, typename PlanOf>
+auto fit_minimum_block(const CohFDMTConfig& config,
+                       SizeType lead_nsamps,
+                       Build&& build,
+                       Budgeted&& budgeted,
+                       PlanOf&& plan_of) {
+    using Access          = plans::detail::CohFDMTPlanAccess;
+    CohFDMTConfig cfg0    = config;
+    cfg0.max_memory_bytes = 0;
+
+    const auto min_for = [&](bool allow_prefer_short) {
+        auto p_def        = Access::make(cfg0, lead_nsamps,
+                                         std::numeric_limits<SizeType>::max(),
+                                         allow_prefer_short);
+        const SizeType lo = config.block_nsamps == 0
+                                ? Access::floor_base_nfft(p_def)
+                                : Access::base_nfft(p_def);
+        if (lo < Access::base_nfft(p_def)) {
+            p_def = Access::make(cfg0, lead_nsamps, lo, allow_prefer_short);
+        }
+        return build(std::move(p_def), nullptr, SizeType{1});
+    };
+
+    auto best = min_for(true);
+    if (Access::used_mbin_preference(plan_of(best))) {
+        try {
+            auto alt = min_for(false);
+            if (budgeted(alt) < budgeted(best)) {
+                best = std::move(alt);
+            }
+        } catch (const std::invalid_argument& e) {
+            static_cast<void>(e);
+        }
+    }
+    return best;
 }
 
 } // namespace dmt::cfdmt

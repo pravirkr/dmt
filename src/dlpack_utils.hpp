@@ -286,14 +286,16 @@ public:
         for (const auto& entry : ready) {
             backend_detail::destroy_stream_event(
                 entry.device.backend, entry.device.id, entry.event, false);
-            release_capsules(entry.versioned, entry.unversioned);
+            release_capsules(entry.versioned, entry.unversioned,
+                             entry.cai_owner);
         }
     }
 
     void enqueue(Device device,
                  Stream stream,
                  DLManagedTensorVersioned* versioned,
-                 DLManagedTensor* unversioned) noexcept {
+                 DLManagedTensor* unversioned,
+                 PyObject* cai_owner = nullptr) noexcept {
         try {
             reap();
         } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -303,7 +305,7 @@ public:
         if (event == nullptr) {
             backend_detail::stream_synchronize(device.backend, device.id,
                                                stream);
-            release_capsules(versioned, unversioned);
+            release_capsules(versioned, unversioned, cai_owner);
             return;
         }
         try {
@@ -311,12 +313,13 @@ public:
             m_entries.push_back({.device      = device,
                                  .event       = event,
                                  .versioned   = versioned,
-                                 .unversioned = unversioned});
+                                 .unversioned = unversioned,
+                                 .cai_owner   = cai_owner});
             m_has_pending.store(true, std::memory_order_relaxed);
         } catch (...) {
             backend_detail::destroy_stream_event(device.backend, device.id,
                                                  event, true);
-            release_capsules(versioned, unversioned);
+            release_capsules(versioned, unversioned, cai_owner);
         }
     }
 
@@ -338,7 +341,8 @@ public:
             }
         }
         for (const auto& entry : all) {
-            release_capsules(entry.versioned, entry.unversioned);
+            release_capsules(entry.versioned, entry.unversioned,
+                             entry.cai_owner);
         }
     }
 
@@ -348,15 +352,21 @@ private:
         void* event                         = nullptr;
         DLManagedTensorVersioned* versioned = nullptr;
         DLManagedTensor* unversioned        = nullptr;
+        PyObject* cai_owner                 = nullptr;
     };
 
     static void release_capsules(DLManagedTensorVersioned* versioned,
-                                 DLManagedTensor* unversioned) noexcept {
+                                 DLManagedTensor* unversioned,
+                                 PyObject* cai_owner = nullptr) noexcept {
         if (versioned != nullptr && versioned->deleter != nullptr) {
             versioned->deleter(versioned);
         }
         if (unversioned != nullptr && unversioned->deleter != nullptr) {
             unversioned->deleter(unversioned);
+        }
+        if (cai_owner != nullptr && Py_IsInitialized() != 0) {
+            const py::gil_scoped_acquire gil;
+            Py_DECREF(cai_owner);
         }
     }
 
@@ -519,15 +529,22 @@ private:
         }
     }
     void release() noexcept {
-        if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr)) {
+        PyObject* cai_owner = m_cai ? m_cai->owner.release().ptr() : nullptr;
+        if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr ||
+                        cai_owner != nullptr)) {
             deferred_dlpack_queue().enqueue(m_defer_device, m_defer_stream,
-                                            m_versioned, m_unversioned);
+                                            m_versioned, m_unversioned,
+                                            cai_owner);
         } else {
             if (m_versioned != nullptr && m_versioned->deleter != nullptr) {
                 m_versioned->deleter(m_versioned);
             }
             if (m_unversioned != nullptr && m_unversioned->deleter != nullptr) {
                 m_unversioned->deleter(m_unversioned);
+            }
+            if (cai_owner != nullptr && Py_IsInitialized() != 0) {
+                const py::gil_scoped_acquire gil;
+                Py_DECREF(cai_owner);
             }
         }
         m_versioned   = nullptr;
@@ -718,7 +735,9 @@ struct DeviceCall {
                 // NOLINTNEXTLINE(performance-no-int-to-ptr,bugprone-unchecked-optional-access)
                 Stream{reinterpret_cast<void*>(*cai->stream)});
         }
-        return DeviceTensor::from_interface(std::move(cai));
+        auto t = DeviceTensor::from_interface(std::move(cai));
+        t.defer_release_on(device, native_stream());
+        return t;
     }
 
     /// Checks that `t` is a C-contiguous T array (and writeable in place

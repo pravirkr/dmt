@@ -406,11 +406,11 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
     const SizeType index     = (beam * total_rows) + row_index;
     const BoxcarRow row      = rows[row_index];
     const SizeType ring0     = boxcar_ring0(input, row);
-    C* carry                 = carry_all + (index * max_width);
-    BoxcarPeak* peaks        = peaks_all + (index * peak_count);
-    const int tid            = static_cast<int>(threadIdx.x);
-    const auto lookback      = static_cast<uint32_t>(max_width - 1);
-    const auto noise         = resolve_row_noise<T, kBlockNoise>(
+    C* carry = carry_all != nullptr ? carry_all + (index * max_width) : nullptr;
+    BoxcarPeak* peaks   = peaks_all + (index * peak_count);
+    const int tid       = static_cast<int>(threadIdx.x);
+    const auto lookback = static_cast<uint32_t>(max_width - 1);
+    const auto noise    = resolve_row_noise<T, kBlockNoise>(
         input, row_index, nfilters, max_width, widths, thresholds, inv_sigma,
         integer_thresholds, block_tables);
     const uint32_t* wtab = widths;

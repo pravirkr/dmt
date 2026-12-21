@@ -106,34 +106,105 @@ std::vector<float> make_channel_taper(SizeType mbin) {
 
 // Half-length (channel samples) of the channel filter's impulse response
 // holding all but @p leakage of its energy. Independent of mbin for mbin >>
-// 1, so it is measured on a reference length.
+// 1, so it is measured on a reference length and cached across plans.
 SizeType taper_ringing_length(double leakage) {
     constexpr SizeType kRef = 1024;
-    const auto taper        = make_channel_taper(kRef);
-    std::vector<double> energy((kRef / 2) + 1, 0.0);
-    double total = 0.0;
-    for (SizeType t = 0; t <= kRef / 2; ++t) {
-        std::complex<double> h{0.0, 0.0};
-        for (SizeType b = 0; b < kRef; ++b) {
-            const double ang = 2.0 * std::numbers::pi *
-                               static_cast<double>(b * t % kRef) /
+    struct RefEnergy {
+        std::array<double, (kRef / 2) + 1> energy{};
+        double total{0.0};
+    };
+    static const RefEnergy kRefEnergy = [] {
+        RefEnergy out;
+        const auto taper = make_channel_taper(kRef);
+        std::array<std::complex<double>, kRef> trig{};
+        for (SizeType m = 0; m < kRef; ++m) {
+            const double ang = 2.0 * std::numbers::pi * static_cast<double>(m) /
                                static_cast<double>(kRef);
-            h += static_cast<double>(taper[b]) *
-                 std::complex<double>(std::cos(ang), std::sin(ang));
+            trig[m] = std::complex<double>(std::cos(ang), std::sin(ang));
         }
-        // Lags +t and -t (except t = 0 and t = kRef / 2).
-        const double mult = (t == 0 || t == kRef / 2) ? 1.0 : 2.0;
-        energy[t]         = mult * std::norm(h);
-        total += energy[t];
-    }
-    double tail = total;
+        for (SizeType t = 0; t <= kRef / 2; ++t) {
+            std::complex<double> h{0.0, 0.0};
+            for (SizeType b = 0; b < kRef; ++b) {
+                h += static_cast<double>(taper[b]) * trig[(b * t) % kRef];
+            }
+            const double mult = (t == 0 || t == kRef / 2) ? 1.0 : 2.0;
+            out.energy[t]     = mult * std::norm(h);
+            out.total += out.energy[t];
+        }
+        return out;
+    }();
+    double tail = kRefEnergy.total;
     for (SizeType t = 0; t <= kRef / 2; ++t) {
-        tail -= energy[t];
-        if (tail < leakage * total) {
+        tail -= kRefEnergy.energy[t];
+        if (tail < leakage * kRefEnergy.total) {
             return t + 1;
         }
     }
     return kRef / 2;
+}
+
+// Bit-exact shared lag-correlation cache keyed by mbin: the channel taper
+// depends only on mbin, so lags [0, min(max_lag, mbin / 2)] are computed
+// incrementally once per mbin using a precomputed trig table with the exact
+// same angle expressions and summation order as direct DFT evaluation.
+struct LagCorrEntry {
+    std::mutex mutex;
+    double inv_norm2{0.0};
+    std::vector<double> w2;
+    std::vector<std::complex<double>> trig;
+    std::vector<double> r; // computed lags [0, r.size()), <= mbin / 2 + 1
+};
+
+std::vector<double> cached_lag_correlation(SizeType mbin,
+                                           std::span<const float> taper,
+                                           SizeType max_lag) {
+    static std::mutex map_mutex;
+    static std::map<SizeType, std::unique_ptr<LagCorrEntry>> entries;
+    LagCorrEntry* entry = nullptr;
+    {
+        const std::scoped_lock lock(map_mutex);
+        auto& slot = entries[mbin];
+        if (!slot) {
+            slot = std::make_unique<LagCorrEntry>();
+        }
+        entry = slot.get();
+    }
+    const std::scoped_lock lock(entry->mutex);
+    if (entry->w2.empty()) {
+        entry->w2.resize(mbin);
+        double norm = 0.0;
+        for (SizeType b = 0; b < mbin; ++b) {
+            const double w = static_cast<double>(taper[b]);
+            entry->w2[b]   = w * w;
+            norm += entry->w2[b];
+        }
+        entry->inv_norm2 = 1.0 / (norm * norm);
+        entry->trig.resize(mbin);
+        for (SizeType m = 0; m < mbin; ++m) {
+            const double ang = 2.0 * std::numbers::pi * static_cast<double>(m) /
+                               static_cast<double>(mbin);
+            entry->trig[m] = std::complex<double>(std::cos(ang), std::sin(ang));
+        }
+    }
+    const SizeType lag_end = std::min(max_lag, mbin / 2);
+    if (entry->r.size() <= lag_end) {
+        const SizeType old_sz = entry->r.size();
+        entry->r.resize(lag_end + 1, 0.0);
+        const auto* w2_p    = entry->w2.data();
+        const auto* trig_p  = entry->trig.data();
+        const double inv_n2 = entry->inv_norm2;
+        for (SizeType tau = old_sz; tau <= lag_end; ++tau) {
+            std::complex<double> acc{0.0, 0.0};
+            for (SizeType b = 0; b < mbin; ++b) {
+                acc += w2_p[b] * trig_p[(b * tau) % mbin];
+            }
+            entry->r[tau] = std::norm(acc) * inv_n2;
+        }
+    }
+    std::vector<double> out(max_lag + 1, 0.0);
+    const SizeType copy_n = std::min(out.size(), entry->r.size());
+    std::copy_n(entry->r.data(), copy_n, out.data());
+    return out;
 }
 
 // 7-smooth integer nearest to x (>= 1); ties go down.
@@ -330,25 +401,7 @@ public:
         // proportional to |rho_tau|^2, rho the autocorrelation of the
         // channel response |H|^2 (circular over mbin; beyond mbin / 2 it is
         // negligible and set to 0).
-        std::vector<double> r(max_lag + 1, 0.0);
-        double norm = 0.0;
-        for (const float w : m_taper) {
-            norm += static_cast<double>(w) * static_cast<double>(w);
-        }
-        const SizeType lag_end = std::min(max_lag, m_mbin / 2);
-        for (SizeType tau = 0; tau <= lag_end; ++tau) {
-            std::complex<double> acc{0.0, 0.0};
-            for (SizeType b = 0; b < m_mbin; ++b) {
-                const double w2  = static_cast<double>(m_taper[b]) *
-                                   static_cast<double>(m_taper[b]);
-                const double ang = 2.0 * std::numbers::pi *
-                                   static_cast<double>((b * tau) % m_mbin) /
-                                   static_cast<double>(m_mbin);
-                acc += w2 * std::complex<double>(std::cos(ang), std::sin(ang));
-            }
-            r[tau] = std::norm(acc) / (norm * norm);
-        }
-        return r;
+        return cached_lag_correlation(m_mbin, m_taper, max_lag);
     }
 
     // variance_grid(), cached: the all-live grid per width, and per width
@@ -543,18 +596,21 @@ public:
             return it->second;
         }
         const auto w        = static_cast<IndexType>(boxcar_width);
-        const auto need_lag = static_cast<SizeType>(cache.s_max + w);
+        const auto need_lag = std::min<SizeType>(
+            static_cast<SizeType>(cache.s_max + w), m_mbin / 2);
         if (cache.lag_corr.size() <= need_lag) {
             cache.lag_corr = lag_correlation(need_lag);
         }
-        const auto& r = cache.lag_corr;
+        const auto& r      = cache.lag_corr;
+        const auto r_limit = static_cast<IndexType>(r.size());
         std::vector<double> terms(static_cast<SizeType>(cache.s_max) + 1, 0.0);
         for (IndexType s = 1; s <= cache.s_max; ++s) {
             if (cache.s_used[static_cast<SizeType>(s)] == 0) {
                 continue;
             }
-            double v = window_autocorr(s, w, 0);
-            for (IndexType tau = 1; tau < s + w - 1; ++tau) {
+            double v                = window_autocorr(s, w, 0);
+            const IndexType tau_end = std::min<IndexType>(s + w - 1, r_limit);
+            for (IndexType tau = 1; tau < tau_end; ++tau) {
                 v += 2.0 * r[static_cast<SizeType>(tau)] *
                      window_autocorr(s, w, tau);
             }
@@ -905,7 +961,7 @@ private:
         m_tbin = 1.0 / (static_cast<double>(c.bw_sub) * kHzPerMHz);
         const double n_p_exact  = static_cast<double>(c.t_p) / m_tbin;
         constexpr double kMaxNp = 0x1p52; // exact in double and SizeType
-        if (!(n_p_exact < kMaxNp)) {
+        if (!utils::is_finite_bits(n_p_exact) || n_p_exact >= kMaxNp) {
             throw std::invalid_argument(
                 fmt::format("CohFDMT: t_p={} s is {} subband samples, too long",
                             c.t_p, n_p_exact));
@@ -934,13 +990,14 @@ private:
         if (range > 0.0 && smear_per_dm > 0.0) {
             const double step_max =
                 2.0 * static_cast<double>(c.smear_tol) * tsamp / smear_per_dm;
-            if (!(step_max > 0.0) || range / kMaxNp >= step_max) {
+            if (!utils::is_finite_bits(step_max) || step_max <= 0.0 ||
+                range / kMaxNp >= step_max) {
                 throw std::invalid_argument(
                     "CohFDMT: coarse DM trial count overflows the index type");
             }
             ncoh_exact = std::ceil((range / step_max) * (1.0 - 1.0E-9));
         }
-        if (!(ncoh_exact < kMaxNp)) {
+        if (!utils::is_finite_bits(ncoh_exact) || ncoh_exact >= kMaxNp) {
             throw std::invalid_argument(
                 "CohFDMT: coarse DM trial count overflows the index type");
         }
@@ -962,12 +1019,12 @@ private:
         // Fine FDMT: dt in [-Delta, Delta] covers each window's half-width.
         const double dt_exact = disp_delay(step / 2.0, f_min, f_max) / tsamp;
         const auto dt_step    = static_cast<double>(c.dt_step);
-        if (!(dt_exact / dt_step < kMaxNp)) {
+        if (!utils::is_finite_bits(dt_exact) || dt_exact / dt_step >= kMaxNp) {
             throw std::invalid_argument(
                 "CohFDMT: fine FDMT delay range overflows the index type");
         }
         const double dt_steps = std::ceil(dt_exact / dt_step);
-        if (!(dt_steps < kMaxNp)) {
+        if (!utils::is_finite_bits(dt_steps) || dt_steps >= kMaxNp) {
             throw std::invalid_argument(
                 "CohFDMT: fine FDMT delay range overflows the index type");
         }
@@ -986,7 +1043,7 @@ private:
         const double f_ref = f_min;
         const double max_shift =
             std::nearbyint(disp_delay(m_dm_coh_d.back(), f_ref, f_max) / tsamp);
-        if (!(max_shift < kMaxNp)) {
+        if (!utils::is_finite_bits(max_shift) || max_shift >= kMaxNp) {
             throw std::invalid_argument(
                 "CohFDMT: inter-channel dispersion shift overflows the index "
                 "type");
@@ -1034,7 +1091,7 @@ private:
         const double tau_lo =
             disp_delay(m_dm_coh_d.back(), f_min, f_bot_centre);
         const double raw_lo = std::ceil(tau_lo / m_tbin);
-        if (!(raw_lo < kMaxNp)) {
+        if (!utils::is_finite_bits(raw_lo) || raw_lo >= kMaxNp) {
             throw std::invalid_argument(
                 "CohFDMT: coherent filter overlap overflows the index type");
         }
@@ -1164,8 +1221,7 @@ private:
             // Held below the floor by the budget: name what the floor needs.
             const SizeType have_block = m_block_nsamps;
             const double have         = useful_fraction();
-            choose_block(novc, lc, l, lead,
-                         std::numeric_limits<SizeType>::max());
+            choose_block(novc, lc, l, lead, m_nfft_floor);
             build_fdmt_plan(delta);
             const SizeType floor_bytes = memory_estimate().total();
             throw MemoryBudgetError(
@@ -1304,7 +1360,7 @@ private:
                     ((static_cast<double>(g) * static_cast<double>(l)) +
                      (2.0 * f * static_cast<double>(m_noverlap))) /
                     (static_cast<double>(l) * (1.0 - f));
-                if (!(exact < 0x1p52)) {
+                if (!utils::is_finite_bits(exact) || exact >= 0x1p52) {
                     throw std::invalid_argument(
                         "CohFDMT: min_useful_fraction needs a block that "
                         "overflows the index type");

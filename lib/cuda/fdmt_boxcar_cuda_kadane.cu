@@ -128,8 +128,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
 
     const BoxcarRow row  = rows[row_index];
     const SizeType ring0 = boxcar_ring0(input, row);
-    C* carry             = carry_all + (index * max_width);
-    BoxcarPeak* peaks    = peaks_all + (index * peak_count);
+    C* carry = carry_all != nullptr ? carry_all + (index * max_width) : nullptr;
+    BoxcarPeak* peaks = peaks_all + (index * peak_count);
 
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(

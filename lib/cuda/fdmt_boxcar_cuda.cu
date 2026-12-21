@@ -609,6 +609,34 @@ __global__ void kernel_plane_counts_finish(CandidateCounts* plane,
     }
 }
 
+__global__ void
+kernel_stash_trial_result(const CandidateCounts* __restrict__ counts,
+                          const RawCandidate* __restrict__ cands,
+                          TrialBatchHeader* __restrict__ hdr,
+                          RawCandidate* __restrict__ batch_cands,
+                          uint32_t batch_cap,
+                          uint32_t slot) {
+    const uint32_t n    = static_cast<uint32_t>(counts->emitted_count);
+    const uint32_t used = hdr->used;
+    const bool fits =
+        (hdr->overflow == 0U) && (n <= batch_cap) && (used <= batch_cap - n);
+    if (fits && n > 0U) {
+        for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+            batch_cands[used + i] = cands[i];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        hdr->counts[slot]  = *counts;
+        hdr->offsets[slot] = used;
+        if (fits) {
+            hdr->used = used + n;
+        } else {
+            hdr->overflow = 1U;
+        }
+    }
+}
+
 // Candidate frontier: the smallest begin sample of the open excursions,
 // min-reduced into *oldest (preset to UINT64_MAX). Only rows flagged open
 // are read.
@@ -659,7 +687,8 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
                        : SizeType{1}),
       m_carry32(
           config.input_nbits != 32 &&
-          int_search_fits_u32(plan, cfg.use_box_smearing, config.input_nbits)) {
+          int_search_fits_u32(plan, cfg.use_box_smearing, config.input_nbits)),
+      m_stateless_scorer(cfg.stateless_scorer) {
     const gpu_utils::ScopedDevice dev(m_device);
     // Deferred: the device buffers below are sized, not allocated, until
     // allocate().
@@ -848,14 +877,23 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         m_bright_tasks_d = block_tasks;
     }
 
-    if (config.input_nbits == 32) {
-        m_carry_d.resize(tasks * m_width, 0);
-    } else if (m_carry32) {
-        // uint32_t whenever every tree value fits (int_search_fits_u32),
-        // as the FDMT engines' own state: half the carry's bytes.
-        m_integer_carry32.resize(tasks * m_width, 0);
+    if (!m_stateless_scorer) {
+        if (config.input_nbits == 32) {
+            m_carry_d.resize(tasks * m_width, 0);
+        } else if (m_carry32) {
+            // uint32_t whenever every tree value fits (int_search_fits_u32),
+            // as the FDMT engines' own state: half the carry's bytes.
+            m_integer_carry32.resize(tasks * m_width, 0);
+        } else {
+            m_integer_carry.resize(tasks * m_width, 0);
+        }
     } else {
-        m_integer_carry.resize(tasks * m_width, 0);
+        m_batch_hdr_d.resize(1);
+        const SizeType bcap =
+            std::min<SizeType>(config.max_candidates, SizeType{16384});
+        if (bcap > 0) {
+            m_batch_cands_d.resize(bcap);
+        }
     }
 
     if (m_carry32) {
@@ -929,6 +967,9 @@ void FDMTBoxcarCudaEngine::update_level_wrap_flags(bool use_box_smearing) {
 void FDMTBoxcarCudaEngine::allocate_host() {
     m_oldest_h.reserve(1);
     *m_oldest_h.data() = UINT64_MAX;
+    if (m_stateless_scorer) {
+        m_batch_hdr_h.reserve(1);
+    }
 }
 
 void FDMTBoxcarCudaEngine::allocate(SizeType extra_budgeted) {
@@ -1076,7 +1117,9 @@ CandidateDeviceResultView FDMTBoxcarCudaEngine::run_search(Stream queue,
     plane_counts(stream);
     shift_candidate_times(stream);
     release_slots(stream);
-    update_open_begin(stream, flush_end);
+    if (!m_stateless_scorer) {
+        update_open_begin(stream, flush_end);
+    }
     work.mark();
     return device_view();
 }
@@ -1268,6 +1311,74 @@ CandidateResultView FDMTBoxcarCudaEngine::copy_result(Stream queue) {
             m_plane_counts_h};
 }
 
+SizeType FDMTBoxcarCudaEngine::result_batch_slots() const noexcept {
+    return m_stateless_scorer ? kResultBatchSlots : SizeType{0};
+}
+
+void FDMTBoxcarCudaEngine::begin_result_batch(SizeType /*nslots*/,
+                                              Stream queue) {
+    if (!m_stateless_scorer) {
+        return;
+    }
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
+    auto* base = reinterpret_cast<uint8_t*>(raw(m_batch_hdr_d));
+    gpu_utils::check_gpu_call(
+        cudaMemsetAsync(base + offsetof(TrialBatchHeader, used), 0,
+                        2 * sizeof(uint32_t), stream));
+    work.mark();
+}
+
+void FDMTBoxcarCudaEngine::stash_result(SizeType slot, Stream queue) {
+    if (!m_stateless_scorer) {
+        return;
+    }
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
+    kernel_stash_trial_result<<<1, 128, 0, stream>>>(
+        raw(m_counts_d), raw(m_candidates_d), raw(m_batch_hdr_d),
+        m_batch_cands_d.empty() ? nullptr : raw(m_batch_cands_d),
+        static_cast<uint32_t>(m_batch_cands_d.size()),
+        static_cast<uint32_t>(slot));
+    gpu_utils::check_last_gpu_error("FDMTBoxcar stash trial result failed");
+    work.mark();
+}
+
+bool FDMTBoxcarCudaEngine::drain_result_batch(
+    SizeType nslots,
+    Stream queue,
+    std::vector<CandidateCounts>& counts,
+    std::vector<uint32_t>& offsets,
+    std::vector<RawCandidate>& cands) {
+    if (!m_stateless_scorer || nslots > kResultBatchSlots) {
+        return false;
+    }
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    m_work.order(stream);
+    gpu_utils::check_gpu_call(cudaMemcpyAsync(
+        m_batch_hdr_h.data(), raw(m_batch_hdr_d), sizeof(TrialBatchHeader),
+        cudaMemcpyDeviceToHost, stream));
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(stream));
+    const auto& hdr = *m_batch_hdr_h.data();
+    if (hdr.overflow != 0U) {
+        return false;
+    }
+    counts.assign(hdr.counts, hdr.counts + nslots);
+    offsets.assign(hdr.offsets, hdr.offsets + nslots);
+    cands.resize(hdr.used);
+    if (hdr.used > 0U) {
+        gpu_utils::check_gpu_call(cudaMemcpyAsync(
+            cands.data(), raw(m_batch_cands_d),
+            static_cast<SizeType>(hdr.used) * sizeof(RawCandidate),
+            cudaMemcpyDeviceToHost, stream));
+        gpu_utils::check_gpu_call(cudaStreamSynchronize(stream));
+    }
+    return true;
+}
+
 void FDMTBoxcarCudaEngine::set_search_stop(uint64_t stop) noexcept {
     m_search_stop = stop;
 }
@@ -1413,8 +1524,10 @@ void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
     }
     reset_kadane(stream);
     m_position = 0;
-    begin_result(0, queue);
-    update_open_begin(stream);
+    if (!m_stateless_scorer) {
+        begin_result(0, queue);
+        update_open_begin(stream);
+    }
     work.mark();
 }
 
@@ -1562,29 +1675,38 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
             !m_kadane_fallback) {
             if (m_config.input_nbits == 32) {
                 launch_score_kadane<float>(input, sub, grid, block,
-                                           raw(m_carry_d));
+                                           m_carry_d.empty() ? nullptr
+                                                             : raw(m_carry_d));
             } else if (m_prefix32) {
-                launch_score_kadane<uint32_t, uint32_t>(input, sub, grid, block,
-                                                        raw(m_integer_carry32));
+                launch_score_kadane<uint32_t, uint32_t>(
+                    input, sub, grid, block,
+                    m_integer_carry32.empty() ? nullptr
+                                              : raw(m_integer_carry32));
             } else if (!m_integer_carry32.empty()) {
                 launch_score_kadane<uint64_t, uint32_t>(input, sub, grid, block,
                                                         raw(m_integer_carry32));
             } else {
-                launch_score_kadane<uint64_t>(input, sub, grid, block,
-                                              raw(m_integer_carry));
+                launch_score_kadane<uint64_t>(
+                    input, sub, grid, block,
+                    m_integer_carry.empty() ? nullptr : raw(m_integer_carry));
             }
         } else {
             if (m_config.input_nbits == 32) {
-                launch_score<float>(input, sub, grid, block, raw(m_carry_d));
+                launch_score<float>(input, sub, grid, block,
+                                    m_carry_d.empty() ? nullptr
+                                                      : raw(m_carry_d));
             } else if (m_prefix32) {
                 launch_score<uint32_t, uint32_t>(input, sub, grid, block,
-                                                 raw(m_integer_carry32));
+                                                 m_integer_carry32.empty()
+                                                     ? nullptr
+                                                     : raw(m_integer_carry32));
             } else if (!m_integer_carry32.empty()) {
                 launch_score<uint64_t, uint32_t>(input, sub, grid, block,
                                                  raw(m_integer_carry32));
             } else {
-                launch_score<uint64_t>(input, sub, grid, block,
-                                       raw(m_integer_carry));
+                launch_score<uint64_t>(
+                    input, sub, grid, block,
+                    m_integer_carry.empty() ? nullptr : raw(m_integer_carry));
             }
         }
         gpu_utils::check_last_gpu_error("FDMTBoxcar scoring failed");
@@ -1645,9 +1767,10 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
             (m_row_detected_d.size() * sizeof(uint64_t)) +
             (m_plane_counts_d.size() * sizeof(CandidateCounts)) +
             (m_plane_slots_d.size() * sizeof(uint64_t)) + sizeof(uint64_t) +
-            (2 * sizeof(uint64_t)), // candidate frontier
+            (2 * sizeof(uint64_t)) +
+            (m_batch_hdr_d.size() * sizeof(TrialBatchHeader)), // frontier+batch
         .candidates = ((m_candidates_d.size() + m_candidates_h.size() +
-                        m_plane_scratch_d.size()) *
+                        m_plane_scratch_d.size() + m_batch_cands_d.size()) *
                        sizeof(RawCandidate)) +
                       (m_plane_counts_h.size() * sizeof(CandidateCounts)) +
                       (m_bright_d.size() * sizeof(BoxcarKeepEntry)) +
@@ -1659,7 +1782,8 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
             (m_input_d.size() * sizeof(float)) + m_keep_d.size() + drv_staging,
         .host = host_plan + (m_slots.size() * slot_floats() * sizeof(float)) +
                 (m_candidates_h.size() * sizeof(RawCandidate)) +
-                (m_plane_counts_h.size() * sizeof(CandidateCounts))};
+                (m_plane_counts_h.size() * sizeof(CandidateCounts)) +
+                (m_stateless_scorer ? sizeof(TrialBatchHeader) : SizeType{0})};
 }
 
 SizeType FDMTBoxcarCudaEngine::chunk_nsamps() const noexcept {

@@ -35,6 +35,8 @@ struct FDMTBoxcarMemoryUsage {
     /// The part of total() that max_memory_bytes bounds: device memory on
     /// a GPU, everything on the CPU.
     [[nodiscard]] SizeType budgeted() const noexcept { return total() - host; }
+
+    bool operator==(const FDMTBoxcarMemoryUsage&) const = default;
 };
 
 /**

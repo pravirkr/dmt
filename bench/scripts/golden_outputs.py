@@ -478,6 +478,175 @@ def _skewed(out: dict, backend: str) -> None:
         _store_candidates(out, f"skew/fdmt_boxcar/{kind}", parts, counts)
 
 
+def _baseband(out: dict, backend: str) -> None:
+    """Baseband-input engines: CohFDMT, CohFDMTBoxcar, BasebandDechirp, BasebandFilterbank."""
+    # Shared simulated baseband with one injected pulse + noise.
+    f_c, bw_sub, nsub = 400.0, 1.0, 16
+    base_cfg = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0)
+    plan0 = dmtlib.CohFDMT(base_cfg, backend=backend).plan
+    ns = plan0.block_nsamps
+    v = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        ns,
+        pulses=[(10.5, 0.002, 25.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2026,
+    )
+
+    # CohFDMT: nbits=2, 4, 32, mirrored (descending + lower_sideband), subband_groups,
+    # skewed_input, execute_tail, mask + notch + remove_dc.
+    for nbits in (2, 4):
+        fmt = dmtlib.BasebandFormat("FTPRI", nbits=nbits)
+        cfg = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, format=fmt)
+        coh = dmtlib.CohFDMT(cfg, backend=backend)
+        raw = dmtlib.pack_baseband(v, fmt, scale=2.0)
+        out[f"baseband/cfdmt/b{nbits}"] = coh.execute(raw)
+
+    fmt32 = dmtlib.BasebandFormat("FTPRI", nbits=32)
+    cfg32 = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, format=fmt32)
+    coh32 = dmtlib.CohFDMT(cfg32, backend=backend)
+    c64 = np.ascontiguousarray(np.transpose(v, (1, 2, 0)))  # (nsub, ns, 2) complex64
+    out["baseband/cfdmt/f32"] = coh32.execute(c64)
+
+    fmt_mir = dmtlib.BasebandFormat(
+        "FTPRI", nbits=8, descending=True, lower_sideband=True
+    )
+    cfg_mir = dmtlib.CohFDMTConfig(
+        f_c,
+        bw_sub,
+        nsub,
+        4.0e-6,
+        10.0,
+        11.0,
+        format=fmt_mir,
+        subband_groups=[8, 8],
+        remove_dc=True,
+    )
+    coh_mir = dmtlib.CohFDMT(cfg_mir, backend=backend)
+    g0 = dmtlib.pack_baseband(v, fmt_mir, scale=8.0, sub_begin=0, sub_count=8)
+    g1 = dmtlib.pack_baseband(v, fmt_mir, scale=8.0, sub_begin=8, sub_count=8)
+    mask = np.ones(coh_mir.plan.nchans, dtype=np.uint8)
+    mask[3:6] = 0
+    notch = [(coh_mir.plan.f_min + 1.1, coh_mir.plan.f_min + 1.3)]
+    out["baseband/cfdmt/mirrored_groups_mask"] = coh_mir.execute(
+        [g0, g1], mask=mask, notch=notch
+    )
+    tail_arr, tail_n = coh_mir.execute_tail([g0, g1], ns - 256, mask=mask, notch=notch)
+    out["baseband/cfdmt/mirrored_tail"] = tail_arr
+    out["baseband/cfdmt/mirrored_tail_n"] = np.asarray([tail_n], dtype=np.int64)
+
+    cfg_skew = dmtlib.CohFDMTConfig(
+        f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, skewed_input=True
+    )
+    coh_skew = dmtlib.CohFDMT(cfg_skew, backend=backend)
+    offs = coh_skew.plan.subband_read_offsets
+    skew_ns = coh_skew.block_nsamps
+    v_skew = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        skew_ns + int(np.max(offs)),
+        pulses=[(10.5, 0.002, 25.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2027,
+    )
+    v_shifted = np.empty((2, nsub, skew_ns), dtype=np.complex64)
+    for s in range(nsub):
+        o = int(offs[s])
+        v_shifted[:, s, :] = v_skew[:, s, o : o + skew_ns]
+    raw_skew = dmtlib.pack_baseband(
+        v_shifted, dmtlib.BasebandFormat("FTPRI"), scale=8.0
+    )
+    out["baseband/cfdmt/skewed"] = coh_skew.execute(raw_skew)
+
+    # CohFDMTBoxcar: execute + execute_tail + mask/notch + KEEP_BRIGHTEST_BY_WIDTH.
+    bcfg = dmtlib.CohFDMTBoxcarConfig(
+        dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, remove_dc=True),
+        dmtlib.BoxcarConfig(
+            16,
+            wtsp=1.5,
+            detect_thresh=4.5,
+            max_candidates=256,
+            overflow_policy=dmtlib.OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
+        ),
+    )
+    search = dmtlib.CohFDMTBoxcar(bcfg, backend=backend)
+    sb_ns = search.block_nsamps
+    sb_st = search.stride_nsamps
+    v_box = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        sb_ns + sb_st,
+        pulses=[(10.5, 0.002, 40.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2028,
+    )
+    b0 = dmtlib.pack_baseband(
+        v_box, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=sb_ns
+    )
+    b1 = dmtlib.pack_baseband(
+        v_box, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=sb_st, t_count=sb_ns
+    )
+    r0 = search.execute(b0, mask=mask, notch=notch)
+    r1 = search.execute_tail(b1, sb_ns - 512, mask=mask, notch=notch)
+    _store_candidates(
+        out,
+        "baseband/cfdmt_boxcar/masked_tail",
+        [r0.candidates, r1.candidates],
+        [
+            (r0.emitted_count, r0.total_detected, r0.dropped_global, r0.dropped_per_dm),
+            (r1.emitted_count, r1.total_detected, r1.dropped_global, r1.dropped_per_dm),
+        ],
+    )
+
+    # BasebandDechirp: standard and mirrored multi-group.
+    dc_cfg = dmtlib.BasebandDechirpConfig(f_c, bw_sub, nsub, 10.0, block_nsamps=4096)
+    dc = dmtlib.BasebandDechirp(dc_cfg, backend=backend)
+    raw_dc = dmtlib.pack_baseband(
+        v, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=dc.block_nsamps
+    )
+    out["baseband/dechirp/std"] = dc.execute(raw_dc)
+
+    dc_mir_cfg = dmtlib.BasebandDechirpConfig(
+        f_c,
+        bw_sub,
+        nsub,
+        10.0,
+        block_nsamps=4096,
+        format=fmt_mir,
+        subband_groups=[8, 8],
+    )
+    dc_mir = dmtlib.BasebandDechirp(dc_mir_cfg, backend=backend)
+    dg0 = dmtlib.pack_baseband(
+        v, fmt_mir, scale=8.0, sub_begin=0, sub_count=8, t_begin=0, t_count=4096
+    )
+    dg1 = dmtlib.pack_baseband(
+        v, fmt_mir, scale=8.0, sub_begin=8, sub_count=8, t_begin=0, t_count=4096
+    )
+    out["baseband/dechirp/mirrored_groups"] = dc_mir.execute([dg0, dg1])
+
+    # BasebandFilterbank: n_v=1, 8, 15 (odd), 32 (per_pol), 64 (tscrunch=0).
+    fb_ns = 4096
+    raw_fb = dmtlib.pack_baseband(
+        v, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=fb_ns
+    )
+    for tag, n_v, tscrunch, per_pol in (
+        ("nv1", 1, 16, False),
+        ("nv8", 8, 16, False),
+        ("nv15_odd", 15, 8, False),
+        ("nv32_pol", 32, 8, True),
+        ("nv64_all", 64, 0, False),
+    ):
+        fb_cfg = dmtlib.BasebandFilterbankConfig(
+            f_c, bw_sub, nsub, fb_ns, n_v=n_v, tscrunch=tscrunch, per_pol=per_pol
+        )
+        fb = dmtlib.BasebandFilterbank(fb_cfg, backend=backend)
+        out[f"baseband/filterbank/{tag}"] = fb.execute(raw_fb)
+
+
 def capture(path: str, backend: str) -> None:
     out: dict[str, np.ndarray] = {}
     rng = np.random.default_rng(12345)
@@ -493,6 +662,7 @@ def capture(path: str, backend: str) -> None:
     _fdmt_boxcar(out, backend)
     _boxcar_features(out, backend)
     _skewed(out, backend)
+    _baseband(out, backend)
     np.savez_compressed(path, **{k: np.asarray(v) for k, v in out.items()})
     print(f"captured {len(out)} arrays on {backend} -> {path}")
 

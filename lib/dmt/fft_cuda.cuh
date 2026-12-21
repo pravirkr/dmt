@@ -83,6 +83,13 @@ public:
      */
     void execute(cuda::std::span<ComplexTypeGPU> data,
                  cudaStream_t stream = nullptr) const;
+    /**
+     * @brief Direction-agnostic in-place C2C transform on a C2C plan
+     *        (cufftExecC2C / hipfftExecC2C takes direction at execute time).
+     */
+    void execute_c2c(cuda::std::span<ComplexTypeGPU> data,
+                     bool inverse,
+                     cudaStream_t stream = nullptr) const;
 
     /**
      * @brief Out-of-place R2C or C2R.

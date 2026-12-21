@@ -196,8 +196,8 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
     BENCH_GPU_TRY(cudaFuncSetAttribute(
         reinterpret_cast<const void*>(kernel),
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-    run_timed(state,
-              [&] { kernel<<<grid, cfdmt_gpu::kFusedThreads, smem>>>(a); });
+    const auto threads = static_cast<unsigned>(cfdmt_gpu::fused_threads(log2n));
+    run_timed(state, [&] { kernel<<<grid, threads, smem>>>(a); });
     // Traffic: each channel's bins of its window blocks (both pols) in,
     // the aligned window out.
     const double bytes =
@@ -235,7 +235,7 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
                                       src.size(), cudaMemcpyDeviceToDevice));
     });
     const double t_kernel =
-        seconds([&] { kernel<<<grid, cfdmt_gpu::kFusedThreads, smem>>>(a); });
+        seconds([&] { kernel<<<grid, threads, smem>>>(a); });
     state.counters["copy_bytes_per_s"] = bytes / t_copy;
     state.counters["roofline"]         = t_copy / t_kernel;
     state.counters["mbin"]             = static_cast<double>(mbin);

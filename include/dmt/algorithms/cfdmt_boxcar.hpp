@@ -65,6 +65,8 @@ struct CohFDMTBoxcarMemoryUsage {
     /// construction: device memory on a GPU (excluding transform.host_staging
     /// until a host-memory call runs), everything on the CPU.
     [[nodiscard]] SizeType budgeted() const noexcept { return total() - host; }
+
+    bool operator==(const CohFDMTBoxcarMemoryUsage&) const = default;
 };
 
 /**
@@ -358,6 +360,18 @@ public:
     estimate_plan(const CohFDMTBoxcarConfig& config,
                   Exec exec                          = {},
                   std::span<const uint8_t> kill_mask = {});
+
+    /**
+     * @brief Memory of the smallest configuration that builds for these
+     * arguments (ignoring config.cfdmt.max_memory_bytes, honoring
+     * config.cfdmt.block_nsamps and config.cfdmt.min_useful_fraction): any
+     * positive max_memory_bytes >= budgeted() succeeds on this backend.
+     * @throws std::invalid_argument as the constructor would (except budget).
+     */
+    [[nodiscard]] static CohFDMTBoxcarMemoryUsage
+    estimate_minimum_memory(const CohFDMTBoxcarConfig& config,
+                            Exec exec                          = {},
+                            std::span<const uint8_t> kill_mask = {});
 
 private:
     class Impl;

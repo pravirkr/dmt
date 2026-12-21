@@ -119,6 +119,12 @@ public:
 
     void execute(cuda::std::span<ComplexTypeGPU> data,
                  cudaStream_t stream) const {
+        execute_c2c(data, m_kind == FFTKind::kC2CBackward, stream);
+    }
+
+    void execute_c2c(cuda::std::span<ComplexTypeGPU> data,
+                     bool inverse,
+                     cudaStream_t stream) const {
         if (m_kind != FFTKind::kC2CForward && m_kind != FFTKind::kC2CBackward) {
             throw std::logic_error(
                 "CUFFTManager: execute(complex) requires a C2C plan");
@@ -132,9 +138,8 @@ public:
         const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cufftSetStream(m_plan, stream),
                                   "CUFFTManager: cufftSetStream");
-        auto* ptr = reinterpret_cast<cufftComplex*>(data.data());
-        const int direction =
-            m_kind == FFTKind::kC2CForward ? CUFFT_FORWARD : CUFFT_INVERSE;
+        auto* ptr           = reinterpret_cast<cufftComplex*>(data.data());
+        const int direction = inverse ? CUFFT_INVERSE : CUFFT_FORWARD;
         gpu_utils::check_gpu_call(cufftExecC2C(m_plan, ptr, ptr, direction),
                                   "CUFFTManager: cufftExecC2C");
     }
@@ -356,6 +361,11 @@ CUFFTManager& CUFFTManager::operator=(CUFFTManager&& other) noexcept = default;
 void CUFFTManager::execute(cuda::std::span<ComplexTypeGPU> data,
                            cudaStream_t stream) const {
     m_impl->execute(data, stream);
+}
+void CUFFTManager::execute_c2c(cuda::std::span<ComplexTypeGPU> data,
+                               bool inverse,
+                               cudaStream_t stream) const {
+    m_impl->execute_c2c(data, inverse, stream);
 }
 void CUFFTManager::execute(cuda::std::span<float> real,
                            cuda::std::span<ComplexTypeGPU> freq,
