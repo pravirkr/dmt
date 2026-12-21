@@ -119,6 +119,7 @@ void bench_fdmt_boxcar_stream(
     SizeType input_nbits         = 32,
     BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
     bool trapezoid               = false,
+    float detect_thresh          = 6.0F,
     float dm_max                 = kDmMaxRef) {
     const auto& cfg = suite_config();
     const Point point{Sweep::kNdms, cfg.nsamps_ref, dm_max, input_nbits};
@@ -132,11 +133,11 @@ void bench_fdmt_boxcar_stream(
         mean  = 7.0F;
         sigma = 2.0F;
     }
-    // The GPU benchmark's width sets (boxcars up to 100 ms), threshold 6,
-    // per-width peaks. Input preparation and construction are not timed.
+    // The GPU benchmark's width sets (boxcars up to 100 ms), default threshold
+    // 6, per-width peaks. Input preparation and construction are not timed.
     const BoxcarConfig boxcar{.max_boxcar    = max_boxcar_100ms(),
                               .wtsp          = wtsp,
-                              .detect_thresh = 6.0F,
+                              .detect_thresh = detect_thresh,
                               .noise_sigma   = sigma,
                               .peak_mode =
                                   PeakFindingMode::kContiguousPeakPerWidth,
@@ -149,10 +150,10 @@ void bench_fdmt_boxcar_stream(
                               .overflow_policy  = OverflowPolicy::kDropNew,
                               .screen_mode      = screen_mode};
     const auto input_size = cfg.nchans * cfg.nsamps_ref;
-    auto ctx = cpu_context(fmt::format("stream/{}/{}/{}/{}/{}/{}/{}", wtsp,
+    auto ctx = cpu_context(fmt::format("stream/{}/{}/{}/{}/{}/{}/{}/{}", wtsp,
                                        subband_depth, threads, input_nbits,
                                        screen_mode_name(screen_mode), trapezoid,
-                                       dm_max),
+                                       detect_thresh, dm_max),
                            std::move(plan), boxcar, threads);
     if (!ctx->error.empty()) {
         state.SkipWithError(ctx->error);
@@ -164,7 +165,7 @@ void bench_fdmt_boxcar_stream(
         result = ctx->run();
         benchmark::DoNotOptimize(result.candidates.data());
         benchmark::DoNotOptimize(result.total_detected);
-        if (result.overflowed()) {
+        if (detect_thresh >= 6.0F && result.overflowed()) {
             state.SkipWithError("FDMTBoxcar candidate capacity exhausted");
             break;
         }
@@ -200,9 +201,12 @@ void bench_fdmt_boxcar_stream(
     for (const auto& plane : search.get_search_plans()) {
         rows += plane.dm_grid.size();
     }
-    state.counters["search_rows"] = static_cast<double>(rows);
+    state.counters["search_rows"]   = static_cast<double>(rows);
+    state.counters["detect_thresh"] = static_cast<double>(detect_thresh);
     state.counters["candidates_per_block"] =
         static_cast<double>(result.emitted_count);
+    state.counters["total_detected"] =
+        static_cast<double>(result.total_detected);
     ctx->mem.report(state);
     state.SetItemsProcessed(state.iterations() *
                             static_cast<int64_t>(input_size));
@@ -287,6 +291,7 @@ void bench_rt_cpu(benchmark::State& state,
     const int threads                           = cpu_threads();
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
+    const std::vector<float> thresholds         = boxcar_thresh_modes();
     for (const float wtsp : wtsp_sweep()) {
         // Sweep subband depths 0..subband_depth at wtsp=1.5; keep wtsp=1.0 at
         // full band (sb=0) only so the suite stays fast.
@@ -302,27 +307,33 @@ void bench_rt_cpu(benchmark::State& state,
                 depths.push_back(sb);
             }
         }
+        const std::vector<SizeType> bit_widths =
+            wtsp == kRtWtsp ? std::vector<SizeType>{32, 8, 4}
+                            : std::vector<SizeType>{32, 8};
         for (const auto sb : depths) {
             const std::string sb_tag = fmt::format("/sb:{}", sb);
-            for (const SizeType nbits : {SizeType{32}, SizeType{8}}) {
+            for (const SizeType nbits : bit_widths) {
                 const std::string bit_tag =
                     nbits == 32 ? std::string{} : fmt::format("uint{}/", nbits);
-                for (const bool trap : trapezoids) {
-                    for (const auto screen : screens) {
-                        benchmark::RegisterBenchmark(
-                            fmt::format(
-                                "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
-                                "cpu{}{}",
-                                suite_config().name, bit_tag, wtsp, sb_tag,
-                                threads, boxcar_mode_suffix(screen, trap)),
-                            [threads, wtsp, sb, nbits, screen,
-                             trap](benchmark::State& state) {
-                                bench_fdmt_boxcar_stream(state, threads, wtsp,
-                                                         sb, nbits, screen,
-                                                         trap);
-                            })
-                            ->UseRealTime()
-                            ->Unit(benchmark::kMillisecond);
+                for (const float thresh : thresholds) {
+                    for (const bool trap : trapezoids) {
+                        for (const auto screen : screens) {
+                            benchmark::RegisterBenchmark(
+                                fmt::format(
+                                    "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
+                                    "cpu{}{}",
+                                    suite_config().name, bit_tag, wtsp, sb_tag,
+                                    threads,
+                                    boxcar_mode_suffix(screen, trap, thresh)),
+                                [threads, wtsp, sb, nbits, screen, trap,
+                                 thresh](benchmark::State& state) {
+                                    bench_fdmt_boxcar_stream(
+                                        state, threads, wtsp, sb, nbits, screen,
+                                        trap, thresh);
+                                })
+                                ->UseRealTime()
+                                ->Unit(benchmark::kMillisecond);
+                        }
                     }
                 }
             }

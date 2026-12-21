@@ -696,15 +696,60 @@ inline std::vector<bool> boxcar_trapezoid_modes() {
         fmt::format("DMT_BENCH_TRAPEZOID={}: expected 0, 1 or both", spec));
 }
 
-/// Name suffix for non-default or explicitly requested screen/trapezoid modes.
+/// True when DMT_BENCH_THRESH was explicitly set in the environment.
+inline bool boxcar_thresh_explicit() {
+    const char* env = std::getenv("DMT_BENCH_THRESH"); // NOLINT
+    return env != nullptr && *env != '\0';
+}
+
+/// Detection threshold sweep: DMT_BENCH_THRESH (comma-separated floats;
+/// unset defaults to {6.0} with no name suffix).
+inline std::vector<float> boxcar_thresh_modes() {
+    const char* env = std::getenv("DMT_BENCH_THRESH"); // NOLINT
+    if (env == nullptr || *env == '\0') {
+        return {6.0F};
+    }
+    const std::string_view spec(env);
+    std::vector<float> out;
+    std::size_t start = 0;
+    while (start < spec.size()) {
+        const auto end   = spec.find(',', start);
+        const auto token = spec.substr(start, end - start);
+        if (!token.empty()) {
+            const float v = std::stof(std::string(token));
+            if (v <= 0.0F) {
+                throw std::invalid_argument(
+                    fmt::format("DMT_BENCH_THRESH={}: expected > 0", spec));
+            }
+            if (std::find(out.begin(), out.end(), v) == out.end()) {
+                out.push_back(v);
+            }
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    if (out.empty()) {
+        throw std::invalid_argument("DMT_BENCH_THRESH must not be empty");
+    }
+    return out;
+}
+
+/// Name suffix for non-default or explicitly requested screen/trapezoid/thresh
+/// modes.
 inline std::string boxcar_mode_suffix(BoxcarScreenMode mode,
-                                      bool trapezoid = false) {
+                                      bool trapezoid      = false,
+                                      float detect_thresh = 6.0F) {
     std::string suffix;
     if (trapezoid) {
         suffix += "/trapezoid";
     }
     if (boxcar_screen_explicit() || mode != BoxcarScreenMode::kAuto) {
         suffix += fmt::format("/screen:{}", screen_mode_name(mode));
+    }
+    if (boxcar_thresh_explicit() || detect_thresh != 6.0F) {
+        suffix += fmt::format("/thresh:{:g}", detect_thresh);
     }
     return suffix;
 }

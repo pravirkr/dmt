@@ -173,3 +173,153 @@
 | `BM_cfdmt_cuda_stage_coherent_fused/0/200` | 1.005 | — |
 | `BM_cfdmt_cuda_stage_fdmt_per_trial/0/10` | 0.521 | — |
 | `BM_cfdmt_cuda_stage_fdmt_per_trial/0/200` | 1.934 | — |
+
+### cpu_multibeam_meerkat
+
+`dmt_bench_suite`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | batch (ms) | ms/beam | eff. RT beams | beam state | peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:0/nbeams:1` | 311.9 | 311.9 | 64.3× | inline | 2.38 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:0/nbeams:8` | 2196.3 | 274.5 | 73.1× | inline | 6.28 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:0/nbeams:32` | 8699.7 | 271.9 | 73.8× | inline | 9.69 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:0/nbeams:1` | 372.9 | 372.9 | 53.8× | 604 MiB | 2.90 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:0/nbeams:8` | 3066.8 | 383.4 | 52.4× | 604 MiB | 7.47 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:0/nbeams:32` | 12208.2 | 381.5 | 52.6× | 604 MiB | 21.63 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:3/nbeams:1` | 579.5 | 579.5 | 34.6× | inline | 2.74 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:3/nbeams:8` | 3643.6 | 455.5 | 44.1× | inline | 10.47 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/inline/uint4/sb:3/nbeams:32` | 16259.8 | 508.1 | 39.5× | inline | 10.35 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:3/nbeams:1` | 655.5 | 655.5 | 30.6× | 898 MiB | 3.55 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:3/nbeams:8` | 5239.8 | 655.0 | 30.6× | 898 MiB | 10.13 GiB |
+| `BM_multibeam/meerkat_lband/cpu8/host_state/uint4/sb:3/nbeams:32` | 20809.1 | 650.3 | 30.9× | 898 MiB | 31.17 GiB |
+
+### gpu_multibeam_meerkat
+
+`dmt_bench_suite`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | batch (ms) | ms/beam | eff. RT beams | beam state | peak VRAM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:0/nbeams:1` | 40.5 | 40.5 | 495.9× | inline | 2.49 GiB |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:0/nbeams:8` | 324.4 | 40.6 | 494.9× | inline | 6.03 GiB |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:0/nbeams:32` | 1996.4 | 62.4 | 321.7× | inline | 6.84 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:0/nbeams:1` | 42.4 | 42.4 | 473.8× | 443 MiB | 2.92 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:0/nbeams:8` | 329.5 | 41.2 | 487.2× | 443 MiB | 6.39 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:0/nbeams:32` | 1323.3 | 41.4 | 485.3× | 443 MiB | 16.80 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:0/nbeams:64` | 2640.6 | 41.3 | 486.4× | 443 MiB | 30.67 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:0/nbeams:128` | *skipped: 60.4 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:0/nbeams:1` | 75.8 | 75.8 | 264.9× | 443 MiB | 3.35 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:0/nbeams:8` | 364.1 | 45.5 | 441.0× | 443 MiB | 3.80 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:0/nbeams:32` | 1452.5 | 45.4 | 442.2× | 443 MiB | 3.82 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:0/nbeams:64` | 2902.1 | 45.3 | 442.6× | 443 MiB | 3.84 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:0/nbeams:128` | 5802.2 | 45.3 | 442.8× | 443 MiB | 3.90 GiB |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:3/nbeams:1` | 85.0 | 85.0 | 236.2× | inline | 1.89 GiB |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:3/nbeams:8` | 681.2 | 85.1 | 235.7× | inline | 8.25 GiB |
+| `BM_multibeam/meerkat_lband/cuda/inline/uint4/sb:3/nbeams:32` | 5091.9 | 159.1 | 126.1× | inline | 10.74 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:3/nbeams:1` | 90.0 | 90.0 | 223.0× | 864 MiB | 2.67 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:3/nbeams:8` | 718.8 | 89.8 | 223.4× | 864 MiB | 9.02 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:3/nbeams:32` | 2876.7 | 89.9 | 223.3× | 864 MiB | 29.27 GiB |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:3/nbeams:64` | *skipped: 58.3 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/meerkat_lband/cuda/device/uint4/sb:3/nbeams:128` | *skipped: 112.3 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:3/nbeams:1` | 158.5 | 158.5 | 126.6× | 864 MiB | 3.52 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:3/nbeams:8` | 794.0 | 99.2 | 202.2× | 864 MiB | 3.97 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:3/nbeams:32` | 3173.9 | 99.2 | 202.3× | 864 MiB | 4.01 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:3/nbeams:64` | 6344.9 | 99.1 | 202.4× | 864 MiB | 4.06 GiB |
+| `BM_multibeam/meerkat_lband/cuda/pinned_host/uint4/sb:3/nbeams:128` | *skipped: 108.0 GiB pinned host exceeds 72 GiB study cap* | — | — | — | — |
+
+### cpu_multibeam_dsa
+
+`dmt_bench_suite`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | batch (ms) | ms/beam | eff. RT beams | beam state | peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:0/nbeams:1` | 404.8 | 404.8 | 80.9× | inline | 1.39 GiB |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:0/nbeams:8` | 2637.7 | 329.7 | 99.4× | inline | 9.01 GiB |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:0/nbeams:32` | 15572.1 | 486.6 | 67.3× | inline | 15.40 GiB |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:0/nbeams:1` | 436.1 | 436.1 | 75.1× | 226 MiB | 1.45 GiB |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:0/nbeams:8` | 3454.5 | 431.8 | 75.9× | 226 MiB | 4.13 GiB |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:0/nbeams:32` | 13848.4 | 432.8 | 75.7× | 226 MiB | 9.42 GiB |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:4/nbeams:1` | 696.5 | 696.5 | 47.0× | inline | 2.15 GiB |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:4/nbeams:8` | 5290.8 | 661.4 | 49.5× | inline | 9.59 GiB |
+| `BM_multibeam/dsa_full/cpu8/inline/uint4/sb:4/nbeams:32` | *FDMTBoxcar: this configuration needs 12.68 GiB, over max_memory_bytes (10.00 GiB)* | — | — | — | — |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:4/nbeams:1` | 759.3 | 759.3 | 43.2× | 351 MiB | 2.33 GiB |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:4/nbeams:8` | 6057.4 | 757.2 | 43.3× | 351 MiB | 5.87 GiB |
+| `BM_multibeam/dsa_full/cpu8/host_state/uint4/sb:4/nbeams:32` | 23992.3 | 749.8 | 43.7× | 351 MiB | 14.10 GiB |
+
+### gpu_multibeam_dsa
+
+`dmt_bench_suite`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | batch (ms) | ms/beam | eff. RT beams | beam state | peak VRAM |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:0/nbeams:1` | 63.1 | 63.1 | 519.1× | inline | 2.30 GiB |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:0/nbeams:8` | 505.1 | 63.1 | 519.0× | inline | 7.21 GiB |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:0/nbeams:32` | 3656.1 | 114.3 | 286.8× | inline | 13.64 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:0/nbeams:1` | 65.9 | 65.9 | 497.6× | 548 MiB | 2.67 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:0/nbeams:8` | 526.7 | 65.8 | 497.7× | 548 MiB | 7.58 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:0/nbeams:32` | 2106.9 | 65.8 | 497.7× | 548 MiB | 20.47 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:0/nbeams:64` | 4215.4 | 65.9 | 497.5× | 548 MiB | 37.66 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:0/nbeams:128` | *skipped: 73.9 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:0/nbeams:1` | 109.9 | 109.9 | 298.1× | 548 MiB | 3.21 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:0/nbeams:8` | 578.6 | 72.3 | 453.1× | 548 MiB | 4.36 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:0/nbeams:32` | 2309.9 | 72.2 | 454.0× | 548 MiB | 4.39 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:0/nbeams:64` | 4617.5 | 72.1 | 454.2× | 548 MiB | 4.42 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:0/nbeams:128` | 9235.1 | 72.1 | 454.2× | 548 MiB | 4.49 GiB |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:4/nbeams:1` | 121.9 | 121.9 | 268.7× | inline | 3.01 GiB |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:4/nbeams:8` | 1389.0 | 173.6 | 188.7× | inline | 8.62 GiB |
+| `BM_multibeam/dsa_full/cuda/inline/uint4/sb:4/nbeams:32` | *FDMTBoxcar: this configuration needs 10.91 GiB, over max_memory_bytes (10.00 GiB)* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:4/nbeams:1` | 129.8 | 129.8 | 252.5× | 1.37 GiB | 4.22 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:4/nbeams:8` | 1036.8 | 129.6 | 252.9× | 1.37 GiB | 14.99 GiB |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:4/nbeams:32` | *skipped: 50.1 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:4/nbeams:64` | *skipped: 94.1 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/device/uint4/sb:4/nbeams:128` | *skipped: 182.0 GiB needed exceeds 47.1 GiB free VRAM* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:4/nbeams:1` | 242.4 | 242.4 | 135.2× | 1.37 GiB | 5.60 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:4/nbeams:8` | 1159.4 | 144.9 | 226.1× | 1.37 GiB | 6.76 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:4/nbeams:32` | 4642.4 | 145.1 | 225.9× | 1.37 GiB | 6.83 GiB |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:4/nbeams:64` | *skipped: 88.0 GiB pinned host exceeds 72 GiB study cap* | — | — | — | — |
+| `BM_multibeam/dsa_full/cuda/pinned_host/uint4/sb:4/nbeams:128` | *skipped: 175.9 GiB pinned host exceeds 72 GiB study cap* | — | — | — | — |
+
+### cpu_boxcar_screen
+
+`dmt_bench_suite`, one measurement per point after 0.2 s of warm-up; AMD EPYC 9654 96-Core Processor, OMP_PLACES `{8}:8:8`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | time (ms) | RTF | detected | emitted |
+| :--- | ---: | ---: | ---: | ---: |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/screen:none/thresh:6` | 1554.06 | 21.1× | 1 | 1 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/screen:auto/thresh:6` | 408.92 | 80.1× | 1 | 1 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/trapezoid/screen:none/thresh:6` | 1574.14 | 20.8× | 1 | 1 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/trapezoid/screen:auto/thresh:6` | 415.23 | 78.9× | 1 | 1 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/screen:none/thresh:4` | 1552.43 | 21.1× | 95,355 | 95,355 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/screen:auto/thresh:4` | 506.05 | 64.8× | 95,355 | 95,355 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/trapezoid/screen:none/thresh:4` | 1568.65 | 20.9× | 90,275 | 90,275 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:0/cpu8/trapezoid/screen:auto/thresh:4` | 819.76 | 40.0× | 90,275 | 90,275 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/screen:none/thresh:6` | 14564.21 | 2.2× | 53 | 53 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/screen:auto/thresh:6` | 693.02 | 47.3× | 53 | 53 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/trapezoid/screen:none/thresh:6` | 14894.74 | 2.2× | 62 | 62 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/trapezoid/screen:auto/thresh:6` | 894.18 | 36.6× | 62 | 62 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/screen:none/thresh:4` | 14645.68 | 2.2× | 1,047,691 | 131,072 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/screen:auto/thresh:4` | 2363.69 | 13.9× | 1,047,691 | 131,072 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/trapezoid/screen:none/thresh:4` | 14914.63 | 2.2× | 1,003,570 | 131,072 |
+| `BM_fdmt_boxcar_stream/dsa_full/uint4/wtsp:1.5/sb:4/cpu8/trapezoid/screen:auto/thresh:4` | 5341.24 | 6.1× | 1,003,570 | 131,072 |
+
+### gpu_boxcar_screen
+
+`dmt_bench_suite`, median of 3 after warm-up; NVIDIA RTX 6000 Ada Generation, OMP_PLACES `-`, dmt 0.9.5 (c00454ade6a5).
+
+| benchmark | time (ms) | RTF | detected | emitted |
+| :--- | ---: | ---: | ---: | ---: |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/screen:none/thresh:6` | 78.82 | 415.7× | 11 | 11 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/screen:auto/thresh:6` | 63.19 | 518.6× | 11 | 11 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/trapezoid/screen:none/thresh:6` | 79.23 | 413.6× | 2 | 2 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/trapezoid/screen:auto/thresh:6` | 65.02 | 503.9× | 2 | 2 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/screen:none/thresh:4` | 79.91 | 410.1× | 105,896 | 105,896 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/screen:auto/thresh:4` | 66.97 | 489.3× | 105,896 | 105,896 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/trapezoid/screen:none/thresh:4` | 80.11 | 409.0× | 100,819 | 100,819 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:0/trapezoid/screen:auto/thresh:4` | 68.22 | 480.4× | 100,819 | 100,819 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/screen:none/thresh:6` | 307.64 | 106.5× | 48 | 48 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/screen:auto/thresh:6` | 123.13 | 266.1× | 48 | 48 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/trapezoid/screen:none/thresh:6` | 312.28 | 104.9× | 38 | 38 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/trapezoid/screen:auto/thresh:6` | 145.98 | 224.5× | 38 | 38 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/screen:none/thresh:4` | 314.46 | 104.2× | 1,095,101 | 131,072 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/screen:auto/thresh:4` | 157.79 | 207.7× | 1,095,101 | 131,072 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/trapezoid/screen:none/thresh:4` | 318.43 | 102.9× | 1,052,460 | 131,072 |
+| `BM_fdmt_boxcar_cuda/dsa_full/fused_uint4/wtsp:1.5/sb:4/trapezoid/screen:auto/thresh:4` | 175.98 | 186.2× | 1,052,460 | 131,072 |

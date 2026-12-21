@@ -141,3 +141,36 @@ const auto* beam0_res = states[0].result();
 
 For manual checkpointing of inline `nbeams >= 1` engines, see `save_history` /
 `load_history` in [streaming and history](streaming_and_history.md).
+
+## Measured scaling
+
+Measured with `FDMTBoxcar` on `meerkat_lband` (4096 channels, 32768 samples,
+DM 0–3000, 9158 trials, 4-bit packed input, `wtsp = 1.5`, 10 GiB engine
+budget; NVIDIA RTX 6000 Ada and AMD EPYC 9654 with 8 threads, one per CCD;
+studies `gpu_multibeam_meerkat` and `cpu_multibeam_meerkat` in
+`bench/results/studies/rtx6000ada-epyc9654/summary.md`):
+
+| mode (`meerkat_lband`, 4-bit) | `nbeams` | ms / beam | eff. RT beams | beam state | peak VRAM / RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| GPU `inline`, `sb:0` | 8 | 40.6 | 495× | inline | 6.03 GiB VRAM |
+| GPU `inline`, `sb:0` | 32 | 62.4 | 322× | inline | 6.84 GiB VRAM |
+| GPU `DEVICE`, `sb:0` | 64 | 41.3 | 486× | 443 MiB | 30.67 GiB VRAM |
+| GPU `PINNED_HOST`, `sb:0` (8-beam slabs) | 128 | 45.3 | 443× | 443 MiB | 3.90 GiB VRAM |
+| GPU `DEVICE`, `sb:3` | 32 | 89.9 | 223× | 864 MiB | 29.27 GiB VRAM |
+| GPU `PINNED_HOST`, `sb:3` (8-beam slabs) | 64 | 99.1 | 202× | 864 MiB | 4.06 GiB VRAM |
+| CPU8 `inline`, `sb:0` / `sb:3` | 8 | 274.5 / 455.5 | 73.1× / 44.1× | inline | 6.28 / 10.47 GiB RSS |
+| CPU8 `HOST`, `sb:0` / `sb:3` | 32 | 381.5 / 650.3 | 52.6× / 30.9× | 604 / 898 MiB | 21.63 / 31.17 GiB RSS |
+
+- **Flat `O(1)` GPU VRAM with `PINNED_HOST`:** across 8–128 beams at `sb:0`,
+  `PINNED_HOST` holds GPU peak VRAM at **3.80–3.90 GiB** (`3.97–4.06 GiB`
+  across 8–64 beams at `sb:3`) while `DEVICE` scales linearly and exceeds
+  48 GiB VRAM at 128 beams (`sb:0`, 60.4 GiB) and 64 beams (`sb:3`, 58.3 GiB).
+- **~10% swap overhead, faster than budget-shrunk `inline`:** with 8-beam
+  slabs, async DMA overlap keeps `PINNED_HOST` within 10% of `DEVICE`
+  (`443×` vs `486×` at `sb:0`; `202×` vs `223×` at `sb:3`) and 1.38–1.60×
+  faster than `inline` at 32 beams (where the 10 GiB inline budget forces
+  shorter chunks).
+- **CPU coarse beam parallelism:** inline `nbeams = 8` beats single-beam
+  execution by 1.14× at `sb:0` (`73.1×` vs `64.3×`) and 1.27× at `sb:3`
+  (`44.1×` vs `34.6×`); use `HOST` states when per-beam isolation,
+  checkpointing, or footprints beyond the inline budget are needed.

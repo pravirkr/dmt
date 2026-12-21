@@ -89,6 +89,7 @@ set(BENCH_SOURCES_SUITE
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_multibeam_cpu.cpp
 )
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_SUITE_CUDA
@@ -96,6 +97,7 @@ if(DMT_GPU_BACKEND)
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cuda.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_multibeam_cuda.cu
   )
   set_source_files_properties(
     ${BENCH_SOURCES_SUITE_CUDA} PROPERTIES LANGUAGE ${DMT_GPU_BACKEND}

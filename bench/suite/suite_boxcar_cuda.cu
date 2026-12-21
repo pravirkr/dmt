@@ -133,7 +133,8 @@ thrust::device_vector<uint8_t> make_packed_noise(SizeType nbytes,
 BoxcarConfig make_config(float wtsp,
                          SizeType input_nbits,
                          BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
-                         bool trapezoid               = false) {
+                         bool trapezoid               = false,
+                         float detect_thresh          = 6.0F) {
     float mean  = 0.0F;
     float sigma = 1.0F;
     if (input_nbits == 8) {
@@ -145,7 +146,7 @@ BoxcarConfig make_config(float wtsp,
     }
     return BoxcarConfig{.max_boxcar    = max_boxcar_100ms(),
                         .wtsp          = wtsp,
-                        .detect_thresh = 6.0F,
+                        .detect_thresh = detect_thresh,
                         .noise_sigma   = sigma,
                         .peak_mode = PeakFindingMode::kContiguousPeakPerWidth,
                         .max_candidates   = 131072,
@@ -456,22 +457,24 @@ void bench_fused(benchmark::State& state,
                  SizeType input_nbits,
                  BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                  bool trapezoid               = false,
+                 float detect_thresh          = 6.0F,
                  float dm_max                 = kDmMaxRef) {
     const Point pt{Sweep::kNdms, kNsampsRef, dm_max, input_nbits};
-    auto plan         = make_plan(pt, subband_depth);
-    const auto config = make_config(wtsp, input_nbits, screen_mode, trapezoid);
-    auto ctx          = gpu_context(
-        fmt::format("fused/{}/{}/{}/{}/{}/{}", wtsp, subband_depth, input_nbits,
-                    screen_mode_name(screen_mode), trapezoid, dm_max),
-        std::move(plan), config);
+    auto plan = make_plan(pt, subband_depth);
+    const auto config =
+        make_config(wtsp, input_nbits, screen_mode, trapezoid, detect_thresh);
+    auto ctx = gpu_context(fmt::format("fused/{}/{}/{}/{}/{}/{}/{}", wtsp,
+                                       subband_depth, input_nbits,
+                                       screen_mode_name(screen_mode), trapezoid,
+                                       detect_thresh, dm_max),
+                           std::move(plan), config);
     if (!ctx->error.empty()) {
         state.SkipWithError(ctx->error);
         return;
     }
     auto& search = *ctx->search;
     gpu_timed_loop(state, [&] { ctx->run(); }, ctx->stream);
-    const SizeType emitted =
-        search.copy_result(Stream{ctx->stream}).emitted_count;
+    const auto res = search.copy_result(Stream{ctx->stream});
     const auto mem = search.get_memory_usage();
     const SizeType input_bytes =
         input_nbits != 32 ? ctx->wf8.size() : ctx->wf.size() * sizeof(float);
@@ -482,6 +485,7 @@ void bench_fused(benchmark::State& state,
     state.counters["subband_depth"] = static_cast<double>(subband_depth);
     state.counters["screen_mode"]   = static_cast<double>(screen_mode);
     state.counters["use_trapezoid"] = trapezoid ? 1.0 : 0.0;
+    state.counters["detect_thresh"] = static_cast<double>(detect_thresh);
     state.counters["chunk_nsamps"] =
         static_cast<double>(search.get_chunk_nsamps());
     state.counters["fuse_levels"] =
@@ -492,8 +496,10 @@ void bench_fused(benchmark::State& state,
     for (const auto& plane : search.get_search_plans()) {
         rows += plane.dm_grid.size();
     }
-    state.counters["search_rows"]          = static_cast<double>(rows);
-    state.counters["candidates_per_block"] = static_cast<double>(emitted);
+    state.counters["search_rows"] = static_cast<double>(rows);
+    state.counters["candidates_per_block"] =
+        static_cast<double>(res.emitted_count);
+    state.counters["total_detected"] = static_cast<double>(res.total_detected);
     ctx->mem.report(state);
 }
 
@@ -567,6 +573,7 @@ void bench_rt(benchmark::State& state,
     const auto cfg                              = suite_config().name;
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
+    const std::vector<float> thresholds         = boxcar_thresh_modes();
     // A configuration that cannot fit the device is reported as skipped, not
     // aborted.
     const auto reg = [](std::string name, auto fn) {
@@ -630,25 +637,43 @@ void bench_rt(benchmark::State& state,
             // point with the default modes: measured once, there.
             const bool rt_duplicate =
                 rt_sweep_enabled() && sb == kRtSubbandDepth && wtsp == kRtWtsp;
-            for (const bool trap : trapezoids) {
-                for (const auto screen : screens) {
-                    if (rt_duplicate && !trap &&
-                        screen == BoxcarScreenMode::kAuto) {
-                        continue;
+            for (const float thresh : thresholds) {
+                for (const bool trap : trapezoids) {
+                    for (const auto screen : screens) {
+                        if (rt_duplicate && !trap &&
+                            screen == BoxcarScreenMode::kAuto &&
+                            thresh == 6.0F) {
+                            continue;
+                        }
+                        const auto suffix =
+                            boxcar_mode_suffix(screen, trap, thresh);
+                        reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused/"
+                                        "wtsp:{:g}/sb:{}{}",
+                                        cfg, wtsp, sb, suffix),
+                            [wtsp, sb, screen, trap,
+                             thresh](benchmark::State& s) {
+                                bench_fused(s, wtsp, sb, 32, screen, trap,
+                                            thresh);
+                            });
+                        reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused_uint8/"
+                                        "wtsp:{:g}/sb:{}{}",
+                                        cfg, wtsp, sb, suffix),
+                            [wtsp, sb, screen, trap,
+                             thresh](benchmark::State& s) {
+                                bench_fused(s, wtsp, sb, 8, screen, trap,
+                                            thresh);
+                            });
+                        if (!rt_sweep_enabled() && wtsp == kRtWtsp) {
+                            reg(fmt::format("BM_fdmt_boxcar_cuda/{}/"
+                                            "fused_uint4/wtsp:{:g}/sb:{}{}",
+                                            cfg, wtsp, sb, suffix),
+                                [wtsp, sb, screen, trap,
+                                 thresh](benchmark::State& s) {
+                                    bench_fused(s, wtsp, sb, 4, screen, trap,
+                                                thresh);
+                                });
+                        }
                     }
-                    const auto suffix = boxcar_mode_suffix(screen, trap);
-                    reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused/"
-                                    "wtsp:{:g}/sb:{}{}",
-                                    cfg, wtsp, sb, suffix),
-                        [wtsp, sb, screen, trap](benchmark::State& s) {
-                            bench_fused(s, wtsp, sb, 32, screen, trap);
-                        });
-                    reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused_uint8/"
-                                    "wtsp:{:g}/sb:{}{}",
-                                    cfg, wtsp, sb, suffix),
-                        [wtsp, sb, screen, trap](benchmark::State& s) {
-                            bench_fused(s, wtsp, sb, 8, screen, trap);
-                        });
                 }
             }
         }

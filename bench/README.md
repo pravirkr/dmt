@@ -269,7 +269,7 @@ and a guard for the archived results:
 | Script | Role |
 |---|---|
 | `run_suite.py` | Runs the published suites (`--suite main\|boxcar\|cfdmt\|cfdmt_boxcar`) |
-| `run_studies.py` | Runs the developer studies behind the guide's tuning tables (fusion, packed input, placement, GPU packed and CohFDMT stages) into `bench/results/studies/<machine>/` with a `summary.md` |
+| `run_studies.py` | Runs the developer studies behind the guide's tuning tables (fusion, packed input, placement, GPU packed, CohFDMT stages, multi-beam `BeamState`, and boxcar screening/trapezoid) into `bench/results/studies/<machine>/` with a `summary.md` |
 | `bench_context.py` | Placement, idle checks and source hash shared by the two runners |
 | `plot_suite.py`, `plot_uwl.py`, `plot_cfdmt.py`, `summarize_cfdmt_boxcar.py` | Published plots and `summary.md` tables |
 | `golden_outputs.py` | Captures and compares outputs bit for bit (A/B checks of refactors) |

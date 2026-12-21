@@ -6,6 +6,57 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-beam `BeamState`:** swappable per-beam streaming state
+  (`BeamState`, `BeamStorage::kHost` / `kPinnedHost` / `kDevice`) with
+  `create_beam_state(s)`, `execute_batch()`, `save()` / `load_beam_state()`,
+  and 2-slot async GPU state swapping across all seven intensity engines
+  (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
+- **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
+  `estimate_minimum_memory()`, `selected_path()`, `direct_levels()`, and
+  plan `memory_usage` across `DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`,
+  `CohFDMT`, `CohFDMTBoxcar`, `BasebandDechirp`, and `BasebandFilterbank`;
+  `MemoryUsage` equality and `buffer_size` in Python.
+- **Benchmarks and docs:** unified 5-preset suite on piecewise
+  `generate_dm_grid` (adding `dsa_full`, native 4-bit `FDMTBoxcar`,
+  multi-beam `BeamState` scaling, and boxcar screening/trapezoid studies),
+  plus `direct_dedispersion.md` and `multibeam.md` pipeline guides.
+
+### Changed
+
+- **Multi-beam intensity slabbing:** GPU intensity engines slab transient
+  buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
+  `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines
+  run coarse beam-parallel OpenMP with `O(min(nbeams, nthreads))` scratch.
+- **Direct and Fourier engine performance:** lazy on-demand `DDMTPlan`
+  delays; bit-sliced 1/2-bit CSA kernels, uint8 SWAR, and adaptive tiling
+  in `DDMT`/`SDMT`; mirror-pair real FFT fusion, near 5-smooth FFT
+  promotion, two-limb GPU NUFFT spreading, and vectorized CPU `DDMTFFT`
+  Horner/transpose.
+- **FDMT, boxcar and baseband performance:** narrowed uint8/uint16 GPU
+  `FDMTBoxcar` intermediates, queried device L2 chunking, CPU SIMD/SWAR
+  sub-byte unpack and zero-copy kill-mask staging, warp-shuffle/Kadane
+  boxcar scorers, memoized `CohFDMT` plan tables, padless GF(2) SMEM
+  swizzle, stateless `CohFDMTBoxcar` scoring, and direct filterbank
+  kernels.
+- **Validated history headers:** unified 64-byte headers supporting cold
+  and partial-warmup snapshots across `DDMT`, `SDMT`, `DDMTFFT`, and
+  `FDMTFFT` (with compact 8/16-bit rings for packed Fourier streams).
+
+### Fixed
+
+- **GPU and numeric safety:** fast-math-safe Knuth TwoSum `DirectFloat2`
+  prefix sums and finiteness checks, NaN/Inf input sanitization, GPU
+  `kFrame` FP64 accumulation, skewed `execute_tail()` padding and DM-grid
+  history hashing, `FDMTFFT` tail history reset, stepper SMEM setup,
+  uint32 wrap-flag propagation, and transactional host staging / deferred
+  DLPack owner release.
+- **Planning and edge cases:** GPU sorting for unsorted `DDMT` grids,
+  budget-blind `CohFDMT` auto-block fitting, strict notch validation,
+  overflow and zero-sample guards, and dead-code/helper deduplication
+  across engines, Python bindings, and CMake.
+
 ## [0.9.5] - 2026-12-10
 
 ### Added
