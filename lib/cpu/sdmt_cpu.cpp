@@ -84,18 +84,22 @@ public:
      * accumulator rows of the tile's trials.
      */
     template <unsigned NBITS>
-    void dedisperse(const Segments& seg, SizeType n_out, Acc<NBITS>* out) {
+    void dedisperse(const Segments& seg,
+                    SizeType n_out,
+                    Acc<NBITS>* out,
+                    SizeType nbeams_run = 0) {
         using A           = Acc<NBITS>;
         using W           = Win<NBITS>;
         using P           = SdmtPart<NBITS>;
         constexpr bool kU = NBITS <= 8;
+        const auto nb     = nbeams_run > 0 ? nbeams_run : m_nbeams;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<SizeType>(m_t.active.size());
-        if (n_out == 0 || m_t.ndm == 0) {
+        if (n_out == 0 || m_t.ndm == 0 || nb == 0) {
             return;
         }
         if (nact == 0) {
-            std::fill_n(out, m_nbeams * m_t.ndm * n_out, A{0});
+            std::fill_n(out, nb * m_t.ndm * n_out, A{0});
             return;
         }
         const bool need_acc = kU && (nact > kU16FlushChans<NBITS>);
@@ -104,8 +108,10 @@ public:
         const auto wstride  = m_wstride;
         const auto ntt      = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd      = (m_t.ndm + tdm - 1) / tdm;
-        const auto nunits   = m_nbeams * ntt * ntd;
+        const auto nunits   = nb * ntt * ntd;
         const auto ndm      = m_t.ndm;
+        const bool coarse_beams =
+            m_nthreads > 1 && nb >= static_cast<SizeType>(m_nthreads);
 
 #pragma omp parallel num_threads(m_nthreads)
         {
@@ -117,8 +123,7 @@ public:
             auto* acc       = reinterpret_cast<A*>(base_s + m_off_acc);
             const W* ptr[kMaxSources];
 
-#pragma omp for schedule(dynamic, 1)
-            for (SizeType u = 0; u < nunits; ++u) {
+            const auto run_unit = [&](SizeType u) {
                 const auto beam = u / (ntt * ntd);
                 const auto rem  = u % (ntt * ntd);
                 const auto tt   = rem / ntd;
@@ -219,6 +224,21 @@ public:
                             o[s] = static_cast<A>(p[s]);
                         }
                     }
+                }
+            };
+            if (coarse_beams) {
+                const SizeType per_beam = ntt * ntd;
+#pragma omp for schedule(static)
+                for (SizeType beam = 0; beam < nb; ++beam) {
+                    const SizeType u0 = beam * per_beam;
+                    for (SizeType u = u0; u < u0 + per_beam; ++u) {
+                        run_unit(u);
+                    }
+                }
+            } else {
+#pragma omp for schedule(dynamic, 1)
+                for (SizeType u = 0; u < nunits; ++u) {
+                    run_unit(u);
                 }
             }
         }

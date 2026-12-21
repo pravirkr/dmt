@@ -19,6 +19,7 @@
 #include "dmt/dmt.hpp"
 
 #include "bindings/bind.hpp"
+#include "bindings/bind_beam_state.hpp"
 #include "dlpack_utils.hpp"
 #include "pybind_utils.hpp"
 
@@ -191,7 +192,8 @@ py::object fdmt_execute_device(Engine& eng,
                                std::optional<SizeType> nbits,
                                const py::object& out,
                                const py::object& stream,
-                               std::optional<SizeType> n_tail = std::nullopt) {
+                               std::optional<SizeType> n_tail = std::nullopt,
+                               BeamState* state               = nullptr) {
     const DeviceCall call =
         device_call(what, eng.backend(), eng.device(), waterfall, stream);
     const auto input = consume_device_waterfall(eng, call, waterfall, nbits);
@@ -206,20 +208,46 @@ py::object fdmt_execute_device(Engine& eng,
         const py::gil_scoped_release release;
         if (n_tail.has_value()) {
             if (nbits.has_value()) {
-                eng.execute_tail(call.span<const uint8_t>(input), *nbits,
-                                 *n_tail, call.span<float>(result.tensor),
-                                 call.native_stream());
+                if (state != nullptr) {
+                    eng.execute_tail(call.span<const uint8_t>(input), *nbits,
+                                     *n_tail, call.span<float>(result.tensor),
+                                     *state, call.native_stream());
+                } else {
+                    eng.execute_tail(call.span<const uint8_t>(input), *nbits,
+                                     *n_tail, call.span<float>(result.tensor),
+                                     call.native_stream());
+                }
             } else {
-                eng.execute_tail(call.span<const float>(input), *n_tail,
-                                 call.span<float>(result.tensor),
-                                 call.native_stream());
+                if (state != nullptr) {
+                    eng.execute_tail(call.span<const float>(input), *n_tail,
+                                     call.span<float>(result.tensor), *state,
+                                     call.native_stream());
+                } else {
+                    eng.execute_tail(call.span<const float>(input), *n_tail,
+                                     call.span<float>(result.tensor),
+                                     call.native_stream());
+                }
             }
         } else if (nbits.has_value()) {
-            eng.execute(call.span<const uint8_t>(input), *nbits,
-                        call.span<float>(result.tensor), call.native_stream());
+            if (state != nullptr) {
+                eng.execute(call.span<const uint8_t>(input), *nbits,
+                            call.span<float>(result.tensor), *state,
+                            call.native_stream());
+            } else {
+                eng.execute(call.span<const uint8_t>(input), *nbits,
+                            call.span<float>(result.tensor),
+                            call.native_stream());
+            }
         } else {
-            eng.execute(call.span<const float>(input),
-                        call.span<float>(result.tensor), call.native_stream());
+            if (state != nullptr) {
+                eng.execute(call.span<const float>(input),
+                            call.span<float>(result.tensor), *state,
+                            call.native_stream());
+            } else {
+                eng.execute(call.span<const float>(input),
+                            call.span<float>(result.tensor),
+                            call.native_stream());
+            }
         }
     }
     return result.array;
@@ -233,7 +261,8 @@ py::object fdmt_execute_tail_host(Engine& eng,
                                   const py::array& waterfall_obj,
                                   SizeType n_tail,
                                   std::optional<SizeType> nbits,
-                                  const std::optional<py::array>& out) {
+                                  const std::optional<py::array>& out,
+                                  BeamState* state = nullptr) {
     const auto& plan       = eng.get_plan();
     const std::string what = fmt::format("{}.execute_tail", name);
     if (nbits.has_value()) {
@@ -247,7 +276,11 @@ py::object fdmt_execute_tail_host(Engine& eng,
                 packed_bytes(plan.get_nsamps(), *nbits),
             in_span.data(), in_span.size_bytes(), out,
             [&](std::span<float> dmt) {
-                eng.execute_tail(in_span, *nbits, n_tail, dmt);
+                if (state != nullptr) {
+                    eng.execute_tail(in_span, *nbits, n_tail, dmt, *state);
+                } else {
+                    eng.execute_tail(in_span, *nbits, n_tail, dmt);
+                }
             },
             "execute_tail");
     }
@@ -258,8 +291,125 @@ py::object fdmt_execute_tail_host(Engine& eng,
         static_cast<SizeType>(waterfall.size()),
         eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(),
         in_span.data(), in_span.size_bytes(), out,
-        [&](std::span<float> dmt) { eng.execute_tail(in_span, n_tail, dmt); },
+        [&](std::span<float> dmt) {
+            if (state != nullptr) {
+                eng.execute_tail(in_span, n_tail, dmt, *state);
+            } else {
+                eng.execute_tail(in_span, n_tail, dmt);
+            }
+        },
         "execute_tail");
+}
+
+template <typename Engine>
+py::object fdmt_execute_batch_host(Engine& eng,
+                                   std::string_view name,
+                                   const py::array& waterfalls_obj,
+                                   const py::sequence& states_seq,
+                                   std::optional<SizeType> nbits,
+                                   const std::optional<py::array>& out) {
+    const std::string what = fmt::format("{}.execute_batch", name);
+    auto ex                = extract_beam_states(states_seq, what);
+    const SizeType n       = ex.ptrs.size();
+    const auto& plan       = eng.get_plan();
+    const SizeType nchans  = plan.get_nchans();
+    const SizeType row     = nbits.has_value()
+                                 ? packed_bytes(plan.get_nsamps(), *nbits)
+                                 : plan.get_nsamps();
+    if (nbits.has_value()) {
+        static_cast<void>(
+            require_contiguous_array<uint8_t>(waterfalls_obj, what, "uint8"));
+    } else {
+        static_cast<void>(
+            require_contiguous_array<float>(waterfalls_obj, what, "float32"));
+    }
+    if (waterfalls_obj.ndim() != 3 ||
+        std::cmp_not_equal(waterfalls_obj.shape(0), n) ||
+        std::cmp_not_equal(waterfalls_obj.shape(1), nchans) ||
+        std::cmp_not_equal(waterfalls_obj.shape(2), row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
+                        nchans, row));
+    }
+    const auto ndms       = static_cast<py::ssize_t>(plan.get_dmt_ndms());
+    const auto dmt_ns     = static_cast<py::ssize_t>(plan.get_dmt_nsamps());
+    const auto buf_size   = static_cast<py::ssize_t>(plan.get_dmt_size());
+    const SizeType needed = n * plan.get_dmt_size();
+    auto dmt = float_output_buffer(needed, name, "len(states) * plan.dmt_size",
+                                   out, "execute_batch");
+    const std::span<float> dmt_span(dmt.mutable_data(), needed);
+    const SizeType in_bytes = static_cast<SizeType>(waterfalls_obj.size()) *
+                              static_cast<SizeType>(waterfalls_obj.itemsize());
+    check_disjoint_bytes(waterfalls_obj.data(), in_bytes, dmt_span.data(),
+                         dmt_span.size_bytes(), what);
+    {
+        const py::gil_scoped_release release;
+        if (nbits.has_value()) {
+            eng.execute_batch(
+                std::span<const uint8_t>(
+                    static_cast<const uint8_t*>(waterfalls_obj.data()),
+                    static_cast<SizeType>(waterfalls_obj.size())),
+                *nbits, dmt_span, ex.ptrs);
+        } else {
+            eng.execute_batch(
+                std::span<const float>(
+                    static_cast<const float*>(waterfalls_obj.data()),
+                    static_cast<SizeType>(waterfalls_obj.size())),
+                dmt_span, ex.ptrs);
+        }
+    }
+    const auto fsize = static_cast<py::ssize_t>(sizeof(float));
+    return py::array_t<float>({static_cast<py::ssize_t>(n), ndms, dmt_ns},
+                              {buf_size * fsize, dmt_ns * fsize, fsize},
+                              dmt.mutable_data(), dmt);
+}
+
+template <typename Engine>
+py::object fdmt_execute_batch_device(Engine& eng,
+                                     std::string_view what,
+                                     const DeviceArray& waterfalls,
+                                     const py::sequence& states_seq,
+                                     std::optional<SizeType> nbits,
+                                     const py::object& out,
+                                     const py::object& stream) {
+    const DeviceCall call =
+        device_call(what, eng.backend(), eng.device(), waterfalls, stream);
+    auto ex               = extract_beam_states(states_seq, what);
+    const SizeType n      = ex.ptrs.size();
+    const auto& plan      = eng.get_plan();
+    const SizeType nchans = plan.get_nchans();
+    const SizeType row    = nbits.has_value()
+                                ? packed_bytes(plan.get_nsamps(), *nbits)
+                                : plan.get_nsamps();
+    auto input =
+        nbits.has_value()
+            ? call.consume<uint8_t>(waterfalls.obj, "waterfalls", false)
+            : call.consume<float>(waterfalls.obj, "waterfalls", false);
+    const auto& dl = input.tensor();
+    if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
+        std::cmp_not_equal(dl.shape[1], nchans) ||
+        std::cmp_not_equal(dl.shape[2], row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
+                        nchans, row));
+    }
+    auto result =
+        device_output<float>(call, waterfalls.obj, out,
+                             {n, plan.get_dmt_ndms(), plan.get_dmt_nsamps()});
+    check_disjoint_device(input, result.tensor, what);
+    {
+        const py::gil_scoped_release release;
+        if (nbits.has_value()) {
+            eng.execute_batch(call.span<const uint8_t>(input), *nbits,
+                              call.span<float>(result.tensor), ex.ptrs,
+                              call.native_stream());
+        } else {
+            eng.execute_batch(call.span<const float>(input),
+                              call.span<float>(result.tensor), ex.ptrs,
+                              call.native_stream());
+        }
+    }
+    return result.array;
 }
 
 // Device-memory reset() of the FDMT and FDMTFFT steppers. Both buffers are
@@ -359,6 +509,9 @@ void bind_fdmt(py::module_& mod) {
         .def_readonly("device_staging", &FDMTMemoryEstimate::device_staging)
         .def_readonly("selected_path", &FDMTMemoryEstimate::selected_path)
         .def_readonly("max_memory_bytes", &FDMTMemoryEstimate::max_memory_bytes)
+        .def_readonly("beam_state_bytes", &FDMTMemoryEstimate::beam_state_bytes)
+        .def_readonly("beam_swap_slots_bytes",
+                      &FDMTMemoryEstimate::beam_swap_slots_bytes)
         .def("__repr__", [](const FDMTMemoryEstimate& e) {
             return fmt::format(
                 "FDMTMemoryEstimate(total={}, chunk_nsamps={}, "
@@ -368,8 +521,8 @@ void bind_fdmt(py::module_& mod) {
                 e.device_staging, e.selected_path, e.max_memory_bytes);
         });
 
-    py::class_<FDMT>(mod, "FDMT", py::dynamic_attr(),
-                     R"doc(
+    py::class_<FDMT> fdmt_cls(mod, "FDMT", py::dynamic_attr(),
+                              R"doc(
         Incoherent Fast Dispersion Measure Transform.
 
         Transforms a frequency–time waterfall into a DM/delay–time plane.
@@ -490,7 +643,8 @@ void bind_fdmt(py::module_& mod) {
         See also
         --------
         FDMTPlan, FDMTFFT, compute_fdmt, available_backends
-        )doc")
+        )doc");
+    fdmt_cls
         .def(py::init([](float f_min, float f_max, SizeType nchans,
                          SizeType nsamps, float tsamp, IndexType dt_max,
                          IndexType dt_min, SizeType dt_step,
@@ -534,10 +688,9 @@ void bind_fdmt(py::module_& mod) {
                     const auto dt_grid_v = extract_dt_grid(obj);
                     // Pure C++ from here: other Python threads run meanwhile.
                     const py::gil_scoped_release release;
-                    return FDMT(f_min, f_max, nchans, nsamps, tsamp,
-                                dt_grid_v, use_box_smearing, mode,
-                                exec, nbeams, fuse, int_tree, chunk,
-                                max_memory_bytes);
+                    return FDMT(f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
+                                use_box_smearing, mode, exec, nbeams, fuse,
+                                int_tree, chunk, max_memory_bytes);
                 }
                 const auto dm_grid_v = extract_dm_grid(obj);
                 const py::gil_scoped_release release;
@@ -595,12 +748,11 @@ void bind_fdmt(py::module_& mod) {
                     fuse_levels.value_or(kFDMTAutoFuse), int_tree,
                     chunk_nsamps.value_or(0), max_memory_bytes);
             },
-            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a,
-            "dt_max"_a, "dt_min"_a = 0, "dt_step"_a = 1,
-            "use_box_smearing"_a = true, "mode"_a = "valid", "nthreads"_a = 1,
-            "nbeams"_a = 1, "fuse_levels"_a = py::none(), "int_tree"_a = true,
-            py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
-            "chunk_nsamps"_a     = py::none(),
+            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a, "dt_max"_a,
+            "dt_min"_a = 0, "dt_step"_a = 1, "use_box_smearing"_a = true,
+            "mode"_a = "valid", "nthreads"_a = 1, "nbeams"_a = 1,
+            "fuse_levels"_a = py::none(), "int_tree"_a = true, py::kw_only(),
+            "backend"_a = "cpu", "device"_a = 0, "chunk_nsamps"_a = py::none(),
             "max_memory_bytes"_a = kFDMTDefaultMaxMemory,
             R"doc(
             Memory an ``FDMT`` built with the same arguments would allocate,
@@ -633,16 +785,16 @@ void bind_fdmt(py::module_& mod) {
                     // Pure C++ from here: other Python threads run meanwhile.
                     const py::gil_scoped_release release;
                     return FDMT::estimate_memory(
-                        f_min, f_max, nchans, nsamps, tsamp,
-                        dt_grid_v, use_box_smearing, mode, exec,
-                        nbeams, fuse, int_tree, chunk, max_memory_bytes);
+                        f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
+                        use_box_smearing, mode, exec, nbeams, fuse, int_tree,
+                        chunk, max_memory_bytes);
                 }
                 const auto dm_grid_v = extract_dm_grid(obj);
                 const py::gil_scoped_release release;
-                return FDMT::estimate_memory(
-                    f_min, f_max, nchans, nsamps, tsamp, dm_grid_v,
-                    use_box_smearing, mode, exec, nbeams, fuse, int_tree, chunk,
-                    max_memory_bytes);
+                return FDMT::estimate_memory(f_min, f_max, nchans, nsamps,
+                                             tsamp, dm_grid_v, use_box_smearing,
+                                             mode, exec, nbeams, fuse, int_tree,
+                                             chunk, max_memory_bytes);
             },
             py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
             py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
@@ -691,12 +843,11 @@ void bind_fdmt(py::module_& mod) {
                     fuse_levels.value_or(kFDMTAutoFuse), int_tree,
                     chunk_nsamps.value_or(0));
             },
-            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a,
-            "dt_max"_a, "dt_min"_a = 0, "dt_step"_a = 1,
-            "use_box_smearing"_a = true, "mode"_a = "valid", "nthreads"_a = 1,
-            "nbeams"_a = 1, "fuse_levels"_a = py::none(), "int_tree"_a = true,
-            py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
-            "chunk_nsamps"_a = py::none(),
+            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a, "dt_max"_a,
+            "dt_min"_a = 0, "dt_step"_a = 1, "use_box_smearing"_a = true,
+            "mode"_a = "valid", "nthreads"_a = 1, "nbeams"_a = 1,
+            "fuse_levels"_a = py::none(), "int_tree"_a = true, py::kw_only(),
+            "backend"_a = "cpu", "device"_a = 0, "chunk_nsamps"_a = py::none(),
             R"doc(
             Smallest ``max_memory_bytes`` an ``FDMT`` instance can be built
             with (:attr:`FDMTMemoryEstimate.max_memory_bytes`; one byte less
@@ -776,9 +927,8 @@ void bind_fdmt(py::module_& mod) {
                 return std::string(to_string(fdmt.backend()));
             },
             "Backend this instance runs on ('cpu', 'cuda', ...).")
-        .def_property_readonly(
-            "nthreads", &FDMT::nthreads,
-            "OpenMP threads on the CPU; 1 on a GPU backend.")
+        .def_property_readonly("nthreads", &FDMT::nthreads,
+                               "OpenMP threads on the CPU; 1 on a GPU backend.")
         .def_property_readonly("device", &FDMT::device,
                                "Device ordinal (GPU backend); -1 on the CPU.")
         .def_property_readonly(
@@ -932,7 +1082,10 @@ void bind_fdmt(py::module_& mod) {
         .def(
             "execute",
             [](FDMT& fdmt, const py::array& waterfall_obj, SizeType nbits,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute");
                 const auto packed = require_contiguous_array<uint8_t>(
                     waterfall_obj, "FDMT.execute", "uint8");
                 check_packed_waterfall(fdmt, "FDMT.execute", packed, nbits);
@@ -945,19 +1098,25 @@ void bind_fdmt(py::module_& mod) {
                         (((fdmt.get_plan().get_nsamps() * nbits) + 7) / 8),
                     in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) {
-                        fdmt.execute(in_span, nbits, dmt);
+                        if (state != nullptr) {
+                            fdmt.execute(in_span, nbits, dmt, *state);
+                        } else {
+                            fdmt.execute(in_span, nbits, dmt);
+                        }
                     });
             },
             py::arg("waterfall_packed").noconvert(), py::kw_only(),
             py::arg("nbits"), py::arg("out") = py::none(),
-            // No numpydoc sections here: pybind11 joins the overload
-            // docstrings, and the float overload below documents both.
+            py::arg("state") = py::none(),
             "Run the FDMT transform on packed low-bit integer input "
             "(``waterfall_packed``, ``nbits=...``); see below.")
         .def(
             "execute",
             [](FDMT& fdmt, const py::array& waterfall_obj,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute");
                 const auto waterfall = require_float_waterfall(
                     fdmt, "FDMT.execute", waterfall_obj);
                 const std::span<const float> in_span(waterfall.data(),
@@ -968,10 +1127,16 @@ void bind_fdmt(py::module_& mod) {
                     fdmt.get_nbeams() * fdmt.get_plan().get_nchans() *
                         fdmt.get_plan().get_nsamps(),
                     in_span.data(), in_span.size_bytes(), out,
-                    [&](std::span<float> dmt) { fdmt.execute(in_span, dmt); });
+                    [&](std::span<float> dmt) {
+                        if (state != nullptr) {
+                            fdmt.execute(in_span, dmt, *state);
+                        } else {
+                            fdmt.execute(in_span, dmt);
+                        }
+                    });
             },
             py::arg("waterfall").noconvert(), py::kw_only(),
-            py::arg("out") = py::none(),
+            py::arg("out") = py::none(), py::arg("state") = py::none(),
             R"doc(
             Run the FDMT transform on float or packed low-bit input, in host
             or device memory.
@@ -1043,62 +1208,90 @@ void bind_fdmt(py::module_& mod) {
         .def(
             "execute",
             [](FDMT& fdmt, const DeviceArray& waterfall_packed, SizeType nbits,
-               const py::object& out, const py::object& stream) {
+               const py::object& out, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute");
                 return fdmt_execute_device(fdmt, "FDMT.execute",
-                                           waterfall_packed, nbits, out,
-                                           stream);
+                                           waterfall_packed, nbits, out, stream,
+                                           std::nullopt, state);
             },
             py::arg("waterfall_packed"), py::kw_only(), py::arg("nbits"),
             py::arg("out") = py::none(), py::arg("stream") = py::none(),
+            py::arg("state") = py::none(),
             "Packed overload of the device-memory execute() below.")
         .def(
             "execute",
             [](FDMT& fdmt, const DeviceArray& waterfall, const py::object& out,
-               const py::object& stream) {
+               const py::object& stream, const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute");
                 return fdmt_execute_device(fdmt, "FDMT.execute", waterfall,
-                                           std::nullopt, out, stream);
+                                           std::nullopt, out, stream,
+                                           std::nullopt, state);
             },
             py::arg("waterfall"), py::kw_only(), py::arg("out") = py::none(),
-            py::arg("stream") = py::none(),
-            // No numpydoc sections here: pybind11 joins the overload
-            // docstrings, and the host overload above documents both.
+            py::arg("stream") = py::none(), py::arg("state") = py::none(),
             "Run the FDMT transform on device memory (GPU backends), without "
             "copies; see above.")
+        .def(
+            "execute_batch",
+            [](FDMT& fdmt, const py::array& waterfalls,
+               const py::sequence& states, std::optional<SizeType> nbits,
+               const std::optional<py::array>& out) -> py::object {
+                return fdmt_execute_batch_host(fdmt, "FDMT", waterfalls, states,
+                                               nbits, out);
+            },
+            py::arg("waterfalls").noconvert(), py::arg("states"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            "Run FDMT on a batch of waterfalls using external BeamState "
+            "objects.")
+        .def(
+            "execute_batch",
+            [](FDMT& fdmt, const DeviceArray& waterfalls,
+               const py::sequence& states, std::optional<SizeType> nbits,
+               const py::object& out, const py::object& stream) {
+                return fdmt_execute_batch_device(fdmt, "FDMT.execute_batch",
+                                                 waterfalls, states, nbits, out,
+                                                 stream);
+            },
+            py::arg("waterfalls"), py::arg("states"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            py::arg("stream") = py::none(),
+            "Device-memory execute_batch() for FDMT.")
         .def(
             "execute_tail",
             [](FDMT& fdmt, const py::array& waterfall, SizeType n_tail,
                const std::optional<SizeType> nbits,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute_tail");
                 return fdmt_execute_tail_host(fdmt, "FDMT", waterfall, n_tail,
-                                              nbits, out);
+                                              nbits, out, state);
             },
-            py::arg("waterfall").noconvert(), py::arg("n_tail"),
-            py::kw_only(), py::arg("nbits") = py::none(),
-            py::arg("out") = py::none(),
+            py::arg("waterfall").noconvert(), py::arg("n_tail"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            py::arg("state") = py::none(),
             R"doc(
             The stream's last, short block (mode ``"valid"``): a whole block
             (as :meth:`execute`; packed with ``nbits=``) whose first
             ``n_tail`` samples per channel are data and the rest padding
-            (e.g. zeros). The first ``n_tail`` output samples of every row do
-            not depend on the padding (the transform is causal in its
-            ``f_min`` reference); later ones do. The stream then ends:
-            :meth:`execute`, :meth:`execute_tail`, :meth:`reset` and
-            :meth:`save_history` raise ``RuntimeError`` until
-            :meth:`reset_history` or :meth:`load_history`. NumPy or device
-            arrays (GPU backends; then asynchronous on keyword-only ``stream``).
+            (e.g. zeros).
             )doc")
         .def(
             "execute_tail",
             [](FDMT& fdmt, const DeviceArray& waterfall, SizeType n_tail,
                const std::optional<SizeType> nbits, const py::object& out,
-               const py::object& stream) {
-                return fdmt_execute_device(fdmt, "FDMT.execute_tail",
-                                           waterfall, nbits, out, stream,
-                                           n_tail);
+               const py::object& stream, const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMT.execute_tail");
+                return fdmt_execute_device(fdmt, "FDMT.execute_tail", waterfall,
+                                           nbits, out, stream, n_tail, state);
             },
             py::arg("waterfall"), py::arg("n_tail"), py::kw_only(),
             py::arg("nbits") = py::none(), py::arg("out") = py::none(),
-            py::arg("stream") = py::none(),
+            py::arg("stream") = py::none(), py::arg("state") = py::none(),
             "Device-memory overload of :meth:`execute_tail` (GPU backends).")
         .def(
             "reset",
@@ -1129,15 +1322,16 @@ void bind_fdmt(py::module_& mod) {
             py::arg("waterfall_packed").noconvert(), py::kw_only(),
             py::arg("nbits"), py::arg("dmt").noconvert() = py::none(),
             "Reset and initialize the stepper with a packed low-bit waterfall "
-            "(see execute(waterfall_packed, nbits=...)) and optional dmt buffer "
+            "(see execute(waterfall_packed, nbits=...)) and optional dmt "
+            "buffer "
             "of at least nbeams * plan.dmt_size floats.")
         .def(
             "reset",
             [](const py::object& self, const py::array& waterfall_obj,
                const std::optional<py::array>& dmt_opt) {
-                auto& fdmt           = self.cast<FDMT&>();
-                const auto waterfall = require_float_waterfall(
-                    fdmt, "FDMT.reset", waterfall_obj);
+                auto& fdmt = self.cast<FDMT&>();
+                const auto waterfall =
+                    require_float_waterfall(fdmt, "FDMT.reset", waterfall_obj);
                 auto dmt = stepper_dmt_buffer(fdmt, "FDMT.reset", dmt_opt);
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
@@ -1272,9 +1466,10 @@ void bind_fdmt(py::module_& mod) {
         .def_property_readonly("remaining_levels", &FDMT::remaining_levels)
         .def_property_readonly("num_subbands", &FDMT::num_subbands)
         .def_property_readonly("is_finished", &FDMT::is_finished)
-        .def("reset_history", &FDMT::reset_history,
-             py::call_guard<py::gil_scoped_release>(),
-             "Reset the internal history buffers for valid-mode streaming.")
+        .def(
+            "reset_history", [](FDMT& fdmt) { fdmt.reset_history(); },
+            py::call_guard<py::gil_scoped_release>(),
+            "Reset the internal history buffers for valid-mode streaming.")
         .def("history_state_size", &FDMT::history_state_size,
              R"doc(
              Size (in float32 elements) of this instance's streaming history state.
@@ -1325,8 +1520,8 @@ void bind_fdmt(py::module_& mod) {
             "save_history",
             [](const FDMT& fdmt, const DeviceArray& out,
                const py::object& stream) {
-                return save_history_device<float>(fdmt, "FDMT.save_history", out,
-                                           stream);
+                return save_history_device<float>(fdmt, "FDMT.save_history",
+                                                  out, stream);
             },
             py::arg("out"), py::kw_only(), py::arg("stream") = py::none(),
             "Save the streaming history into ``out``, a float32 device array "
@@ -1337,14 +1532,15 @@ void bind_fdmt(py::module_& mod) {
             [](FDMT& fdmt, const DeviceArray& history,
                const py::object& stream) {
                 load_history_device<float>(fdmt, "FDMT.load_history", history,
-                                    stream);
+                                           stream);
             },
             py::arg("history"), py::kw_only(), py::arg("stream") = py::none(),
             "Restore the streaming history from a float32 device array (GPU "
             "backends; asynchronous on ``stream``).");
+    bind_beam_state_factory<FDMT>(fdmt_cls);
 
-    py::class_<FDMTFFT>(mod, "FDMTFFT", py::dynamic_attr(),
-                        R"doc(
+    py::class_<FDMTFFT> fdmt_fft_cls(mod, "FDMTFFT", py::dynamic_attr(),
+                                     R"doc(
         FFT-domain FDMT.
 
         Same interface as :class:`FDMT`, but delay shifts are applied
@@ -1425,7 +1621,8 @@ void bind_fdmt(py::module_& mod) {
         See also
         --------
         FDMT, compute_fdmt_fft
-        )doc")
+        )doc");
+    fdmt_fft_cls
         .def(py::init([](float f_min, float f_max, SizeType nchans,
                          SizeType nsamps, float tsamp, IndexType dt_max,
                          IndexType dt_min, SizeType dt_step,
@@ -1456,7 +1653,7 @@ void bind_fdmt(py::module_& mod) {
                         std::string_view mode, int nthreads, SizeType nbeams,
                         std::string_view backend, int device,
                         bool fractional_delays, const py::object& kill_mask,
-                         SizeType max_memory_bytes) {
+                        SizeType max_memory_bytes) {
                 const auto [type, obj] =
                     resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1486,7 +1683,7 @@ void bind_fdmt(py::module_& mod) {
             py::arg("backend") = "cpu", py::arg("device") = 0,
             py::arg("fractional_delays") = true,
             py::arg("kill_mask")         = py::none(),
-            py::arg("max_memory_bytes") = algorithms::kFDMTDefaultMaxMemory)
+            py::arg("max_memory_bytes")  = algorithms::kFDMTDefaultMaxMemory)
         .def(py::init([](const FDMTPlan& plan, bool use_box_smearing,
                          int nthreads, SizeType nbeams,
                          std::string_view backend, int device,
@@ -1503,7 +1700,7 @@ void bind_fdmt(py::module_& mod) {
              "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
              "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
              "device"_a = 0, "fractional_delays"_a = true,
-             "kill_mask"_a = py::none(),
+             "kill_mask"_a        = py::none(),
              "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory,
              "Build from a prepared :class:`FDMTPlan` (its mode and, for "
              "``subband_depth > 0``, its staggered subbands, which the "
@@ -1514,8 +1711,8 @@ void bind_fdmt(py::module_& mod) {
                float tsamp, IndexType dt_max, IndexType dt_min,
                SizeType dt_step, bool use_box_smearing, std::string_view mode,
                int nthreads, SizeType nbeams, std::string_view backend,
-               int device, bool fractional_delays,
-               const py::object& kill_mask, SizeType max_memory_bytes) {
+               int device, bool fractional_delays, const py::object& kill_mask,
+               SizeType max_memory_bytes) {
                 const auto mask = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
@@ -1529,8 +1726,8 @@ void bind_fdmt(py::module_& mod) {
             "dt_min"_a = 0, "dt_step"_a = 1, "use_box_smearing"_a = true,
             "mode"_a = "valid", "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
             "backend"_a = "cpu", "device"_a = 0, "fractional_delays"_a = true,
-            "kill_mask"_a = py::none(),
-             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory,
+            "kill_mask"_a        = py::none(),
+            "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory,
             R"doc(
             Memory an ``FDMTFFT`` built with the same arguments would allocate,
             without allocating it (:class:`FDMTMemoryEstimate`;
@@ -1552,7 +1749,7 @@ void bind_fdmt(py::module_& mod) {
                bool use_box_smearing, std::string_view mode, int nthreads,
                SizeType nbeams, std::string_view backend, int device,
                bool fractional_delays, const py::object& kill_mask,
-                         SizeType max_memory_bytes) {
+               SizeType max_memory_bytes) {
                 const auto [type, obj] =
                     resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1582,13 +1779,13 @@ void bind_fdmt(py::module_& mod) {
             py::arg("backend") = "cpu", py::arg("device") = 0,
             py::arg("fractional_delays") = true,
             py::arg("kill_mask")         = py::none(),
-            py::arg("max_memory_bytes") = algorithms::kFDMTDefaultMaxMemory)
+            py::arg("max_memory_bytes")  = algorithms::kFDMTDefaultMaxMemory)
         .def_static(
             "estimate_memory",
             [](const FDMTPlan& plan, bool use_box_smearing, int nthreads,
                SizeType nbeams, std::string_view backend, int device,
                bool fractional_delays, const py::object& kill_mask,
-                         SizeType max_memory_bytes) {
+               SizeType max_memory_bytes) {
                 const auto mask = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
@@ -1600,7 +1797,7 @@ void bind_fdmt(py::module_& mod) {
             "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
             "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
             "device"_a = 0, "fractional_delays"_a = true,
-            "kill_mask"_a = py::none(),
+            "kill_mask"_a        = py::none(),
             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory)
         .def_static(
             "estimate_minimum_memory",
@@ -1647,8 +1844,8 @@ void bind_fdmt(py::module_& mod) {
                     const py::gil_scoped_release release;
                     return FDMTFFT::estimate_minimum_memory(
                         f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
-                        use_box_smearing, mode, exec, nbeams,
-                        fractional_delays, mask);
+                        use_box_smearing, mode, exec, nbeams, fractional_delays,
+                        mask);
                 }
                 const auto dm_grid_v = extract_dm_grid(obj);
                 const py::gil_scoped_release release;
@@ -1692,9 +1889,8 @@ void bind_fdmt(py::module_& mod) {
         .def_property_readonly(
             "chunk_nsamps", &FDMTFFT::get_chunk_nsamps,
             "Output samples per overlap-save segment of execute().")
-        .def_property_readonly(
-            "selected_path", &FDMTFFT::selected_path,
-            "Transform path chosen for this instance.")
+        .def_property_readonly("selected_path", &FDMTFFT::selected_path,
+                               "Transform path chosen for this instance.")
         .def_property_readonly(
             "backend",
             [](const FDMTFFT& fdmt) {
@@ -1784,7 +1980,10 @@ void bind_fdmt(py::module_& mod) {
         .def(
             "execute",
             [](FDMTFFT& fdmt, const py::array& packed_obj, SizeType nbits,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTFFT.execute");
                 const auto packed = require_contiguous_array<uint8_t>(
                     packed_obj, "FDMTFFT.execute", "uint8");
                 check_packed_waterfall(fdmt, "FDMTFFT.execute", packed, nbits);
@@ -1797,19 +1996,24 @@ void bind_fdmt(py::module_& mod) {
                         (((fdmt.get_plan().get_nsamps() * nbits) + 7) / 8),
                     in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) {
-                        fdmt.execute(in_span, nbits, dmt);
+                        if (state != nullptr) {
+                            fdmt.execute(in_span, nbits, dmt, *state);
+                        } else {
+                            fdmt.execute(in_span, nbits, dmt);
+                        }
                     });
             },
             py::arg("waterfall_packed").noconvert(), py::kw_only(),
             py::arg("nbits"), py::arg("out") = py::none(),
-            "Run the transform on packed low-bit unsigned input: "
-            "``(nchans, row_bytes)`` or ``(nbeams, nchans, row_bytes)`` uint8 "
-            "rows at ``nbits`` (1, 2, 4, 8, 16) per sample, LSB first; float32 "
-            "output.")
+            py::arg("state") = py::none(),
+            "Run the transform on packed low-bit unsigned input.")
         .def(
             "execute_time_major",
             [](FDMTFFT& fdmt, const py::array& packed_obj, SizeType nbits,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFT.execute_time_major");
                 const auto packed = require_contiguous_array<uint8_t>(
                     packed_obj, "FDMTFFT.execute_time_major", "uint8");
                 check_input_shape(
@@ -1826,20 +2030,26 @@ void bind_fdmt(py::module_& mod) {
                         (((fdmt.get_plan().get_nchans() * nbits) + 7) / 8),
                     in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) {
-                        fdmt.execute_time_major(in_span, nbits, dmt);
+                        if (state != nullptr) {
+                            fdmt.execute_time_major(in_span, nbits, dmt,
+                                                    *state);
+                        } else {
+                            fdmt.execute_time_major(in_span, nbits, dmt);
+                        }
                     },
                     "execute_time_major");
             },
             py::arg("filterbank_packed").noconvert(), py::kw_only(),
             py::arg("nbits"), py::arg("out") = py::none(),
-            "Run the transform on a time-major packed filterbank: "
-            "``(nsamps, sample_bytes)`` or ``(nbeams, nsamps, sample_bytes)`` "
-            "uint8 at ``nbits``; shares the streaming history.")
+            py::arg("state") = py::none(),
+            "Run the transform on a time-major packed filterbank.")
         .def(
             "execute_time_major",
             [](FDMTFFT& fdmt, const DeviceArray& filterbank_packed,
-               SizeType nbits, const py::object& out,
-               const py::object& stream) {
+               SizeType nbits, const py::object& out, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFT.execute_time_major");
                 const DeviceCall call =
                     device_call("FDMTFFT.execute_time_major", fdmt.backend(),
                                 fdmt.device(), filterbank_packed, stream);
@@ -1847,34 +2057,41 @@ void bind_fdmt(py::module_& mod) {
                     filterbank_packed.obj, "filterbank_packed", false);
                 const auto& dl   = input.tensor();
                 const auto& plan = fdmt.get_plan();
-                check_input_shape(
-                    "FDMTFFT.execute_time_major", "filterbank_packed",
-                    std::span<const int64_t>(dl.shape,
-                                             static_cast<SizeType>(dl.ndim)),
-                    fdmt.get_nbeams(), plan.get_nsamps(),
-                    packed_bytes(plan.get_nchans(), nbits),
-                    "nsamps, sample_bytes");
+                check_input_shape("FDMTFFT.execute_time_major",
+                                  "filterbank_packed",
+                                  std::span<const int64_t>(
+                                      dl.shape, static_cast<SizeType>(dl.ndim)),
+                                  fdmt.get_nbeams(), plan.get_nsamps(),
+                                  packed_bytes(plan.get_nchans(), nbits),
+                                  "nsamps, sample_bytes");
                 std::vector<SizeType> shape{plan.get_dmt_ndms(),
                                             plan.get_dmt_nsamps()};
                 if (dl.ndim == 3) {
                     shape.insert(shape.begin(), fdmt.get_nbeams());
                 }
-                auto result =
-                    device_output<float>(call, filterbank_packed.obj, out,
-                                         shape);
+                auto result = device_output<float>(call, filterbank_packed.obj,
+                                                   out, shape);
                 check_disjoint_device(input, result.tensor,
                                       "FDMTFFT.execute_time_major");
                 {
                     const py::gil_scoped_release release;
-                    fdmt.execute_time_major(call.span<const uint8_t>(input),
-                                            nbits,
-                                            call.span<float>(result.tensor),
-                                            call.native_stream());
+                    if (state != nullptr) {
+                        fdmt.execute_time_major(call.span<const uint8_t>(input),
+                                                nbits,
+                                                call.span<float>(result.tensor),
+                                                *state, call.native_stream());
+                    } else {
+                        fdmt.execute_time_major(call.span<const uint8_t>(input),
+                                                nbits,
+                                                call.span<float>(result.tensor),
+                                                call.native_stream());
+                    }
                 }
                 return result.array;
             },
             py::arg("filterbank_packed"), py::kw_only(), py::arg("nbits"),
             py::arg("out") = py::none(), py::arg("stream") = py::none(),
+            py::arg("state") = py::none(),
             "Device-memory overload of :meth:`execute_time_major` (GPU "
             "backends).")
         .def(
@@ -1909,7 +2126,10 @@ void bind_fdmt(py::module_& mod) {
         .def(
             "execute",
             [](FDMTFFT& fdmt, const py::array& waterfall_obj,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTFFT.execute");
                 const auto waterfall = require_float_waterfall(
                     fdmt, "FDMTFFT.execute", waterfall_obj);
                 const auto& plan = fdmt.get_plan();
@@ -1921,96 +2141,190 @@ void bind_fdmt(py::module_& mod) {
                     fdmt, "FDMTFFT", waterfall.ndim() == 3,
                     static_cast<SizeType>(waterfall.size()), expected,
                     in_span.data(), in_span.size_bytes(), out,
-                    [&](std::span<float> dmt) { fdmt.execute(in_span, dmt); });
+                    [&](std::span<float> dmt) {
+                        if (state != nullptr) {
+                            fdmt.execute(in_span, dmt, *state);
+                        } else {
+                            fdmt.execute(in_span, dmt);
+                        }
+                    });
             },
             py::arg("waterfall").noconvert(), py::kw_only(),
-            py::arg("out") = py::none(),
-            R"doc(
-            Run the FFT-domain FDMT transform on float32 or packed low-bit
-            input, in host or device memory.
-
-            Parameters
-            ----------
-            waterfall : numpy.ndarray or device array
-                C-contiguous float32 ``(nchans, nsamps)`` or
-                ``(nbeams, nchans, nsamps)``; packed uint8 requires ``nbits=``.
-                On GPU backends, device arrays (DLPack / CUDA array interface)
-                execute asynchronously on keyword-only ``stream``.
-            out : numpy.ndarray or device array, optional
-                Writeable C-contiguous float32 buffer of at least
-                ``nbeams * plan.dmt_size`` elements, reused instead of
-                allocating a new one per call.
-
-            Returns
-            -------
-            numpy.ndarray or device array
-                ``(n_delays, n_times)`` or ``(nbeams, n_delays, n_times)``.
-            )doc")
+            py::arg("out") = py::none(), py::arg("state") = py::none(),
+            "Run the FFT-domain FDMT transform on float32 or packed input.")
         .def(
             "execute",
             [](FDMTFFT& fdmt, const DeviceArray& waterfall_packed,
-               SizeType nbits, const py::object& out,
-               const py::object& stream) {
+               SizeType nbits, const py::object& out, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTFFT.execute");
                 return fdmt_execute_device(fdmt, "FDMTFFT.execute",
-                                           waterfall_packed, nbits, out,
-                                           stream);
+                                           waterfall_packed, nbits, out, stream,
+                                           std::nullopt, state);
             },
             py::arg("waterfall_packed"), py::kw_only(), py::arg("nbits"),
             py::arg("out") = py::none(), py::arg("stream") = py::none(),
+            py::arg("state") = py::none(),
             "Packed overload of the device-memory execute() below.")
         .def(
             "execute",
             [](FDMTFFT& fdmt, const DeviceArray& waterfall,
-               const py::object& out, const py::object& stream) {
+               const py::object& out, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTFFT.execute");
                 return fdmt_execute_device(fdmt, "FDMTFFT.execute", waterfall,
-                                           std::nullopt, out, stream);
+                                           std::nullopt, out, stream,
+                                           std::nullopt, state);
             },
             py::arg("waterfall"), py::kw_only(), py::arg("out") = py::none(),
+            py::arg("stream") = py::none(), py::arg("state") = py::none(),
+            "Run the transform on device memory (GPU backends).")
+        .def(
+            "execute_batch",
+            [](FDMTFFT& fdmt, const py::array& waterfalls,
+               const py::sequence& states, std::optional<SizeType> nbits,
+               const std::optional<py::array>& out) -> py::object {
+                return fdmt_execute_batch_host(fdmt, "FDMTFFT", waterfalls,
+                                               states, nbits, out);
+            },
+            py::arg("waterfalls").noconvert(), py::arg("states"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            "Run FDMTFFT on a batch of waterfalls using external BeamState "
+            "objects.")
+        .def(
+            "execute_batch",
+            [](FDMTFFT& fdmt, const DeviceArray& waterfalls,
+               const py::sequence& states, std::optional<SizeType> nbits,
+               const py::object& out, const py::object& stream) {
+                return fdmt_execute_batch_device(fdmt, "FDMTFFT.execute_batch",
+                                                 waterfalls, states, nbits, out,
+                                                 stream);
+            },
+            py::arg("waterfalls"), py::arg("states"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
             py::arg("stream") = py::none(),
-            "Run the transform on device memory (GPU backends), without "
-            "copies; asynchronous on ``stream``. Arguments and result as for "
-            ":meth:`FDMT.execute` with device arrays.")
+            "Device-memory execute_batch() for FDMTFFT.")
+        .def(
+            "execute_batch_time_major",
+            [](FDMTFFT& fdmt, const py::array& fb_obj,
+               const py::sequence& states_seq, SizeType nbits,
+               const std::optional<py::array>& out) -> py::object {
+                const auto fb = require_contiguous_array<uint8_t>(
+                    fb_obj, "FDMTFFT.execute_batch_time_major", "uint8");
+                auto ex = extract_beam_states(
+                    states_seq, "FDMTFFT.execute_batch_time_major");
+                const SizeType n      = ex.ptrs.size();
+                const auto& plan      = fdmt.get_plan();
+                const SizeType sbytes = packed_bytes(plan.get_nchans(), nbits);
+                if (fb.ndim() != 3 || std::cmp_not_equal(fb.shape(0), n) ||
+                    std::cmp_not_equal(fb.shape(1), plan.get_nsamps()) ||
+                    std::cmp_not_equal(fb.shape(2), sbytes)) {
+                    throw std::invalid_argument(fmt::format(
+                        "FDMTFFT.execute_batch_time_major: filterbanks_packed "
+                        "must have shape ({}, {}, {})",
+                        n, plan.get_nsamps(), sbytes));
+                }
+                const auto ndms = static_cast<py::ssize_t>(plan.get_dmt_ndms());
+                const auto dmt_ns =
+                    static_cast<py::ssize_t>(plan.get_dmt_nsamps());
+                const auto buf_size =
+                    static_cast<py::ssize_t>(plan.get_dmt_size());
+                const SizeType needed = n * plan.get_dmt_size();
+                auto dmt = float_output_buffer(needed, "FDMTFFT",
+                                               "len(states) * plan.dmt_size",
+                                               out, "execute_batch_time_major");
+                const std::span<const uint8_t> in_span(fb.data(), fb.size());
+                const std::span<float> dmt_span(dmt.mutable_data(), needed);
+                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
+                                     dmt_span.data(), dmt_span.size_bytes(),
+                                     "FDMTFFT.execute_batch_time_major");
+                {
+                    const py::gil_scoped_release release;
+                    fdmt.execute_batch_time_major(in_span, nbits, dmt_span,
+                                                  ex.ptrs);
+                }
+                const auto fsize = static_cast<py::ssize_t>(sizeof(float));
+                return py::array_t<float>(
+                    {static_cast<py::ssize_t>(n), ndms, dmt_ns},
+                    {buf_size * fsize, dmt_ns * fsize, fsize},
+                    dmt.mutable_data(), dmt);
+            },
+            py::arg("filterbanks_packed").noconvert(), py::arg("states"),
+            py::kw_only(), py::arg("nbits"), py::arg("out") = py::none(),
+            "Run FDMTFFT on a batch of time-major packed filterbanks using "
+            "BeamState objects.")
+        .def(
+            "execute_batch_time_major",
+            [](FDMTFFT& fdmt, const DeviceArray& fb,
+               const py::sequence& states_seq, SizeType nbits,
+               const py::object& out, const py::object& stream) {
+                const DeviceCall call =
+                    device_call("FDMTFFT.execute_batch_time_major",
+                                fdmt.backend(), fdmt.device(), fb, stream);
+                auto ex = extract_beam_states(
+                    states_seq, "FDMTFFT.execute_batch_time_major");
+                const SizeType n      = ex.ptrs.size();
+                const auto& plan      = fdmt.get_plan();
+                const SizeType sbytes = packed_bytes(plan.get_nchans(), nbits);
+                auto input =
+                    call.consume<uint8_t>(fb.obj, "filterbanks_packed", false);
+                const auto& dl = input.tensor();
+                if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
+                    std::cmp_not_equal(dl.shape[1], plan.get_nsamps()) ||
+                    std::cmp_not_equal(dl.shape[2], sbytes)) {
+                    throw std::invalid_argument(fmt::format(
+                        "FDMTFFT.execute_batch_time_major: filterbanks_packed "
+                        "must have shape ({}, {}, {})",
+                        n, plan.get_nsamps(), sbytes));
+                }
+                auto result = device_output<float>(
+                    call, fb.obj, out,
+                    {n, plan.get_dmt_ndms(), plan.get_dmt_nsamps()});
+                check_disjoint_device(input, result.tensor, call.what);
+                {
+                    const py::gil_scoped_release release;
+                    fdmt.execute_batch_time_major(
+                        call.span<const uint8_t>(input), nbits,
+                        call.span<float>(result.tensor), ex.ptrs,
+                        call.native_stream());
+                }
+                return result.array;
+            },
+            py::arg("filterbanks_packed"), py::arg("states"), py::kw_only(),
+            py::arg("nbits"), py::arg("out") = py::none(),
+            py::arg("stream") = py::none(),
+            "Device-memory execute_batch_time_major() for FDMTFFT.")
         .def(
             "execute_tail",
             [](FDMTFFT& fdmt, const py::array& waterfall, SizeType n_tail,
                const std::optional<SizeType> nbits,
-               const std::optional<py::array>& out) -> py::object {
+               const std::optional<py::array>& out,
+               const py::object& state_obj) -> py::object {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFT.execute_tail");
                 return fdmt_execute_tail_host(fdmt, "FDMTFFT", waterfall,
-                                              n_tail, nbits, out);
+                                              n_tail, nbits, out, state);
             },
-            py::arg("waterfall").noconvert(), py::arg("n_tail"),
-            py::kw_only(), py::arg("nbits") = py::none(),
-            py::arg("out") = py::none(),
-            R"doc(
-            The stream's last, short block (mode ``"valid"``): a whole block
-            (as :meth:`execute`; packed with ``nbits=``) whose first
-            ``n_tail`` samples per channel are data; the rest is padding and
-            reads as zero. Output sample ``o`` is stream time ``block_start -
-            output_latency + o``: the outputs with ``o < n_tail +
-            output_latency`` are the stream's (zero signal after its end),
-            later ones the padding's. With fractional delays a tail longer
-            than ``nsamps - output_latency`` leaves its last samples past
-            this output: pass it zero padded to :meth:`execute` and end with
-            ``execute_tail`` of a zero block and ``n_tail = n_tail +
-            output_latency - nsamps``. The stream then ends:
-            :meth:`execute`, :meth:`execute_time_major`, :meth:`execute_tail`,
-            :meth:`reset` and :meth:`save_history` raise ``RuntimeError``
-            until :meth:`reset_history` or :meth:`load_history`. NumPy or
-            device arrays (GPU backends; then asynchronous on keyword-only
-            ``stream``).
-            )doc")
+            py::arg("waterfall").noconvert(), py::arg("n_tail"), py::kw_only(),
+            py::arg("nbits") = py::none(), py::arg("out") = py::none(),
+            py::arg("state") = py::none(),
+            "The stream's last, short block (mode ``\"valid\"``).")
         .def(
             "execute_tail",
             [](FDMTFFT& fdmt, const DeviceArray& waterfall, SizeType n_tail,
                const std::optional<SizeType> nbits, const py::object& out,
-               const py::object& stream) {
+               const py::object& stream, const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFT.execute_tail");
                 return fdmt_execute_device(fdmt, "FDMTFFT.execute_tail",
                                            waterfall, nbits, out, stream,
-                                           n_tail);
+                                           n_tail, state);
             },
             py::arg("waterfall"), py::arg("n_tail"), py::kw_only(),
             py::arg("nbits") = py::none(), py::arg("out") = py::none(),
-            py::arg("stream") = py::none(),
+            py::arg("stream") = py::none(), py::arg("state") = py::none(),
             "Device-memory overload of :meth:`execute_tail` (GPU backends).")
         .def(
             "reset",
@@ -2132,8 +2446,9 @@ void bind_fdmt(py::module_& mod) {
         .def_property_readonly("remaining_levels", &FDMTFFT::remaining_levels)
         .def_property_readonly("num_subbands", &FDMTFFT::num_subbands)
         .def_property_readonly("is_finished", &FDMTFFT::is_finished)
-        .def("reset_history", &FDMTFFT::reset_history,
-             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "reset_history", [](FDMTFFT& fdmt) { fdmt.reset_history(); },
+            py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &FDMTFFT::history_state_size,
              "Floats of the valid-mode streaming history (16-float validated "
              "header + nbeams * nchans * overlap; 0 in full and roll mode). "
@@ -2183,6 +2498,7 @@ void bind_fdmt(py::module_& mod) {
             py::arg("history"), py::kw_only(), py::arg("stream") = py::none(),
             "Restore the streaming history from a float32 device array (GPU "
             "backends; asynchronous on ``stream``).");
+    bind_beam_state_factory<FDMTFFT>(fdmt_fft_cls);
 
     mod.def(
         "compute_fdmt_fft",

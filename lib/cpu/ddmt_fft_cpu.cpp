@@ -35,6 +35,7 @@
 #include "dmt/nufft.hpp"
 #include "dmt/planned_vector.hpp"
 #include "dmt/simd_math.hpp"
+#include "dmt/time_major_transpose.hpp"
 
 #include "fdmt_fft_cpu_kernels.hpp"
 #include "packed_source_cpu.hpp"
@@ -531,35 +532,71 @@ public:
         check_size(dmt.size(), m_nbeams * m_ndm * get_output_nsamps(nsamps),
                    "execute_time_major (output)");
         m_unpacked.resize(unpacked_size(nsamps));
-        constexpr SizeType kBlockT = 32;
-        const SizeType nblocks_t   = (nsamps + kBlockT - 1) / kBlockT;
-        const auto total_blocks =
-            static_cast<std::int64_t>(m_nbeams * nblocks_t);
-#pragma omp parallel num_threads(m_nthreads)
-        {
-            std::vector<float> tile(kBlockT * m_nchans);
-#pragma omp for schedule(static)
-            for (std::int64_t bi = 0; bi < total_blocks; ++bi) {
-                const auto b = static_cast<SizeType>(bi) / nblocks_t;
-                const auto s0 =
-                    (static_cast<SizeType>(bi) % nblocks_t) * kBlockT;
-                const auto nt = std::min(kBlockT, nsamps - s0);
-                for (SizeType t = 0; t < nt; ++t) {
-                    bit_pack_utils::unpack_row(
-                        filterbank_packed.data() +
-                            (((b * nsamps) + s0 + t) * samp_bytes),
-                        nbits, m_nchans, tile.data() + (t * m_nchans));
-                }
-                float* base = m_unpacked.data() + (b * m_nchans * nsamps) + s0;
-                for (SizeType c = 0; c < m_nchans; ++c) {
-                    float* dst = base + (c * nsamps);
-                    for (SizeType t = 0; t < nt; ++t) {
-                        dst[t] = tile[(t * m_nchans) + c];
-                    }
-                }
+        const auto call           = prepare_call(m_hist_len, nsamps);
+        const SizeType beam_bytes = nsamps * samp_bytes;
+        const SizeType beam_out   = m_ndm * call.n_out;
+        const Source src{.f = m_unpacked.data(), .nsamps = nsamps};
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            if (nsamps > 0) {
+                bit_pack_utils::transpose_time_major_to_float(
+                    filterbank_packed.data() + (b * beam_bytes), nbits, 1,
+                    m_nchans, nsamps, samp_bytes, m_unpacked.data(),
+                    m_nthreads);
+            }
+            core_beam(call, src, b, /*src_beam=*/0,
+                      dmt.data() + (b * beam_out));
+        }
+        advance_history_meta(nsamps);
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        const SizeType elem = m_hist_nbits <= 8    ? sizeof(uint8_t)
+                              : m_hist_nbits == 16 ? sizeof(uint16_t)
+                                                   : sizeof(float);
+        return m_nchans * m_ctx * elem;
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        detail::BeamScalars sc{};
+        sc.words[0] = 0;
+        sc.words[1] = static_cast<uint64_t>(m_model.guard);
+        return sc;
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream /*s*/) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            if (m_hist_nbits <= 8) {
+                std::memcpy(m_hist_u8.data(), src, bytes);
+            } else if (m_hist_nbits == 16) {
+                std::memcpy(m_hist_u16.data(), src, bytes);
+            } else {
+                std::memcpy(m_hist.data(), src, bytes);
             }
         }
-        core(Source{.f = m_unpacked.data(), .nsamps = nsamps}, dmt.data());
+        m_hist_head = static_cast<SizeType>(sc.words[0]);
+        m_hist_len  = static_cast<SizeType>(sc.words[1]);
+    }
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream /*s*/) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            if (m_hist_nbits <= 8) {
+                std::memcpy(dst, m_hist_u8.data(), bytes);
+            } else if (m_hist_nbits == 16) {
+                std::memcpy(dst, m_hist_u16.data(), bytes);
+            } else {
+                std::memcpy(dst, m_hist.data(), bytes);
+            }
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_hist_head);
+        sc.words[1] = static_cast<uint64_t>(m_hist_len);
     }
 
 protected:
@@ -624,7 +661,7 @@ private:
     planned::HostPlan m_deferred;
 
     [[nodiscard]] SizeType unpacked_size(SizeType nsamps) const noexcept {
-        return m_nbeams * m_nchans * nsamps;
+        return m_nchans * nsamps;
     }
 
     [[nodiscard]] SizeType compute_natural_dm_cap() const noexcept {
@@ -1029,9 +1066,11 @@ private:
         return c;
     }
 
-    // One streaming step (all beams): combined = history ++ block.
-    void core(const Source& data, float* out) {
-        const auto call  = prepare_call(m_hist_len, data.nsamps);
+    void core_beam(const CallPlan& call,
+                   const Source& data,
+                   SizeType b,
+                   SizeType src_beam,
+                   float* beam_out) {
         const auto n_out = call.n_out;
         if (call.g != nullptr) {
             const auto& seg     = call.seg;
@@ -1041,72 +1080,79 @@ private:
             const auto ch_slab  = call.ch_slab;
             const auto dm_cap   = call.dm_cap;
             const auto slab_pad = align_up(ch_slab, 16);
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                float* beam_out = out + (b * m_ndm * n_out);
-                for (SizeType s = 0; s < nseg; ++s) {
-                    const auto p0  = s * hop; // combined position of row[0]
-                    const auto cnt = std::min(hop, n_out - p0);
-                    for (SizeType slab_a0 = 0; slab_a0 < m_nact;
-                         slab_a0 += ch_slab) {
-                        const auto slab_na =
-                            std::min(ch_slab, m_nact - slab_a0);
-                        const bool accum = slab_a0 > 0;
-                        if (m_runs.empty()) {
-                            forward_brute(g, data, b, p0, slab_a0, slab_na);
+            for (SizeType s = 0; s < nseg; ++s) {
+                const auto p0  = s * hop;
+                const auto cnt = std::min(hop, n_out - p0);
+                for (SizeType slab_a0 = 0; slab_a0 < m_nact;
+                     slab_a0 += ch_slab) {
+                    const auto slab_na = std::min(ch_slab, m_nact - slab_a0);
+                    const bool accum   = slab_a0 > 0;
+                    if (m_runs.empty()) {
+                        forward_brute(g, data, b, src_beam, p0, slab_a0,
+                                      slab_na);
+                        for (SizeType d0 = 0; d0 < m_brute_dms.size();
+                             d0 += dm_cap) {
+                            const auto nd =
+                                std::min(dm_cap, m_brute_dms.size() - d0);
+                            channel_sum_brute(g, slab_a0, slab_na, d0, nd);
+                            inverse_indexed(g, beam_out, n_out, p0, cnt, d0, nd,
+                                            accum);
+                        }
+                    } else {
+                        forward_nufft(g, data, b, src_beam, p0, slab_a0,
+                                      slab_na, slab_pad);
+                        for (const auto& r : m_runs) {
+                            for (SizeType off = 0; off < r.run.count;
+                                 off += dm_cap) {
+                                const auto sub_cnt =
+                                    std::min(dm_cap, r.run.count - off);
+                                const ddmt_fft::UniformRun sub_run{
+                                    .begin = r.run.begin + off,
+                                    .count = sub_cnt,
+                                    .dm0 =
+                                        r.run.dm0 +
+                                        (r.run.ddm * static_cast<double>(off)),
+                                    .ddm = r.run.ddm};
+                                const auto* sub_plan =
+                                    (sub_cnt == r.run.count)
+                                        ? r.plan
+                                        : m_plans.at(sub_cnt).get();
+                                channel_sum_nufft_run(g, slab_a0, slab_na,
+                                                      slab_pad, sub_run,
+                                                      *sub_plan);
+                                inverse_range(g, beam_out, n_out, p0, cnt,
+                                              sub_run.begin, sub_run.count,
+                                              accum);
+                            }
+                        }
+                        if (!m_brute_dms.empty()) {
                             for (SizeType d0 = 0; d0 < m_brute_dms.size();
                                  d0 += dm_cap) {
                                 const auto nd =
                                     std::min(dm_cap, m_brute_dms.size() - d0);
-                                channel_sum_brute(g, slab_a0, slab_na, d0, nd);
+                                channel_sum_brute_binmajor(g, slab_a0, slab_na,
+                                                           slab_pad, d0, nd);
                                 inverse_indexed(g, beam_out, n_out, p0, cnt, d0,
                                                 nd, accum);
-                            }
-                        } else {
-                            forward_nufft(g, data, b, p0, slab_a0, slab_na,
-                                          slab_pad);
-                            for (const auto& r : m_runs) {
-                                for (SizeType off = 0; off < r.run.count;
-                                     off += dm_cap) {
-                                    const auto sub_cnt =
-                                        std::min(dm_cap, r.run.count - off);
-                                    const ddmt_fft::UniformRun sub_run{
-                                        .begin = r.run.begin + off,
-                                        .count = sub_cnt,
-                                        .dm0   = r.run.dm0 +
-                                                 (r.run.ddm *
-                                                  static_cast<double>(off)),
-                                        .ddm   = r.run.ddm};
-                                    const auto* sub_plan =
-                                        (sub_cnt == r.run.count)
-                                            ? r.plan
-                                            : m_plans.at(sub_cnt).get();
-                                    channel_sum_nufft_run(g, slab_a0, slab_na,
-                                                          slab_pad, sub_run,
-                                                          *sub_plan);
-                                    inverse_range(g, beam_out, n_out, p0, cnt,
-                                                  sub_run.begin, sub_run.count,
-                                                  accum);
-                                }
-                            }
-                            if (!m_brute_dms.empty()) {
-                                for (SizeType d0 = 0; d0 < m_brute_dms.size();
-                                     d0 += dm_cap) {
-                                    const auto nd = std::min(
-                                        dm_cap, m_brute_dms.size() - d0);
-                                    channel_sum_brute_binmajor(
-                                        g, slab_a0, slab_na, slab_pad, d0, nd);
-                                    inverse_indexed(g, beam_out, n_out, p0, cnt,
-                                                    d0, nd, accum);
-                                }
                             }
                         }
                     }
                 }
             }
         } else if (n_out > 0) {
-            std::fill_n(out, m_nbeams * m_ndm * n_out, 0.0F);
+            std::fill_n(beam_out, m_ndm * n_out, 0.0F);
         }
-        update_history(data);
+        update_history_beam(data, b, src_beam);
+    }
+
+    // One streaming step (all beams): combined = history ++ block.
+    void core(const Source& data, float* out) {
+        const auto call         = prepare_call(m_hist_len, data.nsamps);
+        const SizeType beam_out = m_ndm * call.n_out;
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            core_beam(call, data, b, b, out + (b * beam_out));
+        }
+        advance_history_meta(data.nsamps);
     }
 
     // Read logical positions [pos, pos + len) from circular history of row off.
@@ -1149,27 +1195,30 @@ private:
         }
     }
 
-    // Row of combined positions [p0, p0 + N) of beam b, channel c.
+    // Row of combined positions [p0, p0 + N) of beam b (history), src_beam
+    // (input data), channel c.
     void fill_row(float* row,
                   SizeType n,
                   const Source& data,
                   SizeType b,
+                  SizeType src_beam,
                   SizeType c,
                   SizeType p0) const {
-        const SizeType row_idx = (b * m_nchans) + c;
-        const SizeType total   = m_hist_len + data.nsamps;
-        SizeType written       = 0;
+        const SizeType hist_row = (b * m_nchans) + c;
+        const SizeType data_row = (src_beam * m_nchans) + c;
+        const SizeType total    = m_hist_len + data.nsamps;
+        SizeType written        = 0;
         if (p0 < m_hist_len) {
             const SizeType hi_h = std::min(m_hist_len, p0 + n);
             const SizeType nh   = hi_h - p0;
-            read_hist_row(row_idx * m_ctx, p0, nh, row);
+            read_hist_row(hist_row * m_ctx, p0, nh, row);
             written = nh;
         }
         const SizeType lo_b = std::max(m_hist_len, p0);
         const SizeType hi_b = std::min(total, p0 + n);
         if (lo_b < hi_b) {
             const SizeType nb = hi_b - lo_b;
-            copy_samples(data, row_idx, lo_b - m_hist_len, nb,
+            copy_samples(data, data_row, lo_b - m_hist_len, nb,
                          row + (lo_b - p0));
             written = (lo_b - p0) + nb;
         }
@@ -1182,6 +1231,7 @@ private:
     void forward_brute(Geometry& g,
                        const Source& data,
                        SizeType b,
+                       SizeType src_beam,
                        SizeType p0,
                        SizeType slab_a0,
                        SizeType slab_na) {
@@ -1197,7 +1247,7 @@ private:
                 const auto a0 = static_cast<SizeType>(bi) * kBruteFwdBatch;
                 const auto na = std::min(kBruteFwdBatch, slab_na - a0);
                 for (SizeType i = 0; i < na; ++i) {
-                    fill_row(w.time.data(), g.n_fft, data, b,
+                    fill_row(w.time.data(), g.n_fft, data, b, src_beam,
                              m_model.active[slab_a0 + a0 + i], p0);
                     g.r2c->r2c(w.time.data(),
                                w.batch.data() + (i * g.bins_stride));
@@ -1227,6 +1277,7 @@ private:
     void forward_nufft(Geometry& g,
                        const Source& data,
                        SizeType b,
+                       SizeType src_beam,
                        SizeType p0,
                        SizeType slab_a0,
                        SizeType slab_na,
@@ -1244,7 +1295,7 @@ private:
                 const auto a0 = static_cast<SizeType>(bi) * kNufftFwdBatch;
                 const auto na = std::min(kNufftFwdBatch, slab_na - a0);
                 for (SizeType i = 0; i < na; ++i) {
-                    fill_row(w.time.data(), g.n_fft, data, b,
+                    fill_row(w.time.data(), g.n_fft, data, b, src_beam,
                              m_model.active[slab_a0 + a0 + i], p0);
                     g.r2c->r2c(w.time.data(),
                                w.batch.data() + (i * g.bins_stride));
@@ -1750,33 +1801,51 @@ private:
         }
     }
 
-    // In-place circular ring update: retain the last min(total, ctx) samples.
-    void update_history(const Source& data) {
+    void advance_history_meta(SizeType n_new) noexcept {
+        if (m_ctx == 0 || n_new == 0) {
+            return;
+        }
+        const auto total   = m_hist_len + n_new;
+        const auto new_len = std::min(total, m_ctx);
+        if (n_new >= m_ctx) {
+            m_hist_head = 0;
+            m_hist_len  = m_ctx;
+            return;
+        }
+        const SizeType keep = new_len - n_new;
+        const SizeType drop = m_hist_len - keep;
+        m_hist_head         = (m_hist_head + drop) % m_ctx;
+        m_hist_len          = new_len;
+    }
+
+    // In-place circular ring update for one beam.
+    void
+    update_history_beam(const Source& data, SizeType beam, SizeType src_beam) {
         const auto n_new = data.nsamps;
         if (m_ctx == 0 || n_new == 0) {
             return;
         }
         const auto total   = m_hist_len + n_new;
         const auto new_len = std::min(total, m_ctx);
-        const auto rows    = static_cast<std::int64_t>(m_nbeams * m_nchans);
+        const auto nc      = static_cast<std::int64_t>(m_nchans);
         if (n_new >= m_ctx) {
             const SizeType src_off = n_new - m_ctx;
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t r = 0; r < rows; ++r) {
-                const auto ri = static_cast<SizeType>(r);
+            for (std::int64_t ci = 0; ci < nc; ++ci) {
+                const auto c  = static_cast<SizeType>(ci);
+                const auto hr = (beam * m_nchans) + c;
+                const auto dr = (src_beam * m_nchans) + c;
                 if (m_hist_nbits <= 8) {
-                    copy_to_u8(data, ri, src_off, m_ctx,
-                               m_hist_u8.data() + (ri * m_ctx));
+                    copy_to_u8(data, dr, src_off, m_ctx,
+                               m_hist_u8.data() + (hr * m_ctx));
                 } else if (m_hist_nbits == 16) {
-                    copy_to_u16(data, ri, src_off, m_ctx,
-                                m_hist_u16.data() + (ri * m_ctx));
+                    copy_to_u16(data, dr, src_off, m_ctx,
+                                m_hist_u16.data() + (hr * m_ctx));
                 } else {
-                    copy_samples(data, ri, src_off, m_ctx,
-                                 m_hist.data() + (ri * m_ctx));
+                    copy_samples(data, dr, src_off, m_ctx,
+                                 m_hist.data() + (hr * m_ctx));
                 }
             }
-            m_hist_head = 0;
-            m_hist_len  = m_ctx;
             return;
         }
         const SizeType keep      = new_len - n_new;
@@ -1786,31 +1855,31 @@ private:
         const SizeType n1        = std::min(n_new, m_ctx - write_pos);
         const SizeType n2        = n_new - n1;
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t r = 0; r < rows; ++r) {
-            const auto ri  = static_cast<SizeType>(r);
-            const auto off = ri * m_ctx;
+        for (std::int64_t ci = 0; ci < nc; ++ci) {
+            const auto c   = static_cast<SizeType>(ci);
+            const auto hr  = (beam * m_nchans) + c;
+            const auto dr  = (src_beam * m_nchans) + c;
+            const auto off = hr * m_ctx;
             if (m_hist_nbits <= 8) {
                 uint8_t* h = m_hist_u8.data() + off;
-                copy_to_u8(data, ri, 0, n1, h + write_pos);
+                copy_to_u8(data, dr, 0, n1, h + write_pos);
                 if (n2 > 0) {
-                    copy_to_u8(data, ri, n1, n2, h);
+                    copy_to_u8(data, dr, n1, n2, h);
                 }
             } else if (m_hist_nbits == 16) {
                 uint16_t* h = m_hist_u16.data() + off;
-                copy_to_u16(data, ri, 0, n1, h + write_pos);
+                copy_to_u16(data, dr, 0, n1, h + write_pos);
                 if (n2 > 0) {
-                    copy_to_u16(data, ri, n1, n2, h);
+                    copy_to_u16(data, dr, n1, n2, h);
                 }
             } else {
                 float* h = m_hist.data() + off;
-                copy_samples(data, ri, 0, n1, h + write_pos);
+                copy_samples(data, dr, 0, n1, h + write_pos);
                 if (n2 > 0) {
-                    copy_samples(data, ri, n1, n2, h);
+                    copy_samples(data, dr, n1, n2, h);
                 }
             }
         }
-        m_hist_head = new_head;
-        m_hist_len  = new_len;
     }
 };
 

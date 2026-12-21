@@ -63,6 +63,9 @@ struct FDMTSearchInput {
     /// Lead-in filter (CohFDMTBoxcar): candidates with peak_sample < emit_from
     /// are ignored before per-DM and block quotas and detection counts.
     uint64_t emit_from = 0;
+    /// When >= 0, caller already runs a coarse beam-parallel OpenMP loop on
+    /// CPU; the sink runs serially using this preallocated scratch slot.
+    int scratch_slot = -1;
 };
 
 /// Clamps `in` (one row's or every row's samples, after lagged_row_input) to

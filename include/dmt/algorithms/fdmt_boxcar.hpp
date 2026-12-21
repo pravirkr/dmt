@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "dmt/algorithms/fdmt.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/candidate.hpp"
 
@@ -53,6 +57,11 @@ struct FDMTBoxcarMemoryEstimate {
     /// FDMTBoxcar::estimate_minimum_memory(), the smallest that builds (at
     /// least usage.budgeted(): CPU path choices keep some headroom).
     SizeType max_memory_bytes{0};
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU backends: device bytes lazily allocated on the first host/pinned
+    /// BeamState swap (2 * beam_state_bytes); 0 on CPU or when payload is 0.
+    SizeType beam_swap_slots_bytes{0};
 };
 
 /**
@@ -349,6 +358,98 @@ public:
     [[nodiscard]] int nthreads() const noexcept;
     [[nodiscard]] FDMTBoxcarMemoryUsage get_memory_usage() const noexcept;
     [[nodiscard]] std::string summary() const;
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    /// Persistent numeric state payload size in bytes for one BeamState.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// Allocate a freshly initialized BeamState for this engine (nbeams == 1).
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Allocate `n` freshly initialized BeamStates (nbeams == 1).
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Restore a BeamState from bytes produced by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Reset a single BeamState back to cold start (clears ended() & result()).
+    void reset_history(BeamState& state);
+
+    /// Single-beam execute using an external BeamState (also populates
+    /// state.result() and state.candidate_frontier()).
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const float> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const float> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {},
+            Stream stream                      = {});
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const uint8_t> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const uint8_t> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {},
+            Stream stream                      = {});
+
+    /// Batched execution across independent BeamStates with 2-slot async GPU
+    /// state swapping. `kill_masks` may be empty (constructor mask), `nchans`
+    /// (shared across batch), or `states.size() * nchans` (per beam). Each
+    /// beam's candidates are stored in `states[i]->result()`.
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {});
+    void execute_batch(DeviceSpan<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {},
+                       Stream stream                       = {});
+    void execute_batch(std::span<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {});
+    void execute_batch(DeviceSpan<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {},
+                       Stream stream                       = {});
+
+    /// Flush open excursions for a single BeamState.
+    [[nodiscard]] CandidateResultView flush(BeamState& state);
+
+    /// Drain end-of-stream for a single BeamState (marks state.ended()).
+    [[nodiscard]] CandidateResultView drain(BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const float> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const uint8_t> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const float> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {},
+          Stream stream                      = {});
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const uint8_t> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {},
+          Stream stream                      = {});
 
 private:
     class Impl;

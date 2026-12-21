@@ -182,7 +182,9 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
                                 SizeType dm,
                                 SizeType beam,
                                 const FDMTSearchInput& input) {
-    const auto tid = static_cast<SizeType>(omp_get_thread_num());
+    const auto tid = input.scratch_slot >= 0
+                         ? static_cast<SizeType>(input.scratch_slot)
+                         : static_cast<SizeType>(omp_get_thread_num());
     using Prefix = std::conditional_t<std::is_integral_v<T>, uint64_t, double>;
     Prefix* prefix       = nullptr;
     C* carry             = nullptr;
@@ -334,7 +336,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
             }
             screened = true;
         }
-        if (!hit && !screened) {
+        if (!hit && !screened && !open) {
             if constexpr (std::is_integral_v<T>) {
                 hit = check_width_range(plane, tables.screen_ithr, row, prefix,
                                         lookback, start, n, cold,
@@ -347,7 +349,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
         }
         if (hit || open) {
             score_tile<T, Prefix, Noise>(plane, dm, row, beam, prefix, lookback,
-                                         start, n, peaks, row_idx, tables);
+                                         start, n, peaks, row_idx, tables, tid);
             open = any_open();
         }
         // Slide the last lookback prefixes in front of the next tile.
@@ -488,8 +490,8 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                                      SizeType n,
                                      BoxcarPeak* peaks,
                                      SizeType row_idx,
-                                     const TileTables& tables) {
-    const auto tid        = static_cast<SizeType>(omp_get_thread_num());
+                                     const TileTables& tables,
+                                     SizeType tid) {
     float* best           = m_best.data() + (tid * m_tile);
     uint32_t* best_filter = m_best_filter.data() + (tid * m_tile);
     const auto emit_peak  = [&](const BoxcarPeak& peak) {
@@ -684,7 +686,8 @@ FDMTBoxcarCpuEngine::score_tile<float, double>(const plans::BoxcarPlanePlan&,
                                                SizeType,
                                                BoxcarPeak*,
                                                SizeType,
-                                               const TileTables&);
+                                               const TileTables&,
+                                               SizeType);
 template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t>(
     const plans::BoxcarPlanePlan&,
     SizeType,
@@ -696,7 +699,8 @@ template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t>(
     SizeType,
     BoxcarPeak*,
     SizeType,
-    const TileTables&);
+    const TileTables&,
+    SizeType);
 template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t, true>(
     const plans::BoxcarPlanePlan&,
     SizeType,
@@ -708,6 +712,7 @@ template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t, true>(
     SizeType,
     BoxcarPeak*,
     SizeType,
-    const TileTables&);
+    const TileTables&,
+    SizeType);
 
 } // namespace dmt::algorithms::detail::fdmt_boxcar_cpu

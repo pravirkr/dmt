@@ -332,12 +332,15 @@ void FDMTCudaEngine::execute_search(DeviceSpan<const float> waterfall,
                                     detail::FDMTSearchSink& sink,
                                     Stream queue) {
     check_inputs(waterfall.size(), m_nbeams * m_plan.get_dmt_size());
-    const detail::FDMTInputF32 input{.data = waterfall.data(),
-                                     .nsamps =
-                                         static_cast<int>(m_plan.get_nsamps()),
-                                     .keep = m_search_keep};
+    const SizeType nchans = m_plan.get_nchans();
+    const SizeType ns     = m_plan.get_nsamps();
     search_float(
-        [&](SizeType t0, SizeType /*active*/, cudaStream_t /*stream*/) {
+        [&](SizeType beam, SizeType t0, SizeType /*active*/,
+            cudaStream_t /*stream*/) {
+            const detail::FDMTInputF32 input{.data   = waterfall.data() +
+                                                       (beam * nchans * ns),
+                                             .nsamps = static_cast<int>(ns),
+                                             .keep   = active_search_keep()};
             return chunk_input(input, t0);
         },
         sink, queue);
@@ -354,19 +357,20 @@ void FDMTCudaEngine::execute_search(std::span<const float> waterfall,
     const gpu_utils::ScopedDevice dev(m_device_id);
     // Default stream, as the host overloads of FDMTBoxcar.
     const Stream queue{};
-    const SizeType ns   = m_plan.get_nsamps();
-    const SizeType rows = m_nbeams * m_plan.get_nchans();
-    float* staged       = thrust::raw_pointer_cast(m_search_in_f32_d.data());
+    const SizeType ns     = m_plan.get_nsamps();
+    const SizeType nchans = m_plan.get_nchans();
+    float* staged         = thrust::raw_pointer_cast(m_search_in_f32_d.data());
     search_float(
-        [&](SizeType t0, SizeType active, cudaStream_t stream) {
-            // Rows of the chunk, m_chunk apart; the previous chunk's
+        [&](SizeType beam, SizeType t0, SizeType active, cudaStream_t stream) {
+            // Rows of one beam's chunk, m_chunk apart; the previous chunk's
             // kernels are ahead of the copy on the same stream.
             copy_rows_to_device(staged, m_chunk * sizeof(float),
-                                waterfall.data() + t0, ns * sizeof(float),
-                                active * sizeof(float), rows, stream);
+                                waterfall.data() + (beam * nchans * ns) + t0,
+                                ns * sizeof(float), active * sizeof(float),
+                                nchans, stream);
             return detail::FDMTInputF32{.data   = staged,
                                         .nsamps = static_cast<int>(m_chunk),
-                                        .keep   = m_search_keep};
+                                        .keep   = active_search_keep()};
         },
         sink, queue);
 }
@@ -383,93 +387,119 @@ void FDMTCudaEngine::search_float(const Source& chunk_at,
     const gpu_utils::ScopedDevice dev(m_device_id);
     const auto stream = to_cuda(queue);
     gpu_utils::ScopedDeviceWork work(m_device_work, stream);
-    for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
-        const SizeType active = std::min(m_chunk, m_plan.get_nsamps() - t0);
-        m_active_valid =
-            t0 < m_valid_nsamps ? std::min(active, m_valid_nsamps - t0) : 0;
-        start(chunk_at(t0, active, stream), m_float_levels, nullptr, active,
-              stream, true);
-        const auto consume = [&](SizeType l, SizeType source) {
-            const auto hist = tree_history(l);
-            sink.consume(
-                l,
-                {
-                    .state =
-                        reinterpret_cast<const float*>(m_levels_d[source].base),
-                    .prev_state = l > 0 ? reinterpret_cast<const float*>(
-                                              m_levels_d[l - 1].base)
-                                        : nullptr,
-                    .history    = hist.in,
-                    .row_stride = m_chunk + (source < m_level_max_extra.size()
-                                                 ? m_level_max_extra[source]
-                                                 : 0),
-                    .beam_stride =
-                        static_cast<SizeType>(level_beam_stride(source)),
-                    .history_stride = static_cast<SizeType>(hist.stride),
-                    .history_base   = static_cast<SizeType>(hist.base),
-                    .nsamps         = m_active,
-                    .sample_begin   = m_chunk_pos,
-                    .history_ring   = hist.ring != kFifoHistory,
-                    .stream         = queue,
-                });
-        };
-        consume(m_current_level, m_current_level);
-        if (m_top_chunk && m_top->target < root) {
-            while (m_current_level < m_top->level) {
-                const SizeType next = m_current_level + 1;
-                execute_iter_device(next, stream, /*regular_only=*/true,
-                                    /*advance_hist=*/true);
-                m_current_level = next;
-            }
-            run_top(reinterpret_cast<float*>(m_levels_d[m_top->target].base),
+    // Rebuild stale histories across all beams once before beam-outer loop.
+    const detail::FDMTInputF32 probe{};
+    if (!use_direct(probe, m_float_levels)) {
+        rebuild_direct_history(stream);
+    }
+    if (!use_top(m_float_levels)) {
+        rebuild_top_history(stream);
+    }
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
+            const SizeType active = std::min(m_chunk, m_plan.get_nsamps() - t0);
+            m_active_valid =
+                t0 < m_valid_nsamps ? std::min(active, m_valid_nsamps - t0) : 0;
+            start(chunk_at(beam, t0, active, stream), m_float_levels, nullptr,
+                  active, stream, true);
+            const auto consume = [&](SizeType l, SizeType source) {
+                const auto hist = tree_history(l);
+                sink.consume(
+                    l, {
+                           .state = reinterpret_cast<const float*>(
+                               m_levels_d[source].base),
+                           .prev_state = l > 0 ? reinterpret_cast<const float*>(
+                                                     m_levels_d[l - 1].base)
+                                               : nullptr,
+                           .history    = hist.in,
+                           .row_stride =
+                               m_chunk + (source < m_level_max_extra.size()
+                                              ? m_level_max_extra[source]
+                                              : 0),
+                           .beam_stride    = 0,
+                           .history_stride = 0,
+                           .history_base   = static_cast<SizeType>(hist.base),
+                           .nsamps         = m_active,
+                           .sample_begin   = m_chunk_pos,
+                           .history_ring   = hist.ring != kFifoHistory,
+                           .beam_begin     = beam,
+                           .beam_count     = 1,
+                           .stream         = queue,
+                       });
+            };
+            consume(m_current_level, m_current_level);
+            if (m_top_chunk && m_top->target < root) {
+                while (m_current_level < m_top->level) {
+                    const SizeType next = m_current_level + 1;
+                    execute_iter_device(next, stream, /*regular_only=*/true,
+                                        /*advance_hist=*/true);
+                    m_current_level = next;
+                }
+                run_top(
+                    reinterpret_cast<float*>(m_levels_d[m_top->target].base),
                     level_beam_stride(m_top->target), static_cast<int>(m_chunk),
                     stream);
+            }
+            const SizeType last = (m_top_chunk && m_top->target == root)
+                                      ? m_top->level
+                                      : root - 1;
+            while (m_current_level < last) {
+                const SizeType next = m_current_level + 1;
+                // The merge kernel may have advanced the regular rows'
+                // rings itself; advance only the rest after the search read
+                // the history.
+                const int coord_begin =
+                    execute_iter_device(next, stream, /*regular_only=*/true,
+                                        /*advance_hist=*/false);
+                m_current_level = next;
+                consume(next, next);
+                advance_tree_history<float>(
+                    reinterpret_cast<const float*>(m_levels_d[next - 1].base),
+                    next, stream, coord_begin);
+            }
+            if (m_top_chunk && m_top->windowed) {
+                run_windowed_top<float>(
+                    stream, [&](SizeType l, const float* st) {
+                        sink.consume(l, windowed_input<float>(l, st, queue));
+                    });
+            } else if (m_top_chunk && m_top->target == root) {
+                // The direct top materialises this chunk's trials.
+                auto* trials = thrust::raw_pointer_cast(m_top->trials.data());
+                const auto trial_stride =
+                    m_plan.get_container().coordinates[root].size() * m_chunk;
+                run_top(trials, static_cast<int64_t>(trial_stride),
+                        static_cast<int>(m_chunk), stream);
+                sink.consume(root, {
+                                       .state             = trials,
+                                       .row_stride        = m_chunk,
+                                       .beam_stride       = 0,
+                                       .nsamps            = m_active,
+                                       .sample_begin      = m_chunk_pos,
+                                       .materialized_root = true,
+                                       .beam_begin        = beam,
+                                       .beam_count        = 1,
+                                       .stream            = queue,
+                                   });
+            } else {
+                consume(root, root - 1);
+                advance_tree_history<float>(
+                    reinterpret_cast<const float*>(m_levels_d[root - 1].base),
+                    root, stream);
+            }
+            m_current_level  = root;
+            m_is_initialized = false;
         }
-        const SizeType last =
-            (m_top_chunk && m_top->target == root) ? m_top->level : root - 1;
-        while (m_current_level < last) {
-            const SizeType next = m_current_level + 1;
-            // The merge kernel may have advanced the regular rows'
-            // rings itself; advance only the rest after the search read
-            // the history.
-            const int coord_begin =
-                execute_iter_device(next, stream, /*regular_only=*/true,
-                                    /*advance_hist=*/false);
-            m_current_level = next;
-            consume(next, next);
-            advance_tree_history<float>(
-                reinterpret_cast<const float*>(m_levels_d[next - 1].base), next,
-                stream, coord_begin);
+        if (beam == 0) {
+            final_cursors = save_cursors();
         }
-        if (m_top_chunk && m_top->windowed) {
-            run_windowed_top<float>(stream, [&](SizeType l, const float* st) {
-                sink.consume(l, windowed_input<float>(l, st, queue));
-            });
-        } else if (m_top_chunk && m_top->target == root) {
-            // The direct top materialises this chunk's trials.
-            auto* trials = thrust::raw_pointer_cast(m_top->trials.data());
-            const auto trial_stride =
-                m_plan.get_container().coordinates[root].size() * m_chunk;
-            run_top(trials, static_cast<int64_t>(trial_stride),
-                    static_cast<int>(m_chunk), stream);
-            sink.consume(root, {
-                                   .state             = trials,
-                                   .row_stride        = m_chunk,
-                                   .beam_stride       = trial_stride,
-                                   .nsamps            = m_active,
-                                   .sample_begin      = m_chunk_pos,
-                                   .materialized_root = true,
-                                   .stream            = queue,
-                               });
-        } else {
-            consume(root, root - 1);
-            advance_tree_history<float>(
-                reinterpret_cast<const float*>(m_levels_d[root - 1].base), root,
-                stream);
-        }
-        m_current_level  = root;
-        m_is_initialized = false;
     }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
     work.mark();
 }
 
@@ -484,15 +514,18 @@ void FDMTCudaEngine::execute_search(DeviceSpan<const uint8_t> waterfall,
     check_packed_inputs(waterfall.size(), nbits,
                         m_nbeams * m_plan.get_dmt_size());
     const gpu_utils::ScopedDevice dev(m_device_id);
-    const FDMTInputPacked full{
-        .data      = waterfall.data(),
-        .row_bytes = static_cast<int>(
-            bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits)),
-        .nbits = static_cast<int>(nbits),
-        .keep  = m_search_keep,
-        .fill  = m_search_fill};
+    const SizeType nchans = m_plan.get_nchans();
+    const SizeType row_bytes =
+        bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
     search_packed(
-        [&](SizeType t0, SizeType /*active*/, cudaStream_t /*stream*/) {
+        [&](SizeType beam, SizeType t0, SizeType /*active*/,
+            cudaStream_t /*stream*/) {
+            const FDMTInputPacked full{.data      = waterfall.data() +
+                                                    (beam * nchans * row_bytes),
+                                       .row_bytes = static_cast<int>(row_bytes),
+                                       .nbits     = static_cast<int>(nbits),
+                                       .keep      = active_search_keep(),
+                                       .fill      = m_search_fill};
             return chunk_input(full, t0);
         },
         nbits, sink, queue);
@@ -513,23 +546,25 @@ void FDMTCudaEngine::execute_search(std::span<const uint8_t> waterfall,
     }
     const gpu_utils::ScopedDevice dev(m_device_id);
     const Stream queue{};
-    const SizeType rows = m_nbeams * m_plan.get_nchans();
+    const SizeType nchans = m_plan.get_nchans();
     const SizeType row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
     const SizeType staged_row =
         bit_pack_utils::packed_row_bytes(m_chunk, nbits);
     uint8_t* staged = thrust::raw_pointer_cast(m_search_in_packed_d.data());
     search_packed(
-        [&](SizeType t0, SizeType active, cudaStream_t stream) {
+        [&](SizeType beam, SizeType t0, SizeType active, cudaStream_t stream) {
             // Chunks start on a whole byte (multiples of 64 samples).
-            copy_rows_to_device(
-                staged, staged_row, waterfall.data() + ((t0 * nbits) / 8),
-                row_bytes, bit_pack_utils::packed_row_bytes(active, nbits),
-                rows, stream);
+            copy_rows_to_device(staged, staged_row,
+                                waterfall.data() + (beam * nchans * row_bytes) +
+                                    ((t0 * nbits) / 8),
+                                row_bytes,
+                                bit_pack_utils::packed_row_bytes(active, nbits),
+                                nchans, stream);
             return FDMTInputPacked{.data      = staged,
                                    .row_bytes = static_cast<int>(staged_row),
                                    .nbits     = static_cast<int>(nbits),
-                                   .keep      = m_search_keep,
+                                   .keep      = active_search_keep(),
                                    .fill      = m_search_fill};
         },
         nbits, sink, queue);
@@ -543,15 +578,31 @@ void FDMTCudaEngine::search_packed(const Source& chunk_at,
     const gpu_utils::ScopedDevice dev(m_device_id);
     const auto stream = to_cuda(queue);
     gpu_utils::ScopedDeviceWork work(m_device_work, stream);
-    if (m_search_u32) {
-        execute_search_int_typed<uint32_t>(
-            chunk_at, thrust::raw_pointer_cast(m_integer32_ring.data()), sink,
-            queue, stream);
-    } else {
-        execute_search_int_typed<uint64_t>(
-            chunk_at, thrust::raw_pointer_cast(m_integer_ring.data()), sink,
-            queue, stream);
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        if (m_search_u32) {
+            execute_search_int_typed<uint32_t>(
+                chunk_at,
+                thrust::raw_pointer_cast(m_integer32_ring.data()) +
+                    (beam * m_ring_size),
+                sink, queue, stream);
+        } else {
+            execute_search_int_typed<uint64_t>(
+                chunk_at,
+                thrust::raw_pointer_cast(m_integer_ring.data()) +
+                    (beam * m_ring_size),
+                sink, queue, stream);
+        }
+        if (beam == 0) {
+            final_cursors = save_cursors();
+        }
     }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
     work.mark();
 }
 
@@ -578,21 +629,19 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
         m_chunk_pos = m_next_pos;
         m_next_pos += m_active;
         // Ping-pong the level-0 history and the FIFOs once per chunk.
-        const int in_half = m_parity ? 1 : 0;
-        m_fifo_in_ptr = thrust::raw_pointer_cast(m_tree_fifo_d[in_half].data());
-        m_fifo_out_ptr =
-            thrust::raw_pointer_cast(m_tree_fifo_d[1 - in_half].data());
-        m_level0_hist_in_ptr = thrust::raw_pointer_cast(
-            (m_parity ? m_history_b_d : m_history_a_d).data());
-        m_level0_hist_out_ptr = thrust::raw_pointer_cast(
-            (m_parity ? m_history_a_d : m_history_b_d).data());
-        m_parity    = !m_parity;
-        auto* state = reinterpret_cast<TInt*>(
+        const int in_half     = m_parity ? 1 : 0;
+        m_fifo_in_ptr         = active_tree_fifo(in_half);
+        m_fifo_out_ptr        = active_tree_fifo(1 - in_half);
+        m_level0_hist_in_ptr  = active_level0_hist(m_parity);
+        m_level0_hist_out_ptr = active_level0_hist(!m_parity);
+        m_parity              = !m_parity;
+        auto* state           = reinterpret_cast<TInt*>(
             thrust::raw_pointer_cast(m_state_internal_d.data()));
         const auto level_ptr = [&](SizeType l) {
-            return state + (l % 2) * m_nbeams * m_half_elems;
+            return state + (l % 2) * m_exec_beams * m_half_elems;
         };
-        const FDMTInputPacked input = chunk_at(t0, m_active, stream);
+        const FDMTInputPacked input =
+            chunk_at(m_active_beam, t0, m_active, stream);
         if (fused > 0) {
             if (m_use_box_smearing) {
                 launch_fused_typed<FDMTMode::kValid, true, FDMTInputPacked,
@@ -624,8 +673,8 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
                         static_cast<int>(shape.ncoords_copy),
                         static_cast<int>(m_half_elems),
                         static_cast<int>(m_half_elems), h_stride, h_base,
-                        m_chunk_pos, 1.0F, static_cast<int>(m_active), m_nbeams,
-                        true, 0, stream);
+                        m_chunk_pos, 1.0F, static_cast<int>(m_active),
+                        m_exec_beams, true, 0, stream);
                 if (fuse_ring) {
                     adv_begin = static_cast<int>(reg_sum);
                 }
@@ -636,12 +685,14 @@ void FDMTCudaEngine::execute_search_int_typed(const Source& chunk_at,
                 fifo ? reinterpret_cast<const TInt*>(m_fifo_in_ptr) : ring;
             detail::FDMTSearchInput in{
                 .row_stride     = m_chunk,
-                .beam_stride    = m_half_elems,
-                .history_stride = fifo ? m_fifo_size : m_ring_size,
+                .beam_stride    = 0,
+                .history_stride = 0,
                 .history_base   = fifo ? 0 : static_cast<SizeType>(h_base),
                 .nsamps         = m_active,
                 .sample_begin   = m_chunk_pos,
                 .history_ring   = !fifo,
+                .beam_begin     = m_active_beam,
+                .beam_count     = m_exec_beams,
                 .stream         = queue,
             };
             if constexpr (std::is_same_v<TInt, uint32_t>) {
@@ -685,17 +736,20 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
     const auto consume     = [&](SizeType l, const TInt* src, const TInt* prev,
                                  int64_t src_beam_stride, bool materialized) {
         const SizeType src_lvl = l == root ? root - 1 : l;
+        (void)src_beam_stride;
         detail::FDMTSearchInput in{
             .row_stride        = m_chunk + (src_lvl < m_level_max_extra.size()
                                                 ? m_level_max_extra[src_lvl]
                                                 : 0),
-            .beam_stride       = static_cast<SizeType>(src_beam_stride),
-            .history_stride    = m_ring_size,
+            .beam_stride       = 0,
+            .history_stride    = 0,
             .history_base      = ring_base_for_level(l),
             .nsamps            = m_active,
             .sample_begin      = m_chunk_pos,
             .materialized_root = materialized,
             .history_ring      = true,
+            .beam_begin        = m_active_beam,
+            .beam_count        = m_exec_beams,
             .stream            = queue,
         };
         if constexpr (std::is_same_v<TInt, uint32_t>) {
@@ -738,7 +792,7 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
                             static_cast<int>(m_half_elems),
                             static_cast<int>(m_half_elems), h_stride, h_base,
                             m_chunk_pos, 1.0F, static_cast<int>(m_active),
-                            m_nbeams, !skewed_mid,
+                            m_exec_beams, !skewed_mid,
                             skewed_mid ? static_cast<int>(m_chunk) : 0, stream);
                 }
             });
@@ -775,13 +829,12 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
         m_next_pos += m_active;
         const int in = m_parity ? 1 : 0;
         if (!m_direct->skewed) {
-            m_direct_win_in =
-                thrust::raw_pointer_cast(m_direct->win[in].data());
-            m_direct_win_out =
-                thrust::raw_pointer_cast(m_direct->win[1 - in].data());
+            m_direct_win_in  = active_direct_win(in);
+            m_direct_win_out = active_direct_win(1 - in);
         }
-        m_parity                    = !m_parity;
-        const FDMTInputPacked input = chunk_at(t0, m_active, stream);
+        m_parity = !m_parity;
+        const FDMTInputPacked input =
+            chunk_at(m_active_beam, t0, m_active, stream);
         with_search_elem<TInt>(levels, [&](auto store_tag) {
             using TStore = decltype(store_tag);
             launch_direct_int<TInt, TStore>(
@@ -839,11 +892,12 @@ void FDMTCudaEngine::execute_search_int_direct(const Source& chunk_at,
     }
 }
 
-void FDMTCudaEngine::ensure_host_staging(SizeType wf_bytes, bool packed) {
+void FDMTCudaEngine::ensure_host_staging(SizeType wf_bytes,
+                                         SizeType dmt_elems,
+                                         bool packed) {
     const SizeType cur_wf_bytes =
         packed ? m_stage_wf_packed_d.size()
                : (m_stage_wf_f32_d.size() * sizeof(float));
-    const SizeType dmt_elems     = m_nbeams * m_plan.get_dmt_size();
     const SizeType dmt_bytes     = dmt_elems * sizeof(float);
     const SizeType cur_dmt_bytes = m_stage_dmt_d.size() * sizeof(float);
     const SizeType add_wf =
@@ -892,13 +946,39 @@ void FDMTCudaEngine::execute(std::span<const float> waterfall_h,
     check_inputs(waterfall_h.size(), dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/false);
-    stage_to_device(m_stage_wf_f32_d, waterfall_h);
-    execute_d(cuda::std::span<const float>(
-                  thrust::raw_pointer_cast(m_stage_wf_f32_d.data()),
-                  waterfall_h.size()),
-              stage_dmt_span(), m_host.stream());
-    copy_result_to_host(dmt_h);
+    const SizeType wf_beam  = m_plan.get_nchans() * m_plan.get_nsamps();
+    const SizeType dmt_beam = m_plan.get_dmt_size();
+    ensure_host_staging(wf_beam * sizeof(float), dmt_beam, /*packed=*/false);
+    const detail::FDMTInputF32 probe{};
+    if (!use_direct(probe, m_float_levels)) {
+        rebuild_direct_history(m_host.stream());
+    }
+    if (!use_top(m_float_levels)) {
+        rebuild_top_history(m_host.stream());
+    }
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        stage_to_device(m_stage_wf_f32_d,
+                        waterfall_h.subspan(beam * wf_beam, wf_beam));
+        const FDMTInputF32 input{
+            .data   = thrust::raw_pointer_cast(m_stage_wf_f32_d.data()),
+            .nsamps = static_cast<int>(m_plan.get_nsamps()),
+        };
+        run_block(input, m_float_levels,
+                  cuda::std::span<float>(
+                      thrust::raw_pointer_cast(m_stage_dmt_d.data()), dmt_beam),
+                  m_host.stream());
+        copy_result_to_host(dmt_h.subspan(beam * dmt_beam, dmt_beam));
+        if (beam == 0) {
+            final_cursors = save_cursors();
+        }
+    }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
 }
 
 void FDMTCudaEngine::execute_d(cuda::std::span<const float> waterfall_d,
@@ -906,11 +986,33 @@ void FDMTCudaEngine::execute_d(cuda::std::span<const float> waterfall_d,
                                cudaStream_t stream) {
     check_root_output();
     check_inputs(waterfall_d.size(), dmt_d.size());
-    const FDMTInputF32 input{
-        .data   = waterfall_d.data(),
-        .nsamps = static_cast<int>(m_plan.get_nsamps()),
-    };
-    run_block(input, m_float_levels, dmt_d, stream);
+    const SizeType wf_beam  = m_plan.get_nchans() * m_plan.get_nsamps();
+    const SizeType dmt_beam = m_plan.get_dmt_size();
+    const detail::FDMTInputF32 probe{};
+    if (!use_direct(probe, m_float_levels)) {
+        rebuild_direct_history(stream);
+    }
+    if (!use_top(m_float_levels)) {
+        rebuild_top_history(stream);
+    }
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        const FDMTInputF32 input{
+            .data   = waterfall_d.data() + (beam * wf_beam),
+            .nsamps = static_cast<int>(m_plan.get_nsamps()),
+        };
+        run_block(input, m_float_levels,
+                  dmt_d.subspan(beam * dmt_beam, dmt_beam), stream);
+        if (beam == 0) {
+            final_cursors = save_cursors();
+        }
+    }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
 }
 
 template <typename Input>
@@ -942,14 +1044,49 @@ void FDMTCudaEngine::execute(std::span<const uint8_t> waterfall_h,
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    // Only the packed bytes cross PCIe (32/nbits times less than float).
-    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/true);
-    stage_to_device(m_stage_wf_packed_d, waterfall_h);
-    execute_d(cuda::std::span<const uint8_t>(
-                  thrust::raw_pointer_cast(m_stage_wf_packed_d.data()),
-                  waterfall_h.size()),
-              nbits, stage_dmt_span(), m_host.stream());
-    copy_result_to_host(dmt_h);
+    const auto row_bytes =
+        bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
+    const SizeType wf_beam  = m_plan.get_nchans() * row_bytes;
+    const SizeType dmt_beam = m_plan.get_dmt_size();
+    // Only the packed bytes of one beam cross PCIe at a time.
+    ensure_host_staging(wf_beam, dmt_beam, /*packed=*/true);
+    const bool float_hist_in_reach =
+        resolve_direct_nonpacked_f32(m_host.stream());
+    const auto& types =
+        (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
+            ? m_int_levels[nbits]
+            : m_float_levels;
+    const FDMTInputPacked probe{
+        .data = nullptr, .row_bytes = 0, .nbits = static_cast<int>(nbits)};
+    if (!use_direct(probe, types)) {
+        rebuild_direct_history(m_host.stream());
+    }
+    if (!use_top(types)) {
+        rebuild_top_history(m_host.stream());
+    }
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        stage_to_device(m_stage_wf_packed_d,
+                        waterfall_h.subspan(beam * wf_beam, wf_beam));
+        const FDMTInputPacked input{
+            .data      = thrust::raw_pointer_cast(m_stage_wf_packed_d.data()),
+            .row_bytes = static_cast<int>(row_bytes),
+            .nbits     = static_cast<int>(nbits)};
+        run_block(input, types,
+                  cuda::std::span<float>(
+                      thrust::raw_pointer_cast(m_stage_dmt_d.data()), dmt_beam),
+                  m_host.stream());
+        copy_result_to_host(dmt_h.subspan(beam * dmt_beam, dmt_beam));
+        if (beam == 0) {
+            final_cursors = save_cursors();
+        }
+    }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
 }
 
 template <typename T>
@@ -966,7 +1103,7 @@ void FDMTCudaEngine::copy_result_to_host(std::span<float> dmt_h) {
     std::vector<gpu_host::ChunkedStager::Segment> segs;
     segs.push_back({dmt_h.data(),
                     thrust::raw_pointer_cast(m_stage_dmt_d.data()),
-                    m_nbeams * m_plan.get_dmt_size() * sizeof(float)});
+                    dmt_h.size_bytes()});
     m_host.to_host(segs);
 }
 
@@ -978,16 +1115,39 @@ void FDMTCudaEngine::execute_d(cuda::std::span<const uint8_t> waterfall_d,
     check_packed_inputs(waterfall_d.size(), nbits, dmt_d.size());
     const auto row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
-    const FDMTInputPacked input{.data      = waterfall_d.data(),
-                                .row_bytes = static_cast<int>(row_bytes),
-                                .nbits     = static_cast<int>(nbits)};
+    const SizeType wf_beam         = m_plan.get_nchans() * row_bytes;
+    const SizeType dmt_beam        = m_plan.get_dmt_size();
     const bool float_hist_in_reach = resolve_direct_nonpacked_f32(stream);
-    run_block(
-        input,
+    const auto& types =
         (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
             ? m_int_levels[nbits]
-            : m_float_levels,
-        dmt_d, stream);
+            : m_float_levels;
+    const FDMTInputPacked probe{
+        .data = nullptr, .row_bytes = 0, .nbits = static_cast<int>(nbits)};
+    if (!use_direct(probe, types)) {
+        rebuild_direct_history(stream);
+    }
+    if (!use_top(types)) {
+        rebuild_top_history(stream);
+    }
+    const StreamCursors saved   = save_cursors();
+    StreamCursors final_cursors = saved;
+    for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+        restore_cursors(saved);
+        m_active_beam = beam;
+        m_exec_beams  = 1;
+        const FDMTInputPacked input{.data =
+                                        waterfall_d.data() + (beam * wf_beam),
+                                    .row_bytes = static_cast<int>(row_bytes),
+                                    .nbits     = static_cast<int>(nbits)};
+        run_block(input, types, dmt_d.subspan(beam * dmt_beam, dmt_beam),
+                  stream);
+        if (beam == 0) {
+            final_cursors = save_cursors();
+        }
+    }
+    m_active_beam = 0;
+    restore_cursors(final_cursors);
 }
 
 void FDMTCudaEngine::execute(DeviceSpan<const float> d_waterfall,
@@ -1039,7 +1199,8 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
     check_inputs(waterfall_h.size(), dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/false);
+    ensure_host_staging(waterfall_h.size_bytes(), dmt_h.size(),
+                        /*packed=*/false);
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     reset_impl(cuda::std::span<const float>(
                    thrust::raw_pointer_cast(m_stage_wf_f32_d.data()),
@@ -1058,7 +1219,8 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    ensure_host_staging(waterfall_h.size_bytes(), /*packed=*/true);
+    ensure_host_staging(waterfall_h.size_bytes(), dmt_h.size(),
+                        /*packed=*/true);
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
     reset_impl(cuda::std::span<const uint8_t>(
                    thrust::raw_pointer_cast(m_stage_wf_packed_d.data()),
@@ -1094,6 +1256,9 @@ void FDMTCudaEngine::reset_impl(cuda::std::span<const uint8_t> d_waterfall,
     check_root_output();
     check_stepper_block();
     check_packed_inputs(d_waterfall.size(), nbits, d_dmt.size());
+    ensure_stepper_state();
+    m_active_beam = 0;
+    m_exec_beams  = m_nbeams;
     const auto row_bytes =
         bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits);
     const FDMTInputPacked input{.data      = d_waterfall.data(),
@@ -1109,6 +1274,9 @@ void FDMTCudaEngine::reset_impl(cuda::std::span<const float> d_waterfall,
     check_root_output();
     check_stepper_block();
     check_inputs(d_waterfall.size(), d_dmt.size());
+    ensure_stepper_state();
+    m_active_beam = 0;
+    m_exec_beams  = m_nbeams;
     const FDMTInputF32 input{
         .data   = d_waterfall.data(),
         .nsamps = static_cast<int>(m_plan.get_nsamps()),
@@ -1178,7 +1346,7 @@ void FDMTCudaEngine::launch_advance_tree_history(
     const dim3 block(kAdvanceWarps * 32);
     const dim3 grid((count + kAdvanceWarps - 1) / kAdvanceWarps,
                     (max_offset + kAdvanceSegment - 1) / kAdvanceSegment,
-                    m_nbeams);
+                    m_exec_beams);
     gpu_utils::check_kernel_launch_params(grid, block);
     kernel_advance_tree_history<TIn, THist><<<grid, block, 0, stream>>>(
         in_ptr, coords, hist_in, hist_out, count, in_state_nelements,
@@ -1344,7 +1512,7 @@ void FDMTCudaEngine::launch_fused_kernel(const Input& input,
         valid ? static_cast<int>((m_active + f.tile - 1) / f.tile) : f.ntiles;
     const dim3 grid_size(static_cast<unsigned>(ntiles),
                          static_cast<unsigned>(f.ngroups),
-                         static_cast<unsigned>(m_nbeams));
+                         static_cast<unsigned>(m_exec_beams));
     const dim3 block_size(kFusedThreads);
     gpu_utils::check_kernel_launch_params(grid_size, block_size);
     auto args   = f.args;
@@ -1396,13 +1564,14 @@ void FDMTCudaEngine::layout_levels(const std::vector<Elem>& types, float* dmt) {
     const SizeType niters = m_plan.get_niters();
     auto* internal        = reinterpret_cast<std::byte*>(
         thrust::raw_pointer_cast(m_state_internal_d.data()));
-    const SizeType half = m_nbeams * m_half_elems * sizeof(float);
+    const SizeType half = m_exec_beams * m_half_elems * sizeof(float);
     for (SizeType l = 0; l < niters; ++l) {
         m_levels_d[l] = {.base = internal + ((l % 2) * half), .type = types[l]};
     }
     if (m_top && m_top->windowed) {
         m_levels_d[m_top->level].base = reinterpret_cast<std::byte*>(
-            thrust::raw_pointer_cast(m_top->win_top.data()));
+            thrust::raw_pointer_cast(m_top->win_top.data()) +
+            (m_active_beam * m_top->win_top_elems * top_words()));
     }
     m_levels_d[niters] = {.base = reinterpret_cast<std::byte*>(dmt),
                           .type = Elem::kF32};
@@ -1459,19 +1628,15 @@ void FDMTCudaEngine::start(const Input& input,
         // its slots follow the stream position.
         const int in = m_parity ? 1 : 0;
         if (m_direct && !m_direct->skewed) {
-            m_direct_win_in =
-                thrust::raw_pointer_cast(m_direct->win[in].data());
-            m_direct_win_out =
-                thrust::raw_pointer_cast(m_direct->win[1 - in].data());
+            m_direct_win_in  = active_direct_win(in);
+            m_direct_win_out = active_direct_win(1 - in);
         }
-        m_fifo_in_ptr  = thrust::raw_pointer_cast(m_tree_fifo_d[in].data());
-        m_fifo_out_ptr = thrust::raw_pointer_cast(m_tree_fifo_d[1 - in].data());
-        m_level0_hist_in_ptr = thrust::raw_pointer_cast(
-            (m_parity ? m_history_b_d : m_history_a_d).data());
-        m_level0_hist_out_ptr = thrust::raw_pointer_cast(
-            (m_parity ? m_history_a_d : m_history_b_d).data());
-        m_parity    = !m_parity;
-        m_chunk_pos = m_next_pos;
+        m_fifo_in_ptr         = active_tree_fifo(in);
+        m_fifo_out_ptr        = active_tree_fifo(1 - in);
+        m_level0_hist_in_ptr  = active_level0_hist(m_parity);
+        m_level0_hist_out_ptr = active_level0_hist(!m_parity);
+        m_parity              = !m_parity;
+        m_chunk_pos           = m_next_pos;
         m_next_pos += active;
     }
 
@@ -1568,6 +1733,8 @@ FDMTCudaEngine::windowed_input(SizeType l, const T* state, Stream queue) const {
         .nsamps            = m_active,
         .sample_begin      = m_chunk_pos,
         .materialized_root = true,
+        .beam_begin        = m_active_beam,
+        .beam_count        = m_exec_beams,
         .stream            = queue,
     };
     if constexpr (std::is_same_v<T, float>) {
@@ -1665,13 +1832,13 @@ int FDMTCudaEngine::execute_iter_typed(const TIn* __restrict__ in_ptr,
             in_ptr, out_ptr, coords_sum_cur, coords_copy_cur, hist.in, nsamps,
             ncoords_sum_cur, ncoords_copy_cur, in_state_nelements,
             out_state_nelements, hist.stride, hist.base, hist.ring, m_int_unit,
-            active, m_nbeams, false, 0, stream);
+            active, m_exec_beams, false, 0, stream);
     } else if (m_mode == FDMTMode::kRoll) {
         (void)launch_execute_iter<FDMTMode::kRoll, TIn, TOut>(
             in_ptr, out_ptr, coords_sum_cur, coords_copy_cur, hist.in, nsamps,
             ncoords_sum_cur, ncoords_copy_cur, in_state_nelements,
             out_state_nelements, hist.stride, hist.base, hist.ring, m_int_unit,
-            active, m_nbeams, false, 0, stream);
+            active, m_exec_beams, false, 0, stream);
     } else {
         const bool skewed_mid =
             m_direct && m_direct->skewed && m_top && next_level <= m_top->level;
@@ -1682,7 +1849,7 @@ int FDMTCudaEngine::execute_iter_typed(const TIn* __restrict__ in_ptr,
             in_ptr, out_ptr, coords_sum_cur, coords_copy_cur,
             skewed_mid ? nullptr : hist.in, nsamps, ncoords_sum_cur,
             ncoords_copy_cur, in_state_nelements, out_state_nelements,
-            hist.stride, hist.base, hist.ring, m_int_unit, active, m_nbeams,
+            hist.stride, hist.base, hist.ring, m_int_unit, active, m_exec_beams,
             allow_fuse, skewed_mid ? static_cast<int>(m_chunk) : 0, stream);
 
         fused_coords = (skewed_mid || fuse_ring) ? ncoords_sum_cur : 0;
@@ -1765,7 +1932,7 @@ void FDMTCudaEngine::initialise_device(const Input& waterfall_d,
     const int threads     = nsamps <= 256 ? 256 : (nsamps <= 512 ? 512 : 1024);
     const dim3 block_size = dim3(threads, 1);
     const dim3 grid_size =
-        dim3((nsamps + block_size.x - 1) / block_size.x, nsubs, m_nbeams);
+        dim3((nsamps + block_size.x - 1) / block_size.x, nsubs, m_exec_beams);
     gpu_utils::check_kernel_launch_params(grid_size, block_size);
 
     const auto launch = [&](auto mode_tag, auto smear_tag) {
@@ -1813,7 +1980,7 @@ void FDMTCudaEngine::advance_level0_history(const Input& waterfall_d,
         const dim3 block_hist = dim3(256, 1);
         const dim3 grid_hist =
             dim3((dt_max_final + block_hist.x - 1) / block_hist.x,
-                 std::min(nsubs, kMaxGridY), m_nbeams);
+                 std::min(nsubs, kMaxGridY), m_exec_beams);
         gpu_utils::check_kernel_launch_params(grid_hist, block_hist);
         kernel_advance_history_window<Input>
             <<<grid_hist, block_hist, 0, stream>>>(

@@ -73,6 +73,24 @@ public:
     [[nodiscard]] uint64_t search_latency() const noexcept override {
         return m_fdmt->search_latency();
     }
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        return m_fdmt->beam_state_bytes();
+    }
+    [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override {
+        return m_fdmt->default_beam_scalars();
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_fdmt->beam_state_layout_hash();
+    }
+    void import_beam_state(const void* src,
+                           const BeamScalars& sc,
+                           Stream s) override {
+        m_fdmt->import_beam_state(src, sc, s);
+    }
+    void
+    export_beam_state(void* dst, BeamScalars& sc, Stream s) const override {
+        m_fdmt->export_beam_state(dst, sc, s);
+    }
 
 private:
     std::unique_ptr<FDMTEngine> m_fdmt;
@@ -108,6 +126,9 @@ public:
     [[nodiscard]] bool stages_host_input() const noexcept override {
         return m_fft->stages_host_input();
     }
+    [[nodiscard]] SizeType host_staging_bytes() const noexcept override {
+        return m_fft->host_staging_bytes();
+    }
     [[nodiscard]] bool packed_float_search() const noexcept override {
         return m_fft->search_nbits() != 32;
     }
@@ -135,6 +156,24 @@ public:
     }
     [[nodiscard]] std::string selected_path() const override {
         return m_fft->selected_path();
+    }
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        return m_fft->beam_state_bytes();
+    }
+    [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override {
+        return m_fft->default_beam_scalars();
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_fft->beam_state_layout_hash();
+    }
+    void import_beam_state(const void* src,
+                           const BeamScalars& sc,
+                           Stream s) override {
+        m_fft->import_beam_state(src, sc, s);
+    }
+    void
+    export_beam_state(void* dst, BeamScalars& sc, Stream s) const override {
+        m_fft->export_beam_state(dst, sc, s);
     }
 
 private:

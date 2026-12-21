@@ -1010,9 +1010,9 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
     const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     if (m_driver->stages_host_input()) {
-        // The transform copies each chunk into its own reserved buffer.
+        // The transform copies each chunk or beam into its own staging buffer.
         (void)run_search({}, m_plan.get_nsamps(), [&] {
-            if (!keep_rows({})) {
+            if (m_keep_in_transform && !keep_rows({})) {
                 throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                        "): host staging "
                                        "without kept rows");
@@ -1418,8 +1418,123 @@ void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
     work.mark();
 }
 
+SizeType FDMTBoxcarCudaEngine::beam_state_bytes() const noexcept {
+    SizeType bytes = m_driver->beam_state_bytes();
+    const auto add = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        bytes += (v.size() / m_beams) * sizeof(ElemT);
+    };
+    add(m_carry_d);
+    add(m_integer_carry);
+    add(m_integer_carry32);
+    add(m_peaks_d);
+    add(m_open_d);
+    add(m_kadane_fc_d);
+    add(m_kadane_ic_d);
+    add(m_lag_f32_d);
+    add(m_lag_i32_d);
+    return bytes;
+}
+
+BeamScalars FDMTBoxcarCudaEngine::default_beam_scalars() const noexcept {
+    BeamScalars sc = m_driver->default_beam_scalars();
+    sc.words[16]   = 0;          // m_position
+    sc.words[17]   = UINT64_MAX; // m_search_stop
+    sc.words[18]   = UINT64_MAX; // *m_oldest_h
+    return sc;
+}
+
+uint64_t FDMTBoxcarCudaEngine::beam_state_layout_hash() const noexcept {
+    BeamLayoutHasher h;
+    h.mix_u64(0x424F58475055ULL);
+    h.mix_u64(m_driver->beam_state_layout_hash());
+    h.mix_u64(m_rows.size());
+    h.mix_u64(m_filters);
+    h.mix_u64(m_peak_count);
+    h.mix_u64(static_cast<uint64_t>(m_config.screen_mode));
+    h.mix_u64(m_config.input_nbits);
+    h.mix_u64(m_prefix32 ? 1ULL : 0ULL);
+    h.mix_u64(m_kadane_fallback ? 1ULL : 0ULL);
+    h.mix_u64(m_kadane_int32 ? 1ULL : 0ULL);
+    h.mix_u64(m_any_edge_lag ? 1ULL : 0ULL);
+    h.mix_u64(beam_state_bytes());
+    return h.h;
+}
+
+void FDMTBoxcarCudaEngine::import_beam_state(const void* src,
+                                             const BeamScalars& sc,
+                                             Stream queue) {
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream        = static_cast<cudaStream_t>(queue.native);
+    const auto* p            = static_cast<const uint8_t*>(src);
+    const SizeType drv_bytes = m_driver->beam_state_bytes();
+    m_driver->import_beam_state(p, sc, queue);
+    p += drv_bytes;
+    const auto copy_in = [&](auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                raw(v), p, b, cudaMemcpyDeviceToDevice, stream));
+            p += b;
+        }
+    };
+    copy_in(m_carry_d);
+    copy_in(m_integer_carry);
+    copy_in(m_integer_carry32);
+    copy_in(m_peaks_d);
+    copy_in(m_open_d);
+    copy_in(m_kadane_fc_d);
+    copy_in(m_kadane_ic_d);
+    copy_in(m_lag_f32_d);
+    copy_in(m_lag_i32_d);
+    m_position    = sc.words[16];
+    m_search_stop = sc.words[17];
+    if (m_oldest_h.data() != nullptr) {
+        *m_oldest_h.data() = sc.words[18];
+    }
+    m_driver->set_valid_nsamps(std::numeric_limits<SizeType>::max());
+}
+
+void FDMTBoxcarCudaEngine::export_beam_state(void* dst,
+                                             BeamScalars& sc,
+                                             Stream queue) const {
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto stream        = static_cast<cudaStream_t>(queue.native);
+    sc                       = {};
+    auto* p                  = static_cast<uint8_t*>(dst);
+    const SizeType drv_bytes = m_driver->beam_state_bytes();
+    m_driver->export_beam_state(p, sc, queue);
+    p += drv_bytes;
+    const auto copy_out = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                p, raw(v), b, cudaMemcpyDeviceToDevice, stream));
+            p += b;
+        }
+    };
+    copy_out(m_carry_d);
+    copy_out(m_integer_carry);
+    copy_out(m_integer_carry32);
+    copy_out(m_peaks_d);
+    copy_out(m_open_d);
+    copy_out(m_kadane_fc_d);
+    copy_out(m_kadane_ic_d);
+    copy_out(m_lag_f32_d);
+    copy_out(m_lag_i32_d);
+    sc.words[16] = m_position;
+    sc.words[17] = m_search_stop;
+    sc.words[18] =
+        m_oldest_h.data() != nullptr ? *m_oldest_h.data() : UINT64_MAX;
+}
+
 void FDMTBoxcarCudaEngine::consume(SizeType level,
                                    const FDMTSearchInput& input) {
+    if (input.nsamps == 0) {
+        return;
+    }
     for (const auto& g : m_level_groups) {
         if (g.level != level) {
             continue;
@@ -1429,10 +1544,17 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
         if (rc == 0) {
             continue;
         }
-        const LevelGroup sub{
-            .level = g.level, .row_begin = g.row_begin + r0, .row_count = rc};
+        const LevelGroup sub{.level         = g.level,
+                             .row_begin     = g.row_begin + r0,
+                             .row_count     = rc,
+                             .ring_may_wrap = g.ring_may_wrap};
         const SizeType beams =
-            std::min(input.beam_count, m_beams - input.beam_begin);
+            input.beam_begin < m_beams
+                ? std::min(input.beam_count, m_beams - input.beam_begin)
+                : SizeType{0};
+        if (beams == 0) {
+            continue;
+        }
         const dim3 grid(sub.row_count * beams);
         const dim3 block(m_block_threads);
         gpu_utils::check_kernel_launch_params(grid, block);
@@ -1441,6 +1563,9 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
             if (m_config.input_nbits == 32) {
                 launch_score_kadane<float>(input, sub, grid, block,
                                            raw(m_carry_d));
+            } else if (m_prefix32) {
+                launch_score_kadane<uint32_t, uint32_t>(input, sub, grid, block,
+                                                        raw(m_integer_carry32));
             } else if (!m_integer_carry32.empty()) {
                 launch_score_kadane<uint64_t, uint32_t>(input, sub, grid, block,
                                                         raw(m_integer_carry32));
@@ -1493,6 +1618,7 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
         (m_kadane_ic_d.size() * sizeof(int32_t)) +
         (m_lag_f32_d.size() * sizeof(kadane::LagWindow<float>)) +
         (m_lag_i32_d.size() * sizeof(kadane::LagWindow<int32_t>));
+    const SizeType drv_staging = m_driver->host_staging_bytes();
     return {
         .plan  = fdmt.plan + host_plan + (m_rows_d.size() * sizeof(BoxcarRow)) +
                  (m_widths_d.size() * sizeof(uint32_t)) +
@@ -1512,7 +1638,8 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
                    kadane_hist_d,
         .peaks   = (m_peaks_d.size() * sizeof(BoxcarPeak)) + m_open_d.size(),
         .workspace =
-            fdmt.workspace + (m_per_dm_d.size() * sizeof(uint64_t)) +
+            (fdmt.workspace - drv_staging) +
+            (m_per_dm_d.size() * sizeof(uint64_t)) +
             (m_per_dm_wide_d.size() * sizeof(uint64_t)) +
             (m_ring_d.size() * sizeof(uint64_t)) + sizeof(CandidateCounts) +
             (m_row_detected_d.size() * sizeof(uint64_t)) +
@@ -1528,7 +1655,8 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
                       (sizeof(KeepSelect) * m_bright_sel_d.size()) +
                       (m_bright_hist_d.size() * sizeof(uint64_t)) +
                       (m_bright_tasks_d.size() * sizeof(KeepBlockTask)),
-        .staging    = (m_input_d.size() * sizeof(float)) + m_keep_d.size(),
+        .staging =
+            (m_input_d.size() * sizeof(float)) + m_keep_d.size() + drv_staging,
         .host = host_plan + (m_slots.size() * slot_floats() * sizeof(float)) +
                 (m_candidates_h.size() * sizeof(RawCandidate)) +
                 (m_plane_counts_h.size() * sizeof(CandidateCounts))};

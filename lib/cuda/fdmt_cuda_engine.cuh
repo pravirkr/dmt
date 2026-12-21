@@ -207,7 +207,8 @@ public:
     // max_memory_bytes (with free-memory precheck) and reused, so steady-state
     // host calls allocate nothing (device-memory callers never pay for them).
     // Transfers and the block's kernels run on m_host.stream().
-    void ensure_host_staging(SizeType wf_bytes, bool packed);
+    void
+    ensure_host_staging(SizeType wf_bytes, SizeType dmt_elems, bool packed);
 
     template <typename T>
     void stage_to_device(thrust::device_vector<T>& dst, std::span<const T> src);
@@ -378,6 +379,20 @@ public:
     void save_history(std::span<float> out) const override;
 
     void load_history(std::span<const float> in) override;
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    [[nodiscard]] Stream beam_host_stream() noexcept override {
+        return Stream{m_host.stream()};
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s) const override;
 
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
@@ -620,6 +635,7 @@ private:
         /// `level` whole (words of top_words()), and per searched level the
         /// rows' emission offsets and lags (FDMTSearchInput::row_offset).
         bool windowed{false};
+        SizeType win_top_elems{0}; ///< per-beam elements of win_top (in T)
         gpu_utils::PlannedVector<float> win_top;
         /// Rows of win_top with a carried spread: window start, spread.
         gpu_utils::PlannedVector<SizeType> carry_off;
@@ -667,6 +683,95 @@ private:
         std::byte* base{nullptr};
         Elem type{Elem::kF32};
     };
+
+    // Beam-slabbed execution: execute() and execute_search() run 1 beam at a
+    // time (m_exec_beams = 1) with persistent per-beam rings offset by
+    // m_active_beam; stepper reset() uses m_exec_beams = m_nbeams.
+    SizeType m_active_beam{0};
+    SizeType m_exec_beams{1};
+
+    struct StreamCursors {
+        bool parity{false};
+        uint64_t next_pos{0};
+        SizeType direct_nbits{0};
+        uint64_t direct_f32_until{0};
+        bool direct_f32_dirty{false};
+        bool direct_f32_has_nonpacked{false};
+        SizeType direct_filled{0};
+        bool direct_stale{false};
+        SizeType top_filled{0};
+        bool top_stale{false};
+    };
+
+    [[nodiscard]] StreamCursors save_cursors() const noexcept {
+        return {
+            .parity                   = m_parity,
+            .next_pos                 = m_next_pos,
+            .direct_nbits             = m_direct_nbits,
+            .direct_f32_until         = m_direct_f32_until,
+            .direct_f32_dirty         = m_direct_f32_dirty,
+            .direct_f32_has_nonpacked = m_direct_f32_has_nonpacked,
+            .direct_filled            = m_direct_filled,
+            .direct_stale             = m_direct_stale,
+            .top_filled               = m_top_filled,
+            .top_stale                = m_top_stale,
+        };
+    }
+
+    void restore_cursors(const StreamCursors& c) noexcept {
+        m_parity                   = c.parity;
+        m_next_pos                 = c.next_pos;
+        m_direct_nbits             = c.direct_nbits;
+        m_direct_f32_until         = c.direct_f32_until;
+        m_direct_f32_dirty         = c.direct_f32_dirty;
+        m_direct_f32_has_nonpacked = c.direct_f32_has_nonpacked;
+        m_direct_filled            = c.direct_filled;
+        m_direct_stale             = c.direct_stale;
+        m_top_filled               = c.top_filled;
+        m_top_stale                = c.top_stale;
+    }
+
+    [[nodiscard]] const uint8_t* active_search_keep() const noexcept {
+        return m_search_keep != nullptr
+                   ? m_search_keep + (m_active_beam * m_plan.get_nchans())
+                   : nullptr;
+    }
+
+    [[nodiscard]] float* active_level0_hist(bool alt) noexcept {
+        auto& v = alt ? m_history_b_d : m_history_a_d;
+        return v.empty() ? nullptr
+                         : thrust::raw_pointer_cast(v.data()) +
+                               (m_active_beam * m_plan.get_history_size());
+    }
+
+    [[nodiscard]] float* active_tree_fifo(int half) noexcept {
+        auto& v = m_tree_fifo_d[half];
+        return v.empty() ? nullptr
+                         : thrust::raw_pointer_cast(v.data()) +
+                               (m_active_beam * m_fifo_size * top_words());
+    }
+
+    [[nodiscard]] float* active_direct_win(int half) noexcept {
+        auto& v = m_direct->win[half];
+        return v.empty() ? nullptr
+                         : thrust::raw_pointer_cast(v.data()) +
+                               (m_active_beam * m_plan.get_nchans() *
+                                static_cast<SizeType>(m_direct->window));
+    }
+
+    template <typename TRing> [[nodiscard]] TRing* active_top_ring() noexcept {
+        return reinterpret_cast<TRing*>(
+                   thrust::raw_pointer_cast(m_top->ring.data())) +
+               (m_active_beam * static_cast<SizeType>(m_top->ring_size));
+    }
+
+    void ensure_stepper_state() {
+        const SizeType need = ((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
+                              m_nbeams * m_half_elems;
+        if (m_state_internal_d.size() < need) {
+            m_state_internal_d.resize(need, 0.0F);
+        }
+    }
 
     // Stepper state
     bool m_is_initialized{false};
@@ -837,8 +942,12 @@ private:
         if (m_direct && m_direct->skewed && m_top && level <= m_top->level) {
             return {nullptr, nullptr, 0, 0, m_chunk_pos};
         }
-        auto* ring = const_cast<float*>( // NOLINT: device buffer, host const
-            thrust::raw_pointer_cast(m_tree_ring_d.data()));
+        auto* ring =
+            m_tree_ring_d.empty()
+                ? nullptr
+                : const_cast<float*>( // NOLINT: device buffer, host const
+                      thrust::raw_pointer_cast(m_tree_ring_d.data())) +
+                      (m_active_beam * m_ring_size);
         return {ring, ring, static_cast<int64_t>(m_ring_size),
                 static_cast<int64_t>(ring_base_for_level(level)), m_chunk_pos};
     }
@@ -1055,25 +1164,28 @@ private:
     template <typename T> [[nodiscard]] T* state_level_ptr(SizeType l) {
         if (m_top && m_top->windowed && l == m_top->level) {
             return reinterpret_cast<T*>(
-                thrust::raw_pointer_cast(m_top->win_top.data()));
+                       thrust::raw_pointer_cast(m_top->win_top.data())) +
+                   (m_active_beam * m_top->win_top_elems);
         }
         return reinterpret_cast<T*>(
                    thrust::raw_pointer_cast(m_state_internal_d.data())) +
-               ((l % 2) * m_nbeams * m_half_elems);
+               ((l % 2) * m_exec_beams * m_half_elems);
     }
     /// Pointer to level l's half in m_state_internal_d for packed integer
-    /// search, where half l%2 always starts at byte offset (l%2)*nbeams*
+    /// search, where half l%2 always starts at byte offset (l%2)*exec_beams*
     /// m_half_elems*sizeof(TInt) so mixed narrow (u8/u16) and TInt levels
     /// never overlap.
     template <typename T, typename TInt>
     [[nodiscard]] T* search_level_ptr(SizeType l) {
         if (m_top && m_top->windowed && l == m_top->level) {
             return reinterpret_cast<T*>(
-                thrust::raw_pointer_cast(m_top->win_top.data()));
+                       thrust::raw_pointer_cast(m_top->win_top.data())) +
+                   (m_active_beam * m_top->win_top_elems);
         }
         auto* base = reinterpret_cast<TInt*>(
             thrust::raw_pointer_cast(m_state_internal_d.data()));
-        return reinterpret_cast<T*>(base + ((l % 2) * m_nbeams * m_half_elems));
+        return reinterpret_cast<T*>(base +
+                                    ((l % 2) * m_exec_beams * m_half_elems));
     }
     template <typename TInt, typename Fn>
     void with_search_elem(SizeType l, Fn&& fn) const {

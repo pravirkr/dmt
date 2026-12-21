@@ -344,7 +344,8 @@ DMT_H void unpack_row_subbyte(const uint8_t* __restrict__ row,
             }
         }
         if (b < nfull) {
-            const SizeType rem_bytes = nfull - b;
+            const SizeType rem_bytes =
+                (nfull - b) < kStripBytes ? (nfull - b) : (kStripBytes - 1);
             const SizeType rem_samps = rem_bytes * kPerByte;
             unpack_bytes_u8<NBITS>(row + b, rem_bytes, tmp);
             T* dst = out + (b * kPerByte);

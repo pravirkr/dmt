@@ -141,6 +141,7 @@ public:
 
     /// Enqueues pageable @p src -> device @p dst on stream().
     void to_device(void* dst, const void* src, SizeType bytes) {
+        const gpu_utils::ScopedDevice dev(m_device_id);
         init();
         gpu_utils::check_gpu_call(
             cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m_stream),
@@ -152,6 +153,7 @@ public:
     /// buffers hold the data. A worker issues each chunk's device copy one
     /// chunk ahead of draining it.
     void to_host(std::span<const Segment> segs) {
+        const gpu_utils::ScopedDevice dev(m_device_id);
         init();
         SizeType total = 0;
         for (const auto& sg : segs) {
@@ -231,6 +233,7 @@ private:
         if (m_done[0] != nullptr) {
             return;
         }
+        const gpu_utils::ScopedDevice dev(m_device_id);
         for (int b = 0; b < kBuffers; ++b) {
             m_pin[b].reserve(kChunkBytes);
             gpu_utils::check_gpu_call(

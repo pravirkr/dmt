@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -110,6 +111,11 @@ struct DDMTFFTMemoryEstimate {
     SizeType max_memory_bytes{0};
     /// Human-readable transform path selected for this configuration.
     std::string selected_path;
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU: device bytes lazily allocated on first host/pinned BeamState swap
+    /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
+    SizeType beam_swap_slots_bytes{0};
 };
 
 /// @brief Parses "auto", "brute" or "nufft".
@@ -333,6 +339,74 @@ public:
     /// @brief Device-memory analogues (GPU backends).
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
+
+    // ---- Swappable per-beam streaming state API (requires nbeams == 1) ----
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+    void reset_history(BeamState& state);
+    [[nodiscard]] SizeType get_output_nsamps(const BeamState& state,
+                                             SizeType input_nsamps) const;
+
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nsamps,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nsamps,
+                            std::span<float> dmt,
+                            BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nsamps,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nsamps,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nsamps,
+                                  std::span<float> dmts,
+                                  std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nsamps,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nsamps,
+                             DeviceSpan<float> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
 private:
     class Impl;

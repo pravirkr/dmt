@@ -162,11 +162,12 @@ frequency, then `2**k - 1` staggered ones if `subband_depth >= k`.
   increase within a block and step back at the next one. This rectangular
   layout is deliberate; sort the rows, or search each block, where a single
   increasing DM axis is needed.
-- **Packed cold start with `skip_cold_prefix=False`.** Before the first
-  sample of a stream, packed input is padded with code 0 while float input
-  is padded with 0.0, so on packed input the cold windows (those reaching
-  before the stream's start) carry a bias of `-input_mean` per missing
-  sample. The default `skip_cold_prefix=True` never searches those windows.
+- **Packed cold start with `skip_cold_prefix=False`.** In both `FDMTBoxcar`
+  and `FDMTFFTBoxcar`, before the first sample of a stream, packed input is
+  padded with code 0 while float input is padded with 0.0, so on packed input
+  the cold windows (those reaching before the stream's start) carry a bias of
+  `-input_mean` per missing sample. The default `skip_cold_prefix=True` never
+  searches those windows.
 - **`DDMTPlan` delays are lazy.** `DDMTPlan` evaluates delays on the fly
   (`delay()`, `max_delay`) and only materializes `delay_table` on demand; both
   `DDMT` and `SDMT` accept unsorted custom DM grids on CPU and GPU. See

@@ -6,8 +6,10 @@
  * (FDMT-FFT).
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,6 +18,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -569,6 +572,107 @@ public:
     /// @brief Device-memory analogues (GPU backends), enqueued on @p stream.
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    /// Persistent numeric state payload size in bytes for one BeamState.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// Allocate a freshly initialized BeamState for this engine (nbeams == 1).
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Allocate `n` freshly initialized BeamStates (nbeams == 1).
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Restore a BeamState from bytes produced by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Reset a single BeamState back to cold start (clears ended()).
+    void reset_history(BeamState& state);
+
+    /// Single-beam execute overloads using an external BeamState.
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nbits,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nbits,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nbits,
+                            std::span<float> dmt,
+                            BeamState& state);
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nbits,
+                            DeviceSpan<float> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    /// Single-beam execute_tail overloads using an external BeamState.
+    void execute_tail(std::span<const float> waterfall,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(std::span<const uint8_t> waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(DeviceSpan<const float> d_waterfall,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+    void execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+
+    /// Batched execution across independent BeamStates.
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nbits,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nbits,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nbits,
+                                  std::span<float> dmts,
+                                  std::span<BeamState* const> states);
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nbits,
+                             DeviceSpan<float> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
 private:
     class Impl;

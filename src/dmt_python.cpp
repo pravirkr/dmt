@@ -90,6 +90,7 @@ PYBIND11_MODULE(libdmt, mod) { // NOLINT
         ``git_dirty``), compiler and flags, build type, GPU toolkit, FFTW and
         OpenMP versions. Store it with any result produced by this build.
         )doc");
+    dmt::bind_beam_state(mod);
     dmt::bind_plans(mod);
     dmt::bind_fdmt(mod);
     dmt::bind_fdmt_boxcar(mod);

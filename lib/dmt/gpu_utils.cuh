@@ -415,7 +415,17 @@ public:
     DeviceWorkFence() = default;
     ~DeviceWorkFence() {
         if (m_event != nullptr) {
-            cudaEventDestroy(m_event);
+            int prev_dev = -1;
+            const bool restore =
+                (m_device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess &&
+                 prev_dev != m_device_id);
+            if (restore) {
+                (void)cudaSetDevice(m_device_id);
+            }
+            (void)cudaEventDestroy(m_event);
+            if (restore) {
+                (void)cudaSetDevice(prev_dev);
+            }
         }
     }
     DeviceWorkFence(const DeviceWorkFence&)            = delete;
@@ -425,6 +435,7 @@ public:
 
     void mark(cudaStream_t stream) {
         if (m_event == nullptr) {
+            (void)cudaGetDevice(&m_device_id);
             check_gpu_call(
                 cudaEventCreateWithFlags(&m_event, cudaEventDisableTiming),
                 "DeviceWorkFence: event creation failed");
@@ -453,6 +464,7 @@ public:
 
 private:
     cudaEvent_t m_event{nullptr};
+    int m_device_id{-1};
     bool m_pending{false};
 };
 

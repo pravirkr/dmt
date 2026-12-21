@@ -505,18 +505,14 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                              start, row.warmup);
         };
         bool hit;
-        if (force_bookkeeping) {
+        if (force_bookkeeping || open) {
             hit = true;
         } else if (n == kBlockTile) {
-            hit = cold ? run_detect(cuda::std::true_type{},
-                                    cuda::std::true_type{})
-                       : run_detect(cuda::std::true_type{},
-                                    cuda::std::false_type{});
+            hit = cold ? run_detect(std::true_type{}, std::true_type{})
+                       : run_detect(std::true_type{}, std::false_type{});
         } else {
-            hit = cold ? run_detect(cuda::std::false_type{},
-                                    cuda::std::true_type{})
-                       : run_detect(cuda::std::false_type{},
-                                    cuda::std::false_type{});
+            hit = cold ? run_detect(std::false_type{}, std::true_type{})
+                       : run_detect(std::false_type{}, std::false_type{});
         }
         if (__syncthreads_or(hit || open) != 0) {
             // Rare path: exact run bookkeeping in each thread's four

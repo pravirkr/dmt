@@ -36,7 +36,7 @@ FDMTCudaEngine::FDMTCudaEngine(const plans::FDMTPlan& plan,
     const SizeType cached =
         cfg.chunk_nsamps == 0 ? detail::fdmt_gpu_cache_chunk(m_plan, cfg) : 0;
     m_chunk = cached != 0 ? cached
-                          : detail::fdmt_chunk_nsamps(m_plan, m_mode, m_nbeams,
+                          : detail::fdmt_chunk_nsamps(m_plan, m_mode, 1,
                                                       cfg.chunk_nsamps,
                                                       m_search_upper, elem);
     m_requested_fuse = cfg.fuse_levels;
@@ -228,11 +228,11 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
         max_active_level_elems = std::max(max_active_level_elems, elems);
     }
     check_int32_extents(max_active_level_elems);
-    // The two state halves: level l < niters lives in half l % 2; the
-    // root is written straight into the caller's dmt buffer.
-    m_state_internal_d.resize(((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
-                                  m_nbeams * m_half_elems,
-                              0.0F);
+    // The two state halves: level l < niters lives in half l % 2; sized for
+    // 1 active beam (execute() and execute_search() run beam-by-beam; stepper
+    // reset() grows lazily if m_nbeams > 1).
+    m_state_internal_d.resize(
+        ((m_search_nbits == 32 || m_search_u32) ? 2 : 4) * m_half_elems, 0.0F);
     if (m_mode == FDMTMode::kValid && !((m_direct && m_direct->skewed) ||
                                         (m_search_nbits != 32 && m_direct))) {
         const auto hist_size = m_nbeams * m_plan.get_history_size();
@@ -294,8 +294,9 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
             m_integer_ring.resize(m_nbeams * m_ring_size, 0);
         }
         if (m_search_only) {
-            // Host-memory execute_search() stages one chunk at a time.
-            const SizeType rows = m_nbeams * m_plan.get_nchans();
+            // Host-memory execute_search() stages one beam and one chunk at a
+            // time.
+            const SizeType rows = m_plan.get_nchans();
             if (m_search_nbits == 32) {
                 m_search_in_f32_d.resize(rows * m_chunk);
             } else {
@@ -1018,7 +1019,8 @@ bool FDMTCudaEngine::configure_windowed_top(plans::FDMTPlanContainer& relaid,
     t->ntrials     = static_cast<int>(pc.state_shape[root].ncoords);
     t->hist_coords.resize(root + 1);
     t->hist_max_delay.assign(root + 1, 0);
-    t->win_top.resize(relaid.state_shape[top_k].nelements * top_words(), 0.0F);
+    t->win_top_elems = relaid.state_shape[top_k].nelements;
+    t->win_top.resize(m_nbeams * t->win_top_elems * top_words(), 0.0F);
     t->trials.resize(pc.state_shape[root].ncoords * m_chunk * top_words(),
                      0.0F);
     {
@@ -1100,12 +1102,13 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
     // them) over the budget.
     using Path = detail::FDMTPath;
     const SizeType tree_hist_bytes =
+        m_nbeams *
         (m_plan.get_history_size() + m_plan.get_tree_history_size()) *
         sizeof(float) * top_words();
     const bool big_history =
         m_path == Path::kAuto &&
         !detail::fits_memory_budget(tree_hist_bytes, m_max_memory);
-    if (m_search_upper && m_nbeams == 1 && m_direct_eligible &&
+    if (m_search_upper && m_direct_eligible &&
         (big_history || detail::is_skewed_path(m_path)) &&
         sub_depth + k_direct + 2 <= root) {
         const SizeType top_k =
@@ -1145,8 +1148,12 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
         return;
     }
     const SizeType orig_level        = level;
-    constexpr SizeType kMaxRingBytes = SizeType{2} << 30;
-    const SizeType step              = target < root ? 2 : 1;
+    constexpr SizeType kMinRingBytes = SizeType{2} << 30;
+    const SizeType max_ring_bytes =
+        m_max_memory > 0 ? std::min(m_max_memory / 2, SizeType{4} << 30)
+                         : (SizeType{4} << 30);
+    const SizeType kMaxRingBytes = std::max(kMinRingBytes, max_ring_bytes);
+    const SizeType step          = target < root ? 2 : 1;
     detail::FDMTDirectTopPlan plan;
     // Ordinary non-skewed FDMT allocates the full tree ring at construction
     // (32-bit offsets); if the full tree exceeds UINT32_MAX under kAuto,
@@ -1244,8 +1251,7 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
         }
     }
     if (target == root) {
-        t->trials.resize(m_nbeams * plan.out_row.size() * m_chunk *
-                         top_words());
+        t->trials.resize(plan.out_row.size() * m_chunk * top_words());
     }
     logging::debug("FDMT (" DMT_GPU_NAME
                    "): level {} summed from level {} (skewed={}, "
@@ -1324,7 +1330,7 @@ SizeType detail::fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
     if (cache_bytes == 0) {
         return 0;
     }
-    return detail::fdmt_cache_chunk(plan, cfg.nbeams, elem, cache_bytes,
+    return detail::fdmt_cache_chunk(plan, 1, elem, cache_bytes,
                                     cfg.search_upper_levels);
 }
 

@@ -299,7 +299,7 @@ compute_bucket_cut_hd_f32(const KadaneGateBucket& bucket,
                           bool use_trapezoid,
                           float b_f32,
                           ThrFn&& thr_fn) noexcept {
-    constexpr float kDeadFloor = 1.0e35F;
+    constexpr float kDeadFloor = std::numeric_limits<float>::max();
     for (SizeType f = 0; f < nfilters; ++f) {
         const float v = thr_fn(f);
         if (!is_finite_monoid_f32(v) || v <= 0.0F || v >= kDeadFloor) {

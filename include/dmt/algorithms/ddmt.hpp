@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -34,7 +35,7 @@ inline constexpr SizeType kDDMTDefaultMaxMemory = SizeType{10} << 30;
  */
 struct DDMTMemoryUsage {
     SizeType plan{0};    ///< Delay tables and (SDMT) shared-sum programs
-    SizeType history{0}; ///< Streaming history (two copies)
+    SizeType history{0}; ///< Streaming history
     SizeType staging{0}; ///< GPU: device buffers of the calls made (host-call
                          ///< input/output double buffers, time-major transpose)
     SizeType pinned{0};  ///< GPU: pinned host buffers of host-memory calls
@@ -65,6 +66,11 @@ struct DDMTMemoryEstimate {
     /// GPU, packed plans: staging that device-memory execute_time_major()
     /// calls of that length add.
     SizeType device_time_major_staging{0};
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU: device bytes lazily allocated on first host/pinned BeamState swap
+    /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
+    SizeType beam_swap_slots_bytes{0};
 };
 
 /**
@@ -392,6 +398,90 @@ public:
     void save_history(DeviceSpan<uint8_t> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
     void load_history(DeviceSpan<const uint8_t> d_in, Stream stream = {});
+
+    // ---- Swappable per-beam streaming state API (requires nbeams == 1) ----
+
+    /// @brief Persistent numeric payload bytes of one BeamState for this
+    /// engine.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// @brief Allocates a fresh zeroed BeamState (default: kHost on CPU,
+    /// kDevice on GPU). Requires get_nbeams() == 1.
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Allocates @p n distinct fresh BeamStates. Requires nbeams == 1.
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Restores a BeamState previously written by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Resets @p state to cold start (position 0, zero history).
+    void reset_history(BeamState& state);
+
+    /// @brief Output samples produced for @p state given @p input_nsamps.
+    [[nodiscard]] SizeType get_output_nsamps(const BeamState& state,
+                                             SizeType input_nsamps) const;
+
+    // Single-beam swappable execution (nbeams == 1).
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nsamps,
+                 std::span<int32_t> dmt,
+                 BeamState& state);
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nsamps,
+                            std::span<int32_t> dmt,
+                            BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nsamps,
+                 DeviceSpan<int32_t> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<int32_t> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    // Batched swappable execution over N independent BeamStates (async 2-slot
+    // H2D/D2H overlap on GPU for kPinnedHost/kHost states).
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nsamps,
+                       std::span<int32_t> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nsamps,
+                                  std::span<int32_t> dmts,
+                                  std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nsamps,
+                       DeviceSpan<int32_t> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nsamps,
+                             DeviceSpan<int32_t> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
     template <typename Alloc1 = std::allocator<float>,
               typename Alloc2 = std::allocator<float>>

@@ -252,24 +252,28 @@ public:
      * delayed slices into its accumulator row in one kernel call.
      */
     template <unsigned NBITS>
-    void dedisperse(const Segments& seg, SizeType n_out, Acc<NBITS>* out) {
+    void dedisperse(const Segments& seg,
+                    SizeType n_out,
+                    Acc<NBITS>* out,
+                    SizeType nbeams_run = 0) {
         using A           = Acc<NBITS>;
         using W           = Win<NBITS>;
         using P           = DirectPart<NBITS>;
         constexpr bool kU = NBITS <= 8;
+        const auto nb     = nbeams_run > 0 ? nbeams_run : m_nbeams;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<int>(m_t.active.size());
-        if (n_out == 0 || m_t.ndm == 0) {
+        if (n_out == 0 || m_t.ndm == 0 || nb == 0) {
             return;
         }
         if (nact == 0) {
-            std::fill_n(out, m_nbeams * m_t.ndm * n_out, A{0});
+            std::fill_n(out, nb * m_t.ndm * n_out, A{0});
             return;
         }
 #if defined(__AVX512F__)
         if constexpr (NBITS == 1 || NBITS == 2) {
             if (m_use_bitslice) {
-                dedisperse_bitslice<NBITS>(seg, n_out, out);
+                dedisperse_bitslice<NBITS>(seg, n_out, out, nb);
                 return;
             }
         }
@@ -282,9 +286,11 @@ public:
         const auto wstride = m_wstride;
         const auto ntt     = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd     = (m_t.ndm + tdm - 1) / tdm;
-        const auto nunits  = m_nbeams * ntt * ntd;
+        const auto nunits  = nb * ntt * ntd;
         const auto ndm     = m_t.ndm;
         const auto nacts   = static_cast<SizeType>(nact);
+        const bool coarse_beams =
+            m_nthreads > 1 && nb >= static_cast<SizeType>(m_nthreads);
 
 #pragma omp parallel num_threads(m_nthreads)
         {
@@ -295,8 +301,7 @@ public:
             auto* acc       = reinterpret_cast<A*>(base_s + m_off_acc);
             const W* ptr[kChanGroup<W>];
 
-#pragma omp for schedule(dynamic, 1)
-            for (SizeType u = 0; u < nunits; ++u) {
+            const auto run_unit = [&](SizeType u) {
                 const auto beam = u / (ntt * ntd);
                 const auto rem  = u % (ntt * ntd);
                 const auto tt   = rem / ntd;
@@ -366,6 +371,21 @@ public:
                         }
                     }
                 }
+            };
+            if (coarse_beams) {
+                const SizeType per_beam = ntt * ntd;
+#pragma omp for schedule(static)
+                for (SizeType beam = 0; beam < nb; ++beam) {
+                    const SizeType u0 = beam * per_beam;
+                    for (SizeType u = u0; u < u0 + per_beam; ++u) {
+                        run_unit(u);
+                    }
+                }
+            } else {
+#pragma omp for schedule(dynamic, 1)
+                for (SizeType u = 0; u < nunits; ++u) {
+                    run_unit(u);
+                }
             }
         }
     }
@@ -373,8 +393,10 @@ public:
 private:
 #if defined(__AVX512F__)
     template <unsigned NBITS>
-    void
-    dedisperse_bitslice(const Segments& seg, SizeType n_out, int32_t* out) {
+    void dedisperse_bitslice(const Segments& seg,
+                             SizeType n_out,
+                             int32_t* out,
+                             SizeType nb) {
         static_assert(NBITS == 1 || NBITS == 2);
         const auto nchans  = m_plan.get_nchans();
         const auto nact    = static_cast<int>(m_t.active.size());
@@ -382,7 +404,7 @@ private:
         const auto bstride = m_wstride;
         const auto ntt     = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd     = (m_t.ndm + tdm - 1) / tdm;
-        const auto nunits  = m_nbeams * ntt * ntd;
+        const auto nunits  = nb * ntt * ntd;
         const auto ndm     = m_t.ndm;
         const auto nacts   = static_cast<SizeType>(nact);
 

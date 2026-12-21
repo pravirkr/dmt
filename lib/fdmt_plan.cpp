@@ -264,11 +264,57 @@ std::vector<float> FDMTPlan::Impl::get_smearing_grid_final() const {
 }
 
 SizeType FDMTPlan::Impl::get_startup_samples() const {
-    IndexType lag = 0;
-    for (SizeType i_dm = 0; i_dm < get_dmt_ndms(); ++i_dm) {
-        for (const auto shift : trace_dm(i_dm)) {
-            lag = std::max(lag, -shift);
+    if (m_niters == 0 || m_nchans == 0 || get_dmt_ndms() == 0) {
+        return 0;
+    }
+    // Exact bottom-up signed max-plus DP matching trace_dm() in O(sum ncoords).
+    constexpr IndexType kNegInf = std::numeric_limits<IndexType>::lowest() / 4;
+    const auto& boxes           = m_container.level0_boxes;
+    const auto& c0              = m_container.coordinates[0];
+    std::vector<IndexType> reach(c0.size(), kNegInf);
+    for (SizeType idx = 0; idx < c0.size(); ++idx) {
+        const auto& coord = c0[idx];
+        if (coord.i_sub < m_nchans &&
+            coord.i_dt < m_container.grids[0][coord.i_sub].dt_grid.size()) {
+            const IndexType dt0 =
+                m_container.grids[0][coord.i_sub].dt_grid[coord.i_dt];
+            reach[idx] =
+                boxes.empty() ? std::abs(dt0) : (boxes[idx].lag + boxes[idx].s);
         }
+    }
+    std::vector<IndexType> next;
+    for (SizeType l = 1; l <= m_niters; ++l) {
+        const auto& coords = m_container.coordinates[l];
+        const auto& grids  = m_container.grids[l];
+        next.assign(coords.size(), kNegInf);
+        for (SizeType idx = 0; idx < coords.size(); ++idx) {
+            const auto& coord = coords[idx];
+            if (coord.i_coord_head == SIZE_MAX) {
+                if (coord.i_coord_tail != SIZE_MAX) {
+                    next[idx] = reach[coord.i_coord_tail];
+                }
+                continue;
+            }
+            const auto dt_val = grids[coord.i_sub].dt_grid[coord.i_dt];
+            const auto delay  = static_cast<IndexType>(coord.delay);
+            IndexType best    = kNegInf;
+            if (coord.i_coord_tail != SIZE_MAX &&
+                reach[coord.i_coord_tail] != kNegInf) {
+                const IndexType d_tail = (dt_val >= 0) ? IndexType{0} : delay;
+                best = std::max(best, reach[coord.i_coord_tail] + d_tail);
+            }
+            if (reach[coord.i_coord_head] != kNegInf) {
+                const IndexType d_head = (dt_val >= 0) ? delay : IndexType{0};
+                best = std::max(best, reach[coord.i_coord_head] + d_head);
+            }
+            next[idx] = best;
+        }
+        reach.swap(next);
+    }
+    IndexType lag   = 0;
+    const auto ndms = std::min(get_dmt_ndms(), reach.size());
+    for (SizeType i_dm = 0; i_dm < ndms; ++i_dm) {
+        lag = std::max(lag, reach[i_dm]);
     }
     return static_cast<SizeType>(lag);
 }

@@ -850,6 +850,105 @@ __global__ void ddmt_copy_tail_kernel(DDMTSegments seg,
 }
 
 /**
+ * @brief In-place single-buffer history update for each row when start < a_len:
+ * shifts retained samples [start, a_len) left to [0, a_len - start), appends
+ * new samples from b, and zero-pads unused tail units up to hist_row_bytes.
+ *
+ * One block per row processes destination units in strictly ascending 256-unit
+ * chunks. Within each chunk all threads read their source unit(s) into
+ * registers (every read from drow is at unit index >= u >= u0) before
+ * __syncthreads() and store into [u0, u0 + 256), making the in-place shift
+ * race-free for every NBITS and every shift distance >= 0.
+ */
+template <unsigned NBITS>
+__global__ void ddmt_shift_append_history_kernel(uint8_t* __restrict__ hist,
+                                                 SizeType hist_row_bytes,
+                                                 int a_len,
+                                                 const uint8_t* __restrict__ b,
+                                                 SizeType b_row_bytes,
+                                                 int start,
+                                                 int new_len,
+                                                 SizeType nrows) {
+    constexpr int kPer       = NBITS < 8 ? static_cast<int>(8 / NBITS) : 1;
+    const SizeType row_units = (NBITS == 32) ? (hist_row_bytes / sizeof(float))
+                               : (NBITS == 16)
+                                   ? (hist_row_bytes / sizeof(uint16_t))
+                                   : hist_row_bytes;
+    const SizeType nunits = static_cast<SizeType>((new_len + kPer - 1) / kPer);
+    const SizeType row0 =
+        static_cast<SizeType>(blockIdx.x) +
+        (static_cast<SizeType>(blockIdx.y) * static_cast<SizeType>(gridDim.x));
+    const SizeType row_step =
+        static_cast<SizeType>(gridDim.x) * static_cast<SizeType>(gridDim.y);
+    for (SizeType row = row0; row < nrows; row += row_step) {
+        uint8_t* drow       = hist + (row * hist_row_bytes);
+        const uint8_t* brow = b + (row * b_row_bytes);
+        for (SizeType u0 = 0; u0 < row_units; u0 += blockDim.x) {
+            const SizeType u = u0 + static_cast<SizeType>(threadIdx.x);
+            if constexpr (NBITS == 32) {
+                float val = 0.0F;
+                if (u < nunits) {
+                    const int g = start + static_cast<int>(u);
+                    val = (g < a_len)
+                              ? reinterpret_cast<const float*>(drow)[g]
+                              : reinterpret_cast<const float*>(brow)[g - a_len];
+                }
+                __syncthreads();
+                if (u < row_units) {
+                    reinterpret_cast<float*>(drow)[u] = val;
+                }
+            } else if constexpr (NBITS == 16) {
+                uint16_t val = 0U;
+                if (u < nunits) {
+                    const int g = start + static_cast<int>(u);
+                    val = (g < a_len)
+                              ? reinterpret_cast<const uint16_t*>(drow)[g]
+                              : reinterpret_cast<const uint16_t*>(
+                                    brow)[g - a_len];
+                }
+                __syncthreads();
+                if (u < row_units) {
+                    reinterpret_cast<uint16_t*>(drow)[u] = val;
+                }
+            } else if constexpr (NBITS == 8) {
+                uint8_t val = 0U;
+                if (u < nunits) {
+                    const int g = start + static_cast<int>(u);
+                    val         = (g < a_len) ? drow[g] : brow[g - a_len];
+                }
+                __syncthreads();
+                if (u < row_units) {
+                    drow[u] = val;
+                }
+            } else {
+                uint32_t byte = 0U;
+                if (u < nunits) {
+                    const int s0 = static_cast<int>(u) * kPer;
+                    for (int i = 0; i < kPer; ++i) {
+                        const int s = s0 + i;
+                        if (s < new_len) {
+                            const int g = start + s;
+                            const uint32_t samp =
+                                (g < a_len)
+                                    ? bit_pack_utils::read_packed_sample<NBITS>(
+                                          drow, static_cast<SizeType>(g))
+                                    : bit_pack_utils::read_packed_sample<NBITS>(
+                                          brow,
+                                          static_cast<SizeType>(g - a_len));
+                            byte |= samp << (i * static_cast<int>(NBITS));
+                        }
+                    }
+                }
+                __syncthreads();
+                if (u < row_units) {
+                    drow[u] = static_cast<uint8_t>(byte);
+                }
+            }
+        }
+    }
+}
+
+/**
  * @brief Transposes a time-major packed block (nsamps rows of samp_bytes,
  * channels packed LSB-first within a time sample) into channel-major packed
  * rows (row c at dst + (beam*nchans + c) * dst_row_bytes, sample 0 at bit
@@ -865,63 +964,75 @@ __global__ void ddmt_transpose_kernel(const uint8_t* __restrict__ src,
                                       SizeType src_beam_stride,
                                       int nsamps,
                                       int nchans,
+                                      SizeType nbeams,
                                       uint8_t* __restrict__ dst,
                                       SizeType dst_row_bytes) {
     constexpr int kPer = NBITS < 8 ? static_cast<int>(8 / NBITS) : 1;
     constexpr int kTS  = 32 * kPer; // samples per tile
-    __shared__ uint16_t tile[32][kTS + 1];
-    const int c0         = static_cast<int>(blockIdx.y) * 32;
-    const int s0         = static_cast<int>(blockIdx.x) * kTS;
-    const int tx         = static_cast<int>(threadIdx.x);
-    const int ty         = static_cast<int>(threadIdx.y); // 0..7
-    const auto beam      = static_cast<SizeType>(blockIdx.z);
-    const uint8_t* src_b = src + (beam * src_beam_stride);
-    for (int s = ty; s < kTS; s += 8) {
-        const int gs = s0 + s;
-        const int gc = c0 + tx;
-        uint32_t v   = 0;
-        if (gs < nsamps && gc < nchans) {
-            v = bit_pack_utils::read_packed_sample<NBITS>(
-                src_b + (static_cast<SizeType>(gs) * samp_bytes),
-                static_cast<SizeType>(gc));
-        }
-        tile[tx][s] = static_cast<uint16_t>(v);
-    }
-    __syncthreads();
+    using TileElem     = std::conditional_t<(NBITS <= 8), uint8_t, uint16_t>;
+    __shared__ TileElem tile[32][kTS + 1];
+    const int s0             = static_cast<int>(blockIdx.x) * kTS;
+    const int tx             = static_cast<int>(threadIdx.x);
+    const int ty             = static_cast<int>(threadIdx.y); // 0..7
+    const int n_ctiles       = (nchans + 31) / 32;
     constexpr int kSampBytes = NBITS >= 8 ? static_cast<int>(NBITS / 8) : 1;
     constexpr int kUnits     = 32 * kSampBytes; // dst bytes per tile row
-    for (int c = ty; c < 32; c += 8) {
-        const int gc = c0 + c;
-        if (gc >= nchans) {
-            continue;
-        }
-        uint8_t* drow = dst + ((beam * static_cast<SizeType>(nchans)) +
-                               static_cast<SizeType>(gc)) *
-                                  dst_row_bytes;
-        for (int u = tx; u < kUnits; u += 32) {
-            if constexpr (NBITS == 16) {
-                const int s = u / 2;
-                if (s0 + s < nsamps) {
-                    drow[(static_cast<SizeType>(s0) * 2) + u] =
-                        static_cast<uint8_t>(tile[c][s] >> (8 * (u & 1)));
+
+    for (SizeType beam = static_cast<SizeType>(blockIdx.z); beam < nbeams;
+         beam += static_cast<SizeType>(gridDim.z)) {
+        const uint8_t* src_b = src + (beam * src_beam_stride);
+        for (int ct = static_cast<int>(blockIdx.y); ct < n_ctiles;
+             ct += static_cast<int>(gridDim.y)) {
+            const int c0 = ct * 32;
+            for (int s = ty; s < kTS; s += 8) {
+                const int gs = s0 + s;
+                const int gc = c0 + tx;
+                uint32_t v   = 0;
+                if (gs < nsamps && gc < nchans) {
+                    v = bit_pack_utils::read_packed_sample<NBITS>(
+                        src_b + (static_cast<SizeType>(gs) * samp_bytes),
+                        static_cast<SizeType>(gc));
                 }
-            } else if constexpr (NBITS == 8) {
-                if (s0 + u < nsamps) {
-                    drow[s0 + u] = static_cast<uint8_t>(tile[c][u]);
+                tile[tx][s] = static_cast<TileElem>(v);
+            }
+            __syncthreads();
+            for (int c = ty; c < 32; c += 8) {
+                const int gc = c0 + c;
+                if (gc >= nchans) {
+                    continue;
                 }
-            } else {
-                const int first = u * kPer;
-                if (s0 + first < nsamps) {
-                    uint32_t byte = 0;
-                    for (int i = 0; i < kPer; ++i) {
-                        if (s0 + first + i < nsamps) {
-                            byte |= static_cast<uint32_t>(tile[c][first + i])
-                                    << (i * NBITS);
+                uint8_t* drow = dst + ((beam * static_cast<SizeType>(nchans)) +
+                                       static_cast<SizeType>(gc)) *
+                                          dst_row_bytes;
+                for (int u = tx; u < kUnits; u += 32) {
+                    if constexpr (NBITS == 16) {
+                        const int s = u / 2;
+                        if (s0 + s < nsamps) {
+                            drow[(static_cast<SizeType>(s0) * 2) + u] =
+                                static_cast<uint8_t>(tile[c][s] >>
+                                                     (8 * (u & 1)));
+                        }
+                    } else if constexpr (NBITS == 8) {
+                        if (s0 + u < nsamps) {
+                            drow[s0 + u] = tile[c][u];
+                        }
+                    } else {
+                        const int first = u * kPer;
+                        if (s0 + first < nsamps) {
+                            uint32_t byte = 0;
+                            for (int i = 0; i < kPer; ++i) {
+                                if (s0 + first + i < nsamps) {
+                                    byte |= static_cast<uint32_t>(
+                                                tile[c][first + i])
+                                            << (i * NBITS);
+                                }
+                            }
+                            drow[(s0 / kPer) + u] = static_cast<uint8_t>(byte);
                         }
                     }
-                    drow[(s0 / kPer) + u] = static_cast<uint8_t>(byte);
                 }
             }
+            __syncthreads();
         }
     }
 }

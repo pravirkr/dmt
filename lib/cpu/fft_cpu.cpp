@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include <fftw3.h>
@@ -431,6 +432,14 @@ double r2c_cost_per_nlogn(SizeType n) {
     if (n < 2) {
         return 1.0;
     }
+    static std::mutex cache_mu;
+    static std::unordered_map<SizeType, double> cache;
+    {
+        const std::scoped_lock lock(cache_mu);
+        if (const auto it = cache.find(n); it != cache.end()) {
+            return it->second;
+        }
+    }
     const int ni = to_fftw_int(n, "length");
     // Planning scratch with FFTVector's alignment, not an FFTVector: memory
     // estimates call this, and fft_allocation_count() counts engine storage.
@@ -458,8 +467,13 @@ double r2c_cost_per_nlogn(SizeType n) {
         return 1.0;
     }
     const FFTWPlan plan{raw}; // destroyed under its own lock
-    const double nd = static_cast<double>(n);
-    return fftwf_estimate_cost(plan.get()) / (nd * std::log2(nd));
+    const double nd   = static_cast<double>(n);
+    const double cost = fftwf_estimate_cost(plan.get()) / (nd * std::log2(nd));
+    {
+        const std::scoped_lock lock(cache_mu);
+        cache.emplace(n, cost);
+    }
+    return cost;
 }
 
 unsigned fftw_planner_flags() noexcept {

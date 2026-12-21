@@ -25,9 +25,10 @@
  */
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -129,7 +130,6 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
     std::vector<int> id1(static_cast<SizeType>(tdm) * 4); // [d][g]
     std::vector<int> m2(static_cast<SizeType>(tdm));
     std::vector<int> id2(static_cast<SizeType>(tdm));
-    std::vector<int> key;
     std::vector<SizeType> tile_dms(static_cast<SizeType>(tdm));
     std::vector<int> sub_chans;
     std::vector<int32_t> sub_delays;
@@ -142,10 +142,102 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
         int off[4]; // L1: start in the window at tau = lo; L2: o_g
         int addr;
     };
+    // Open-addressed generation-stamped dedup table keyed by up to 8 ints.
+    // Assigns identical first-occurrence ids as std::map<vector<int>, int>
+    // with zero per-key heap allocations and O(1) clear().
+    struct FlatKey {
+        std::array<int, 8> v{};
+        int n{0};
+        [[nodiscard]] bool operator==(const FlatKey& o) const noexcept {
+            if (n != o.n) {
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (v[static_cast<SizeType>(i)] !=
+                    o.v[static_cast<SizeType>(i)]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+    struct FlatKeyMap {
+        struct Slot {
+            FlatKey key{};
+            int val{0};
+            uint32_t gen{0};
+        };
+        std::vector<Slot> slots;
+        SizeType mask{0};
+        uint32_t gen{1};
+        FlatKey last_key{};
+        int last_val{-1};
+        bool has_last{false};
+
+        explicit FlatKeyMap(SizeType max_entries) {
+            const SizeType cap =
+                std::bit_ceil(std::max<SizeType>(16, max_entries * 2));
+            slots.resize(cap);
+            mask = cap - 1;
+        }
+        void clear() noexcept {
+            has_last = false;
+            if (++gen == 0U) {
+                for (auto& s : slots) {
+                    s.gen = 0U;
+                }
+                gen = 1U;
+            }
+        }
+        [[nodiscard]] std::pair<int, bool> try_emplace(const FlatKey& k,
+                                                       int next_id) noexcept {
+            if (has_last && k == last_key) {
+                return {last_val, false};
+            }
+            uint64_t h = static_cast<uint64_t>(k.n) * 0x9E3779B97F4A7C15ULL;
+            for (int i = 0; i < k.n; ++i) {
+                h ^= static_cast<uint64_t>(
+                         static_cast<uint32_t>(k.v[static_cast<SizeType>(i)])) +
+                     0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
+            }
+            h ^= h >> 33U;
+            h *= 0xFF51AFD7ED558CCDULL;
+            h ^= h >> 33U;
+            SizeType idx = static_cast<SizeType>(h) & mask;
+            while (true) {
+                auto& s = slots[idx];
+                if (s.gen != gen) {
+                    s.key    = k;
+                    s.val    = next_id;
+                    s.gen    = gen;
+                    last_key = k;
+                    last_val = next_id;
+                    has_last = true;
+                    return {next_id, true};
+                }
+                if (s.key == k) {
+                    last_key = k;
+                    last_val = s.val;
+                    has_last = true;
+                    return {s.val, false};
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
     std::vector<Tmp> t1;
     std::vector<Tmp> t2;
-    std::map<std::vector<int>, int> map1;
-    std::map<std::vector<int>, int> map2;
+    t1.reserve(static_cast<SizeType>(tdm) * 4);
+    t2.reserve(static_cast<SizeType>(tdm));
+    FlatKeyMap map1(static_cast<SizeType>(tdm));
+    FlatKeyMap map2(static_cast<SizeType>(tdm));
+    p.tile_sub.reserve(static_cast<SizeType>(ntile) + 1);
+    const SizeType est_subs =
+        static_cast<SizeType>(ntile) *
+        static_cast<SizeType>((na + kSubband - 1) / kSubband);
+    p.subs.reserve(est_subs);
+    p.wins.reserve(static_cast<SizeType>(ntile) * static_cast<SizeType>(na));
+    p.trials.reserve(est_subs * static_cast<SizeType>(tdm));
 
     p.tile_sub.push_back(0);
     for (int t = 0; t < ntile; ++t) {
@@ -186,9 +278,11 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
             // Windows start at base_c, the channel's smallest delay in the
             // tile, and all have the subband's largest bt + spread_c
             // samples (one length keeps the kernel's staging simple).
-            std::vector<int> wbase(static_cast<SizeType>(nc));
-            std::vector<int> waddr(static_cast<SizeType>(nc));
+            std::array<int, kSubband> wbase{};
+            std::array<int, kSubband> waddr{};
             int wlen = bt;
+            int bmin = std::numeric_limits<int>::max();
+            int bmax = std::numeric_limits<int>::lowest();
             for (int j = 0; j < nc; ++j) {
                 int mn = delay(0, j);
                 int mx = mn;
@@ -197,17 +291,20 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
                     mn          = std::min(mn, v);
                     mx          = std::max(mx, v);
                 }
-                wbase[j] = mn;
-                wlen     = std::max(wlen, bt + (mx - mn));
+                wbase[static_cast<SizeType>(j)] = mn;
+                bmin                            = std::min(bmin, mn);
+                bmax                            = std::max(bmax, mn);
+                wlen = std::max(wlen, bt + (mx - mn));
             }
             const int wstride = pad_len(wlen);
             for (int j = 0; j < nc; ++j) {
-                waddr[j] = j * wstride;
-                p.wins.push_back({active[k0 + j], wbase[j]});
+                waddr[static_cast<SizeType>(j)] = j * wstride;
+                p.wins.push_back(
+                    {active[k0 + j], wbase[static_cast<SizeType>(j)]});
             }
             sp.wlen           = wlen;
-            sp.bmin           = *std::ranges::min_element(wbase);
-            sp.bmax           = *std::ranges::max_element(wbase);
+            sp.bmin           = bmin;
+            sp.bmax           = bmax;
             const int arena_a = nc * wstride;
             ops += static_cast<double>(nc) * wlen;
             const int ng = (nc + kGroup - 1) / kGroup;
@@ -222,12 +319,13 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
                     for (int j = j0 + 1; j < j1; ++j) {
                         mn = std::min(mn, delay(d, j));
                     }
-                    key.clear();
+                    FlatKey fk{};
+                    fk.n = j1 - j0;
                     for (int j = j0; j < j1; ++j) {
-                        key.push_back(delay(d, j) - mn);
+                        fk.v[static_cast<SizeType>(j - j0)] = delay(d, j) - mn;
                     }
-                    auto [it, fresh] =
-                        map1.try_emplace(key, static_cast<int>(t1.size()));
+                    const auto [node_id, fresh] =
+                        map1.try_emplace(fk, static_cast<int>(t1.size()));
                     if (fresh) {
                         Tmp n{};
                         n.lo   = mn;
@@ -235,15 +333,15 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
                         n.nsrc = j1 - j0;
                         for (int j = j0; j < j1; ++j) {
                             n.src[j - j0] = j;
-                            n.off[j - j0] = key[j - j0];
+                            n.off[j - j0] = fk.v[static_cast<SizeType>(j - j0)];
                         }
                         t1.push_back(n);
                     }
-                    auto& n          = t1[it->second];
+                    auto& n          = t1[static_cast<SizeType>(node_id)];
                     n.lo             = std::min(n.lo, mn);
                     n.hi             = std::max(n.hi, mn);
                     m1[(d * 4) + g]  = mn;
-                    id1[(d * 4) + g] = it->second;
+                    id1[(d * 4) + g] = node_id;
                 }
             }
             // L2 nodes.
@@ -254,29 +352,31 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
                 for (int g = 1; g < ng; ++g) {
                     mn = std::min(mn, m1[(d * 4) + g]);
                 }
-                key.clear();
+                FlatKey fk{};
+                fk.n = 2 * ng;
                 for (int g = 0; g < ng; ++g) {
-                    key.push_back(id1[(d * 4) + g]);
-                    key.push_back(m1[(d * 4) + g] - mn);
+                    fk.v[static_cast<SizeType>(2 * g)] = id1[(d * 4) + g];
+                    fk.v[static_cast<SizeType>((2 * g) + 1)] =
+                        m1[(d * 4) + g] - mn;
                 }
-                auto [it, fresh] =
-                    map2.try_emplace(key, static_cast<int>(t2.size()));
+                const auto [node_id, fresh] =
+                    map2.try_emplace(fk, static_cast<int>(t2.size()));
                 if (fresh) {
                     Tmp n{};
                     n.lo   = mn;
                     n.hi   = mn;
                     n.nsrc = ng;
                     for (int g = 0; g < ng; ++g) {
-                        n.src[g] = key[2 * g];
-                        n.off[g] = key[(2 * g) + 1];
+                        n.src[g] = fk.v[static_cast<SizeType>(2 * g)];
+                        n.off[g] = fk.v[static_cast<SizeType>((2 * g) + 1)];
                     }
                     t2.push_back(n);
                 }
-                auto& n = t2[it->second];
+                auto& n = t2[static_cast<SizeType>(node_id)];
                 n.lo    = std::min(n.lo, mn);
                 n.hi    = std::max(n.hi, mn);
                 m2[d]   = mn;
-                id2[d]  = it->second;
+                id2[d]  = node_id;
             }
             // Layout. L1 source k of node n, element i (tau = lo + i), is
             // window src[k] at lo + i + off[k] - wbase: address waddr +

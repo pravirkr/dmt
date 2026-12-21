@@ -194,7 +194,7 @@ public:
                                           gpu_utils::ScopedDevice::kNoThrow);
         if (m_exec_stream != nullptr && m_hist_ready != nullptr) {
             cudaStreamWaitEvent(m_exec_stream, m_hist_ready, 0);
-            cudaMemsetAsync(m_hist[m_hist_idx].data(), 0, m_hist_bytes_per_buf,
+            cudaMemsetAsync(m_hist.data(), 0, m_hist_bytes_per_buf,
                             m_exec_stream);
             cudaEventRecord(m_hist_ready, m_exec_stream);
         }
@@ -470,6 +470,7 @@ public:
         check_int32_extents(nsamps, "execute_time_major(device)");
         const auto s         = to_cuda(stream);
         const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
+        const auto b_slab    = tm_slab_beams(nsamps);
         const auto need      = tm_scratch_bytes(nsamps);
         if (need > m_tm_scratch.bytes()) {
             const auto fixed = held().plan + held().history;
@@ -485,6 +486,9 @@ public:
                                     1048576.0),
                     fixed + need, m_max_memory_bytes);
             }
+            const auto mem_before = gpu_utils::device_memory_info();
+            gpu_utils::check_free_memory(tag(), need - m_tm_scratch.bytes(),
+                                         mem_before, gpu_utils::kAdviceBudget);
             // Wait for any previous async user of m_tm_scratch before freeing
             // and reallocating it from the host.
             gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
@@ -492,15 +496,26 @@ public:
         }
         // Order this call after any previous user of m_tm_scratch / history.
         gpu_utils::check_gpu_call(cudaStreamWaitEvent(s, m_hist_ready, 0));
+        const SizeType start_len = m_history_len;
+        const SizeType n_out     = get_output_nsamps(nsamps);
         dispatch_nbits(nbits, tag(), [&]<unsigned NBITS>() {
             if constexpr (NBITS != 32) {
-                launch_transpose<NBITS>(d_filterbank_packed.data(), samp_bytes,
-                                        nsamps * samp_bytes, nsamps, m_nbeams,
-                                        m_tm_scratch.data(), row_bytes, s);
-                core<NBITS>(m_tm_scratch.data(), row_bytes, nsamps,
-                            d_dmt.data(), s);
+                for (SizeType b0 = 0; b0 < m_nbeams; b0 += b_slab) {
+                    const SizeType nb = std::min(b_slab, m_nbeams - b0);
+                    launch_transpose<NBITS>(
+                        d_filterbank_packed.data() + (b0 * nsamps * samp_bytes),
+                        samp_bytes, nsamps * samp_bytes, nsamps, nb,
+                        m_tm_scratch.data(), row_bytes, s);
+                    core_beams<NBITS>(b0, nb, start_len, m_tm_scratch.data(),
+                                      row_bytes, nsamps,
+                                      d_dmt.data() + (b0 * m_ndm * n_out), s);
+                }
             }
         });
+        gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
+        if (nsamps > 0) {
+            m_history_len = std::min(start_len + nsamps, m_max_delay);
+        }
     }
 
     // ---- Execute: host memory --------------------------------------------
@@ -606,6 +621,59 @@ public:
         });
     }
 
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        return m_plan.get_container().nchans * m_hist_row_bytes;
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        return {};
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    [[nodiscard]] Stream beam_host_stream() noexcept override {
+        return Stream{m_exec_stream};
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s_in) override {
+        const SizeType bytes = beam_state_bytes();
+        const auto s         = static_cast<cudaStream_t>(s_in.native);
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            if (m_hist_ready != nullptr) {
+                gpu_utils::check_gpu_call(
+                    cudaStreamWaitEvent(s, m_hist_ready, 0));
+            }
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                m_hist.data(), src, bytes, cudaMemcpyDeviceToDevice, s));
+            if (m_hist_ready != nullptr) {
+                gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
+            }
+        }
+        m_history_len = static_cast<SizeType>(sc.words[0]);
+    }
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s_in) const override {
+        const SizeType bytes = beam_state_bytes();
+        const auto s         = static_cast<cudaStream_t>(s_in.native);
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            if (m_hist_ready != nullptr) {
+                gpu_utils::check_gpu_call(
+                    cudaStreamWaitEvent(s, m_hist_ready, 0));
+            }
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                dst, m_hist.data(), bytes, cudaMemcpyDeviceToDevice, s));
+            if (m_hist_ready != nullptr) {
+                gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
+            }
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_history_len);
+    }
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return detail::kGPUBackend;
@@ -664,12 +732,11 @@ private:
     thrust::device_vector<sdmt_gpu::Node> m_sdmt_nodes_d;
     thrust::device_vector<int> m_sdmt_trials_d;
 
-    // Retained history: m_history_len samples per row, row stride
-    // m_hist_row_bytes, ping-pong so a call reads one buffer and writes the
-    // next state into the other. m_hist_ready marks the latest update.
-    DeviceBytes m_hist[2];
+    // Retained history: single linear buffer (m_history_len samples per row,
+    // row stride m_hist_row_bytes), updated in-place. m_hist_ready marks the
+    // latest update.
+    DeviceBytes m_hist;
     SizeType m_hist_bytes_per_buf{0};
-    int m_hist_idx{0};
     SizeType m_hist_row_bytes{0};
     SizeType m_history_len{0};
     cudaEvent_t m_hist_ready{nullptr};
@@ -706,7 +773,7 @@ private:
                 (m_sdmt_subs_d.capacity() * sizeof(sdmt_gpu::SubProg)) +
                 (m_sdmt_wins_d.capacity() * sizeof(sdmt_gpu::Window)) +
                 (m_sdmt_nodes_d.capacity() * sizeof(sdmt_gpu::Node)),
-            .history = m_hist[0].bytes() + m_hist[1].bytes(),
+            .history = m_hist.bytes(),
             .staging = m_tm_scratch.bytes(),
             .pinned  = 0};
         for (int i = 0; i < 2; ++i) {
@@ -717,9 +784,31 @@ private:
         return u;
     }
 
+    // Beam slab for device-memory time-major calls: caps scratch to fit
+    // max_memory_bytes (and <=128 MiB when unlimited, minimum 1 beam).
+    [[nodiscard]] SizeType tm_slab_beams(SizeType nsamps) const noexcept {
+        const SizeType beam_bytes =
+            m_plan.get_nchans() *
+            bit_pack_utils::packed_row_bytes(nsamps, m_plan.get_nbits());
+        if (beam_bytes == 0 || m_nbeams <= 1) {
+            return m_nbeams;
+        }
+        const auto u         = memory_usage();
+        const SizeType fixed = u.plan + u.history;
+        if (m_max_memory_bytes > 0) {
+            if (fixed >= m_max_memory_bytes) {
+                return 1;
+            }
+            const SizeType avail = m_max_memory_bytes - fixed;
+            return std::clamp<SizeType>(avail / beam_bytes, 1, m_nbeams);
+        }
+        constexpr SizeType kUnlimTmTarget = SizeType{128} << 20U;
+        return std::clamp<SizeType>(kUnlimTmTarget / beam_bytes, 1, m_nbeams);
+    }
+
     // Device scratch of a device-memory time-major call.
     [[nodiscard]] SizeType tm_scratch_bytes(SizeType nsamps) const noexcept {
-        return m_nbeams * m_plan.get_nchans() *
+        return tm_slab_beams(nsamps) * m_plan.get_nchans() *
                bit_pack_utils::packed_row_bytes(nsamps, m_plan.get_nbits());
     }
 
@@ -814,7 +903,7 @@ private:
     }
 
     [[nodiscard]] const uint8_t* hist_cur() const noexcept {
-        return m_hist[m_hist_idx].data();
+        return m_hist.data();
     }
 
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
@@ -871,14 +960,12 @@ private:
                             cudaStream_t stream) {
         const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cudaStreamWaitEvent(stream, m_hist_ready, 0));
-        const int next = 1 - m_hist_idx;
         if (bytes > 0) {
             gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(m_hist[next].data(), src, bytes, kind, stream),
+                cudaMemcpyAsync(m_hist.data(), src, bytes, kind, stream),
                 fmt::format("{}::load_history copy failed", name()));
         }
         gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, stream));
-        m_hist_idx    = next;
         m_history_len = loaded_len;
     }
 
@@ -894,7 +981,7 @@ private:
         m_hist_row_bytes  = detail::ddmt_history_row_bytes(m_max_delay, nbits);
         m_hist_hash       = detail::ddmt_history_hash(m_plan, m_nbeams);
         m_hist_bytes_per_buf = m_nbeams * nchans * m_hist_row_bytes;
-        m_planned.history    = 2 * m_hist_bytes_per_buf;
+        m_planned.history    = m_hist_bytes_per_buf;
 
         // Stable DM sort so unsorted DM grids still tile & share on GPU.
         m_order.resize(m_ndm);
@@ -988,13 +1075,11 @@ private:
                                      gpu_utils::kAdviceBudget);
 
         try {
-            for (auto& h : m_hist) {
-                h.reserve(m_hist_bytes_per_buf);
-                if (m_hist_bytes_per_buf > 0) {
-                    gpu_utils::check_gpu_call(
-                        cudaMemset(h.data(), 0, m_hist_bytes_per_buf),
-                        fmt::format("{}: history memset failed", name()));
-                }
+            m_hist.reserve(m_hist_bytes_per_buf);
+            if (m_hist_bytes_per_buf > 0) {
+                gpu_utils::check_gpu_call(
+                    cudaMemset(m_hist.data(), 0, m_hist_bytes_per_buf),
+                    fmt::format("{}: history memset failed", name()));
             }
             if (m_kind == KernelKind::kShared) {
                 const auto& sp = *sdmt_plan;
@@ -1585,17 +1670,98 @@ private:
         if (nsamps == 0 || nbeams_run == 0) {
             return;
         }
-        constexpr SizeType kTS = 32 * (NBITS < 8 ? 8 / NBITS : 1);
-        const auto nchans      = m_plan.get_nchans();
+        constexpr SizeType kTS    = 32 * (NBITS < 8 ? 8 / NBITS : 1);
+        constexpr SizeType kMaxYZ = 65535;
+        const auto nchans         = m_plan.get_nchans();
         const dim3 block(32, 8);
-        const dim3 grid(static_cast<unsigned>((nsamps + kTS - 1) / kTS),
-                        static_cast<unsigned>((nchans + 31) / 32),
-                        static_cast<unsigned>(nbeams_run));
+        const dim3 grid(
+            static_cast<unsigned>((nsamps + kTS - 1) / kTS),
+            static_cast<unsigned>(std::min((nchans + 31) / 32, kMaxYZ)),
+            static_cast<unsigned>(std::min(nbeams_run, kMaxYZ)));
         gpu_utils::check_kernel_launch_params(grid, block);
         ddmt_gpu::ddmt_transpose_kernel<NBITS><<<grid, block, 0, stream>>>(
             d_src, samp_bytes, src_beam_stride, static_cast<int>(nsamps),
-            static_cast<int>(nchans), d_dst, dst_row_bytes);
+            static_cast<int>(nchans), nbeams_run, d_dst, dst_row_bytes);
         gpu_utils::check_last_gpu_error("ddmt_transpose_kernel launch failed");
+    }
+
+    template <unsigned NBITS>
+    void launch_update_history(uint8_t* hist,
+                               SizeType a_len,
+                               const uint8_t* d_new,
+                               SizeType new_row_bytes,
+                               SizeType n_new,
+                               SizeType nrows,
+                               cudaStream_t stream) const {
+        const SizeType total   = a_len + n_new;
+        const SizeType new_len = std::min(total, m_max_delay);
+        if (new_len == 0 || nrows == 0) {
+            return;
+        }
+        const SizeType start = total - new_len;
+        if (start >= a_len) {
+            // Disjoint copy strictly from d_new: use fast 2D copy kernel.
+            if (new_len < m_max_delay && m_hist_row_bytes > 0) {
+                gpu_utils::check_gpu_call(
+                    cudaMemsetAsync(hist, 0, nrows * m_hist_row_bytes, stream));
+            }
+            DDMTSegments seg;
+            seg.a           = hist;
+            seg.a_row_bytes = m_hist_row_bytes;
+            seg.a_len       = static_cast<int>(a_len);
+            seg.b           = d_new;
+            seg.b_row_bytes = new_row_bytes;
+            seg.total       = static_cast<int>(total);
+            launch_copy_tail<NBITS>(seg, start, new_len, nrows, hist, stream);
+            return;
+        }
+        const auto gx = std::min<SizeType>(nrows, 65535);
+        const auto gy = (nrows + gx - 1) / gx;
+        const dim3 block(256);
+        const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy));
+        gpu_utils::check_kernel_launch_params(grid, block);
+        ddmt_gpu::ddmt_shift_append_history_kernel<NBITS>
+            <<<grid, block, 0, stream>>>(hist, m_hist_row_bytes,
+                                         static_cast<int>(a_len), d_new,
+                                         new_row_bytes, static_cast<int>(start),
+                                         static_cast<int>(new_len), nrows);
+        gpu_utils::check_last_gpu_error(
+            "ddmt_shift_append_history_kernel launch failed");
+    }
+
+    /**
+     * @brief One streaming step for a contiguous beam slab [beam0, beam0 + nb),
+     * caller manages m_hist_ready and m_history_len.
+     */
+    template <unsigned NBITS>
+    SizeType core_beams(SizeType beam0,
+                        SizeType nbeams_run,
+                        SizeType cur_len,
+                        const uint8_t* d_new,
+                        SizeType new_row_bytes,
+                        SizeType n_new,
+                        DDMTAcc<NBITS>* d_out,
+                        cudaStream_t stream) {
+        if (n_new == 0 || nbeams_run == 0) {
+            return 0;
+        }
+        const auto nchans           = m_plan.get_nchans();
+        const SizeType beam_hist_sz = nchans * m_hist_row_bytes;
+        uint8_t* hist_ptr           = m_hist.data() + (beam0 * beam_hist_sz);
+        const auto total            = cur_len + n_new;
+        const auto n_out = total > m_max_delay ? total - m_max_delay : 0;
+        DDMTSegments seg;
+        seg.a           = hist_ptr;
+        seg.a_row_bytes = m_hist_row_bytes;
+        seg.a_len       = static_cast<int>(cur_len);
+        seg.b           = d_new;
+        seg.b_row_bytes = new_row_bytes;
+        seg.total       = static_cast<int>(total);
+        dedisperse<NBITS>(seg, n_out, nbeams_run, d_out, n_out, m_ndm * n_out,
+                          stream);
+        launch_update_history<NBITS>(hist_ptr, cur_len, d_new, new_row_bytes,
+                                     n_new, nbeams_run * nchans, stream);
+        return n_out;
     }
 
     /**
@@ -1613,70 +1779,11 @@ private:
             gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, stream));
             return 0;
         }
-        const auto hist_len = m_history_len;
-        const auto total    = hist_len + n_new;
-        const auto n_out    = total > m_max_delay ? total - m_max_delay : 0;
-        DDMTSegments seg;
-        seg.a           = hist_cur();
-        seg.a_row_bytes = m_hist_row_bytes;
-        seg.a_len       = static_cast<int>(hist_len);
-        seg.b           = d_new;
-        seg.b_row_bytes = new_row_bytes;
-        seg.total       = static_cast<int>(total);
-        dedisperse<NBITS>(seg, n_out, m_nbeams, d_out, n_out, m_ndm * n_out,
-                          stream);
-
-        const auto new_len = std::min(total, m_max_delay);
-        const int next     = 1 - m_hist_idx;
-        if (new_len < m_max_delay && m_hist_bytes_per_buf > 0) {
-            gpu_utils::check_gpu_call(cudaMemsetAsync(
-                m_hist[next].data(), 0, m_hist_bytes_per_buf, stream));
-        }
-        launch_copy_tail<NBITS>(seg, total - new_len, new_len,
-                                m_nbeams * m_plan.get_nchans(),
-                                m_hist[next].data(), stream);
+        const SizeType n_out =
+            core_beams<NBITS>(0, m_nbeams, m_history_len, d_new, new_row_bytes,
+                              n_new, d_out, stream);
         gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, stream));
-        m_hist_idx    = next;
-        m_history_len = new_len;
-        return n_out;
-    }
-
-    /**
-     * @brief One streaming step for a single beam (used by 1-beam-at-a-time
-     * run_host()), updating that beam's history slice between m_hist[cur_idx]
-     * and m_hist[1 - cur_idx].
-     */
-    template <unsigned NBITS>
-    SizeType core_one_beam(SizeType beam,
-                           int cur_idx,
-                           SizeType cur_len,
-                           const uint8_t* d_new,
-                           SizeType new_row_bytes,
-                           SizeType n_new,
-                           DDMTAcc<NBITS>* d_out,
-                           cudaStream_t stream) {
-        const auto nchans           = m_plan.get_nchans();
-        const SizeType beam_hist_sz = nchans * m_hist_row_bytes;
-        const SizeType beam_off     = beam * beam_hist_sz;
-        const auto total            = cur_len + n_new;
-        const auto n_out = total > m_max_delay ? total - m_max_delay : 0;
-        DDMTSegments seg;
-        seg.a           = m_hist[cur_idx].data() + beam_off;
-        seg.a_row_bytes = m_hist_row_bytes;
-        seg.a_len       = static_cast<int>(cur_len);
-        seg.b           = d_new;
-        seg.b_row_bytes = new_row_bytes;
-        seg.total       = static_cast<int>(total);
-        dedisperse<NBITS>(seg, n_out, 1, d_out, n_out, m_ndm * n_out, stream);
-
-        const auto new_len = std::min(total, m_max_delay);
-        const int next     = 1 - cur_idx;
-        if (new_len < m_max_delay && beam_hist_sz > 0) {
-            gpu_utils::check_gpu_call(cudaMemsetAsync(
-                m_hist[next].data() + beam_off, 0, beam_hist_sz, stream));
-        }
-        launch_copy_tail<NBITS>(seg, total - new_len, new_len, nchans,
-                                m_hist[next].data() + beam_off, stream);
+        m_history_len = std::min(m_history_len + n_new, m_max_delay);
         return n_out;
     }
 
@@ -1734,14 +1841,11 @@ private:
             }
         };
 
-        const int start_idx       = m_hist_idx;
         const SizeType start_len  = m_history_len;
-        int final_idx             = start_idx;
         SizeType final_len        = start_len;
         SizeType global_chunk_idx = 0;
 
         for (SizeType beam = 0; beam < m_nbeams; ++beam) {
-            int cur_idx      = start_idx;
             SizeType cur_len = start_len;
             SizeType out_pos = 0;
             for (SizeType k = 0; k < nchunk; ++k, ++global_chunk_idx) {
@@ -1780,9 +1884,8 @@ private:
                 }
                 auto* d_out = reinterpret_cast<Acc*>(m_d_out[buf].data());
                 const auto n_out =
-                    core_one_beam<NBITS>(beam, cur_idx, cur_len, d_cm,
-                                         cm_stride, nn, d_out, m_exec_stream);
-                cur_idx = 1 - cur_idx;
+                    core_beams<NBITS>(beam, 1, cur_len, d_cm, cm_stride, nn,
+                                      d_out, m_exec_stream);
                 cur_len = std::min(cur_len + nn, m_max_delay);
 
                 gpu_utils::check_gpu_call(
@@ -1803,13 +1906,11 @@ private:
                 prev = {beam, n_out, out_pos, buf, n_out > 0};
                 out_pos += n_out;
             }
-            final_idx = cur_idx;
             final_len = cur_len;
         }
         drain(prev);
         gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, m_exec_stream));
         gpu_utils::check_gpu_call(cudaStreamSynchronize(m_exec_stream));
-        m_hist_idx         = final_idx;
         m_history_len      = final_len;
         drain_guard.active = false;
     }

@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
     T* s_thr             = ring + mask + 1;
     auto* s_widths       = reinterpret_cast<uint32_t*>(s_thr + nfilters);
     const uint32_t* wtab = shared_tables ? s_widths : widths;
-    const T* ttab        = shared_tables ? s_thr : noise.thr_row();
+    ThrView<T> ttab      = noise.thr_view(shared_tables ? s_thr : nullptr);
     bool tables_staged   = false;
 
     const SizeType nb = gate.num_buckets;
@@ -358,18 +358,24 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                         const float c_in =
                             has_cold_start ? 0.0F : c_state_f32[k];
                         const auto app = kadane::kadane_apply(c_in, total_seg);
-                        c_state_f32[k] = app.c_out;
-                        float eff_m    = app.tile_max;
+                        const bool c_finite =
+                            kadane::is_finite_monoid_f32(app.c_out);
+                        const bool m_finite =
+                            kadane::is_finite_monoid_f32(app.tile_max);
+                        c_state_f32[k] = c_finite ? app.c_out : 0.0F;
+                        float eff_m    = m_finite ? app.tile_max : 0.0F;
                         if (lag_len > 0U) {
                             const uint64_t w_beg =
                                 start > lag_len ? (start - lag_len) : 0ULL;
                             const float lag_v =
                                 lag_state[k].query_and_prune(w_beg);
                             eff_m = kadane::monoid_max_f32(eff_m, lag_v);
-                            lag_state[k].push(tile_end, app.tile_max);
+                            lag_state[k].push(tile_end,
+                                              m_finite ? app.tile_max : 0.0F);
                         }
                         if (gate.disabled_row[row_index] == 0U &&
-                            eff_m >= row_cuts_f32[k]) {
+                            (!c_finite || !m_finite ||
+                             eff_m >= row_cuts_f32[k])) {
                             my_hit = true;
                         }
                     }
@@ -385,11 +391,54 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                         row_off);
                     tables_staged = true;
                 }
-                bootstrap_carry_ring<T, C, kBlockThreads>(
-                    shared, ring, mask, carry, max_width, lookback,
-                    input.sample_begin);
-                ring_ready    = true;
-                ring_synced_t = 0;
+                if constexpr (std::is_integral_v<T>) {
+                    if (t0 >= static_cast<SizeType>(lookback)) {
+                        // Exact integer fast-skip: prior-block carry is
+                        // outside [t0 - lookback, t0), so start cleanly from
+                        // the tile covering t0 - lookback.
+                        const SizeType t_start =
+                            ((t0 - static_cast<SizeType>(lookback)) /
+                             static_cast<SizeType>(kBlockTile)) *
+                            static_cast<SizeType>(kBlockTile);
+                        if (tid == 0) {
+                            ring[(static_cast<uint32_t>(lookback) +
+                                  static_cast<uint32_t>(t_start)) &
+                                 mask] = T{0};
+                        }
+                        __syncthreads();
+                        ring_synced_t = t_start;
+                    } else {
+                        bootstrap_carry_ring<T, C, kBlockThreads>(
+                            shared, ring, mask, carry, max_width, lookback,
+                            input.sample_begin);
+                        ring_synced_t = 0;
+                    }
+                } else {
+                    bootstrap_carry_ring<T, C, kBlockThreads>(
+                        shared, ring, mask, carry, max_width, lookback,
+                        input.sample_begin);
+                    ring_synced_t = 0;
+                }
+                ring_ready = true;
+            } else if constexpr (std::is_integral_v<T>) {
+                // If a wide quiet gap separates the last triggered tile from
+                // t0, jump ahead to align_down(t0 - lookback) instead of
+                // replaying every quiet tile in between.
+                if (t0 >= static_cast<SizeType>(lookback)) {
+                    const SizeType t_start =
+                        ((t0 - static_cast<SizeType>(lookback)) /
+                         static_cast<SizeType>(kBlockTile)) *
+                        static_cast<SizeType>(kBlockTile);
+                    if (t_start > ring_synced_t) {
+                        if (tid == 0) {
+                            ring[(static_cast<uint32_t>(lookback) +
+                                  static_cast<uint32_t>(t_start)) &
+                                 mask] = T{0};
+                        }
+                        __syncthreads();
+                        ring_synced_t = t_start;
+                    }
+                }
             }
 
             while (ring_synced_t < t0) {
@@ -429,6 +478,8 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                 recenter_prefix_ring<T, kBlockThreads>(
                     ring, mask, position + static_cast<uint32_t>(n), lookback);
                 ring_synced_t = t0 + kBlockTile;
+            } else {
+                ring_synced_t = input.nsamps;
             }
         }
     }
@@ -454,9 +505,20 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
         open_all[index] = open ? 1 : 0;
     }
 
-    // Exact raw carry update directly from input.
-    save_row_carry<T, C, kBlockThreads>(input, row, beam, root, max_width,
-                                        ring0, carry);
+    // Exact raw carry update: extract directly from shared prefix ring when
+    // integer ring is already synced through row end (zero extra DRAM reads).
+    if constexpr (std::is_integral_v<T>) {
+        if (ring_ready && ring_synced_t == input.nsamps) {
+            save_row_carry_from_ring<T, C, kBlockThreads>(
+                ring, mask, input.sample_begin, input.nsamps, max_width, carry);
+        } else {
+            save_row_carry<T, C, kBlockThreads>(input, row, beam, root,
+                                                max_width, ring0, carry);
+        }
+    } else {
+        save_row_carry<T, C, kBlockThreads>(input, row, beam, root, max_width,
+                                            ring0, carry);
+    }
 }
 
 } // namespace
@@ -532,12 +594,14 @@ bool FDMTBoxcarCudaEngine::try_configure_shared_kadane() {
                 q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true, T,
                                             true>);
             }
-            if constexpr (std::is_integral_v<T>) {
+            if constexpr (std::is_same_v<T, uint64_t>) {
                 q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false,
                                             uint32_t, false>);
                 q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
                                             uint32_t, false>);
                 if (m_bright_q != 0) {
+                    q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false,
+                                                uint32_t, true>);
                     q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
                                                 uint32_t, true>);
                 }
@@ -643,11 +707,19 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
     }
 
     const bool configured =
-        m_kadane_int32
-            ? try_configure_shared_kadane<uint64_t, kadane::KadaneSegI64>()
-        : m_config.input_nbits == 32
+        m_config.input_nbits == 32
             ? try_configure_shared_kadane<float, kadane::KadaneSegF32>()
-            : try_configure_shared_kadane<uint64_t, kadane::KadaneSegF32>();
+        : m_prefix32
+            ? (m_kadane_int32
+                   ? try_configure_shared_kadane<uint32_t,
+                                                 kadane::KadaneSegI64>()
+                   : try_configure_shared_kadane<uint32_t,
+                                                 kadane::KadaneSegF32>())
+            : (m_kadane_int32
+                   ? try_configure_shared_kadane<uint64_t,
+                                                 kadane::KadaneSegI64>()
+                   : try_configure_shared_kadane<uint64_t,
+                                                 kadane::KadaneSegF32>());
     if (!configured) {
         // Tiny GPU SMEM cannot hold even a 64-thread KadaneBlockShared:
         // fall back cleanly to the unscreened / device-ring prefix scorer.
@@ -792,11 +864,9 @@ void FDMTBoxcarCudaEngine::launch_score_kadane(const FDMTSearchInput& input,
     const auto dispatch_threads = [&](auto seg_tag, auto int_gate_tag,
                                       auto noise_tag) {
         if (m_bright_q != 0) {
-            dispatch_keep(seg_tag, int_gate_tag, noise_tag,
-                          cuda::std::true_type{});
+            dispatch_keep(seg_tag, int_gate_tag, noise_tag, std::true_type{});
         } else {
-            dispatch_keep(seg_tag, int_gate_tag, noise_tag,
-                          cuda::std::false_type{});
+            dispatch_keep(seg_tag, int_gate_tag, noise_tag, std::false_type{});
         }
     };
 
@@ -805,30 +875,32 @@ void FDMTBoxcarCudaEngine::launch_score_kadane(const FDMTSearchInput& input,
         const bool noise = m_block_tables.count > 0;
         if (m_kadane_int32) {
             if (noise) {
-                dispatch_threads(kadane::KadaneSegI64{}, cuda::std::true_type{},
-                                 cuda::std::true_type{});
+                dispatch_threads(kadane::KadaneSegI64{}, std::true_type{},
+                                 std::true_type{});
             } else {
-                dispatch_threads(kadane::KadaneSegI64{}, cuda::std::true_type{},
-                                 cuda::std::false_type{});
+                dispatch_threads(kadane::KadaneSegI64{}, std::true_type{},
+                                 std::false_type{});
             }
         } else if (noise) {
-            dispatch_threads(kadane::KadaneSegF32{}, cuda::std::false_type{},
-                             cuda::std::true_type{});
+            dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
+                             std::true_type{});
         } else {
-            dispatch_threads(kadane::KadaneSegF32{}, cuda::std::false_type{},
-                             cuda::std::false_type{});
+            dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
+                             std::false_type{});
         }
     } else if (m_block_tables.count > 0) {
-        dispatch_threads(kadane::KadaneSegF32{}, cuda::std::false_type{},
-                         cuda::std::true_type{});
+        dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
+                         std::true_type{});
     } else {
-        dispatch_threads(kadane::KadaneSegF32{}, cuda::std::false_type{},
-                         cuda::std::false_type{});
+        dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
+                         std::false_type{});
     }
 }
 
 template void FDMTBoxcarCudaEngine::launch_score_kadane<float, float>(
     const FDMTSearchInput&, const LevelGroup&, dim3, dim3, float*);
+template void FDMTBoxcarCudaEngine::launch_score_kadane<uint32_t, uint32_t>(
+    const FDMTSearchInput&, const LevelGroup&, dim3, dim3, uint32_t*);
 template void FDMTBoxcarCudaEngine::launch_score_kadane<uint64_t, uint64_t>(
     const FDMTSearchInput&, const LevelGroup&, dim3, dim3, uint64_t*);
 template void FDMTBoxcarCudaEngine::launch_score_kadane<uint64_t, uint32_t>(

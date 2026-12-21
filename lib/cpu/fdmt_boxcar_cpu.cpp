@@ -567,6 +567,108 @@ void FDMTBoxcarCpuEngine::reset_history(Stream /*unused*/) {
     begin_result(0);
 }
 
+SizeType FDMTBoxcarCpuEngine::beam_state_bytes() const noexcept {
+    SizeType bytes = m_driver->beam_state_bytes();
+    const auto add = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        bytes += (m_deferred.size(v) / m_beams) * sizeof(ElemT);
+    };
+    add(m_carry);
+    add(m_integer_carry);
+    add(m_integer_carry32);
+    add(m_peaks);
+    add(m_open);
+    add(m_kadane_fc);
+    add(m_kadane_ic);
+    add(m_lag_f32);
+    add(m_lag_i32);
+    return bytes;
+}
+
+BeamScalars FDMTBoxcarCpuEngine::default_beam_scalars() const noexcept {
+    BeamScalars sc = m_driver->default_beam_scalars();
+    sc.words[16]   = 0;          // m_position
+    sc.words[17]   = UINT64_MAX; // m_search_stop
+    sc.words[18]   = UINT64_MAX; // m_open_begin
+    return sc;
+}
+
+uint64_t FDMTBoxcarCpuEngine::beam_state_layout_hash() const noexcept {
+    BeamLayoutHasher h;
+    h.mix_u64(0x424F58435055ULL);
+    h.mix_u64(m_driver->beam_state_layout_hash());
+    h.mix_u64(m_rows.size());
+    h.mix_u64(m_filters);
+    h.mix_u64(m_peak_count);
+    h.mix_u64(static_cast<uint64_t>(m_config.screen_mode));
+    h.mix_u64(m_config.input_nbits);
+    h.mix_u64(m_carry32 ? 1ULL : 0ULL);
+    h.mix_u64(m_kadane_int32 ? 1ULL : 0ULL);
+    h.mix_u64(m_any_edge_lag ? 1ULL : 0ULL);
+    h.mix_u64(beam_state_bytes());
+    return h.h;
+}
+
+void FDMTBoxcarCpuEngine::import_beam_state(const void* src,
+                                            const BeamScalars& sc,
+                                            Stream s) {
+    const auto* p            = static_cast<const std::byte*>(src);
+    const SizeType drv_bytes = m_driver->beam_state_bytes();
+    m_driver->import_beam_state(p, sc, s);
+    p += drv_bytes;
+    const auto copy_in = [&](auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            std::memcpy(v.data(), p, b);
+            p += b;
+        }
+    };
+    copy_in(m_carry);
+    copy_in(m_integer_carry);
+    copy_in(m_integer_carry32);
+    copy_in(m_peaks);
+    copy_in(m_open);
+    copy_in(m_kadane_fc);
+    copy_in(m_kadane_ic);
+    copy_in(m_lag_f32);
+    copy_in(m_lag_i32);
+    m_position    = sc.words[16];
+    m_search_stop = sc.words[17];
+    m_open_begin  = sc.words[18];
+    m_driver->set_valid_nsamps(std::numeric_limits<SizeType>::max());
+}
+
+void FDMTBoxcarCpuEngine::export_beam_state(void* dst,
+                                            BeamScalars& sc,
+                                            Stream s) const {
+    sc                       = {};
+    auto* p                  = static_cast<std::byte*>(dst);
+    const SizeType drv_bytes = m_driver->beam_state_bytes();
+    m_driver->export_beam_state(p, sc, s);
+    p += drv_bytes;
+    const auto copy_out = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            std::memcpy(p, v.data(), b);
+            p += b;
+        }
+    };
+    copy_out(m_carry);
+    copy_out(m_integer_carry);
+    copy_out(m_integer_carry32);
+    copy_out(m_peaks);
+    copy_out(m_open);
+    copy_out(m_kadane_fc);
+    copy_out(m_kadane_ic);
+    copy_out(m_lag_f32);
+    copy_out(m_lag_i32);
+    sc.words[16] = m_position;
+    sc.words[17] = m_search_stop;
+    sc.words[18] = m_open_begin;
+}
+
 void FDMTBoxcarCpuEngine::consume(SizeType level,
                                   const FDMTSearchInput& input) {
     // Every row of every plane of the level in one loop. A level of many
@@ -632,7 +734,13 @@ void FDMTBoxcarCpuEngine::consume(SizeType level,
         }
     };
     const SizeType ntasks = beams * nrows;
-    const bool one_plane  = m_row_plane[row_lo] == m_row_plane[row_hi - 1];
+    if (input.scratch_slot >= 0) {
+        for (SizeType t = 0; t < ntasks; ++t) {
+            task(t);
+        }
+        return;
+    }
+    const bool one_plane = m_row_plane[row_lo] == m_row_plane[row_hi - 1];
     if (one_plane) {
 #pragma omp parallel for num_threads(m_threads) schedule(static)
         for (SizeType t = 0; t < ntasks; ++t) {
@@ -1159,7 +1267,10 @@ std::span<const T> FDMTBoxcarCpuEngine::masked(std::span<const T> block,
                 std::copy_n(m_fill_row.data(), row, dst + (r * row));
             }
         } else if (k != 0) {
-            std::fill_n(dst + (r * row), row, T{0});
+            T* out_row = dst + (r * row);
+            for (SizeType j = 0; j < row; ++j) {
+                out_row[j] = T{0};
+            }
         } else {
             std::copy_n(src + (r * row), row, dst + (r * row));
         }

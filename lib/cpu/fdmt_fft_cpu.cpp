@@ -32,6 +32,7 @@
 #include "dmt/modes.hpp"
 #include "dmt/planned_vector.hpp"
 #include "dmt/simd_math.hpp"
+#include "dmt/time_major_transpose.hpp"
 
 #include "fdmt_fft_cpu_kernels.hpp"
 #include "packed_source_cpu.hpp"
@@ -363,36 +364,16 @@ public:
         }
         check_buffers(m_nbeams * m_nchans * m_nsamps, dmt,
                       "execute_time_major");
-        m_unpacked.resize(m_nbeams * m_nchans * m_nsamps);
-        constexpr SizeType kTB = 32;
-        const auto n_blocks =
-            static_cast<std::int64_t>(m_nbeams * ((m_nsamps + kTB - 1) / kTB));
-        const SizeType t_blocks = (m_nsamps + kTB - 1) / kTB;
-#pragma omp parallel num_threads(m_nthreads)
-        {
-            std::vector<float> tile(kTB * m_nchans);
-#pragma omp for schedule(static)
-            for (std::int64_t bi = 0; bi < n_blocks; ++bi) {
-                const auto b  = static_cast<SizeType>(bi) / t_blocks;
-                const auto t0 = (static_cast<SizeType>(bi) % t_blocks) * kTB;
-                const auto nt = std::min(kTB, m_nsamps - t0);
-                for (SizeType dt = 0; dt < nt; ++dt) {
-                    bit_pack_utils::unpack_row(
-                        packed.data() +
-                            (((b * m_nsamps) + t0 + dt) * samp_bytes),
-                        nbits, m_nchans, tile.data() + (dt * m_nchans));
-                }
-                float* base =
-                    m_unpacked.data() + (b * m_nchans * m_nsamps) + t0;
-                for (SizeType c = 0; c < m_nchans; ++c) {
-                    float* dst = base + (c * m_nsamps);
-                    for (SizeType dt = 0; dt < nt; ++dt) {
-                        dst[dt] = tile[(dt * m_nchans) + c];
-                    }
-                }
-            }
+        m_unpacked.resize(m_nchans * m_nsamps);
+        const SizeType beam_bytes = m_nsamps * samp_bytes;
+        const auto src            = float_source(m_unpacked);
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            bit_pack_utils::transpose_time_major_to_float(
+                packed.data() + (b * beam_bytes), nbits, 1, m_nchans, m_nsamps,
+                samp_bytes, m_unpacked.data(), m_nthreads);
+            run_beam(b, src, /*src_beam=*/0,
+                     dmt.data() + (b * m_ndms * m_nsamps_out));
         }
-        run(float_source(m_unpacked), dmt);
     }
 
     void reset(std::span<const float> waterfall,
@@ -726,6 +707,66 @@ public:
         m_search_pos     = pos;
         m_is_initialized = false;
         m_view_valid     = false;
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        const SizeType elem =
+            compact_overlap()
+                ? (m_search_nbits <= 8 ? sizeof(uint8_t) : sizeof(uint16_t))
+                : sizeof(float);
+        return m_nchans * m_overlap_len * elem;
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        detail::BeamScalars sc{};
+        sc.words[0] = 0;
+        sc.words[1] = 0;
+        sc.words[2] = std::numeric_limits<uint64_t>::max();
+        return sc;
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream /*s*/) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            if (compact_overlap()) {
+                if (m_search_nbits <= 8) {
+                    std::memcpy(m_overlap_u8.data(), src, bytes);
+                } else {
+                    std::memcpy(m_overlap_u16.data(), src, bytes);
+                }
+            } else {
+                std::memcpy(m_overlap.data(), src, bytes);
+            }
+        }
+        m_overlap_head   = static_cast<SizeType>(sc.words[0]);
+        m_search_pos     = sc.words[1];
+        m_eof_pos        = sc.words[2];
+        m_is_initialized = false;
+        m_view_valid     = false;
+    }
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream /*s*/) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            if (compact_overlap()) {
+                if (m_search_nbits <= 8) {
+                    std::memcpy(dst, m_overlap_u8.data(), bytes);
+                } else {
+                    std::memcpy(dst, m_overlap_u16.data(), bytes);
+                }
+            } else {
+                std::memcpy(dst, m_overlap.data(), bytes);
+            }
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_overlap_head);
+        sc.words[1] = m_search_pos;
+        sc.words[2] = m_eof_pos;
     }
 
 protected:
@@ -1260,20 +1301,24 @@ private:
         return !m_kill.empty() && m_kill[c] == 0;
     }
 
+    void
+    run_beam(SizeType b, const Source& src, SizeType src_beam, float* out) {
+        for (SizeType seg = 0; seg < m_nseg; ++seg) {
+            forward(src, b, seg, src_beam);
+            for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
+                const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
+                run_tiles(dm0, nd);
+                inverse(out, seg, dm0, nd);
+            }
+        }
+        if (m_mode == FDMTMode::kValid) {
+            update_overlap(src, b, src_beam);
+        }
+    }
+
     void run(const Source& src, std::span<float> dmt) {
         for (SizeType b = 0; b < m_nbeams; ++b) {
-            float* out = dmt.data() + (b * m_ndms * m_nsamps_out);
-            for (SizeType seg = 0; seg < m_nseg; ++seg) {
-                forward(src, b, seg);
-                for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
-                    const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
-                    run_tiles(dm0, nd);
-                    inverse(out, seg, dm0, nd);
-                }
-            }
-            if (m_mode == FDMTMode::kValid) {
-                update_overlap(src, b);
-            }
+            run_beam(b, src, b, dmt.data() + (b * m_ndms * m_nsamps_out));
         }
     }
 
@@ -1418,8 +1463,12 @@ private:
     // Channel rows of one beam and segment -> m_spectra. kFwdBatch
     // consecutive channels per task, so each tile receives one contiguous
     // run of kFwdBatch * kTile bins.
-    void forward(const Source& src, SizeType beam, SizeType seg) {
-        const auto& g = *m_geo;
+    void forward(const Source& src,
+                 SizeType beam,
+                 SizeType seg,
+                 SizeType src_beam = SIZE_MAX) {
+        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
+        const auto& g     = *m_geo;
         const auto nblocks =
             static_cast<std::int64_t>((m_nchans + kFwdBatch - 1) / kFwdBatch);
 #pragma omp parallel num_threads(m_nthreads)
@@ -1431,7 +1480,7 @@ private:
                 const auto nc = std::min(kFwdBatch, m_nchans - c0);
                 for (SizeType i = 0; i < nc; ++i) {
                     const auto c = c0 + i;
-                    fill_segment(w.time.data(), src, (beam * m_nchans) + c,
+                    fill_segment(w.time.data(), src, (sb * m_nchans) + c,
                                  (m_overlap_len > 0 && !compact_overlap())
                                      ? overlap_row(beam, c)
                                      : nullptr,
@@ -1506,12 +1555,15 @@ private:
         }
     }
 
-    void update_overlap(const Source& src, SizeType beam) {
+    void update_overlap(const Source& src,
+                        SizeType beam,
+                        SizeType src_beam = SIZE_MAX) {
+        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
         if (m_overlap_len == 0) {
             return;
         }
         if (!compact_overlap()) {
-            advance_overlap(src, beam, m_overlap);
+            advance_overlap(src, beam, m_overlap, sb);
             return;
         }
         const SizeType lov     = m_overlap_len;
@@ -1524,8 +1576,8 @@ private:
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
         for (std::int64_t ci = 0; ci < nchans; ++ci) {
             const auto c       = static_cast<SizeType>(ci);
-            const auto src_row = (beam * m_nchans) + c;
-            const auto off     = src_row * lov;
+            const auto src_row = (sb * m_nchans) + c;
+            const auto off     = ((beam * m_nchans) + c) * lov;
             if (m_search_nbits <= 8) {
                 uint8_t* h = m_overlap_u8.data() + off;
                 write_compact_span(src, src_row, src_off, n1, h + wstart);
@@ -1541,7 +1593,9 @@ private:
     // Shifts one beam's block into `overlap` (m_overlap's layout).
     void advance_overlap(const Source& src,
                          SizeType beam,
-                         std::vector<float>& overlap) const {
+                         std::vector<float>& overlap,
+                         SizeType src_beam = SIZE_MAX) const {
+        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
         if (m_overlap_len == 0) {
             return;
         }
@@ -1550,8 +1604,7 @@ private:
         for (std::int64_t ci = 0; ci < nchans; ++ci) {
             const auto c = static_cast<SizeType>(ci);
             float* ov    = &overlap[((beam * m_nchans) + c) * m_overlap_len];
-            advance_overlap_window(src, (beam * m_nchans) + c, ov,
-                                   m_overlap_len);
+            advance_overlap_window(src, (sb * m_nchans) + c, ov, m_overlap_len);
         }
     }
 

@@ -1154,9 +1154,9 @@ public:
                 prepare_call(m_ctx, nsamps); // the first warm call
             }
         }
-        // Staging of the warm calls (the first, colder ones need less).
-        const auto rows = m_nbeams * m_nchans;
-        const auto out  = m_nbeams * m_ndm * nsamps * sizeof(float);
+        // Staging of the warm calls (one beam at a time).
+        const auto rows = m_nchans;
+        const auto out  = m_ndm * nsamps * sizeof(float);
         DDMTFFTMemoryEstimate e{};
         e.usage            = memory_usage();
         e.max_memory_bytes = m_opts.max_memory_bytes;
@@ -1166,12 +1166,15 @@ public:
             e.host_staging = (rows * nsamps * sizeof(float)) + out;
         } else {
             const auto unpacked = rows * nsamps * sizeof(float);
+            const auto cm_beam  = m_nchans * bit_pack_utils::packed_row_bytes(
+                                                 nsamps, m_plan.get_nbits());
+            const auto tm_beam  = nsamps * bit_pack_utils::packed_row_bytes(
+                                               m_nchans, m_plan.get_nbits());
             // Channel-major packed is unpacked on the fly inside fill/history;
-            // only time-major packed stages an unpacked float block.
-            e.host_staging = packed_bytes(nsamps, /*time_major=*/false) + out;
-            e.time_major_staging =
-                packed_bytes(nsamps, /*time_major=*/true) + unpacked + out;
-            e.device_staging = 0;
+            // time-major packed stages one beam's unpacked float block.
+            e.host_staging       = cm_beam + out;
+            e.time_major_staging = tm_beam + unpacked + out;
+            e.device_staging     = 0;
         }
         return e;
     }
@@ -1406,11 +1409,30 @@ public:
         const auto nsamps = rows_nsamps(waterfall.size());
         check_size(dmt.size(), out_size(nsamps), "execute (output)");
         const gpu_utils::ScopedDevice dev(m_device_id);
-        const auto st = host_begin();
-        reserve_synced(m_in_d, waterfall.size(), "host input staging");
-        m_host.to_device(m_in_d.data(), waterfall.data(),
-                         waterfall.size_bytes());
-        finish_host(m_in_d.data(), nsamps, 32, nsamps, dmt, st);
+        const SizeType beam_in  = m_nchans * nsamps;
+        const auto n_out        = get_output_nsamps(nsamps);
+        const SizeType beam_out = m_ndm * n_out;
+        reserve_synced(m_in_d, beam_in, "host input staging");
+        reserve_synced(m_out_d, beam_out, "host output staging");
+        const auto st   = host_begin();
+        const auto call = begin_core(nsamps, st);
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            if (beam_in > 0) {
+                m_host.to_device(m_in_d.data(),
+                                 waterfall.data() + (b * beam_in),
+                                 beam_in * sizeof(float));
+            }
+            core_beam(call, b, m_in_d.data(), nsamps, 32, nsamps,
+                      m_out_d.data(), st);
+            if (beam_out > 0) {
+                const gpu_host::ChunkedStager::Segment seg{
+                    dmt.data() + (b * beam_out), m_out_d.data(),
+                    beam_out * sizeof(float)};
+                m_host.to_host(std::span(&seg, 1));
+            }
+        }
+        advance_history_meta(nsamps);
+        gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
     void execute(std::span<const uint8_t> waterfall_packed,
@@ -1478,22 +1500,95 @@ public:
                             Stream stream) override {
         check_packed("execute_time_major(device packed)");
         const auto nbits = m_plan.get_nbits();
-        const auto rows  = m_nbeams * m_nchans;
         const auto samp_bytes =
             bit_pack_utils::packed_row_bytes(m_nchans, nbits);
         check_size(filterbank_packed.size(), m_nbeams * nsamps * samp_bytes,
                    "execute_time_major (input)");
         check_size(dmt.size(), out_size(nsamps), "execute_time_major (output)");
         const gpu_utils::ScopedDevice dev(m_device_id);
+        reserve_synced(m_unpacked_d, m_nchans * nsamps,
+                       "time-major unpack staging");
         const auto st = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_device_work, st);
-        reserve_synced(m_unpacked_d, rows * nsamps,
-                       "time-major unpack staging");
-        fourier_gpu::unpack_time_major(filterbank_packed.data(),
-                                       m_unpacked_d.data(), nbits, m_nbeams,
-                                       m_nchans, nsamps, st);
-        core(m_unpacked_d.data(), nsamps, 32, nsamps, dmt.data(), st);
+        const auto call         = begin_core(nsamps, st);
+        const SizeType beam_in  = nsamps * samp_bytes;
+        const SizeType beam_out = m_ndm * call.n_out;
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            if (nsamps > 0) {
+                fourier_gpu::unpack_time_major(
+                    filterbank_packed.data() + (b * beam_in),
+                    m_unpacked_d.data(), nbits, 1, m_nchans, nsamps, st);
+            }
+            core_beam(call, b, m_unpacked_d.data(), nsamps, 32, nsamps,
+                      dmt.data() + (b * beam_out), st);
+        }
+        advance_history_meta(nsamps);
+        gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
         work.mark();
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        const SizeType nbits = m_plan.get_nbits();
+        const SizeType elem  = nbits <= 8    ? sizeof(uint8_t)
+                               : nbits == 16 ? sizeof(uint16_t)
+                                             : sizeof(float);
+        return m_nchans * m_ctx * elem;
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        detail::BeamScalars sc{};
+        sc.words[0] = 0;
+        sc.words[1] = static_cast<uint64_t>(m_model.guard);
+        return sc;
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    [[nodiscard]] Stream beam_host_stream() noexcept override {
+        return Stream{m_host.stream()};
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s_in) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            const auto st = to_cuda(s_in);
+            void* dst_h   = m_hist_u8.bytes() > 0
+                                ? static_cast<void*>(m_hist_u8.data())
+                                : (m_hist_u16.bytes() > 0
+                                       ? static_cast<void*>(m_hist_u16.data())
+                                       : static_cast<void*>(hist()));
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                dst_h, src, bytes, cudaMemcpyDeviceToDevice, st));
+        }
+        m_hist_head = static_cast<SizeType>(sc.words[0]);
+        m_hist_len  = static_cast<SizeType>(sc.words[1]);
+        m_hist_zero = false;
+    }
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s_in) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            const auto st = to_cuda(s_in);
+            if (m_hist_zero) {
+                gpu_utils::check_gpu_call(cudaMemsetAsync(dst, 0, bytes, st));
+            } else {
+                const void* src_h =
+                    m_hist_u8.bytes() > 0
+                        ? static_cast<const void*>(m_hist_u8.data())
+                        : (m_hist_u16.bytes() > 0
+                               ? static_cast<const void*>(m_hist_u16.data())
+                               : static_cast<const void*>(hist()));
+                gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                    dst, src_h, bytes, cudaMemcpyDeviceToDevice, st));
+            }
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_hist_head);
+        sc.words[1] = static_cast<uint64_t>(m_hist_len);
     }
 
 protected:
@@ -1833,15 +1928,6 @@ private:
         return size / rows;
     }
     // Packed host input of a call: channel-major rows or time-major spectra.
-    [[nodiscard]] SizeType packed_bytes(SizeType nsamps,
-                                        bool time_major) const noexcept {
-        const auto nbits = m_plan.get_nbits();
-        return time_major
-                   ? m_nbeams * nsamps *
-                         bit_pack_utils::packed_row_bytes(m_nchans, nbits)
-                   : m_nbeams * m_nchans *
-                         bit_pack_utils::packed_row_bytes(nsamps, nbits);
-    }
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
         return m_nbeams * m_ndm * get_output_nsamps(nsamps);
     }
@@ -2360,52 +2446,53 @@ private:
         return st;
     }
 
-    // Host packed input: upload packed bytes; channel-major reads packed
-    // directly in fill/history (no m_unpacked_d), time-major unpacks once.
+    // Host packed input: stage one beam at a time so VRAM stays O(1) beam.
     void host_packed(std::span<const uint8_t> packed,
                      SizeType row_bytes,
                      SizeType nsamps,
                      bool time_major,
                      std::span<float> dmt) {
         const gpu_utils::ScopedDevice dev(m_device_id);
-        const auto st   = host_begin();
-        const auto rows = m_nbeams * m_nchans;
-        reserve_synced(m_packed_d, packed.size(), "packed input staging");
-        m_host.to_device(m_packed_d.data(), packed.data(), packed.size());
+        const SizeType beam_bytes = packed.size() / m_nbeams;
+        const auto n_out          = get_output_nsamps(nsamps);
+        const SizeType beam_out   = m_ndm * n_out;
+        reserve_synced(m_packed_d, beam_bytes, "packed input staging");
         if (time_major) {
-            reserve_synced(m_unpacked_d, rows * nsamps,
+            reserve_synced(m_unpacked_d, m_nchans * nsamps,
                            "time-major unpack staging");
-            fourier_gpu::unpack_time_major(
-                m_packed_d.data(), m_unpacked_d.data(), m_plan.get_nbits(),
-                m_nbeams, m_nchans, nsamps, st);
-            finish_host(m_unpacked_d.data(), nsamps, 32, nsamps, dmt, st);
-        } else {
-            finish_host(m_packed_d.data(), row_bytes, m_plan.get_nbits(),
-                        nsamps, dmt, st);
         }
+        reserve_synced(m_out_d, beam_out, "host output staging");
+        const auto st   = host_begin();
+        const auto call = begin_core(nsamps, st);
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            if (beam_bytes > 0) {
+                m_host.to_device(m_packed_d.data(),
+                                 packed.data() + (b * beam_bytes), beam_bytes);
+            }
+            if (time_major) {
+                if (nsamps > 0) {
+                    fourier_gpu::unpack_time_major(
+                        m_packed_d.data(), m_unpacked_d.data(),
+                        m_plan.get_nbits(), 1, m_nchans, nsamps, st);
+                }
+                core_beam(call, b, m_unpacked_d.data(), nsamps, 32, nsamps,
+                          m_out_d.data(), st);
+            } else {
+                core_beam(call, b, m_packed_d.data(), row_bytes,
+                          m_plan.get_nbits(), nsamps, m_out_d.data(), st);
+            }
+            if (beam_out > 0) {
+                const gpu_host::ChunkedStager::Segment seg{
+                    dmt.data() + (b * beam_out), m_out_d.data(),
+                    beam_out * sizeof(float)};
+                m_host.to_host(std::span(&seg, 1));
+            }
+        }
+        advance_history_meta(nsamps);
+        gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
-    // Host call on device input rows: dedisperse, copy back, wait.
-    void finish_host(const void* rows_d,
-                     SizeType row_len,
-                     SizeType nbits,
-                     SizeType n_new,
-                     std::span<float> out,
-                     cudaStream_t st) {
-        const auto out_n = out_size(n_new);
-        reserve_synced(m_out_d, out_n, "host output staging");
-        core(rows_d, row_len, nbits, n_new, m_out_d.data(), st);
-        const gpu_host::ChunkedStager::Segment seg{out.data(), m_out_d.data(),
-                                                   out_n * sizeof(float)};
-        m_host.to_host(std::span(&seg, out_n > 0 ? 1 : 0));
-    }
-
-    void core(const void* data,
-              SizeType row_len,
-              SizeType nbits,
-              SizeType n_new,
-              float* out,
-              cudaStream_t st) {
+    CallPlan begin_core(SizeType n_new, cudaStream_t st) {
         ensure_spread_smem();
         if (m_hist_zero) {
             if (m_hist_u8.bytes() > 0) {
@@ -2425,26 +2512,55 @@ private:
             m_hist_head = 0;
             m_hist_zero = false;
         }
-        const auto call  = prepare_call(m_hist_len, n_new);
+        return prepare_call(m_hist_len, n_new);
+    }
+
+    void core_beam(const CallPlan& call,
+                   SizeType b,
+                   const void* data_b,
+                   SizeType row_len,
+                   SizeType nbits,
+                   SizeType n_new,
+                   float* out_b,
+                   cudaStream_t st) {
         const auto n_out = call.n_out;
         if (call.g != nullptr) {
             const auto& seg = call.seg;
             auto& g         = *call.g;
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                for (SizeType s = 0; s < seg.nseg; ++s) {
-                    const auto p0  = s * seg.hop;
-                    const auto cnt = std::min(seg.hop, n_out - p0);
-                    run_segment(g, data, row_len, nbits, n_new, b, p0, cnt,
-                                n_out, out + (b * m_ndm * n_out), st);
-                }
+            for (SizeType s = 0; s < seg.nseg; ++s) {
+                const auto p0  = s * seg.hop;
+                const auto cnt = std::min(seg.hop, n_out - p0);
+                run_segment(g, data_b, row_len, nbits, n_new, b, p0, cnt, n_out,
+                            out_b, st);
             }
         } else if (n_out > 0) {
             gpu_utils::check_gpu_call(
-                cudaMemsetAsync(out, 0,
-                                m_nbeams * m_ndm * n_out * sizeof(float), st),
+                cudaMemsetAsync(out_b, 0, m_ndm * n_out * sizeof(float), st),
                 "DDMTFFT: zero output");
         }
-        update_history(data, row_len, nbits, n_new, st);
+        update_history_beam(b, data_b, row_len, nbits, n_new, st);
+    }
+
+    void core(const void* data,
+              SizeType row_len,
+              SizeType nbits,
+              SizeType n_new,
+              float* out,
+              cudaStream_t st) {
+        const auto call         = begin_core(n_new, st);
+        const SizeType beam_out = m_ndm * call.n_out;
+        const SizeType in_stride =
+            m_nchans * row_len *
+            (nbits == 32 ? sizeof(float) : sizeof(uint8_t));
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            const void* data_b =
+                data != nullptr
+                    ? static_cast<const uint8_t*>(data) + (b * in_stride)
+                    : nullptr;
+            core_beam(call, b, data_b, row_len, nbits, n_new,
+                      out + (b * beam_out), st);
+        }
+        advance_history_meta(n_new);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
@@ -2537,16 +2653,16 @@ private:
                 const SizeType cnt_a = std::min(rbat, slab_nact - a0);
                 const dim3 fill_grid(blocks_for(static_cast<int64_t>(g.n_fft)),
                                      grid_y(static_cast<int64_t>(cnt_a)));
+                const SizeType h_off = beam * m_nchans * m_ctx;
                 bit_pack_utils::dispatch_nbits(
                     nbits,
                     [&]<unsigned NB>() {
                         if (m_hist_u8.bytes() > 0) {
                             kernel_fill_rows<static_cast<int>(NB), uint8_t>
                                 <<<fill_grid, kBlock, 0, st>>>(
-                                    m_hist_u8.data(), data,
+                                    m_hist_u8.data() + h_off, data,
                                     static_cast<int64_t>(row_len),
-                                    m_active_d.data(), m_rows_d.data(),
-                                    static_cast<int64_t>(beam),
+                                    m_active_d.data(), m_rows_d.data(), 0,
                                     static_cast<int64_t>(m_nchans),
                                     static_cast<int64_t>(c0 + a0),
                                     static_cast<int64_t>(cnt_a),
@@ -2559,10 +2675,9 @@ private:
                         } else if (m_hist_u16.bytes() > 0) {
                             kernel_fill_rows<static_cast<int>(NB), uint16_t>
                                 <<<fill_grid, kBlock, 0, st>>>(
-                                    m_hist_u16.data(), data,
+                                    m_hist_u16.data() + h_off, data,
                                     static_cast<int64_t>(row_len),
-                                    m_active_d.data(), m_rows_d.data(),
-                                    static_cast<int64_t>(beam),
+                                    m_active_d.data(), m_rows_d.data(), 0,
                                     static_cast<int64_t>(m_nchans),
                                     static_cast<int64_t>(c0 + a0),
                                     static_cast<int64_t>(cnt_a),
@@ -2575,9 +2690,9 @@ private:
                         } else {
                             kernel_fill_rows<static_cast<int>(NB), float>
                                 <<<fill_grid, kBlock, 0, st>>>(
-                                    hist(), data, static_cast<int64_t>(row_len),
-                                    m_active_d.data(), m_rows_d.data(),
-                                    static_cast<int64_t>(beam),
+                                    m_ctx > 0 ? hist() + h_off : nullptr, data,
+                                    static_cast<int64_t>(row_len),
+                                    m_active_d.data(), m_rows_d.data(), 0,
                                     static_cast<int64_t>(m_nchans),
                                     static_cast<int64_t>(c0 + a0),
                                     static_cast<int64_t>(cnt_a),
@@ -2805,59 +2920,10 @@ private:
         }
     }
 
-    void update_history(const void* data,
-                        SizeType row_len,
-                        SizeType nbits,
-                        SizeType n_new,
-                        cudaStream_t st) {
+    void advance_history_meta(SizeType n_new) noexcept {
         if (m_ctx == 0 || n_new == 0) {
             return;
         }
-        const SizeType count   = std::min(n_new, m_ctx);
-        const SizeType src_off = n_new >= m_ctx ? (n_new - m_ctx) : SizeType{0};
-        const SizeType wstart =
-            n_new >= m_ctx ? SizeType{0} : ((m_hist_head + m_hist_len) % m_ctx);
-        const auto rows = m_nbeams * m_nchans;
-        const dim3 grid(blocks_for(static_cast<int64_t>(count)),
-                        grid_y(static_cast<int64_t>(rows)));
-        bit_pack_utils::dispatch_nbits(
-            nbits,
-            [&]<unsigned NB>() {
-                const uint8_t* kp =
-                    m_kill_d.capacity() > 0 ? m_kill_d.data() : nullptr;
-                if (m_hist_u8.bytes() > 0) {
-                    kernel_update_history_ring<static_cast<int>(NB), uint8_t>
-                        <<<grid, kBlock, 0, st>>>(
-                            data, static_cast<int64_t>(row_len), kp,
-                            m_hist_u8.data(), static_cast<int64_t>(rows),
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_ctx),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count));
-                } else if (m_hist_u16.bytes() > 0) {
-                    kernel_update_history_ring<static_cast<int>(NB), uint16_t>
-                        <<<grid, kBlock, 0, st>>>(
-                            data, static_cast<int64_t>(row_len), kp,
-                            m_hist_u16.data(), static_cast<int64_t>(rows),
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_ctx),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count));
-                } else {
-                    kernel_update_history_ring<static_cast<int>(NB), float>
-                        <<<grid, kBlock, 0, st>>>(
-                            data, static_cast<int64_t>(row_len), kp, hist(),
-                            static_cast<int64_t>(rows),
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_ctx),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count));
-                }
-            },
-            "DDMTFFT (" DMT_GPU_NAME ")");
         if (n_new >= m_ctx) {
             m_hist_head = 0;
             m_hist_len  = m_ctx;
@@ -2867,6 +2933,64 @@ private:
             m_hist_head = (m_hist_head + m_hist_len + n_new - m_ctx) % m_ctx;
             m_hist_len  = m_ctx;
         }
+    }
+
+    void update_history_beam(SizeType beam,
+                             const void* data_b,
+                             SizeType row_len,
+                             SizeType nbits,
+                             SizeType n_new,
+                             cudaStream_t st) {
+        if (m_ctx == 0 || n_new == 0) {
+            return;
+        }
+        const SizeType count   = std::min(n_new, m_ctx);
+        const SizeType src_off = n_new >= m_ctx ? (n_new - m_ctx) : SizeType{0};
+        const SizeType wstart =
+            n_new >= m_ctx ? SizeType{0} : ((m_hist_head + m_hist_len) % m_ctx);
+        const SizeType h_off = beam * m_nchans * m_ctx;
+        const dim3 grid(blocks_for(static_cast<int64_t>(count)),
+                        grid_y(static_cast<int64_t>(m_nchans)));
+        bit_pack_utils::dispatch_nbits(
+            nbits,
+            [&]<unsigned NB>() {
+                const uint8_t* kp =
+                    m_kill_d.capacity() > 0 ? m_kill_d.data() : nullptr;
+                if (m_hist_u8.bytes() > 0) {
+                    kernel_update_history_ring<static_cast<int>(NB), uint8_t>
+                        <<<grid, kBlock, 0, st>>>(
+                            data_b, static_cast<int64_t>(row_len), kp,
+                            m_hist_u8.data() + h_off,
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_ctx),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count));
+                } else if (m_hist_u16.bytes() > 0) {
+                    kernel_update_history_ring<static_cast<int>(NB), uint16_t>
+                        <<<grid, kBlock, 0, st>>>(
+                            data_b, static_cast<int64_t>(row_len), kp,
+                            m_hist_u16.data() + h_off,
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_ctx),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count));
+                } else {
+                    kernel_update_history_ring<static_cast<int>(NB), float>
+                        <<<grid, kBlock, 0, st>>>(
+                            data_b, static_cast<int64_t>(row_len), kp,
+                            hist() + h_off, static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_ctx),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count));
+                }
+            },
+            "DDMTFFT (" DMT_GPU_NAME ")");
     }
 };
 

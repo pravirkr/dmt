@@ -256,9 +256,14 @@ std::vector<float> generate_levin_dm_grid(float dm_start,
     const double c         = ((dt_us * dt_us) + (ti_us * ti_us)) * (tol2 - 1.0);
     const double denom_inv = 1.0 / (a2 + b2);
 
+    constexpr SizeType kMaxLevinTrials = 10'000'000;
     std::vector<float> dm_table;
     dm_table.push_back(dm_start);
     while (dm_table.back() < dm_end) {
+        if (dm_table.size() >= kMaxLevinTrials) {
+            throw std::runtime_error(
+                "generate_levin_dm_grid: trial count exceeds safety cap");
+        }
         const auto prev    = static_cast<double>(dm_table.back());
         const double prev2 = prev * prev;
         const double k     = c + (tol2 * a2 * prev2);
@@ -329,15 +334,15 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
             step = std::min(step, st(j));
         }
         const double b = std::min(end, static_cast<double>(levin[j + 1]));
-        auto count     = static_cast<SizeType>(std::ceil((b - a) / step));
+        const auto bf  = static_cast<float>(b);
+        const double min_step = static_cast<double>(std::nextafter(
+                                    bf, std::numeric_limits<float>::max())) -
+                                static_cast<double>(bf);
+        step                  = std::max(step, min_step);
+        auto count = static_cast<SizeType>(std::ceil((b - a) / step));
         if (count < min_run) {
             // Too short for the NUFFT: refine it (never coarser), floored at
             // a representable float32 step so consecutive trials stay distinct.
-            const auto bf = static_cast<float>(b);
-            const double min_step =
-                static_cast<double>(
-                    std::nextafter(bf, std::numeric_limits<float>::max())) -
-                static_cast<double>(bf);
             const double refined = (b - a) / static_cast<double>(min_run);
             if (refined >= min_step) {
                 step  = refined;
@@ -350,6 +355,12 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
         count = std::max<SizeType>(count, 1);
         while (a + (step * static_cast<double>(count)) < b) {
             ++count;
+        }
+        constexpr SizeType kMaxPiecewiseTrials = 10'000'000;
+        if (out.size() + count > kMaxPiecewiseTrials) {
+            throw std::runtime_error(
+                "generate_levin_dm_grid_piecewise: trial count exceeds safety "
+                "cap");
         }
         for (SizeType q = 0; q < count; ++q) {
             const auto v =

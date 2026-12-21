@@ -17,7 +17,7 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
     if (d.skewed) {
         if constexpr (std::is_same_v<TStore, TInt>) {
             const dim3 wgrid((active + 255) / 256, std::min(nchans, kMaxGridY),
-                             m_nbeams);
+                             m_exec_beams);
             gpu_utils::check_kernel_launch_params(wgrid, dim3(256));
             const int row_stride = static_cast<int>(m_chunk);
             const auto b_stride_k =
@@ -28,7 +28,9 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
             const auto run_skewed_ring = [&](auto& ring_vec) {
                 using RingT = typename std::remove_reference_t<
                     decltype(ring_vec)>::value_type;
-                auto* wring = thrust::raw_pointer_cast(ring_vec.data());
+                auto* wring =
+                    thrust::raw_pointer_cast(ring_vec.data()) +
+                    (m_active_beam * static_cast<SizeType>(d.win_ring_size));
                 detail::kernel_direct_write_ring<FDMTInputPacked, RingT>
                     <<<wgrid, 256, 0, stream>>>(
                         wring, d.win_ring_size,
@@ -45,7 +47,7 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
                         const SizeType smem_b = d.batch_smem_u32[b];
                         const int smem_elems =
                             static_cast<int>(smem_b / sizeof(uint32_t));
-                        const dim3 lgrid(nsubs_b, ntiles_b, m_nbeams);
+                        const dim3 lgrid(nsubs_b, ntiles_b, m_exec_beams);
                         gpu_utils::check_kernel_launch_params(
                             lgrid, dim3(detail::kDirectWarps * 32));
                         detail::kernel_direct_level_skewed<RingT, uint32_t,
@@ -76,7 +78,7 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
         return;
     }
     auto* prefix = thrust::raw_pointer_cast(d.prefix_u32.data());
-    const dim3 pgrid(nchans, 1, m_nbeams);
+    const dim3 pgrid(nchans, 1, m_exec_beams);
     gpu_utils::check_kernel_launch_params(pgrid, dim3(detail::kPrefixThreads));
     detail::kernel_direct_prefix<FDMTInputPacked, uint32_t>
         <<<pgrid, detail::kPrefixThreads, 0, stream>>>(
@@ -84,7 +86,7 @@ void FDMTCudaEngine::launch_direct_int(const FDMTInputPacked& input,
             valid_active);
     constexpr int kRows = detail::kDirectRowsPerWarp * detail::kDirectWarps;
     const int ntiles = (active + detail::kDirectTile - 1) / detail::kDirectTile;
-    const auto total_z = static_cast<int64_t>(m_nbeams) * ntiles;
+    const auto total_z = static_cast<int64_t>(m_exec_beams) * ntiles;
     const dim3 grid(
         (d.max_rows + kRows - 1) / kRows, d.nsubs,
         static_cast<unsigned>(std::min<int64_t>(total_z, kMaxGridY)));
@@ -112,10 +114,9 @@ void FDMTCudaEngine::launch_top_ring_update(const TState* level_state,
     const int active       = static_cast<int>(m_active);
     const int newest       = std::min(t.max_ring, active);
     if (newest > 0) {
-        auto* rings =
-            reinterpret_cast<TRing*>(thrust::raw_pointer_cast(t.ring.data()));
+        auto* rings = active_top_ring<TRing>();
         const dim3 rgrid((t.nrows + kWarps - 1) / kWarps,
-                         (newest + kSegment - 1) / kSegment, m_nbeams);
+                         (newest + kSegment - 1) / kSegment, m_exec_beams);
         gpu_utils::check_kernel_launch_params(rgrid, dim3(kWarps * 32));
         detail::kernel_direct_top_ring<TRing, TState>
             <<<rgrid, kWarps * 32, 0, stream>>>(
@@ -138,11 +139,10 @@ void FDMTCudaEngine::run_top_impl(const TState* level_state,
     constexpr int kWarps = 8;
     constexpr int kSamps = 32 * detail::kTopSampsPerLane;
     const int active     = static_cast<int>(m_active);
-    auto* rings =
-        reinterpret_cast<TRing*>(thrust::raw_pointer_cast(t.ring.data()));
+    auto* rings          = active_top_ring<TRing>();
     if (t.target_ring) {
         if constexpr (std::is_same_v<T, TState> && std::is_same_v<T, TRing>) {
-            const dim3 grid(t.ntrials, 1, m_nbeams);
+            const dim3 grid(t.ntrials, 1, m_exec_beams);
             gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
             detail::kernel_direct_top_target<T>
                 <<<grid, kWarps * 32, 0, stream>>>(
@@ -168,7 +168,7 @@ void FDMTCudaEngine::run_top_impl(const TState* level_state,
         }
     }
     const dim3 grid((t.ntrials + kWarps - 1) / kWarps,
-                    (active + kSamps - 1) / kSamps, m_nbeams);
+                    (active + kSamps - 1) / kSamps, m_exec_beams);
     gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
     detail::kernel_direct_top<T, TState, TRing>
         <<<grid, kWarps * 32, 0, stream>>>(
@@ -292,9 +292,10 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
                              detail::kernel_direct_level<uint32_t, uint64_t>,
                              m_device_id, kLimMsg);
     const SizeType optin = packed ? optin_u32 : std::min(optin_ds, optin_u32);
-    const auto rows      = m_nbeams * m_plan.get_nchans();
+    const SizeType nchans_1b = m_plan.get_nchans();
+    const auto rows          = m_nbeams * nchans_1b;
     if (per_channel > optin ||
-        rows * static_cast<SizeType>(plan.window) * sizeof(float) >
+        nchans_1b * static_cast<SizeType>(plan.window) * sizeof(float) >
             (SizeType{256} << 20)) {
         return;
     }
@@ -337,9 +338,9 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     }
     d->pitch = d->window + static_cast<int>(m_chunk) + 1;
     if (packed) {
-        d->prefix_u32.resize(rows * static_cast<SizeType>(d->pitch));
+        d->prefix_u32.resize(nchans_1b * static_cast<SizeType>(d->pitch));
     } else {
-        d->prefix_ds.resize(rows * static_cast<SizeType>(d->pitch));
+        d->prefix_ds.resize(nchans_1b * static_cast<SizeType>(d->pitch));
         d->nonpacked_flag.resize(1, 0);
     }
     const SizeType smem     = d->smem;
@@ -413,16 +414,15 @@ void FDMTCudaEngine::launch_skewed_batch_mid(SizeType b,
             lvl_ptr(l - 1), lvl_ptr(l), sums, copies, nullptr, nsamps_l,
             ncoords_sum_b, ncoords_copy_b, level_beam_stride(l - 1),
             level_beam_stride(l), 0, 0, m_chunk_pos, 1.0F,
-            static_cast<int>(m_active), m_nbeams, false,
+            static_cast<int>(m_active), m_exec_beams, false,
             static_cast<int>(m_chunk), stream);
     }
     if (m_top && m_top->target_ring) {
         auto& t              = *m_top;
         constexpr int kWarps = 8;
-        const dim3 grid(t.ntrials, 1, m_nbeams);
+        const dim3 grid(t.ntrials, 1, m_exec_beams);
         gpu_utils::check_kernel_launch_params(grid, dim3(kWarps * 32));
-        auto* rings =
-            reinterpret_cast<T*>(thrust::raw_pointer_cast(t.ring.data()));
+        auto* rings = active_top_ring<T>();
         detail::kernel_direct_top_target<T><<<grid, kWarps * 32, 0, stream>>>(
             lvl_ptr(top_k), static_cast<int64_t>(m_half_elems),
             static_cast<int>(m_chunk), rings, t.ring_size,
@@ -474,12 +474,13 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
     const int active       = static_cast<int>(m_active);
     const int valid_active = static_cast<int>(m_active_valid);
     if (d.skewed) {
-        auto* wring = thrust::raw_pointer_cast(d.win_ring.data());
+        auto* wring = thrust::raw_pointer_cast(d.win_ring.data()) +
+                      (m_active_beam * static_cast<SizeType>(d.win_ring_size));
         int* flag_p = d.nonpacked_flag.empty()
                           ? nullptr
                           : thrust::raw_pointer_cast(d.nonpacked_flag.data());
         const dim3 wgrid((active + 255) / 256, std::min(nchans, kMaxGridY),
-                         m_nbeams);
+                         m_exec_beams);
         gpu_utils::check_kernel_launch_params(wgrid, dim3(256));
         detail::kernel_direct_write_ring<Input, float>
             <<<wgrid, 256, 0, stream>>>(
@@ -503,7 +504,7 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                     static_cast<int>(smem_ds_b / sizeof(detail::DirectFloat2));
                 const int elems_u32_b =
                     static_cast<int>(smem_u32_b / sizeof(uint32_t));
-                const dim3 lgrid(nsubs_b, ntiles_b, m_nbeams);
+                const dim3 lgrid(nsubs_b, ntiles_b, m_exec_beams);
                 gpu_utils::check_kernel_launch_params(
                     lgrid, dim3(detail::kDirectWarps * 32));
                 const auto args_ds = std::make_tuple(
@@ -580,13 +581,13 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
     }
     constexpr int kRows = detail::kDirectRowsPerWarp * detail::kDirectWarps;
     const int ntiles = (active + detail::kDirectTile - 1) / detail::kDirectTile;
-    const auto total_z = static_cast<int64_t>(m_nbeams) * ntiles;
+    const auto total_z = static_cast<int64_t>(m_exec_beams) * ntiles;
     const dim3 grid(
         (d.max_rows + kRows - 1) / kRows, d.nsubs,
         static_cast<unsigned>(std::min<int64_t>(total_z, kMaxGridY)));
     gpu_utils::check_kernel_launch_params(grid,
                                           dim3(detail::kDirectWarps * 32));
-    const dim3 pgrid(nchans, 1, m_nbeams);
+    const dim3 pgrid(nchans, 1, m_exec_beams);
     gpu_utils::check_kernel_launch_params(pgrid, dim3(detail::kPrefixThreads));
     if constexpr (detail::kFDMTPackedInput<Input>) {
         if (m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until) {
@@ -663,7 +664,7 @@ void FDMTCudaEngine::advance_direct_window(const Input& input,
     const int nsubs = static_cast<int>(m_plan.get_nchans());
     const dim3 block(256);
     const dim3 grid((d.window + 255) / 256, std::min(nsubs, kMaxGridY),
-                    m_nbeams);
+                    m_exec_beams);
     gpu_utils::check_kernel_launch_params(grid, block);
     int* flag_p = d.nonpacked_flag.empty()
                       ? nullptr

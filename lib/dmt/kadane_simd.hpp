@@ -1345,24 +1345,49 @@ scan_gate_batch_f32(SizeType n_rows,
     }
 
     // Zero-overhead unmasked fast loop across full `L x L` blocks.
-    for (; t + kLanes <= tile_len; t += kLanes) {
+    // For K >= 2 with multiple row groups, run `g` outer to halve persistent
+    // SIMD state registers (18 -> 9 at K=3) and prevent AVX2/AVX-512 spills.
+    if constexpr (K >= 2 && kGroups > 1) {
+        const SizeType t_start = t;
         for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols =
-                Backend::load_transpose_f32(ptrs.data() + (g * kLanes), t);
-            for (SizeType s = 0; s < kLanes; ++s) {
-                step_unmasked(g, cols[s]);
+            SizeType tg = t_start;
+            for (; tg + kLanes <= tile_len; tg += kLanes) {
+                const auto cols =
+                    Backend::load_transpose_f32(ptrs.data() + (g * kLanes), tg);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+            if (tg < tile_len) {
+                const SizeType t_rem = tile_len - tg;
+                const auto cols      = Backend::load_transpose_tail_f32(
+                    ptrs.data() + (g * kLanes), tg, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
-    }
+        t = tile_len;
+    } else {
+        for (; t + kLanes <= tile_len; t += kLanes) {
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols =
+                    Backend::load_transpose_f32(ptrs.data() + (g * kLanes), t);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+        }
 
-    // Safe masked tail (`1 <= t_rem < L`).
-    if (t < tile_len) {
-        const SizeType t_rem = tile_len - t;
-        for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols = Backend::load_transpose_tail_f32(
-                ptrs.data() + (g * kLanes), t, t_rem);
-            for (SizeType s = 0; s < t_rem; ++s) {
-                step_unmasked(g, cols[s]);
+        // Safe masked tail (`1 <= t_rem < L`).
+        if (t < tile_len) {
+            const SizeType t_rem = tile_len - t;
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols = Backend::load_transpose_tail_f32(
+                    ptrs.data() + (g * kLanes), t, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
     }
@@ -1535,23 +1560,46 @@ scan_gate_batch_i32(SizeType n_rows,
         }
     }
 
-    for (; t + kLanes <= tile_len; t += kLanes) {
+    if constexpr (K >= 2 && kGroups > 1) {
+        const SizeType t_start = t;
         for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols =
-                Backend::load_transpose_i32(ptrs.data() + (g * kLanes), t);
-            for (SizeType s = 0; s < kLanes; ++s) {
-                step_unmasked(g, cols[s]);
+            SizeType tg = t_start;
+            for (; tg + kLanes <= tile_len; tg += kLanes) {
+                const auto cols =
+                    Backend::load_transpose_i32(ptrs.data() + (g * kLanes), tg);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+            if (tg < tile_len) {
+                const SizeType t_rem = tile_len - tg;
+                const auto cols      = Backend::load_transpose_tail_i32(
+                    ptrs.data() + (g * kLanes), tg, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
-    }
+        t = tile_len;
+    } else {
+        for (; t + kLanes <= tile_len; t += kLanes) {
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols =
+                    Backend::load_transpose_i32(ptrs.data() + (g * kLanes), t);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+        }
 
-    if (t < tile_len) {
-        const SizeType t_rem = tile_len - t;
-        for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols = Backend::load_transpose_tail_i32(
-                ptrs.data() + (g * kLanes), t, t_rem);
-            for (SizeType s = 0; s < t_rem; ++s) {
-                step_unmasked(g, cols[s]);
+        if (t < tile_len) {
+            const SizeType t_rem = tile_len - t;
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols = Backend::load_transpose_tail_i32(
+                    ptrs.data() + (g * kLanes), t, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
     }

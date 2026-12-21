@@ -281,7 +281,8 @@ boxcar_integer_sample_typed(const TInt* state_base,
                             SizeType ring0 = SIZE_MAX) noexcept {
     if (!(row.unmaterialized || root) || input.materialized_root) {
         const TInt* state = state_base + beam * input.beam_stride;
-        return static_cast<uint64_t>(state[row.row * input.row_stride + t]);
+        return static_cast<uint64_t>(
+            state[(row.row - input.row_begin) * input.row_stride + t]);
     }
     const TInt* prev = (prev_base != nullptr ? prev_base : state_base) +
                        beam * input.beam_stride;
@@ -587,6 +588,11 @@ public:
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
+    /// GPU: pre-reserved host-input staging bytes held inside the transform
+    /// (counted in FDMTBoxcarMemoryUsage::staging rather than workspace).
+    [[nodiscard]] virtual SizeType host_staging_bytes() const noexcept {
+        return 0;
+    }
     /// True when the driver accepts packed uint8 input directly for a float
     /// search (FDMTFFTBoxcar fusing `code - input_mean` into FFT fill).
     [[nodiscard]] virtual bool packed_float_search() const noexcept {
@@ -625,6 +631,20 @@ public:
     [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Input samples a searched sample waits for (FDMTEngine::search_latency).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 };
 
 [[nodiscard]] std::unique_ptr<BoxcarDriver>
@@ -776,6 +796,29 @@ public:
     [[nodiscard]] virtual uint64_t noise_catch_all_begin() const noexcept {
         return UINT64_MAX;
     }
+    // Swappable per-beam streaming state seam (nbeams == 1).
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
+    [[nodiscard]] virtual const BlockNoiseRing* noise_ring() const noexcept {
+        return nullptr;
+    }
+    virtual void
+    restore_noise_ring(std::vector<BlockNoise> /*entries*/,
+                       bool /*has_catch_all*/,
+                       std::shared_ptr<const NoiseTables> /*catch_all*/) {}
 };
 
 /// BoxcarScreenMode::kAuto resolved for a backend: kKadane on the CPU (its

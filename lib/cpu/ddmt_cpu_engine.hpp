@@ -29,6 +29,7 @@
 #include "dmt/ddmt_history.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/planned_vector.hpp"
+#include "dmt/time_major_transpose.hpp"
 
 #include "ddmt_cpu_kernels.hpp"
 
@@ -151,48 +152,99 @@ void stage_window(const Segments& seg,
     }
 }
 
-/// Copies stream samples [start, start + len) of every row into @p dst
-/// (rows of @p dst_row_bytes, packed from sample 0).
+/// Updates a single linear history buffer in-place so each row retains the
+/// last `new_len = min(a_len + n_new, max_delay)` samples of `[hist, b]`,
+/// zero-padding any unused tail bits/bytes up to `hist_row_bytes`.
 template <unsigned NBITS>
-void copy_tail(const Segments& seg,
-               SizeType nrows,
-               SizeType start,
-               SizeType len,
-               uint8_t* dst,
-               SizeType dst_row_bytes,
-               int nthreads) {
-    if (len == 0) {
+void update_history_inplace(uint8_t* hist,
+                            SizeType hist_row_bytes,
+                            SizeType a_len,
+                            const uint8_t* b,
+                            SizeType b_row_bytes,
+                            SizeType n_new,
+                            SizeType nrows,
+                            SizeType max_delay,
+                            int nthreads) {
+    const SizeType total   = a_len + n_new;
+    const SizeType new_len = std::min(total, max_delay);
+    if (new_len == 0 || nrows == 0) {
         return;
     }
+    const SizeType start = total - new_len;
 #pragma omp parallel for num_threads(nthreads) schedule(static)
     for (SizeType r = 0; r < nrows; ++r) {
-        auto* drow = dst + (r * dst_row_bytes);
-        auto copy  = [&](const uint8_t* src, SizeType from, SizeType to,
-                         SizeType n) {
+        uint8_t* drow       = hist + (r * hist_row_bytes);
+        const uint8_t* brow = b + (r * b_row_bytes);
+        if (start >= a_len) {
+            const SizeType b_from = start - a_len;
             if constexpr (NBITS == 32) {
-                std::memcpy(reinterpret_cast<float*>(drow) + to,
-                            reinterpret_cast<const float*>(src) + from,
-                            n * sizeof(float));
+                std::memcpy(drow, brow + (b_from * sizeof(float)),
+                            new_len * sizeof(float));
             } else {
-                bit_pack_utils::copy_packed_samples<NBITS>(src, from, drow, to,
-                                                           n);
+                bit_pack_utils::copy_packed_samples<NBITS>(brow, b_from, drow,
+                                                           0, new_len);
             }
-        };
+        } else {
+            const SizeType keep = a_len - start;
+            if (start > 0) {
+                if constexpr (NBITS == 32) {
+                    std::memmove(drow, drow + (start * sizeof(float)),
+                                 keep * sizeof(float));
+                } else if constexpr (NBITS == 16) {
+                    std::memmove(drow, drow + (start * 2), keep * 2);
+                } else if constexpr (NBITS == 8) {
+                    std::memmove(drow, drow + start, keep);
+                } else {
+                    constexpr SizeType kPer = 8 / NBITS;
+                    if (start % kPer == 0) {
+                        std::memmove(drow, drow + (start / kPer),
+                                     (keep + kPer - 1) / kPer);
+                    } else {
+                        const SizeType byte_off = start / kPer;
+                        const auto bit_shift =
+                            static_cast<unsigned>((start % kPer) * NBITS);
+                        const SizeType a_bytes    = (a_len + kPer - 1) / kPer;
+                        const SizeType keep_bytes = (keep + kPer - 1) / kPer;
+                        for (SizeType u = 0; u < keep_bytes; ++u) {
+                            const uint32_t lo = drow[u + byte_off];
+                            const uint32_t hi = (u + byte_off + 1 < a_bytes)
+                                                    ? drow[u + byte_off + 1]
+                                                    : 0U;
+                            drow[u]           = static_cast<uint8_t>(
+                                ((lo | (hi << 8U)) >> bit_shift) & 0xFFU);
+                        }
+                    }
+                }
+            }
+            if (n_new > 0) {
+                if constexpr (NBITS == 32) {
+                    std::memcpy(drow + (keep * sizeof(float)), brow,
+                                n_new * sizeof(float));
+                } else {
+                    bit_pack_utils::copy_packed_samples<NBITS>(brow, 0, drow,
+                                                               keep, n_new);
+                }
+            }
+        }
+        // Zero-pad unused high bits in the final partial byte and any trailing
+        // bytes so cold/partial save_history() snapshots stay deterministic.
         if constexpr (NBITS < 8) {
-            constexpr SizeType kPer = 8 / NBITS;
-            if (len % kPer != 0) {
-                drow[len / kPer] = 0;
+            constexpr SizeType kPer   = 8 / NBITS;
+            const SizeType full_bytes = new_len / kPer;
+            const SizeType rem        = new_len % kPer;
+            if (rem != 0) {
+                drow[full_bytes] &= static_cast<uint8_t>(
+                    (1U << static_cast<unsigned>(rem * NBITS)) - 1U);
             }
-        }
-        SizeType g = start;
-        if (g < seg.a_len) {
-            const auto n = std::min(start + len, seg.a_len) - g;
-            copy(seg.a + (r * seg.a_row_bytes), g, 0, n);
-            g += n;
-        }
-        if (g < start + len) {
-            copy(seg.b + (r * seg.b_row_bytes), g - seg.a_len, g - start,
-                 start + len - g);
+            const SizeType used_bytes = full_bytes + (rem != 0 ? 1 : 0);
+            if (used_bytes < hist_row_bytes) {
+                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
+            }
+        } else {
+            const SizeType used_bytes = new_len * (NBITS / 8);
+            if (used_bytes < hist_row_bytes) {
+                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
+            }
         }
     }
 }
@@ -360,7 +412,7 @@ public:
         m_hist_row_bytes =
             algorithms::detail::ddmt_history_row_bytes(m_max_delay, pc.nbits);
         m_hist_hash = algorithms::detail::ddmt_history_hash(m_plan, m_nbeams);
-        const SizeType hist_bytes = 2 * m_nbeams * pc.nchans * m_hist_row_bytes;
+        const SizeType hist_bytes = m_nbeams * pc.nchans * m_hist_row_bytes;
         const SizeType plan_bytes =
             m_tiling.memory_bytes() + m_algo.memory_bytes();
         const SizeType required = plan_bytes + hist_bytes;
@@ -377,16 +429,13 @@ public:
                 required, m_max_memory_bytes);
         }
         m_deferred.assign(m_hist, m_nbeams * pc.nchans * m_hist_row_bytes, 0);
-        m_deferred.assign(m_hist_next, m_nbeams * pc.nchans * m_hist_row_bytes,
-                          0);
     }
 
     // Per-call memory is temporary (time-major transpose, per-thread
     // windows): what an instance holds is independent of the calls.
     [[nodiscard]] DDMTMemoryUsage memory_usage() const noexcept override {
-        return {.plan = m_tiling.memory_bytes() + m_algo.memory_bytes(),
-                .history =
-                    m_deferred.size(m_hist) + m_deferred.size(m_hist_next),
+        return {.plan    = m_tiling.memory_bytes() + m_algo.memory_bytes(),
+                .history = m_deferred.size(m_hist),
                 .staging = 0,
                 .pinned  = 0};
     }
@@ -546,28 +595,62 @@ public:
                 filterbank_packed.size()));
         }
         check_size(dmt.size(), out_size(nsamps), "execute_time_major (output)");
-        const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
-        const auto nrows     = m_nbeams * nchans;
-        std::vector<uint8_t> cm(nrows * row_bytes, 0);
+        const auto row_bytes  = bit_pack_utils::packed_row_bytes(nsamps, nbits);
+        const auto beam_bytes = nchans * row_bytes;
+        const auto n_out      = get_output_nsamps(nsamps);
+        const SizeType b_slab = std::min<SizeType>(
+            m_nbeams,
+            std::max<SizeType>(1, (SizeType{64} << 20U) /
+                                      std::max<SizeType>(beam_bytes, 1)));
+        m_tm_scratch.resize(b_slab * beam_bytes);
+        const SizeType start_len = m_history_len;
         dispatch_nbits(nbits, [&]<unsigned NBITS>() {
             if constexpr (NBITS != 32) {
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                for (SizeType r = 0; r < nrows; ++r) {
-                    const auto b = r / nchans;
-                    const auto c = r % nchans;
-                    const auto* src =
-                        filterbank_packed.data() + (b * nsamps * samp_bytes);
-                    auto* drow = cm.data() + (r * row_bytes);
-                    for (SizeType s = 0; s < nsamps; ++s) {
-                        bit_pack_utils::write_packed_sample<NBITS>(
-                            drow, s,
-                            bit_pack_utils::read_packed_sample<NBITS>(
-                                src + (s * samp_bytes), c));
-                    }
+                for (SizeType b0 = 0; b0 < m_nbeams; b0 += b_slab) {
+                    const SizeType nb = std::min(b_slab, m_nbeams - b0);
+                    bit_pack_utils::transpose_time_major_packed<NBITS>(
+                        filterbank_packed.data() + (b0 * nsamps * samp_bytes),
+                        nb, nchans, nsamps, samp_bytes, m_tm_scratch.data(),
+                        row_bytes, m_nthreads);
+                    core_beams<NBITS>(b0, nb, m_tm_scratch.data(), row_bytes,
+                                      nsamps, start_len,
+                                      dmt.data() + (b0 * m_ndm * n_out));
                 }
-                core<NBITS>(cm.data(), row_bytes, nsamps, dmt.data());
             }
         });
+        if (nsamps > 0) {
+            m_history_len = std::min(start_len + nsamps, m_max_delay);
+        }
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        return m_plan.get_container().nchans * m_hist_row_bytes;
+    }
+    [[nodiscard]] algorithms::detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        return {};
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    void import_beam_state(const void* src,
+                           const algorithms::detail::BeamScalars& sc,
+                           Stream /*s*/) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            std::memcpy(m_hist.data(), src, bytes);
+        }
+        m_history_len = static_cast<SizeType>(sc.words[0]);
+    }
+    void export_beam_state(void* dst,
+                           algorithms::detail::BeamScalars& sc,
+                           Stream /*s*/) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            std::memcpy(dst, m_hist.data(), bytes);
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_history_len);
     }
 
 protected:
@@ -588,9 +671,9 @@ private:
     Algo m_algo;
 
     // Retained history (m_history_len samples/row, row stride
-    // m_hist_row_bytes; floats stored as bytes) and its double buffer.
+    // m_hist_row_bytes; floats stored as bytes), updated in-place.
     std::vector<uint8_t> m_hist;
-    std::vector<uint8_t> m_hist_next;
+    std::vector<uint8_t> m_tm_scratch;
     // History sizes recorded, not allocated, in estimate-only engines.
     planned::HostPlan m_deferred;
     SizeType m_hist_row_bytes{0};
@@ -640,34 +723,47 @@ private:
      * @p out (nbeams, ndm, n_out), then retains the last max_delay samples.
      */
     template <unsigned NBITS>
-    void core(const uint8_t* data,
-              SizeType new_row_bytes,
-              SizeType n_new,
-              Acc<NBITS>* out) {
+    void core_beams(SizeType beam0,
+                    SizeType nbeams_run,
+                    const uint8_t* data,
+                    SizeType new_row_bytes,
+                    SizeType n_new,
+                    SizeType cur_hist_len,
+                    Acc<NBITS>* out) {
+        const SizeType nchans = m_plan.get_nchans();
+        const SizeType row0   = beam0 * nchans;
+        const SizeType nrows  = nbeams_run * nchans;
+        uint8_t* hist_ptr     = m_hist.data() + (row0 * m_hist_row_bytes);
         Segments seg;
-        seg.a           = m_hist.data();
+        seg.a           = hist_ptr;
         seg.a_row_bytes = m_hist_row_bytes;
-        seg.a_len       = m_history_len;
+        seg.a_len       = cur_hist_len;
         seg.b           = data;
         seg.b_row_bytes = new_row_bytes;
-        seg.total       = m_history_len + n_new;
+        seg.total       = cur_hist_len + n_new;
         const auto n_out =
             seg.total > m_max_delay ? seg.total - m_max_delay : 0;
         if (n_out > 0 && m_ndm > 0) {
-            m_algo.template dedisperse<NBITS>(seg, n_out, out);
+            m_algo.template dedisperse<NBITS>(seg, n_out, out, nbeams_run);
         }
         if (n_new == 0) {
             return;
         }
-        const auto new_len = std::min(seg.total, m_max_delay);
-        if (new_len < m_max_delay && !m_hist_next.empty()) {
-            std::ranges::fill(m_hist_next, uint8_t{0});
+        update_history_inplace<NBITS>(hist_ptr, m_hist_row_bytes, cur_hist_len,
+                                      data, new_row_bytes, n_new, nrows,
+                                      m_max_delay, m_nthreads);
+    }
+
+    template <unsigned NBITS>
+    void core(const uint8_t* data,
+              SizeType new_row_bytes,
+              SizeType n_new,
+              Acc<NBITS>* out) {
+        core_beams<NBITS>(0, m_nbeams, data, new_row_bytes, n_new,
+                          m_history_len, out);
+        if (n_new > 0) {
+            m_history_len = std::min(m_history_len + n_new, m_max_delay);
         }
-        copy_tail<NBITS>(seg, m_nbeams * m_plan.get_nchans(),
-                         seg.total - new_len, new_len, m_hist_next.data(),
-                         m_hist_row_bytes, m_nthreads);
-        std::swap(m_hist, m_hist_next);
-        m_history_len = new_len;
     }
 };
 

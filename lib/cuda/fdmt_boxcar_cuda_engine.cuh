@@ -66,9 +66,39 @@ struct KeepBlockTask {
 // Fixed part of the block's shared memory. The dynamic part follows it:
 // the prefix ring (a power of two of at least max_width + kBlockTile entries),
 // then optionally the thresholds and widths of the row.
+// Coalesced tile staging, warp-level run summaries, and warp-batched keep
+// staging live in disjoint phases and share one aligned scratch buffer.
 template <typename T, int kBlockThreads> struct BoxcarShared {
-    BoxcarRunSummary runs[kBlockThreads];
-    T warp_totals[kBlockThreads / kWarp];
+    static constexpr int kBlockWarps = kBlockThreads / kWarp;
+    static constexpr int kBlockTile  = kBlockThreads * kItems;
+    static constexpr int kPaddedTile = kBlockTile + (kBlockTile >> 5);
+    static constexpr size_t kStageBytes =
+        static_cast<size_t>(kPaddedTile) * sizeof(T);
+    static constexpr size_t kWarpRunsBytes =
+        static_cast<size_t>(kBlockWarps) * sizeof(BoxcarRunSummary);
+    static constexpr size_t kKeepBytes =
+        static_cast<size_t>(kWarp) * sizeof(BoxcarKeepEntry) + sizeof(uint32_t);
+    static constexpr size_t kScratchBytes =
+        (kStageBytes >= kWarpRunsBytes && kStageBytes >= kKeepBytes)
+            ? kStageBytes
+            : (kWarpRunsBytes >= kKeepBytes ? kWarpRunsBytes : kKeepBytes);
+
+    alignas(16) uint8_t scratch[kScratchBytes];
+    T warp_totals[kBlockWarps];
+
+    DMT_D __forceinline__ T* stage_buf() noexcept {
+        return reinterpret_cast<T*>(scratch);
+    }
+    DMT_D __forceinline__ BoxcarRunSummary* warp_runs() noexcept {
+        return reinterpret_cast<BoxcarRunSummary*>(scratch);
+    }
+    DMT_D __forceinline__ BoxcarKeepEntry* keep_buf() noexcept {
+        return reinterpret_cast<BoxcarKeepEntry*>(scratch);
+    }
+    DMT_D __forceinline__ uint32_t* keep_valid() noexcept {
+        return reinterpret_cast<uint32_t*>(
+            scratch + (static_cast<size_t>(kWarp) * sizeof(BoxcarKeepEntry)));
+    }
 };
 
 template <typename T> DMT_D inline T shfl_up(T value, int delta) {
@@ -249,11 +279,12 @@ struct KeepStoreParams {
     uint32_t split_filter    = 0;
 };
 
-// A thread's candidates since the last keep_drain(): at most one per
-// sample of its kItems (one width at a time, or one run end per sample).
+// A thread's single pending candidate since the last keep_drain(). Draining
+// per sample item `j` avoids an addressable local array (which forces NVCC
+// local-memory stack spills of ~136-256 B/thread).
 struct KeepPending {
-    BoxcarKeepEntry entry[kItems];
-    int n = 0;
+    BoxcarKeepEntry entry{};
+    bool has = false;
 };
 
 // kKeepBrightest / kKeepBrightestByWidth emission in the scoring kernel: the
@@ -292,7 +323,7 @@ struct KeepWriter {
             increment(&counts->dropped_per_dm);
             return;
         }
-        pending->entry[pending->n++] = {
+        pending->entry = {
             peak.peak,
             peak.begin,
             peak.end,
@@ -301,47 +332,47 @@ struct KeepWriter {
             peak.mask_transition
                 ? static_cast<uint16_t>(kCandidateFlagMaskTransition)
                 : uint16_t{0}};
+        pending->has = true;
     }
 };
 
-// Block-uniform: every thread's pending candidates into the row's store.
-// Each round a thread stages one in its slot of shared.runs (unused outside
-// reduce_runs()) and thread 0 inserts them in slot order.
+// Block-uniform: drain each thread's single pending candidate into the row's
+// store in warp-sized batches using the aliased shared.keep_buf() scratch.
 template <typename T, int kBlockThreads>
 DMT_D inline void keep_drain(BoxcarShared<T, kBlockThreads>& shared,
                              KeepPending& pending,
                              const KeepWriter& writer) {
-    const int tid = static_cast<int>(threadIdx.x);
-    while (__syncthreads_or(pending.n > 0) != 0) {
-        BoxcarPeak& slot = shared.runs[tid].trailing;
-        slot.open        = pending.n > 0;
-        if (pending.n > 0) {
-            const BoxcarKeepEntry& e = pending.entry[--pending.n];
-            slot.peak                = e.peak;
-            slot.begin               = e.begin;
-            slot.end                 = e.end;
-            slot.snr                 = e.snr;
-            slot.filter              = e.filter;
-            slot.mask_transition =
-                (e.flags & kCandidateFlagMaskTransition) != 0U;
+    if (__syncthreads_or(pending.has) == 0) {
+        return;
+    }
+    constexpr int kBlockWarps = kBlockThreads / kWarp;
+    const int tid             = static_cast<int>(threadIdx.x);
+    const int warp            = tid / kWarp;
+    const int lane            = tid % kWarp;
+    BoxcarKeepEntry* buf      = shared.keep_buf();
+    uint32_t* valid_flags     = shared.keep_valid();
+    for (int w = 0; w < kBlockWarps; ++w) {
+        if (tid == 0) {
+            *valid_flags = 0U;
+        }
+        __syncthreads();
+        if (warp == w && pending.has) {
+            buf[lane] = pending.entry;
+            atomicOr(valid_flags, 1U << static_cast<unsigned>(lane));
+            pending.has = false;
         }
         __syncthreads();
         if (tid == 0) {
-            for (int i = 0; i < kBlockThreads; ++i) {
-                const BoxcarPeak& s = shared.runs[i].trailing;
-                if (s.open) {
-                    const bool wide = writer.split_filter != 0 &&
-                                      s.filter >= writer.split_filter;
-                    keep_insert(
-                        wide ? (writer.store + writer.q) : writer.store,
-                        wide ? writer.count_wide : writer.count, writer.q,
-                        {s.peak, s.begin, s.end, s.snr,
-                         static_cast<uint16_t>(s.filter),
-                         s.mask_transition ? static_cast<uint16_t>(
-                                                 kCandidateFlagMaskTransition)
-                                           : uint16_t{0}},
-                        writer.counts);
-                }
+            uint32_t mask = *valid_flags;
+            while (mask != 0U) {
+                const int i = __ffs(static_cast<int>(mask)) - 1;
+                mask &= mask - 1U;
+                const BoxcarKeepEntry& e = buf[i];
+                const bool wide =
+                    writer.split_filter != 0 && e.filter >= writer.split_filter;
+                keep_insert(wide ? (writer.store + writer.q) : writer.store,
+                            wide ? writer.count_wide : writer.count, writer.q,
+                            e, writer.counts);
             }
         }
         __syncthreads();
@@ -410,10 +441,34 @@ DMT_D inline void prefix_tile(BoxcarShared<T, kBlockThreads>& shared,
     __syncthreads();
 }
 
+DMT_D __forceinline__ BoxcarRunSummary shfl_up_summary(BoxcarRunSummary s,
+                                                       int delta) {
+    BoxcarRunSummary out{};
+    out.trailing.begin           = shfl_up(s.trailing.begin, delta);
+    out.trailing.end             = shfl_up(s.trailing.end, delta);
+    out.trailing.peak            = shfl_up(s.trailing.peak, delta);
+    out.trailing.snr             = shfl_up(s.trailing.snr, delta);
+    out.trailing.filter          = shfl_up(s.trailing.filter, delta);
+    out.trailing.raw_sum         = shfl_up(s.trailing.raw_sum, delta);
+    const uint32_t flags         = (s.trailing.open ? 1U : 0U) |
+                                   (s.trailing.mask_transition ? 2U : 0U) |
+                                   (s.all ? 4U : 0U);
+    const uint32_t out_flags     = shfl_up(flags, delta);
+    out.trailing.open            = (out_flags & 1U) != 0U;
+    out.trailing.mask_transition = (out_flags & 2U) != 0U;
+    out.all                      = (out_flags & 4U) != 0U;
+    return out;
+}
+
 // Scan trailing-run summaries to give each worker the state of every
-// preceding sample. Each worker then emits only excursions ending within
-// its own four samples. The last worker saves the open trailing excursion.
-template <typename T, int kBlockThreads, typename Writer>
+// preceding sample (two-phase logical-warp shuffle scan + warp-summary prefix,
+// HIP Wave64-safe via kLogicalWarp = 32). Each worker then emits only
+// excursions ending within its own four samples.
+template <typename T,
+          int kBlockThreads,
+          bool kKeep,
+          typename Writer,
+          typename Pending>
 DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
                               const bool (&above)[kItems],
                               const float (&snr)[kItems],
@@ -423,10 +478,14 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
                               int n,
                               BoxcarPeak* persistent,
                               const Writer& writer,
+                              Pending& pending,
                               const uint64_t (&raw_sum)[kItems],
                               int integer) {
-    const int tid   = static_cast<int>(threadIdx.x);
-    const int first = tid * kItems;
+    constexpr int kBlockWarps = kBlockThreads / kWarp;
+    const int tid             = static_cast<int>(threadIdx.x);
+    const int warp            = tid / kWarp;
+    const int lane            = tid % kWarp;
+    const int first           = tid * kItems;
     BoxcarRunSummary summary;
     for (int j = 0; j < kItems && first + j < n; ++j) {
         if (!above[j]) {
@@ -449,41 +508,53 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
             }
         }
     }
-    const BoxcarRunSummary carried{*persistent, true};
-    shared.runs[tid] = summary;
-    __syncthreads();
-    for (int offset = 1; offset < kBlockThreads; offset *= 2) {
-        const auto left =
-            tid >= offset ? shared.runs[tid - offset] : BoxcarRunSummary{};
-        __syncthreads();
-        if (tid >= offset) {
+    // Phase 1: inclusive scan within each 32-lane logical warp.
+    for (int delta = 1; delta < kWarp; delta <<= 1) {
+        const auto left = shfl_up_summary(summary, delta);
+        if (lane >= delta) {
             summary = boxcar_join(left, summary, integer);
         }
-        shared.runs[tid] = summary;
-        __syncthreads();
     }
-    BoxcarPeak incoming =
-        tid == 0 ? carried.trailing
-                 : boxcar_join(carried, shared.runs[tid - 1], integer).trailing;
-    for (int j = 0; j < kItems && first + j < n; ++j) {
-        if (integer == 2) {
-            boxcar_integer_snr_peak_step(incoming, above[j], snr[j], raw_sum[j],
+    const auto prev_in_warp = shfl_up_summary(summary, 1);
+    BoxcarRunSummary* wruns = shared.warp_runs();
+    if (lane == kWarp - 1) {
+        wruns[warp] = summary;
+    }
+    __syncthreads();
+    // Phase 2: thread 0 computes exclusive warp prefixes (including `carried`)
+    // and updates *persistent in a single sequential pass (<= 8 warps).
+    if (tid == 0) {
+        BoxcarRunSummary acc{*persistent, true};
+        for (int w = 0; w < kBlockWarps; ++w) {
+            const BoxcarRunSummary w_tot = wruns[w];
+            wruns[w]                     = acc;
+            acc                          = boxcar_join(acc, w_tot, integer);
+        }
+        *persistent = acc.trailing;
+    }
+    __syncthreads();
+    const BoxcarRunSummary wp = wruns[warp];
+    BoxcarPeak incoming = lane == 0
+                              ? wp.trailing
+                              : boxcar_join(wp, prev_in_warp, integer).trailing;
+    for (int j = 0; j < kItems; ++j) {
+        if (first + j < n) {
+            if (integer == 2) {
+                boxcar_integer_snr_peak_step(incoming, above[j], snr[j],
+                                             raw_sum[j], start + first + j,
+                                             filters[j], writer, mask_tr[j]);
+            } else if (integer == 1) {
+                boxcar_integer_peak_step(incoming, above[j], raw_sum[j],
                                          start + first + j, filters[j], writer,
                                          mask_tr[j]);
-        } else if (integer == 1) {
-            boxcar_integer_peak_step(incoming, above[j], raw_sum[j],
-                                     start + first + j, filters[j], writer,
-                                     mask_tr[j]);
-        } else {
-            boxcar_peak_step(incoming, above[j], snr[j], start + first + j,
-                             filters[j], writer, mask_tr[j]);
+            } else {
+                boxcar_peak_step(incoming, above[j], snr[j], start + first + j,
+                                 filters[j], writer, mask_tr[j]);
+            }
         }
-    }
-    // All threads have read persistent and shared summaries before writing
-    // the state for the next width/tile.
-    __syncthreads();
-    if (tid == kBlockThreads - 1) {
-        *persistent = boxcar_join(carried, summary, integer).trailing;
+        if constexpr (kKeep) {
+            keep_drain(shared, pending, writer);
+        }
     }
     __syncthreads();
 }
@@ -931,13 +1002,8 @@ load_tile_samples(BoxcarShared<T, kBlockThreads>& shared,
                   bool root,
                   SizeType ring0,
                   T (&x)[kItems]) {
-    constexpr int kBlockTile = kBlockThreads * kItems;
-    constexpr int kPadded    = kBlockTile + (kBlockTile >> 5);
-    static_assert(sizeof(shared.runs) >=
-                      static_cast<size_t>(kPadded) * sizeof(T),
-                  "shared.runs must hold coalesced tile staging");
     const int tid = static_cast<int>(threadIdx.x);
-    T* stage      = reinterpret_cast<T*>(shared.runs);
+    T* stage      = shared.stage_buf();
 #pragma unroll
     for (int j = 0; j < kItems; ++j) {
         const int local = tid + (j * kBlockThreads);
@@ -1091,32 +1157,26 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
                     best_filter[j] =
                         filters[j] | (mask_tr[j] ? kAcrossTrBit : 0U);
                 }
-            } else if (mode == PeakFindingMode::kAllAboveThreshold &&
-                       above[j]) {
-                BoxcarPeak peak{sample,     sample, sample,    snr[j],
-                                filters[j], true,   mask_tr[j]};
-                if constexpr (std::is_integral_v<T>) {
-                    peak.raw_sum = sum;
+            } else if (mode == PeakFindingMode::kAllAboveThreshold) {
+                if (above[j]) {
+                    BoxcarPeak peak{sample,     sample, sample,    snr[j],
+                                    filters[j], true,   mask_tr[j]};
+                    if constexpr (std::is_integral_v<T>) {
+                        peak.raw_sum = sum;
+                    }
+                    out(peak);
                 }
-                out(peak);
+                if constexpr (kKeep) {
+                    keep_drain(shared, pending, out);
+                }
             }
         }
         if (mode == PeakFindingMode::kContiguousPeakPerWidth &&
             __syncthreads_or(f_hit || peaks[f].open) != 0) {
-            reduce_runs<T, kBlockThreads>(
+            reduce_runs<T, kBlockThreads, kKeep>(
                 shared, above, snr, filters, mask_tr, start, n, peaks + f, out,
-                raw_sums, std::is_integral_v<T> ? (kBlockNoise ? 2 : 1) : 0);
-            // Only reduce_runs() emits in this mode: drain behind the same
-            // block vote, not once per width.
-            if constexpr (kKeep) {
-                keep_drain(shared, pending, out);
-            }
-        }
-        if constexpr (kKeep) {
-            // Direct emission above: drain each width (mode is block-uniform).
-            if (mode == PeakFindingMode::kAllAboveThreshold) {
-                keep_drain(shared, pending, out);
-            }
+                pending, raw_sums,
+                std::is_integral_v<T> ? (kBlockNoise ? 2 : 1) : 0);
         }
     }
     if (mode == PeakFindingMode::kContiguousPeakAcrossWidths) {
@@ -1128,12 +1188,9 @@ score_tile_bookkeeping(BoxcarShared<T, kBlockThreads>& shared,
             mask_tr[j]      = (best_filter[j] & kAcrossTrBit) != 0U;
             clean_filter[j] = best_filter[j] & ~kAcrossTrBit;
         }
-        reduce_runs<T, kBlockThreads>(shared, above, best, clean_filter,
-                                      mask_tr, start, n, peaks, out, raw_sums,
-                                      false);
-        if constexpr (kKeep) {
-            keep_drain(shared, pending, out);
-        }
+        reduce_runs<T, kBlockThreads, kKeep>(shared, above, best, clean_filter,
+                                             mask_tr, start, n, peaks, out,
+                                             pending, raw_sums, false);
     }
 }
 
@@ -1280,6 +1337,26 @@ public:
     [[nodiscard]] std::string selected_path() const override;
     [[nodiscard]] SizeType direct_levels() const noexcept override;
     [[nodiscard]] SizeType fuse_levels() const noexcept override;
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    [[nodiscard]] Stream beam_host_stream() noexcept override { return {}; }
+    void import_beam_state(const void* src,
+                           const BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst, BeamScalars& sc, Stream s) const override;
+    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept override {
+        return &m_noise_ring;
+    }
+    void
+    restore_noise_ring(std::vector<BlockNoise> entries,
+                       bool has_catch_all,
+                       std::shared_ptr<const NoiseTables> catch_all) override {
+        m_noise_ring.restore(std::move(entries), has_catch_all,
+                             std::move(catch_all));
+        m_block_tables      = {};
+        m_prev_block_tables = {};
+    }
 
 private:
     struct LevelGroup {

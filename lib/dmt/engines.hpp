@@ -27,6 +27,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/fdmt_search.hpp"
 
 namespace dmt::algorithms::detail {
@@ -288,6 +289,23 @@ public:
     /// largest row lag of a subband search on the skewed paths; 0 otherwise).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
 
+    // Swappable per-beam streaming state seam (nbeams == 1).
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
+
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
 };
@@ -388,6 +406,23 @@ public:
     [[nodiscard]] virtual DDMTMemoryEstimate estimate(SizeType nsamps) = 0;
     [[nodiscard]] virtual std::string selected_path() const            = 0;
 
+    // Swappable per-beam streaming state seam (nbeams == 1).
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
+
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
 };
@@ -469,6 +504,23 @@ public:
     // holds once warm, replaying the calls' buffer requests.
     [[nodiscard]] virtual DDMTFFTMemoryEstimate estimate(SizeType nsamps) = 0;
     [[nodiscard]] virtual std::string selected_path() const               = 0;
+
+    // Swappable per-beam streaming state seam (nbeams == 1).
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -565,6 +617,9 @@ public:
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
+    [[nodiscard]] virtual SizeType host_staging_bytes() const noexcept {
+        return 0;
+    }
     [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
     /// Clears the overlap history and restarts the search stream at 0.
     virtual void reset_search_history(Stream /*unused*/) { reset_history(); }
@@ -648,6 +703,23 @@ public:
     virtual void load_history(std::span<const float> in)               = 0;
     virtual void save_history(DeviceSpan<float> out, Stream stream) const;
     virtual void load_history(DeviceSpan<const float> in, Stream stream);
+
+    // Swappable per-beam streaming state seam (nbeams == 1).
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;

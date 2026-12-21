@@ -32,6 +32,7 @@
 // Import common types and constants
 #include "common/backend.hpp"      // IWYU pragma: export
 #include "common/baseband.hpp"     // IWYU pragma: export
+#include "common/beam_state.hpp"   // IWYU pragma: export
 #include "common/boxcar_plans.hpp" // IWYU pragma: export
 #include "common/build_info.hpp"   // IWYU pragma: export
 #include "common/candidate.hpp"    // IWYU pragma: export

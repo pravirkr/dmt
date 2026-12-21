@@ -207,7 +207,7 @@ TEST_CASE("DDMT and SDMT (gpu) estimate_memory equal the instance",
                         MemoryBudgetError);
         // Unlimited (0) estimates without allocating device memory.
         const auto e = ddmt_estimate::estimate(sdmt, big, exec, 0);
-        CHECK(e.usage.history / 2 > props.totalGlobalMem);
+        CHECK(e.usage.history > props.totalGlobalMem);
     }
 }
 

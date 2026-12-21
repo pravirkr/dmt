@@ -375,6 +375,17 @@ public:
 
     void load_history(std::span<const float> in) override;
 
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s) const override;
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return Backend::kCPU;
@@ -458,8 +469,11 @@ private:
     // (0: one tile per chunk, the whole-chunk fused path).
     SizeType m_fuse_tile{0};
     // Time-tiled fusion: ring position of every fused merge (levels
-    // 1..fuse, by op index), advanced tile by tile.
+    // 1..fuse, by slot * op_count + op_index), advanced tile by tile.
     std::vector<std::vector<SizeType>> m_tile_ring_pos;
+    // Ping-pong state slots in m_state_internal (1 when serial across beams,
+    // m_nthreads when coarse beam-parallel; stepper grows lazily to m_nbeams).
+    SizeType m_state_slots{1};
     // Per-level storage types: all float, and per nbits for int_tree.
     std::vector<Elem> m_float_levels;
     std::array<std::vector<Elem>, 17> m_int_levels; // indexed by nbits
@@ -546,14 +560,16 @@ private:
      */
     void layout_levels(const std::vector<Elem>& types,
                        std::span<float> dmt,
-                       SizeType t0);
+                       SizeType t0,
+                       SizeType state_slots = 0);
 
     // One chunk [t0, t0 + n) of the block: input view, level layout, length.
     void start_chunk(const FDMTInput& input,
                      const std::vector<Elem>& types,
                      std::span<float> dmt,
                      SizeType t0,
-                     SizeType n);
+                     SizeType n,
+                     SizeType state_slots = 0);
 
     // execute(): the block's chunks, each from level 0 (fused when
     // fuse_levels > 0) to the root.
@@ -645,6 +661,8 @@ private:
     // coordinate offsets are beam-agnostic and apply identically within each
     // slice), so the beams run one after the other.
     void initialise();
+    void
+    initialise_beam(SizeType b, SizeType slot, SizeType tid, int inner_threads);
 
     // Level-0 rows of channel `c` of beam `beam` into `rows`, plus its
     // valid-mode input history, using thread `tid`'s scratch: the current
@@ -740,14 +758,12 @@ private:
      * the main-memory write + read of every intermediate level.
      */
     void initialise_fused(SizeType fuse);
+    void initialise_fused_beam(SizeType fuse,
+                               SizeType b,
+                               SizeType slot,
+                               SizeType tid,
+                               int inner_threads);
 
-    // Merges level-l coordinates [c_begin, c_end) of one fused group over the
-    // time tile [ts, ts + n) of the chunk. `in` / `out` are scratch rows of
-    // m_fuse_tile samples starting at coordinates in_base / out_base, or
-    // (`to_level`) `out` is the level's own state buffer (rows of the chunk
-    // length, written at column ts). Valid mode only: each merge is the
-    // unmodified offset_add, whose tree-history ring carries the head
-    // samples across tiles exactly as it does across chunks.
     template <typename TIn, typename TOut>
     void fused_merge_tile(const TIn* __restrict__ in,
                           SizeType in_base,
@@ -759,7 +775,8 @@ private:
                           SizeType c_begin,
                           SizeType c_end,
                           SizeType ts,
-                          SizeType n) noexcept;
+                          SizeType n,
+                          SizeType slot) noexcept;
 
     // fused_merge_tile for the storage types of levels l - 1 and l.
     void fused_tile_dispatch(const std::byte* in,
@@ -771,34 +788,24 @@ private:
                              SizeType c_begin,
                              SizeType c_end,
                              SizeType ts,
-                             SizeType n) noexcept;
+                             SizeType n,
+                             SizeType slot) noexcept;
 
-    /**
-     * Time-tiled level fusion (valid mode, m_fuse_tile > 0). Like
-     * initialise_fused(), one thread owns one level-F channel group at a
-     * time, but walks the chunk in tiles of m_fuse_tile samples: level 0 and
-     * levels 1..F of the tile live in two scratch buffers of group rows x
-     * tile, and level F is written to its state buffer. A merge whose delay
-     * exceeds the tile reads its head samples from its tree-history ring,
-     * which the previous tile of the same group has just written, so a
-     * group's rings stay cache-resident while it walks the chunk. The
-     * results equal the untiled path bit for bit (valid mode is independent
-     * of the block length).
-     */
     void initialise_fused_tiled(SizeType fuse);
+    void initialise_fused_tiled_beam(SizeType fuse,
+                                     SizeType b,
+                                     SizeType slot,
+                                     SizeType tid,
+                                     int inner_threads);
 
-    // Exact integer search (FDMTBoxcar, packed input): the time-tiled fused
-    // levels 1..fuse on TInt (uint32_t / uint64_t) state, with the search's
-    // own integer tree-history rings (`history`, same layout and slots as
-    // the unfused search's), so the fused search equals the unfused one bit
-    // for bit and streams across blocks unchanged.
     template <typename TInt>
-    void initialise_fused_search(SizeType fuse, TInt* history);
+    void initialise_fused_search_beam(SizeType fuse,
+                                      TInt* history,
+                                      SizeType b,
+                                      SizeType slot,
+                                      SizeType tid,
+                                      int inner_threads);
 
-    // fused_merge_tile for the integer search: plain integer adds, the ring
-    // in raw integer units (no float canonical scale). Level l - 1 is TIn
-    // and level l TOut (uint16_t below m_search_narrow, else TInt); the
-    // rings stay TInt.
     template <typename TIn, typename TOut, typename TInt>
     void fused_merge_tile_search(const TIn* __restrict__ in,
                                  SizeType in_base,
@@ -809,14 +816,25 @@ private:
                                  SizeType c_begin,
                                  SizeType c_end,
                                  SizeType ts,
-                                 SizeType n) noexcept;
+                                 SizeType n,
+                                 SizeType slot) noexcept;
 
     // ---------------------------------------------------------------------
     // Tree levels
     // ---------------------------------------------------------------------
 
     template <FDMTMode Mode, typename TIn, typename TOut>
-    void execute_iter_typed(SizeType i_iter, bool regular_only = false);
+    void execute_iter_typed_beam(SizeType i_iter,
+                                 bool regular_only,
+                                 SizeType b,
+                                 SizeType slot,
+                                 int inner_threads);
+
+    void execute_iter_beam(SizeType i_iter,
+                           bool regular_only,
+                           SizeType b,
+                           SizeType slot,
+                           int inner_threads);
 
     void execute_iter(SizeType i_iter, bool regular_only = false);
 

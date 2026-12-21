@@ -182,7 +182,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
             m_plan, m_use_box_smearing, m_nthreads, m_chunk, SizeType{4},
             m_search_nbits, req_fuse, m_search_nbits != 32, m_search_u32,
             m_search_upper ? m_plan.get_subband_depth() : SizeType{0},
-            m_skew_leaf, /*defer_allocation=*/true); // see allocate()
+            m_skew_leaf, /*defer_allocation=*/true, m_nbeams); // see allocate()
         m_fuse_levels = m_skew->get_fuse_level();
         return;
     }
@@ -191,7 +191,11 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
     m_fuse_elem               = state_elem;
-    m_planned.state           = 2 * m_nbeams * m_half_elems * state_elem;
+    m_state_slots =
+        (m_nthreads > 1 && m_nbeams >= static_cast<SizeType>(m_nthreads))
+            ? static_cast<SizeType>(m_nthreads)
+            : SizeType{1};
+    m_planned.state = 2 * m_state_slots * m_half_elems * state_elem;
     if (m_mode == FDMTMode::kValid) {
         m_planned.history      = m_nbeams * m_plan.get_history_size();
         m_planned.tree_history = m_nbeams * m_plan.get_tree_history_size();
@@ -269,7 +273,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
     if (m_fuse_tile > 0) {
         m_tile_ring_pos.assign(m_fuse_levels + 1, {});
         for (SizeType l = 1; l <= m_fuse_levels; ++l) {
-            m_tile_ring_pos[l].assign(m_ops[l].size(), 0);
+            m_tile_ring_pos[l].assign(m_state_slots * m_ops[l].size(), 0);
         }
     }
     m_ws.fused_bytes =
@@ -423,8 +427,13 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
     const SizeType state_elem = (cfg.search_nbits == 32 || search_u32)
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
+    const SizeType state_slots =
+        (cfg.exec.nthreads > 1 &&
+         cfg.nbeams >= static_cast<SizeType>(cfg.exec.nthreads))
+            ? static_cast<SizeType>(cfg.exec.nthreads)
+            : SizeType{1};
     const SizeType auto_chunk =
-        detail::fdmt_chunk_nsamps(plan, cfg.mode, cfg.nbeams, cfg.chunk_nsamps,
+        detail::fdmt_chunk_nsamps(plan, cfg.mode, state_slots, cfg.chunk_nsamps,
                                   cfg.search_upper_levels, state_elem);
 
     const SizeType niters = plan.get_niters();
@@ -432,8 +441,8 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
     const SizeType depth =
         cfg.search_upper_levels ? plan.get_subband_depth() : SizeType{0};
     const bool skew_eligible =
-        cfg.mode == FDMTMode::kValid && cfg.nbeams == 1 && niters >= 5 &&
-        cfg.fuse_levels != 0 && cfg.max_fuse_levels >= 4 &&
+        cfg.mode == FDMTMode::kValid && niters >= 5 && cfg.fuse_levels != 0 &&
+        cfg.max_fuse_levels >= 4 &&
         // Searched subband levels sit above the leaf and fused levels.
         (!cfg.search_upper_levels || niters >= depth + 5);
     const SizeType ring_elem = cfg.search_nbits == 32   ? sizeof(float)
@@ -491,7 +500,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         const SizeType min_first =
             std::max(detail::fdmt_cpu::FDMTCpuEngine::kSkewFirstMinChunk,
                      detail::fdmt_chunk_nsamps(
-                         plan, cfg.mode, cfg.nbeams, cfg.chunk_nsamps,
+                         plan, cfg.mode, state_slots, cfg.chunk_nsamps,
                          cfg.search_upper_levels, sizeof(uint32_t)));
         const auto first = [&](SizeType c) {
             return skew_first && c >= min_first;

@@ -92,6 +92,23 @@ public:
     [[nodiscard]] std::string selected_path() const override;
     [[nodiscard]] SizeType direct_levels() const noexcept override;
     [[nodiscard]] SizeType fuse_levels() const noexcept override;
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void import_beam_state(const void* src,
+                           const BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst, BeamScalars& sc, Stream s) const override;
+    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept override {
+        return &m_noise_ring;
+    }
+    void
+    restore_noise_ring(std::vector<BlockNoise> entries,
+                       bool has_catch_all,
+                       std::shared_ptr<const NoiseTables> catch_all) override {
+        m_noise_ring.restore(std::move(entries), has_catch_all,
+                             std::move(catch_all));
+    }
 
 private:
     /// Thresholds and inverse sigmas of a float row's tile: one table
@@ -228,7 +245,8 @@ private:
                     SizeType n,
                     BoxcarPeak* peaks,
                     SizeType row_idx,
-                    const TileTables& tables);
+                    const TileTables& tables,
+                    SizeType tid);
 
     // Kadane gate & shared row staging (fdmt_boxcar_cpu_kadane.cpp)
     void init_kadane(bool use_box_smearing);

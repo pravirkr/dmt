@@ -775,13 +775,26 @@ public:
         const gpu_utils::ScopedDevice dev(m_device_id);
         check_previous_block_finished();
         check_sizes(waterfall.size(), dmt.size(), "execute");
+        const SizeType beam_in  = m_nchans * m_nsamps;
+        const SizeType beam_out = m_ndms * m_nsamps_out;
+        reserve_synced(m_in_d, beam_in, "host input staging");
+        reserve_synced(m_out_d, beam_out, "host output staging");
         const auto s = host_begin();
-        m_in_d.reserve(waterfall.size());
-        m_host.to_device(m_in_d.data(), waterfall.data(),
-                         waterfall.size_bytes());
-        run(Input{.data = m_in_d.data(), .row_len = m_nsamps, .nbits = 32},
-            out_stage(), s);
-        host_finish(dmt);
+        flush_hist_zero(s);
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            m_host.to_device(m_in_d.data(), waterfall.data() + (b * beam_in),
+                             beam_in * sizeof(float));
+            run_beam(
+                b,
+                Input{.data = m_in_d.data(), .row_len = m_nsamps, .nbits = 32},
+                m_out_d.data(), s);
+            const gpu_host::ChunkedStager::Segment seg{
+                dmt.data() + (b * beam_out), m_out_d.data(),
+                beam_out * sizeof(float)};
+            m_host.to_host(std::span(&seg, 1));
+        }
+        advance_hist_head();
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
     }
 
     void execute(std::span<const uint8_t> packed,
@@ -799,15 +812,38 @@ public:
                             bytes, packed.size()));
         }
         check_out(dmt.size(), "execute");
-        const auto s = host_begin();
-        m_packed_d.reserve(packed.size());
-        m_host.to_device(m_packed_d.data(), packed.data(), packed.size());
+        const SizeType beam_bytes = bytes / m_nbeams;
+        const SizeType beam_out   = m_ndms * m_nsamps_out;
+        reserve_synced(m_packed_d, beam_bytes, "packed input staging");
         if (time_major) {
-            run(unpack_time_major(m_packed_d.data(), nbits, s), out_stage(), s);
-        } else {
-            run(packed_input(m_packed_d.data(), nbits), out_stage(), s);
+            reserve_synced(m_unpacked_d, m_nchans * m_nsamps,
+                           "time-major unpack staging");
         }
-        host_finish(dmt);
+        reserve_synced(m_out_d, beam_out, "host output staging");
+        const auto s = host_begin();
+        flush_hist_zero(s);
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            m_host.to_device(m_packed_d.data(),
+                             packed.data() + (b * beam_bytes), beam_bytes);
+            Input in_b{};
+            if (time_major) {
+                fourier_gpu::unpack_time_major(m_packed_d.data(),
+                                               m_unpacked_d.data(), nbits, 1,
+                                               m_nchans, m_nsamps, s);
+                in_b = Input{.data    = m_unpacked_d.data(),
+                             .row_len = m_nsamps,
+                             .nbits   = 32};
+            } else {
+                in_b = packed_input(m_packed_d.data(), nbits);
+            }
+            run_beam(b, in_b, m_out_d.data(), s);
+            const gpu_host::ChunkedStager::Segment seg{
+                dmt.data() + (b * beam_out), m_out_d.data(),
+                beam_out * sizeof(float)};
+            m_host.to_host(std::span(&seg, 1));
+        }
+        advance_hist_head();
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
     }
 
     void execute(DeviceSpan<const float> d_waterfall,
@@ -821,6 +857,44 @@ public:
         run(Input{.data = d_waterfall.data(), .row_len = m_nsamps, .nbits = 32},
             d_dmt.data(), s);
         work.mark();
+    }
+
+    void execute_search(std::span<const float> waterfall,
+                        detail::FDMTSearchSink& sink) override {
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        if (m_mode != FDMTMode::kValid) {
+            throw std::logic_error("FDMTFFT: search requires valid mode");
+        }
+        if (waterfall.size() != m_nbeams * m_nchans * m_nsamps) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTFFT::execute_search: expected {} samples, got {}",
+                m_nbeams * m_nchans * m_nsamps, waterfall.size()));
+        }
+        const SizeType beam_in = m_nchans * m_nsamps;
+        reserve_synced(m_in_d, beam_in, "host search input staging");
+        gpu_utils::ScopedDeviceWork work(m_device_work, nullptr);
+        flush_hist_zero(nullptr);
+        if (m_valid_nsamps < m_nsamps) {
+            m_eof_pos = std::min(m_eof_pos, m_search_pos + m_valid_nsamps);
+        }
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(m_in_d.data(), waterfall.data() + (b * beam_in),
+                                beam_in * sizeof(float), cudaMemcpyHostToDevice,
+                                nullptr),
+                "FDMTFFT (" DMT_GPU_NAME "): upload float search block");
+            run_beam(
+                b,
+                Input{.data = m_in_d.data(), .row_len = m_nsamps, .nbits = 32},
+                nullptr, nullptr, &sink);
+        }
+        advance_hist_head();
+        m_search_pos += m_nsamps;
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
+        work.mark();
+        gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                  "FDMTFFT (" DMT_GPU_NAME
+                                  "): sync float search");
     }
 
     void execute_search(DeviceSpan<const float> d_waterfall,
@@ -856,16 +930,30 @@ public:
                 "FDMTFFT::execute_search: expected {} packed bytes, got {}",
                 bytes, packed.size()));
         }
+        const SizeType beam_bytes = bytes / m_nbeams;
+        reserve_synced(m_packed_d, beam_bytes, "packed search input staging");
         gpu_utils::ScopedDeviceWork work(m_device_work, nullptr);
-        m_packed_d.reserve(bytes);
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(m_packed_d.data(), packed.data(), bytes,
-                            cudaMemcpyHostToDevice, nullptr),
-            "FDMTFFT (" DMT_GPU_NAME "): upload packed search block");
-        Input in = packed_input(m_packed_d.data(), nbits);
-        in.bias  = m_search_mean;
-        run(in, nullptr, nullptr, &sink);
+        flush_hist_zero(nullptr);
+        if (m_valid_nsamps < m_nsamps) {
+            m_eof_pos = std::min(m_eof_pos, m_search_pos + m_valid_nsamps);
+        }
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(m_packed_d.data(),
+                                packed.data() + (b * beam_bytes), beam_bytes,
+                                cudaMemcpyHostToDevice, nullptr),
+                "FDMTFFT (" DMT_GPU_NAME "): upload packed search block");
+            Input in_b = packed_input(m_packed_d.data(), nbits);
+            in_b.bias  = m_search_mean;
+            run_beam(b, in_b, nullptr, nullptr, &sink);
+        }
+        advance_hist_head();
+        m_search_pos += m_nsamps;
+        gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME "): execute");
         work.mark();
+        gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                  "FDMTFFT (" DMT_GPU_NAME
+                                  "): sync packed search");
     }
 
     void execute_search(DeviceSpan<const uint8_t> d_packed,
@@ -913,7 +1001,11 @@ public:
     }
 
     [[nodiscard]] bool stages_host_input() const noexcept override {
-        return m_search && m_search_nbits < 32;
+        return m_search;
+    }
+    [[nodiscard]] SizeType host_staging_bytes() const noexcept override {
+        return (m_search && m_search_nbits == 32) ? m_in_d.bytes()
+                                                  : SizeType{0};
     }
 
     [[nodiscard]] SizeType search_nbits() const noexcept override {
@@ -1001,13 +1093,32 @@ public:
         }
         check_out(d_dmt.size(), what);
         const auto s = to_cuda(stream);
-        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (time_major) {
-            run(unpack_time_major(d_packed.data(), nbits, s), d_dmt.data(), s);
+            reserve_synced(m_unpacked_d, m_nchans * m_nsamps,
+                           "time-major unpack staging");
+            gpu_utils::ScopedDeviceWork work(m_device_work, s);
+            flush_hist_zero(s);
+            const SizeType beam_bytes = bytes / m_nbeams;
+            const SizeType beam_out   = m_ndms * m_nsamps_out;
+            for (SizeType b = 0; b < m_nbeams; ++b) {
+                fourier_gpu::unpack_time_major(
+                    d_packed.data() + (b * beam_bytes), m_unpacked_d.data(),
+                    nbits, 1, m_nchans, m_nsamps, s);
+                run_beam(b,
+                         Input{.data    = m_unpacked_d.data(),
+                               .row_len = m_nsamps,
+                               .nbits   = 32},
+                         d_dmt.data() + (b * beam_out), s);
+            }
+            advance_hist_head();
+            gpu_utils::check_last_gpu_error("FDMTFFT (" DMT_GPU_NAME
+                                            "): execute");
+            work.mark();
         } else {
+            gpu_utils::ScopedDeviceWork work(m_device_work, s);
             run(packed_input(d_packed.data(), nbits), d_dmt.data(), s);
+            work.mark();
         }
-        work.mark();
     }
 
     // ---- stepper ----
@@ -1406,6 +1517,78 @@ public:
         m_view_h_valid = false;
     }
 
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        const SizeType elem =
+            (m_search && m_search_nbits <= 8)
+                ? sizeof(uint8_t)
+                : ((m_search && m_search_nbits == 16) ? sizeof(uint16_t)
+                                                      : sizeof(float));
+        return m_nchans * m_hist_len * elem;
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        detail::BeamScalars sc{};
+        sc.words[0] = 0;
+        sc.words[1] = 0;
+        sc.words[2] = std::numeric_limits<uint64_t>::max();
+        return sc;
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    [[nodiscard]] Stream beam_host_stream() noexcept override {
+        return Stream{m_host.stream()};
+    }
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s_in) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            const auto s = to_cuda(s_in);
+            void* dst_h  = m_hist_u8.bytes() > 0
+                               ? static_cast<void*>(m_hist_u8.data())
+                               : (m_hist_u16.bytes() > 0
+                                      ? static_cast<void*>(m_hist_u16.data())
+                                      : static_cast<void*>(m_hist.data()));
+            gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                dst_h, src, bytes, cudaMemcpyDeviceToDevice, s));
+        }
+        m_hist_head    = static_cast<SizeType>(sc.words[0]);
+        m_search_pos   = sc.words[1];
+        m_eof_pos      = sc.words[2];
+        m_hist_zero    = false;
+        m_host_dmt     = {};
+        m_initialized  = false;
+        m_view_valid   = false;
+        m_view_h_valid = false;
+    }
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s_in) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            const gpu_utils::ScopedDevice dev(m_device_id);
+            const auto s = to_cuda(s_in);
+            if (m_hist_zero) {
+                gpu_utils::check_gpu_call(cudaMemsetAsync(dst, 0, bytes, s));
+            } else {
+                const void* src_h =
+                    m_hist_u8.bytes() > 0
+                        ? static_cast<const void*>(m_hist_u8.data())
+                        : (m_hist_u16.bytes() > 0
+                               ? static_cast<const void*>(m_hist_u16.data())
+                               : static_cast<const void*>(m_hist.data()));
+                gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                    dst, src_h, bytes, cudaMemcpyDeviceToDevice, s));
+            }
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_hist_head);
+        sc.words[1] = m_search_pos;
+        sc.words[2] = m_eof_pos;
+    }
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return detail::kGPUBackend;
@@ -1584,8 +1767,13 @@ private:
                 m_hist.reserve_zeroed(hist_payload_elems());
             }
         }
-        if (m_search && m_search_nbits < 32) {
-            m_packed_d.reserve(cm_bytes(m_search_nbits));
+        if (m_search) {
+            if (m_search_nbits == 32) {
+                m_in_d.reserve(m_nchans * m_nsamps);
+            } else {
+                m_packed_d.reserve(m_nchans * bit_pack_utils::packed_row_bytes(
+                                                  m_nsamps, m_search_nbits));
+            }
         }
 
         m_seg      = fdmt_fft::choose_segments(m_geom, m_mode, m_nsamps_out,
@@ -2051,6 +2239,34 @@ private:
 
     // ---- host-memory staging ----
 
+    template <typename T>
+    void reserve_synced(DevBuf<T>& buf, SizeType n, std::string_view what) {
+        if (n <= buf.capacity()) {
+            return;
+        }
+        if (planned::active_pending() == nullptr) {
+            m_device_work.wait();
+            const SizeType extra = (n - buf.capacity()) * sizeof(T);
+            const auto before    = gpu_utils::device_memory_info();
+            gpu_utils::check_free_memory(
+                fmt::format("FDMTFFT (" DMT_GPU_NAME "): {}", what), extra,
+                before, gpu_utils::kAdviceBudget);
+        }
+        buf.reserve(n);
+    }
+
+    [[nodiscard]] Input beam_input(const Input& in, SizeType b) const noexcept {
+        if (in.data == nullptr) {
+            return in;
+        }
+        Input out = in;
+        const SizeType stride =
+            m_nchans * in.row_len *
+            (in.nbits == 32 ? sizeof(float) : sizeof(uint8_t));
+        out.data = static_cast<const uint8_t*>(in.data) + (b * stride);
+        return out;
+    }
+
     // Host calls run on the stager's stream, after earlier device calls.
     cudaStream_t host_begin() {
         const auto s = m_host.stream();
@@ -2058,7 +2274,8 @@ private:
         return s;
     }
     float* out_stage() {
-        m_out_d.reserve(m_nbeams * m_ndms * m_nsamps_out);
+        reserve_synced(m_out_d, m_nbeams * m_ndms * m_nsamps_out,
+                       "stepper output staging");
         return m_out_d.data();
     }
     void host_finish(std::span<float> dmt) {
@@ -2073,14 +2290,6 @@ private:
         return {.data    = data,
                 .row_len = bit_pack_utils::packed_row_bytes(m_nsamps, nbits),
                 .nbits   = nbits};
-    }
-
-    Input
-    unpack_time_major(const uint8_t* packed, SizeType nbits, cudaStream_t s) {
-        m_unpacked_d.reserve(m_nbeams * m_nchans * m_nsamps);
-        fourier_gpu::unpack_time_major(packed, m_unpacked_d.data(), nbits,
-                                       m_nbeams, m_nchans, m_nsamps, s);
-        return {.data = m_unpacked_d.data(), .row_len = m_nsamps, .nbits = 32};
     }
 
     // ---- pipeline ----
@@ -2165,6 +2374,134 @@ private:
                             static_cast<int64_t>(m_hist_len),
                             static_cast<int64_t>(m_hist_head), in.bias, spos,
                             m_eof_pos);
+                }
+            },
+            "FDMTFFT (" DMT_GPU_NAME ")");
+    }
+
+    void fill_beam(const Input& in_b,
+                   const Geo& g,
+                   float* win,
+                   SizeType beam,
+                   SizeType p0,
+                   SizeType zeros,
+                   cudaStream_t s) const {
+        const dim3 grid(blocks_for(static_cast<int64_t>(g.n_fft)),
+                        grid_y(static_cast<int64_t>(m_nchans)));
+        const auto n_val =
+            static_cast<int64_t>(std::min(m_nsamps, m_valid_nsamps));
+        const auto spos      = static_cast<int64_t>(m_search_pos);
+        const SizeType h_off = beam * m_nchans * m_hist_len;
+        bit_pack_utils::dispatch_nbits(
+            in_b.nbits,
+            [&]<unsigned NB>() {
+                if (m_hist_u8.bytes() > 0) {
+                    kernel_fill<static_cast<int>(NB), uint8_t>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len),
+                            m_hist_u8.data() + h_off,
+                            m_has_kill ? m_keep.data() : nullptr, win,
+                            static_cast<int64_t>(m_nchans), 0,
+                            static_cast<int>(m_nchans), n_val,
+                            static_cast<int64_t>(g.n_fft),
+                            static_cast<int64_t>(p0),
+                            static_cast<int64_t>(zeros),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(m_hist_head), in_b.bias, spos,
+                            m_eof_pos);
+                } else if (m_hist_u16.bytes() > 0) {
+                    kernel_fill<static_cast<int>(NB), uint16_t>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len),
+                            m_hist_u16.data() + h_off,
+                            m_has_kill ? m_keep.data() : nullptr, win,
+                            static_cast<int64_t>(m_nchans), 0,
+                            static_cast<int>(m_nchans), n_val,
+                            static_cast<int64_t>(g.n_fft),
+                            static_cast<int64_t>(p0),
+                            static_cast<int64_t>(zeros),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(m_hist_head), in_b.bias, spos,
+                            m_eof_pos);
+                } else {
+                    const float* hist =
+                        m_hist_len > 0 ? m_hist.data() + h_off : nullptr;
+                    kernel_fill<static_cast<int>(NB), float>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len), hist,
+                            m_has_kill ? m_keep.data() : nullptr, win,
+                            static_cast<int64_t>(m_nchans), 0,
+                            static_cast<int>(m_nchans), n_val,
+                            static_cast<int64_t>(g.n_fft),
+                            static_cast<int64_t>(p0),
+                            static_cast<int64_t>(zeros),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(m_hist_head), in_b.bias, spos,
+                            m_eof_pos);
+                }
+            },
+            "FDMTFFT (" DMT_GPU_NAME ")");
+    }
+
+    void advance_hist_head() noexcept {
+        if (m_hist_len == 0 || m_nsamps == 0) {
+            return;
+        }
+        m_hist_head = m_nsamps >= m_hist_len
+                          ? SizeType{0}
+                          : ((m_hist_head + m_nsamps) % m_hist_len);
+    }
+
+    void update_history_beam(const Input& in_b, SizeType beam, cudaStream_t s) {
+        if (m_hist_len == 0 || m_nsamps == 0) {
+            return;
+        }
+        const auto nrows     = static_cast<int64_t>(m_nchans);
+        const SizeType count = std::min(m_nsamps, m_hist_len);
+        const SizeType src_off =
+            m_nsamps >= m_hist_len ? (m_nsamps - m_hist_len) : SizeType{0};
+        const SizeType wstart =
+            m_nsamps >= m_hist_len ? SizeType{0} : m_hist_head;
+        const auto n_val =
+            static_cast<int64_t>(std::min(m_nsamps, m_valid_nsamps));
+        const SizeType h_off = beam * m_nchans * m_hist_len;
+        const dim3 grid(blocks_for(static_cast<int64_t>(count)), grid_y(nrows));
+        bit_pack_utils::dispatch_nbits(
+            in_b.nbits,
+            [&]<unsigned NB>() {
+                if (m_hist_u8.bytes() > 0) {
+                    kernel_update_history_ring<static_cast<int>(NB), uint8_t>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len),
+                            m_has_kill ? m_keep.data() : nullptr,
+                            m_hist_u8.data() + h_off, nrows,
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count), n_val, in_b.bias);
+                } else if (m_hist_u16.bytes() > 0) {
+                    kernel_update_history_ring<static_cast<int>(NB), uint16_t>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len),
+                            m_has_kill ? m_keep.data() : nullptr,
+                            m_hist_u16.data() + h_off, nrows,
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count), n_val, in_b.bias);
+                } else {
+                    kernel_update_history_ring<static_cast<int>(NB), float>
+                        <<<grid, kBlock, 0, s>>>(
+                            in_b.data, static_cast<int64_t>(in_b.row_len),
+                            m_has_kill ? m_keep.data() : nullptr,
+                            m_hist.data() + h_off, nrows,
+                            static_cast<int64_t>(m_nchans),
+                            static_cast<int64_t>(m_hist_len),
+                            static_cast<int64_t>(wstart),
+                            static_cast<int64_t>(src_off),
+                            static_cast<int64_t>(count), n_val, in_b.bias);
                 }
             },
             "FDMTFFT (" DMT_GPU_NAME ")");
@@ -2560,19 +2897,38 @@ private:
         }
     }
 
-    // With `sink` (execute_search), each segment's DM rows are handed to it
-    // straight from the strip-mined C2R output, in input-stream sample
-    // coordinates, instead of being trimmed into `dmt`.
-    void run(const Input& in,
-             float* dmt,
-             cudaStream_t s,
-             detail::FDMTSearchSink* sink = nullptr) {
-        flush_hist_zero(s);
-        if (sink != nullptr && m_valid_nsamps < m_nsamps) {
-            m_eof_pos = std::min(m_eof_pos, m_search_pos + m_valid_nsamps);
+    void forward_beam(const Input& in_b,
+                      const Geo& g,
+                      float* win,
+                      float2* spec,
+                      SizeType beam,
+                      SizeType p0,
+                      SizeType zeros,
+                      cudaStream_t s,
+                      bool half = false) const {
+        fill_beam(in_b, g, win, beam, p0, zeros, s);
+        if (half) {
+            g.half.execute(cuda::std::span<ComplexTypeGPU>(
+                               reinterpret_cast<ComplexTypeGPU*>(win),
+                               m_nchans * (g.n_fft / 2)),
+                           s);
+            return;
         }
-        const auto& g   = *m_geo;
-        const bool half = static_cast<bool>(g.half);
+        g.r2c.execute(
+            cuda::std::span<float>(win, m_nchans * g.n_fft),
+            cuda::std::span<ComplexTypeGPU>(
+                reinterpret_cast<ComplexTypeGPU*>(spec), m_nchans * g.nb),
+            s);
+    }
+
+    void run_beam(SizeType b,
+                  const Input& in_b,
+                  float* beam_dmt,
+                  cudaStream_t s,
+                  detail::FDMTSearchSink* sink = nullptr) {
+        const auto& g        = *m_geo;
+        const bool half      = static_cast<bool>(g.half);
+        const bool use_h_inv = m_use_pair && half && g.half_inv;
         for (SizeType seg = 0; seg < m_seg.nseg; ++seg) {
             const auto o0      = seg * m_seg.hop;
             const auto cnt     = std::min(m_seg.hop, m_nsamps_out - o0);
@@ -2583,57 +2939,69 @@ private:
                     ? std::min(cnt, static_cast<SizeType>(latency - pos))
                     : SizeType{0};
             if (drop == cnt) {
-                continue; // search: all before stream sample 0
+                continue;
             }
-            // One beam at a time, bin-slabbed L2-resident m_mid, strip-mined
-            // C2R, optional DM-batching — unified across search & execute().
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                forward(in, g, m_win.data(), m_spec.data(), m_nchans,
-                        b * m_nchans, o0, m_seg.zeros, s, half);
-                const float2* csrc =
-                    half ? reinterpret_cast<const float2*>(m_win.data())
-                         : m_spec.data();
-                if (sink != nullptr) {
-                    const uint64_t sb = pos + drop - latency;
-                    if (m_dm_batches.empty()) {
-                        run_tree_beam(g, csrc, m_out_spec.data(), nullptr, half,
-                                      s);
-                        inverse_rows_search(g, m_out_spec.data(), m_win.data(),
-                                            b, 0, m_ndms, m_seg.skip, drop, cnt,
-                                            sb, /*padded_c2r=*/false, *sink, s);
-                    } else {
-                        for (const auto& batch : m_dm_batches) {
-                            run_tree_beam(g, csrc, m_out_spec.data(), &batch,
-                                          half, s);
-                            inverse_rows_search(
-                                g, m_out_spec.data(), m_c2r_buf.data(), b,
-                                batch.q0, batch.q1 - batch.q0, m_seg.skip, drop,
-                                cnt, sb, /*padded_c2r=*/true, *sink, s);
-                        }
-                    }
-                    continue;
-                }
-                float* beam_dmt      = dmt + (b * m_ndms * m_nsamps_out);
-                const bool use_h_inv = m_use_pair && half && g.half_inv;
+            forward_beam(in_b, g, m_win.data(), m_spec.data(), b, o0,
+                         m_seg.zeros, s, half);
+            const float2* csrc =
+                half ? reinterpret_cast<const float2*>(m_win.data())
+                     : m_spec.data();
+            if (sink != nullptr) {
+                const uint64_t sb = pos + drop - latency;
                 if (m_dm_batches.empty()) {
                     run_tree_beam(g, csrc, m_out_spec.data(), nullptr, half, s);
-                    inverse_rows_trimmed(g, m_out_spec.data(), m_win.data(),
-                                         beam_dmt, m_ndms, m_seg.skip, o0, cnt,
-                                         /*padded_c2r=*/false, use_h_inv, s);
+                    inverse_rows_search(g, m_out_spec.data(), m_win.data(), b,
+                                        0, m_ndms, m_seg.skip, drop, cnt, sb,
+                                        /*padded_c2r=*/false, *sink, s);
                 } else {
                     for (const auto& batch : m_dm_batches) {
                         run_tree_beam(g, csrc, m_out_spec.data(), &batch, half,
                                       s);
-                        inverse_rows_trimmed(
-                            g, m_out_spec.data(), m_c2r_buf.data(),
-                            beam_dmt + (batch.q0 * m_nsamps_out),
-                            batch.q1 - batch.q0, m_seg.skip, o0, cnt,
-                            /*padded_c2r=*/true, use_h_inv, s);
+                        inverse_rows_search(
+                            g, m_out_spec.data(), m_c2r_buf.data(), b, batch.q0,
+                            batch.q1 - batch.q0, m_seg.skip, drop, cnt, sb,
+                            /*padded_c2r=*/true, *sink, s);
                     }
+                }
+                continue;
+            }
+            if (m_dm_batches.empty()) {
+                run_tree_beam(g, csrc, m_out_spec.data(), nullptr, half, s);
+                inverse_rows_trimmed(g, m_out_spec.data(), m_win.data(),
+                                     beam_dmt, m_ndms, m_seg.skip, o0, cnt,
+                                     /*padded_c2r=*/false, use_h_inv, s);
+            } else {
+                for (const auto& batch : m_dm_batches) {
+                    run_tree_beam(g, csrc, m_out_spec.data(), &batch, half, s);
+                    inverse_rows_trimmed(g, m_out_spec.data(), m_c2r_buf.data(),
+                                         beam_dmt + (batch.q0 * m_nsamps_out),
+                                         batch.q1 - batch.q0, m_seg.skip, o0,
+                                         cnt, /*padded_c2r=*/true, use_h_inv,
+                                         s);
                 }
             }
         }
-        update_history(in, s);
+        update_history_beam(in_b, b, s);
+    }
+
+    // With `sink` (execute_search), each segment's DM rows are handed to it
+    // straight from the strip-mined C2R output, in input-stream sample
+    // coordinates, instead of being trimmed into `dmt`. Beam-outer so host
+    // staging stays O(1) beam and candidate emission order matches CPU.
+    void run(const Input& in,
+             float* dmt,
+             cudaStream_t s,
+             detail::FDMTSearchSink* sink = nullptr) {
+        flush_hist_zero(s);
+        if (sink != nullptr && m_valid_nsamps < m_nsamps) {
+            m_eof_pos = std::min(m_eof_pos, m_search_pos + m_valid_nsamps);
+        }
+        const SizeType beam_out = m_ndms * m_nsamps_out;
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            run_beam(b, beam_input(in, b),
+                     dmt != nullptr ? dmt + (b * beam_out) : nullptr, s, sink);
+        }
+        advance_hist_head();
         if (sink != nullptr) {
             m_search_pos += m_nsamps;
         }

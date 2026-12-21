@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "dmt/algorithms/fdmt_boxcar.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/candidate.hpp"
 
@@ -195,6 +199,59 @@ public:
     [[nodiscard]] int nthreads() const noexcept;
     [[nodiscard]] FDMTBoxcarMemoryUsage get_memory_usage() const noexcept;
     [[nodiscard]] std::string summary() const;
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+    void reset_history(BeamState& state);
+
+    [[nodiscard]] CandidateResultView execute(std::span<const float> waterfall,
+                                              BeamState& state);
+    [[nodiscard]] CandidateResultView execute(DeviceSpan<const float> waterfall,
+                                              BeamState& state,
+                                              Stream stream = {});
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const uint8_t> waterfall, BeamState& state);
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const uint8_t> waterfall,
+            BeamState& state,
+            Stream stream = {});
+
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(std::span<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+
+    [[nodiscard]] CandidateResultView flush(BeamState& state);
+    [[nodiscard]] CandidateResultView drain(BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const float> tail, SizeType n_tail, BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const uint8_t> tail, SizeType n_tail, BeamState& state);
+    [[nodiscard]] CandidateResultView drain(DeviceSpan<const float> tail,
+                                            SizeType n_tail,
+                                            BeamState& state,
+                                            Stream stream = {});
+    [[nodiscard]] CandidateResultView drain(DeviceSpan<const uint8_t> tail,
+                                            SizeType n_tail,
+                                            BeamState& state,
+                                            Stream stream = {});
 
 private:
     class Impl;

@@ -762,7 +762,7 @@ TEST_CASE("GPU host-memory calls stage inside the budget",
             plan, cfg, true, exec, beams);
         const auto before = search.get_memory_usage();
         CHECK(before.total() == e.usage.total());
-        CHECK(before.staging == block);
+        CHECK(before.staging == block / beams);
         (void)search.execute(std::span<const float>(input[0]));
         (void)search.execute(std::span<const float>(input[1]));
         CHECK(search.get_memory_usage().total() == before.total());
@@ -774,7 +774,8 @@ TEST_CASE("GPU host-memory calls stage inside the budget",
         fdmt.execute(std::span<const float>(input[0]), std::span<float>(out));
         const auto after = fdmt.get_memory_usage();
         CHECK(after.workspace ==
-              before.workspace + block + (out.size() * sizeof(float)));
+              before.workspace +
+                  ((block + (out.size() * sizeof(float))) / beams));
         fdmt.execute(std::span<const float>(input[1]), std::span<float>(out));
         CHECK(fdmt.get_memory_usage().total() == after.total());
     }

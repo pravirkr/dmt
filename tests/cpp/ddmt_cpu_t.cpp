@@ -1470,7 +1470,7 @@ TEST_CASE("DDMT and SDMT estimate_memory equal the instance (cpu)",
           "[ddmt_cpu][cpu][budget]") {
     ddmt_estimate::check_host(Exec::cpu());
     ddmt_estimate::check_sdmt_differs(Exec::cpu());
-    // The estimate allocates nothing: a history of over 2 TB (2^30 beams)
+    // The estimate allocates nothing: a history of over 1 TiB (2^30 beams)
     // is sized, never allocated (an allocation would throw). Estimate only,
     // as ASan aborts on allocations that large instead of throwing.
     const auto big = ddmt_estimate::many_beams(SizeType{1} << 30);
@@ -1478,7 +1478,7 @@ TEST_CASE("DDMT and SDMT estimate_memory equal the instance (cpu)",
         CHECK_THROWS_AS(ddmt_estimate::estimate(sdmt, big, Exec::cpu()),
                         MemoryBudgetError);
         const auto e = ddmt_estimate::estimate(sdmt, big, Exec::cpu(), 0);
-        CHECK(e.usage.history > (SizeType{1} << 41));
+        CHECK(e.usage.history > (SizeType{1} << 40));
         CHECK(e.host_staging == 0);
     }
 }
