@@ -387,8 +387,10 @@ inline MemoryNeed estimate_bytes(Algo algo,
                 static_cast<double>(dms.size() * p.nsamps) * sizeof(float);
             const auto est =
                 (algo == Algo::kDDMT)
-                    ? algorithms::DDMT::estimate_memory(dplan, p.nsamps, exec)
-                    : algorithms::SDMT::estimate_memory(dplan, p.nsamps, exec);
+                    ? algorithms::DDMT::estimate_memory(dplan, p.nsamps, exec,
+                                                        1, 0, engine_budget())
+                    : algorithms::SDMT::estimate_memory(dplan, p.nsamps, exec,
+                                                        1, 0, engine_budget());
             return {static_cast<double>(est.usage.total()), input + out};
         }
         case Algo::kDDMTFFT: {

@@ -74,8 +74,7 @@ BENCHMARK_DEFINE_F(DDMTCUDAFloatFixture, BM_ddmt_cuda_float_execute)
     DDMT ddmt(f_min, f_max, nchans, tsamp, dm_max, dm_step, 0.0F,
               bench_gpu_exec(),
               /*nbits=*/32, {}, nbeams);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt.get_max_delay();
     const auto nsamps_reduced = nsamps > max_delay ? nsamps - max_delay : 0;
     const auto dm_count       = ddmt.get_plan().get_container().dm_arr.size();
     thrust::device_vector<float> dmt_d(nbeams * dm_count * nsamps_reduced,
@@ -135,8 +134,7 @@ BENCHMARK_DEFINE_F(DDMTCUDAPackedFixture, BM_ddmt_cuda_packed_execute)
 (benchmark::State& state) {
     DDMT ddmt(f_min, f_max, nchans, tsamp, dm_max, dm_step, 0.0F,
               bench_gpu_exec(), nbits, {}, nbeams);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt.get_max_delay();
     const auto nsamps_reduced = nsamps > max_delay ? nsamps - max_delay : 0;
     const auto dm_count       = ddmt.get_plan().get_container().dm_arr.size();
     thrust::device_vector<int32_t> dmt_d(nbeams * dm_count * nsamps_reduced, 0);

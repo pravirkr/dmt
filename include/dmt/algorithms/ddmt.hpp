@@ -19,6 +19,10 @@
 
 namespace dmt::algorithms {
 
+/// Default memory budget for DDMT and SDMT (10 GiB; 0 = unlimited), matching
+/// kFDMTDefaultMaxMemory across all budgeted engines.
+inline constexpr SizeType kDDMTDefaultMaxMemory = SizeType{10} << 30;
+
 /**
  * @brief Memory a DDMT or SDMT instance holds, in bytes: host memory on the
  * CPU backend, device memory on a GPU backend (`pinned` apart). Plan tables
@@ -128,7 +132,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine with an explicit DM trial array.
@@ -154,7 +159,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine with an optimal Lina Levin DM grid.
@@ -181,7 +187,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine directly from a pre-configured
@@ -191,8 +198,9 @@ public:
      * @param nbeams Number of batched beams.
      */
     explicit DDMT(const plans::DDMTPlan& plan,
-                  Exec exec       = {},
-                  SizeType nbeams = 1);
+                  Exec exec                 = {},
+                  SizeType nbeams           = 1,
+                  SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Memory a DDMT built from @p plan with these arguments holds,
@@ -204,14 +212,16 @@ public:
      * kind; the host paths share their input and output buffers). It does
      * not depend on how warm the stream is. On the CPU it does not depend
      * on @p nsamps either. A GPU backend reads the device's limits but
-     * allocates nothing.
+     * allocates nothing. Throws MemoryBudgetError when @p max_memory_bytes
+     * is positive and exceeded.
      */
     [[nodiscard]] static DDMTMemoryEstimate
     estimate_memory(const plans::DDMTPlan& plan,
                     SizeType nsamps,
-                    Exec exec          = {},
-                    SizeType nbeams    = 1,
-                    SizeType gulp_size = 0);
+                    Exec exec                 = {},
+                    SizeType nbeams           = 1,
+                    SizeType gulp_size        = 0,
+                    SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
     virtual ~DDMT();
     DDMT(DDMT&&) noexcept;
@@ -221,6 +231,16 @@ public:
 
     /// @brief Read-only reference to underlying DDMT execution plan
     [[nodiscard]] const plans::DDMTPlan& get_plan() const noexcept;
+    /// @brief Largest integer sample delay of the plan (streaming warm-up
+    /// length)
+    [[nodiscard]] SizeType get_max_delay() const noexcept;
+    /// @brief Trial DM grid in pc/cm^3 (same as get_plan().get_dm_arr()).
+    [[nodiscard]] std::vector<float> get_dm_grid_final() const;
+    /// @brief Memory budget in bytes (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Execution path chosen for this instance (e.g. "direct",
+    /// "tiled_wide", "tiled_narrow", "shared_sums").
+    [[nodiscard]] std::string selected_path() const;
     /// @brief Number of beams batched per execute() call
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
@@ -340,15 +360,16 @@ public:
     /// @brief Current host-path chunk length in input samples.
     [[nodiscard]] SizeType get_gulp_size() const noexcept;
 
-    /// @brief Size of a fully-warmed-up history state: in floats (nbeams *
-    /// nchans * max_delay) when nbits == 32, or in bytes (nbeams * nchans *
-    /// packed_row_bytes(max_delay, nbits)) when nbits is a packed width.
+    /// @brief Size of a saved history snapshot (header + payload): in floats
+    /// (16 + nbeams * nchans * max_delay) when nbits == 32, or in bytes
+    /// (64 + nbeams * nchans * padded_row_bytes) when nbits is a packed width.
     [[nodiscard]] SizeType history_state_size() const noexcept;
 
     // Errors: every execute()/save_history()/load_history() overload throws
-    // std::invalid_argument for the wrong overload (float vs packed nbits) or
-    // a buffer size mismatch; save_history() throws std::logic_error before
-    // the stream holds a full history (fewer than max-delay samples seen).
+    // std::invalid_argument for the wrong overload (float vs packed nbits),
+    // a buffer size mismatch, or an invalid/incompatible history header.
+    // save_history() works at any stream state (cold, partial warm-up, or
+    // warm).
 
     /// @brief Saves current float history state to caller-owned storage (nbits
     /// == 32)
@@ -425,14 +446,16 @@ protected:
     DDMT(const plans::DDMTPlan& plan,
          Exec exec,
          SizeType nbeams,
-         EngineKind kind);
+         EngineKind kind,
+         SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
     [[nodiscard]] static DDMTMemoryEstimate
     estimate_memory(const plans::DDMTPlan& plan,
                     SizeType nsamps,
                     Exec exec,
                     SizeType nbeams,
                     SizeType gulp_size,
-                    EngineKind kind);
+                    EngineKind kind,
+                    SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
 private:
     class Impl;

@@ -21,8 +21,8 @@ PYBIND11_MODULE(libdmt, mod) { // NOLINT
     Python bindings for the Dispersion Measure Transform library.
 
     This extension module is imported as ``dmtlib.libdmt``. The public
-    classes (``FDMT``, ``FDMTFFT``, ``CohFDMT``, ``DDMT``, ``DDMTFFT`` and
-    their plans)
+    classes (``FDMT``, ``FDMTFFT``, ``CohFDMT``, ``DDMT``, ``SDMT``,
+    ``DDMTFFT`` and their plans)
     are also re-exported from the ``dmtlib`` package. Each class runs on the
     backend given by its ``backend=`` keyword; :func:`available_backends`
     lists the backends in this build.

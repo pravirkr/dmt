@@ -180,6 +180,23 @@ std::vector<float> generate_fractional_delay_table(
     return frac_delays;
 }
 
+std::vector<double> generate_delay_rates(
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref) {
+    check_band(nchans, f_min, df, tsamp, f_ref);
+    std::vector<double> rates(nchans);
+    for (SizeType c = 0; c < nchans; ++c) {
+        rates[c] = delay_rate(c, f_min, df, tsamp, f_ref);
+    }
+    return rates;
+}
+
+SizeType compute_delay_checked(double dm, double rate, SizeType offset) {
+    const double rel   = std::nearbyint(dm * rate);
+    const double total = static_cast<double>(offset) + rel;
+    check_size(total, dm);
+    return static_cast<SizeType>(total);
+}
+
 std::vector<float> generate_levin_dm_grid(float dm_start,
                                           float dm_end,
                                           float tsamp,

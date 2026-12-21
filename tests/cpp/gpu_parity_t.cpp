@@ -360,8 +360,7 @@ TEST_CASE("parity: DDMT on every GPU backend matches the CPU bitwise",
                             }
                         }
                         // The history round-trips through save/reset/load.
-                        const auto max_delay = *std::ranges::max_element(
-                            cpu.get_plan().get_container().delay_table);
+                        const auto max_delay = cpu.get_max_delay();
                         const SizeType probe = max_delay + 32;
                         if (nbits == 32) {
                             std::vector<float> hc(cpu.history_state_size());

@@ -83,8 +83,16 @@ channel; `DDMTFFT` keeps overlap-save FFT guard segments instead.
   time-major, host and device input share it; you can mix them in one stream.
 - **GPU.** The history stays on the device. Device-memory calls are one
   asynchronous launch sequence with no host sync. For `DDMT` and `SDMT`,
-  host-memory calls stream through the device in `gulp_size` chunks
-  (`set_gulp_size()`); `DDMTFFT` transforms each call whole.
+  host-memory calls stream through the device one beam at a time in
+  `gulp_size` chunks (`set_gulp_size()`), automatically shrinking the gulp to
+  stay within `max_memory_bytes` (default 10 GiB; `0` means unlimited).
+  `DDMTFFT` transforms each call whole.
+- **Cold and partial-warmup snapshots.** `DDMT` and `SDMT` history snapshots
+  carry a validated 64-byte header (magic, version, layout hash, `hist_len`,
+  `row_bytes`). They work at cold start, during partial warmup, and once
+  warm, are portable across CPU and GPU as well as between `DDMT` and `SDMT`
+  for the same plan and beam count, and reject mismatched or uninitialized
+  buffers.
 
 ## Several streams through one engine
 

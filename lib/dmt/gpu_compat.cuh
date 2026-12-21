@@ -237,6 +237,37 @@ template <typename T> __device__ __forceinline__ T shfl(T value, int src) {
 #endif
 }
 
+/// Value of lane (lane + delta) of this logical warp (own value above
+/// kLogicalWarp - 1 - delta).
+template <typename T>
+__device__ __forceinline__ T shfl_down(T value, unsigned delta) {
+#if defined(DMT_ENABLE_HIP)
+    if constexpr (sizeof(T) == 8 && std::is_integral_v<T>) {
+        const auto u  = static_cast<uint64_t>(value);
+        const auto lo = static_cast<uint64_t>(static_cast<uint32_t>(
+            __shfl_down(static_cast<uint32_t>(u), delta, kLogicalWarp)));
+        const auto hi = static_cast<uint64_t>(static_cast<uint32_t>(
+            __shfl_down(static_cast<uint32_t>(u >> 32U), delta, kLogicalWarp)));
+        return static_cast<T>((hi << 32U) | lo);
+    } else {
+        return __shfl_down(value, delta, kLogicalWarp);
+    }
+#else
+    return __shfl_down_sync(0xFFFFFFFFU, value, delta);
+#endif
+}
+
+/// Right funnel shift of (hi << 32 | lo) by `shift` bits (0 <= shift < 32).
+__device__ __forceinline__ uint32_t funnelshift_r(uint32_t lo,
+                                                  uint32_t hi,
+                                                  unsigned shift) {
+#if defined(__CUDA_ARCH__)
+    return __funnelshift_r(lo, hi, shift);
+#else
+    return shift == 0U ? lo : ((lo >> shift) | (hi << (32U - shift)));
+#endif
+}
+
 /// Value of lane (lane ^ mask) of this logical warp (mask < 32; not for
 /// 8-byte integers).
 template <typename T>

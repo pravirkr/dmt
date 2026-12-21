@@ -156,7 +156,8 @@ void bench_ddmt_cuda(benchmark::State& state, Point p) {
         return;
     }
     const auto dms = dm_grid(p);
-    Engine ddmt(kFMin, kFMax, kNchans, kTsamp, dms, bench_gpu_exec(), p.nbits);
+    Engine ddmt(kFMin, kFMax, kNchans, kTsamp, dms, bench_gpu_exec(), p.nbits,
+                {}, 1, std::nullopt, engine_budget());
     const auto ndms = dms.size();
     if (p.nbits == 32) {
         const auto host = make_float_input(kNchans * p.nsamps);

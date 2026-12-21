@@ -64,8 +64,7 @@ BENCHMARK_DEFINE_F(DDMTCPUFloatFixture, BM_ddmt_cpu_float_execute)
     DDMT ddmt(f_min, f_max, nchans, tsamp, dm_max, dm_step, 0.0F,
               Exec::cpu(nthreads),
               /*nbits=*/32, {}, nbeams);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt.get_max_delay();
     const auto nsamps_reduced = nsamps > max_delay ? nsamps - max_delay : 0;
     const auto dm_count       = ddmt.get_plan().get_container().dm_arr.size();
     std::vector<float> dmt(nbeams * dm_count * nsamps_reduced, 0.0F);
@@ -123,8 +122,7 @@ BENCHMARK_DEFINE_F(DDMTCPUPackedFixture, BM_ddmt_cpu_packed_execute)
 (benchmark::State& state) {
     DDMT ddmt(f_min, f_max, nchans, tsamp, dm_max, dm_step, 0.0F,
               Exec::cpu(nthreads), nbits, {}, nbeams);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt.get_max_delay();
     const auto nsamps_reduced = nsamps > max_delay ? nsamps - max_delay : 0;
     const auto dm_count       = ddmt.get_plan().get_container().dm_arr.size();
     std::vector<int32_t> dmt(nbeams * dm_count * nsamps_reduced, 0);

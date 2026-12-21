@@ -119,6 +119,20 @@ std::vector<float> generate_fractional_delay_table(
     SizeType nchans, float f_min, double df, float tsamp, double f_ref);
 
 /**
+ * @brief Exact binary64 per-channel delay rates d(delay)/d(DM) in samples per
+ * pc cm^-3: K (f_c^-2 - f_ref^-2) / tsamp.
+ */
+std::vector<double> generate_delay_rates(
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref);
+
+/**
+ * @brief Computes and validates a single non-negative integer delay
+ * offset + nearbyint(dm * rate). Throws std::invalid_argument if not
+ * representable as a non-negative SizeType.
+ */
+SizeType compute_delay_checked(double dm, double rate, SizeType offset);
+
+/**
  * @brief Generate an optimal DM trial grid using Lina Levin's pulse-broadening
  * tolerance rule (Levin 2012).
  *

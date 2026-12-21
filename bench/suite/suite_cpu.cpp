@@ -129,7 +129,8 @@ void bench_ddmt(benchmark::State& state, Point p, int nthreads) {
     }
     const auto dms = dm_grid(p);
     Engine ddmt(kFMin, kFMax, kNchans, kTsamp, std::span<const float>(dms),
-                Exec::cpu(nthreads), p.nbits);
+                Exec::cpu(nthreads), p.nbits, {}, 1, std::nullopt,
+                engine_budget());
     const auto ndms = dms.size();
     // Cold calls return fewer samples until the history is full; warm calls
     // return nsamps.

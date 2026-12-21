@@ -884,6 +884,29 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("tsamp", &DDMTPlan::get_tsamp)
         .def_property_readonly("nbits", &DDMTPlan::get_nbits)
         .def_property_readonly(
+            "max_delay", &DDMTPlan::get_max_delay,
+            "Largest integer sample delay across all (DM, channel) pairs "
+            "(streaming warm-up length; independent of kill_mask).")
+        .def("delay", &DDMTPlan::delay, "idm"_a, "chan"_a,
+             "Integer sample delay for trial index ``idm`` and channel "
+             "``chan``.")
+        .def_property_readonly(
+            "delay_table",
+            [](const DDMTPlan& plan) {
+                const auto ndm    = plan.get_container().dm_arr.size();
+                const auto nchans = plan.get_nchans();
+                auto table        = plan.compute_delay_table();
+                py::array_t<SizeType> arr({static_cast<py::ssize_t>(ndm),
+                                           static_cast<py::ssize_t>(nchans)});
+                if (!table.empty()) {
+                    std::memcpy(arr.mutable_data(), table.data(),
+                                table.size() * sizeof(SizeType));
+                }
+                return arr;
+            },
+            "On-demand 2-D uint64 delay table of shape ``(ndm, nchans)``. "
+            "Computed on access; engines do not store this table on host.")
+        .def_property_readonly(
             "dm_arr",
             [](const DDMTPlan& plan) { return as_pyarray(plan.get_dm_arr()); })
         .def_property_readonly(

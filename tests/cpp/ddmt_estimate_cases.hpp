@@ -91,11 +91,15 @@ inline std::unique_ptr<DDMT> make(bool sdmt, const Case& c, const Exec& exec) {
     return e;
 }
 
-inline DDMTMemoryEstimate estimate(bool sdmt, const Case& c, const Exec& exec) {
-    return sdmt
-               ? SDMT::estimate_memory(c.plan, c.nsamps, exec, c.nbeams, c.gulp)
-               : DDMT::estimate_memory(c.plan, c.nsamps, exec, c.nbeams,
-                                       c.gulp);
+inline DDMTMemoryEstimate
+estimate(bool sdmt,
+         const Case& c,
+         const Exec& exec,
+         SizeType max_memory_bytes = algorithms::kDDMTDefaultMaxMemory) {
+    return sdmt ? SDMT::estimate_memory(c.plan, c.nsamps, exec, c.nbeams,
+                                        c.gulp, max_memory_bytes)
+                : DDMT::estimate_memory(c.plan, c.nsamps, exec, c.nbeams,
+                                        c.gulp, max_memory_bytes);
 }
 
 inline void check_usage(const DDMTMemoryUsage& want,

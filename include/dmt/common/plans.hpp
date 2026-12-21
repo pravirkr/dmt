@@ -139,13 +139,10 @@ struct FDMTPlanContainer {
 /** @brief Precomputed DDMT delay tables and channel masks. */
 struct DDMTPlanContainer {
     std::vector<float> dm_arr; ///< DM trials (pc/cm^3), length ndm
-    /// Row-major delays (ndm x nchans): time_offset plus the delay of each
-    /// channel centre behind f_ref, so out[k] = sum_c in_c[k + delay] is the
-    /// sum for f_ref arrival at input sample k + time_offset.
-    std::vector<SizeType> delay_table;
     std::vector<float> fractional_delay_table; ///< d(delay)/d(DM) per channel
                                                ///< relative to f_ref
-    SizeType time_offset{0};        ///< ceil of the largest lag behind f_ref
+    SizeType time_offset{0}; ///< ceil of the largest lag behind f_ref
+    SizeType max_delay{0};   ///< Largest integer delay across all (dm, c)
     std::vector<uint8_t> kill_mask; ///< Channel mask: 1=active, 0=RFI masked
     SizeType nchans{};              ///< Number of frequency channels
     SizeType nbits = 32;            ///< Bits per sample (32, 16, 8, 4, 2, 1)
@@ -1072,6 +1069,29 @@ public:
     /// rounded up: 0 when f_ref == f_max (independent of the kill mask).
     /// DDMT, SDMT and DDMTFFT share it.
     [[nodiscard]] SizeType get_time_offset() const noexcept;
+    /// @brief Largest integer sample delay across all (DM trial, channel) pairs
+    /// (independent of the kill mask).
+    [[nodiscard]] SizeType get_max_delay() const noexcept;
+    /// @brief Integer sample delay of (trial @p idm, channel @p chan):
+    /// time_offset + nearbyint(dm_arr[idm] * rate[chan]).
+    /// @throws std::out_of_range if idm >= ndm or chan >= nchans.
+    [[nodiscard]] SizeType delay(SizeType idm, SizeType chan) const;
+    /// @brief Fills row-major int32 delays for trials [idm0, idm0 + ndm) and
+    /// channels [c0, c0 + nc) into @p out (size >= ndm * nc).
+    void fill_delays(SizeType idm0,
+                     SizeType ndm,
+                     SizeType c0,
+                     SizeType nc,
+                     std::span<int32_t> out) const;
+    /// @brief Fills row-major int32 delays for the indexed trials and channels
+    /// into @p out (size >= dm_indices.size() * chans.size()).
+    void fill_delays_indexed(std::span<const SizeType> dm_indices,
+                             std::span<const int> chans,
+                             std::span<int32_t> out) const;
+    /// @brief Materializes the full row-major (ndm x nchans) delay table on
+    /// demand. Engines do not allocate this table; call only if you need the
+    /// full matrix explicitly.
+    [[nodiscard]] std::vector<SizeType> compute_delay_table() const;
     /// @brief Number of frequency channels
     [[nodiscard]] SizeType get_nchans() const noexcept;
     /// @brief Time sample interval in seconds

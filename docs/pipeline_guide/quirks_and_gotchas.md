@@ -167,6 +167,10 @@ frequency, then `2**k - 1` staggered ones if `subband_depth >= k`.
   is padded with 0.0, so on packed input the cold windows (those reaching
   before the stream's start) carry a bias of `-input_mean` per missing
   sample. The default `skip_cold_prefix=True` never searches those windows.
+- **`DDMTPlan` delays are lazy.** `DDMTPlan` evaluates delays on the fly
+  (`delay()`, `max_delay`) and only materializes `delay_table` on demand; both
+  `DDMT` and `SDMT` accept unsorted custom DM grids on CPU and GPU. See
+  [direct dedispersion](direct_dedispersion.md).
 - **32-bit indices on GPUs.** The GPU engines index a beam's waterfall,
   the search's tree history and a standalone FDMT's output with 32-bit
   offsets: blocks of more than about 2^31 / nchans samples per beam (about

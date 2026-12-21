@@ -312,6 +312,8 @@ SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
 struct DDMTEngineConfig {
     SizeType nbeams{1};
     Exec exec{};
+    // Memory budget in bytes (0 = unlimited).
+    SizeType max_memory_bytes{kDDMTDefaultMaxMemory};
     // Estimate-only engine: buffers are sized, never allocated (estimate()).
     bool defer_allocation{false};
     // SDMT GPU: run the shared-sum kernel whenever its programs fit, even
@@ -371,6 +373,7 @@ public:
     [[nodiscard]] virtual DDMTMemoryUsage memory_usage() const noexcept = 0;
     // Estimate-only engines: what calls of `nsamps` samples hold.
     [[nodiscard]] virtual DDMTMemoryEstimate estimate(SizeType nsamps) = 0;
+    [[nodiscard]] virtual std::string selected_path() const            = 0;
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;

@@ -38,22 +38,39 @@ constexpr int kPoolSlots     = 128;
 static_assert(kGroupSubbands <= kMaxSources);
 static_assert(kGroupSubbands * kSubband <= kU16FlushChans<8> / 2);
 
+constexpr SizeType align64(SizeType n) noexcept {
+    return (n + 63U) & ~SizeType{63};
+}
+
+/// Partial-accumulator row type for SDMT: uint16_t for <=8-bit (so a group
+/// combine of up to 8 subband leaves never overflows), else Win<NBITS>.
+template <unsigned NBITS>
+using SdmtPart = std::conditional_t<NBITS <= 8, uint16_t, Win<NBITS>>;
+
 class SharedSumAlgo {
 public:
     static constexpr const char* kName = "SDMT";
     // Output samples per work unit (time tile). A unit's accumulators (up
     // to kMaxTileDM x kTimeTile values) stay in L2.
-    static constexpr int kTimeTile = 512;
+    static constexpr int kTimeTile     = 512;
+    static constexpr bool kDeferTiling = false;
 
     SharedSumAlgo(const plans::DDMTPlan& plan,
                   const Tiling& tiling,
                   int nthreads,
-                  SizeType nbeams)
+                  SizeType nbeams,
+                  bool defer_allocation)
         : m_plan(plan),
           m_t(tiling),
           m_nthreads(nthreads),
-          m_nbeams(nbeams) {
+          m_nbeams(nbeams),
+          m_deferred(defer_allocation) {
         build_programs();
+        compute_scratch_layout();
+        if (!defer_allocation && m_scratch_total > 0) {
+            m_scratch.reserve(m_scratch_total);
+            m_scratch.resize(m_scratch_total, 0);
+        }
     }
 
     /**
@@ -70,32 +87,34 @@ public:
     void dedisperse(const Segments& seg, SizeType n_out, Acc<NBITS>* out) {
         using A           = Acc<NBITS>;
         using W           = Win<NBITS>;
+        using P           = SdmtPart<NBITS>;
         constexpr bool kU = NBITS <= 8;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<SizeType>(m_t.active.size());
-        const auto nsub   = m_sub_start.size() - 1;
-        const auto tdm    = static_cast<SizeType>(m_t.tdm);
-        // Window and slot rows padded to an odd number of cache lines apart:
-        // input rows are often a multiple of 4 KiB apart, and reading several
-        // in step would thrash L1 sets.
-        constexpr SizeType kLine = 64 / sizeof(W);
-        const auto stride        = [](SizeType n) {
-            return (((n + kLine - 1) / kLine) | 1) * kLine;
-        };
-        const auto wstride =
-            stride(static_cast<SizeType>(kTimeTile + m_t.spread + kPad));
-        const auto ntt    = (n_out + kTimeTile - 1) / kTimeTile;
-        const auto ntd    = (m_t.ndm + tdm - 1) / tdm;
-        const auto nunits = m_nbeams * ntt * ntd;
-        const auto ndm    = m_t.ndm;
-        const auto nslots = static_cast<SizeType>(m_nslots);
+        if (n_out == 0 || m_t.ndm == 0) {
+            return;
+        }
+        if (nact == 0) {
+            std::fill_n(out, m_nbeams * m_t.ndm * n_out, A{0});
+            return;
+        }
+        const bool need_acc = kU && (nact > kU16FlushChans<NBITS>);
+        const auto nsub     = m_sub_start.size() - 1;
+        const auto tdm      = static_cast<SizeType>(m_t.tdm);
+        const auto wstride  = m_wstride;
+        const auto ntt      = (n_out + kTimeTile - 1) / kTimeTile;
+        const auto ntd      = (m_t.ndm + tdm - 1) / tdm;
+        const auto nunits   = m_nbeams * ntt * ntd;
+        const auto ndm      = m_t.ndm;
 
 #pragma omp parallel num_threads(m_nthreads)
         {
-            std::vector<W> win(kSubband * wstride, W{0});
-            std::vector<W> slots(nslots * wstride, W{0});
-            std::vector<W> part((tdm * kTimeTile) + kPad, W{0});
-            std::vector<A> acc(kU ? tdm * kTimeTile : 0);
+            const auto tid  = static_cast<SizeType>(omp_get_thread_num());
+            uint8_t* base_s = m_scratch.data() + (tid * m_thread_stride);
+            auto* win       = reinterpret_cast<W*>(base_s + m_off_win);
+            auto* slots     = reinterpret_cast<W*>(base_s + m_off_slots);
+            auto* part      = reinterpret_cast<P*>(base_s + m_off_part);
+            auto* acc       = reinterpret_cast<A*>(base_s + m_off_acc);
             const W* ptr[kMaxSources];
 
 #pragma omp for schedule(dynamic, 1)
@@ -112,9 +131,9 @@ public:
                 const int* base   = m_t.base.data() + (td * nact);
                 const int* spread = m_t.spreads.data() + (td * nact);
 
-                std::fill_n(part.data(), nd * kTimeTile, W{0});
-                if constexpr (kU) {
-                    std::fill_n(acc.data(), nd * kTimeTile, A{0});
+                std::fill_n(part, nd * kTimeTile, P{0});
+                if (need_acc) {
+                    std::fill_n(acc, nd * kTimeTile, A{0});
                 }
                 int since_flush = 0;
                 for (SizeType sb = 0; sb < nsub; ++sb) {
@@ -126,7 +145,7 @@ public:
                         const auto g0  = t0 + static_cast<SizeType>(base[k]);
                         const auto len = static_cast<SizeType>(cnt + spread[k]);
                         stage_window<NBITS>(seg, r, g0, len,
-                                            win.data() + (j * wstride));
+                                            win + (j * wstride));
                     }
                     const auto p0 = m_prog[(td * nsub) + sb];
                     const auto p1 = m_prog[(td * nsub) + sb + 1];
@@ -134,30 +153,57 @@ public:
                         const Op& op   = m_ops[i];
                         const Src* src = m_srcs.data() + op.src;
                         for (int k = 0; std::cmp_less(k, op.nsrc); ++k) {
-                            const W* b =
-                                src[k].slot != 0
-                                    ? slots.data() + (src[k].ref * wstride)
-                                    : win.data() + (src[k].ref * wstride);
-                            ptr[k] = b + src[k].off;
+                            const W* b = src[k].slot != 0
+                                             ? slots + (src[k].ref * wstride)
+                                             : win + (src[k].ref * wstride);
+                            ptr[k]     = b + src[k].off;
                         }
                         const bool to_row = (op.flags & kToRow) != 0;
-                        W* dst = to_row ? part.data() + (op.dst * kTimeTile)
-                                        : slots.data() + (op.dst * wstride);
-                        ddmt_cpu::sum_into<kMaxSources>(
-                            dst, ptr, op.nsrc, to_row ? cnt : cnt + op.span,
-                            (op.flags & kAccumulate) != 0);
+                        const bool accum  = (op.flags & kAccumulate) != 0;
+                        if (to_row) {
+                            P* dst = part + (op.dst * kTimeTile);
+                            if constexpr (NBITS == 1) {
+                                // Each <=16-ch 1-bit source is <=16; up to 8
+                                // sum <=128 <=255 carry-free in 64-wide uint8.
+                                ddmt_cpu::sum_u8_into_u16<kMaxSources>(
+                                    dst, ptr, op.nsrc, cnt);
+                            } else if constexpr (NBITS == 2) {
+                                // Each <=16-ch 2-bit source is <=48; up to 5
+                                // sum <=240 <=255 in one 64-wide uint8 pass.
+                                // For >5 sources use single-pass widen so part
+                                // is only touched once in L2.
+                                if (op.nsrc <= 5) {
+                                    ddmt_cpu::sum_u8_into_u16<5>(dst, ptr,
+                                                                 op.nsrc, cnt);
+                                } else {
+                                    ddmt_cpu::sum_into_widen<kMaxSources>(
+                                        dst, ptr, op.nsrc, cnt, accum);
+                                }
+                            } else if constexpr (NBITS == 4) {
+                                ddmt_cpu::sum_into_widen<kMaxSources>(
+                                    dst, ptr, op.nsrc, cnt, accum);
+                            } else {
+                                ddmt_cpu::sum_into<kMaxSources>(
+                                    dst, ptr, op.nsrc, cnt, accum);
+                            }
+                        } else {
+                            W* dst = slots + (op.dst * wstride);
+                            ddmt_cpu::sum_into<kMaxSources>(
+                                dst, ptr, op.nsrc, cnt + op.span, accum);
+                        }
                     }
                     if constexpr (kU) {
-                        // Deferred leaves land at group ends: flush only
-                        // there, before a further group could overflow.
-                        since_flush += g;
-                        if (m_group_end[(td * nsub) + sb] != 0 &&
-                            (sb + 1 == nsub ||
-                             since_flush + (kGroupSubbands * kSubband) >
-                                 kU16FlushChans<NBITS>)) {
-                            ddmt_cpu::flush(part.data(), acc.data(), nd, cnt,
-                                            kTimeTile);
-                            since_flush = 0;
+                        if (need_acc) {
+                            // Deferred leaves land at group ends: flush only
+                            // there, before a further group could overflow.
+                            since_flush += g;
+                            if (m_group_end[(td * nsub) + sb] != 0 &&
+                                (sb + 1 == nsub ||
+                                 since_flush + (kGroupSubbands * kSubband) >
+                                     kU16FlushChans<NBITS>)) {
+                                ddmt_cpu::flush(part, acc, nd, cnt, kTimeTile);
+                                since_flush = 0;
+                            }
                         }
                     }
                 }
@@ -165,10 +211,10 @@ public:
                 for (SizeType d = 0; d < nd; ++d) {
                     const auto dm = m_t.order[(td * tdm) + d];
                     auto* o       = ob + (dm * n_out) + t0;
-                    if constexpr (kU) {
-                        std::copy_n(acc.data() + (d * kTimeTile), cnt, o);
+                    if (need_acc) {
+                        std::copy_n(acc + (d * kTimeTile), cnt, o);
                     } else {
-                        const W* p = part.data() + (d * kTimeTile);
+                        const P* p = part + (d * kTimeTile);
                         for (int s = 0; s < cnt; ++s) {
                             o[s] = static_cast<A>(p[s]);
                         }
@@ -179,10 +225,52 @@ public:
     }
 
 private:
+    void compute_scratch_layout() {
+        if (m_t.ndm == 0 || m_t.active.empty()) {
+            return;
+        }
+        const auto tdm    = static_cast<SizeType>(m_t.tdm);
+        const auto nslots = static_cast<SizeType>(m_nslots);
+        ddmt_cpu::dispatch_nbits(m_plan.get_nbits(), [&]<unsigned NBITS>() {
+            using W           = Win<NBITS>;
+            using P           = SdmtPart<NBITS>;
+            using A           = Acc<NBITS>;
+            constexpr bool kU = NBITS <= 8;
+            const bool need_acc =
+                kU && (m_t.active.size() >
+                       static_cast<SizeType>(kU16FlushChans<NBITS>));
+            constexpr SizeType kLine = 64 / sizeof(W);
+            const auto wlen =
+                static_cast<SizeType>(kTimeTile + m_t.spread + kPad);
+            m_wstride = (((wlen + kLine - 1) / kLine) | 1) * kLine;
+            const SizeType win_bytes   = kSubband * m_wstride * sizeof(W);
+            const SizeType slots_bytes = nslots * m_wstride * sizeof(W);
+            const SizeType part_bytes  = ((tdm * kTimeTile) + kPad) * sizeof(P);
+            const SizeType acc_bytes =
+                need_acc ? (tdm * kTimeTile * sizeof(A)) : 0;
+            m_off_win       = 0;
+            m_off_slots     = align64(m_off_win + win_bytes);
+            m_off_part      = align64(m_off_slots + slots_bytes);
+            m_off_acc       = align64(m_off_part + part_bytes);
+            m_thread_stride = align64(m_off_acc + acc_bytes);
+            m_scratch_total =
+                static_cast<SizeType>(m_nthreads) * m_thread_stride;
+        });
+    }
+
     const plans::DDMTPlan& m_plan;
     const Tiling& m_t;
     int m_nthreads;
     SizeType m_nbeams;
+    bool m_deferred{false};
+    SizeType m_wstride{0};
+    SizeType m_off_win{0};
+    SizeType m_off_slots{0};
+    SizeType m_off_part{0};
+    SizeType m_off_acc{0};
+    SizeType m_thread_stride{0};
+    SizeType m_scratch_total{0};
+    std::vector<uint8_t> m_scratch;
 
     /// One kernel call of a subband program (see build_programs()).
     struct Op {
@@ -211,6 +299,7 @@ private:
     std::vector<Op> m_ops;
     std::vector<Src> m_srcs;
     int m_nslots{1}; // slots any program uses
+    bool m_used_tree{false};
 
 public:
     [[nodiscard]] SizeType memory_bytes() const noexcept {
@@ -218,7 +307,11 @@ public:
                 sizeof(int)) +
                (m_prog.capacity() * sizeof(uint32_t)) + m_group_end.capacity() +
                (m_ops.capacity() * sizeof(Op)) +
-               (m_srcs.capacity() * sizeof(Src));
+               (m_srcs.capacity() * sizeof(Src)) +
+               (m_deferred ? m_scratch_total : m_scratch.capacity());
+    }
+    [[nodiscard]] std::string selected_path() const {
+        return m_used_tree ? "shared_sums" : "direct";
     }
 
 private:
@@ -290,6 +383,14 @@ private:
             tiles[t] = build_tile(t, nsub);
         }
         for (const auto& tp : tiles) {
+            constexpr auto kU32Max =
+                static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
+            if (m_ops.size() + tp.ops.size() > kU32Max ||
+                m_srcs.size() + tp.srcs.size() > kU32Max) {
+                throw std::overflow_error(
+                    "SDMT (cpu): shared-sum program exceeds 32-bit index "
+                    "limit");
+            }
             const auto op0 = static_cast<uint32_t>(m_ops.size());
             const auto s0  = static_cast<uint32_t>(m_srcs.size());
             for (auto op : tp.ops) {
@@ -302,7 +403,8 @@ private:
             }
             m_group_end.insert(m_group_end.end(), tp.group_end.begin(),
                                tp.group_end.end());
-            m_nslots = std::max(m_nslots, tp.nslots);
+            m_nslots    = std::max(m_nslots, tp.nslots);
+            m_used_tree = m_used_tree || tp.used_tree;
         }
     }
 
@@ -313,8 +415,16 @@ private:
         std::vector<uint32_t> prog_end; // [subband]: end of its ops
         std::vector<uint8_t> group_end; // [subband]
         int nslots{1};
+        bool used_tree{false};
 
         void append(const std::vector<Op>& o, const std::vector<Src>& s) {
+            constexpr auto kU32Max =
+                static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
+            if (srcs.size() + s.size() > kU32Max ||
+                ops.size() + o.size() > kU32Max) {
+                throw std::overflow_error(
+                    "SDMT (cpu): tile program exceeds 32-bit index limit");
+            }
             const auto s0 = static_cast<uint32_t>(srcs.size());
             for (auto op : o) {
                 op.src += s0;
@@ -325,12 +435,17 @@ private:
     };
 
     [[nodiscard]] TileProgram build_tile(SizeType t, SizeType nsub) const {
-        const auto& delays = m_plan.get_container().delay_table;
-        const auto nchans  = m_plan.get_nchans();
-        const auto nact    = m_t.active.size();
-        const auto tdm     = static_cast<SizeType>(m_t.tdm);
-        const auto nd = static_cast<int>(std::min(tdm, m_t.ndm - (t * tdm)));
+        const auto nact = m_t.active.size();
+        const auto tdm  = static_cast<SizeType>(m_t.tdm);
+        const auto nd   = static_cast<int>(std::min(tdm, m_t.ndm - (t * tdm)));
         TileProgram tp;
+        std::vector<SizeType> tile_dms(static_cast<SizeType>(nd));
+        for (int d = 0; d < nd; ++d) {
+            tile_dms[static_cast<SizeType>(d)] =
+                m_t.order[(t * tdm) + static_cast<SizeType>(d)];
+        }
+        std::vector<int> sub_chans;
+        std::vector<int32_t> dly_i32;
         std::vector<int64_t> dly;  // [d][j]
         std::vector<int64_t> base; // [d]
         std::vector<int> order;
@@ -346,14 +461,18 @@ private:
             const int* chans = m_sub_chan.data() + m_sub_start[sb];
             const int g      = m_sub_start[sb + 1] - m_sub_start[sb];
             const auto gs    = static_cast<SizeType>(g);
+            sub_chans.resize(gs);
+            for (int j = 0; j < g; ++j) {
+                sub_chans[static_cast<SizeType>(j)] = m_t.active[chans[j]];
+            }
+            dly_i32.resize(static_cast<SizeType>(nd) * gs);
+            m_plan.fill_delays_indexed(tile_dms, sub_chans, dly_i32);
             dly.assign(static_cast<SizeType>(nd) * gs, 0);
             base.assign(static_cast<SizeType>(nd), 0);
             for (int d = 0; d < nd; ++d) {
-                const auto row = m_t.order[(t * tdm) + d] * nchans;
-                int64_t mn     = INT64_MAX;
+                int64_t mn = INT64_MAX;
                 for (int j = 0; j < g; ++j) {
-                    const auto v = static_cast<int64_t>(
-                        delays[row + m_t.active[chans[j]]]);
+                    const auto v = static_cast<int64_t>(dly_i32[(d * gs) + j]);
                     dly[(d * gs) + j] = v;
                     mn                = std::min(mn, v);
                 }
@@ -364,7 +483,8 @@ private:
                               .bch   = m_t.base.data() + (t * nact),
                               .dly   = dly.data(),
                               .gs    = gs,
-                              .base  = base.data()};
+                              .base  = base.data(),
+                              .chain = {}};
             // Plain program: every trial sums its own channels.
             plain_ops.clear();
             plain_srcs.clear();
@@ -408,8 +528,9 @@ private:
             pb.walk(0, nd, 0, -1, 0, 0);
             const bool use_tree = pb.cost < plain_cost;
             if (use_tree) {
-                tp.nslots = std::max(tp.nslots, pb.max_slot + 1);
-                pool_used = pb.pool_used;
+                tp.used_tree = true;
+                tp.nslots    = std::max(tp.nslots, pb.max_slot + 1);
+                pool_used    = pb.pool_used;
                 for (const auto& [d, src] : tree_defer) {
                     group[static_cast<SizeType>(d)].push_back(src);
                 }

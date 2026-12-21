@@ -20,7 +20,8 @@ SDMT::SDMT(float f_min,
            SizeType nbits,
            std::span<const uint8_t> kill_mask,
            SizeType nbeams,
-           std::optional<float> f_ref)
+           std::optional<float> f_ref,
+           SizeType max_memory_bytes)
     : DDMT(plans::DDMTPlan(f_min,
                            f_max,
                            nchans,
@@ -33,7 +34,8 @@ SDMT::SDMT(float f_min,
                            f_ref),
            exec,
            nbeams,
-           EngineKind::kSharedSums) {}
+           EngineKind::kSharedSums,
+           max_memory_bytes) {}
 
 SDMT::SDMT(float f_min,
            float f_max,
@@ -44,12 +46,14 @@ SDMT::SDMT(float f_min,
            SizeType nbits,
            std::span<const uint8_t> kill_mask,
            SizeType nbeams,
-           std::optional<float> f_ref)
+           std::optional<float> f_ref,
+           SizeType max_memory_bytes)
     : DDMT(plans::DDMTPlan(
                f_min, f_max, nchans, tsamp, dm_arr, nbits, kill_mask, f_ref),
            exec,
            nbeams,
-           EngineKind::kSharedSums) {}
+           EngineKind::kSharedSums,
+           max_memory_bytes) {}
 
 SDMT::SDMT(float f_min,
            float f_max,
@@ -60,23 +64,29 @@ SDMT::SDMT(float f_min,
            SizeType nbits,
            std::span<const uint8_t> kill_mask,
            SizeType nbeams,
-           std::optional<float> f_ref)
+           std::optional<float> f_ref,
+           SizeType max_memory_bytes)
     : DDMT(plans::DDMTPlan(
                f_min, f_max, nchans, tsamp, levin, nbits, kill_mask, f_ref),
            exec,
            nbeams,
-           EngineKind::kSharedSums) {}
+           EngineKind::kSharedSums,
+           max_memory_bytes) {}
 
-SDMT::SDMT(const plans::DDMTPlan& plan, Exec exec, SizeType nbeams)
-    : DDMT(plan, exec, nbeams, EngineKind::kSharedSums) {}
+SDMT::SDMT(const plans::DDMTPlan& plan,
+           Exec exec,
+           SizeType nbeams,
+           SizeType max_memory_bytes)
+    : DDMT(plan, exec, nbeams, EngineKind::kSharedSums, max_memory_bytes) {}
 
 DDMTMemoryEstimate SDMT::estimate_memory(const plans::DDMTPlan& plan,
                                          SizeType nsamps,
                                          Exec exec,
                                          SizeType nbeams,
-                                         SizeType gulp_size) {
+                                         SizeType gulp_size,
+                                         SizeType max_memory_bytes) {
     return DDMT::estimate_memory(plan, nsamps, exec, nbeams, gulp_size,
-                                 EngineKind::kSharedSums);
+                                 EngineKind::kSharedSums, max_memory_bytes);
 }
 
 } // namespace dmt::algorithms

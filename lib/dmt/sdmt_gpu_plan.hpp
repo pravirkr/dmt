@@ -26,10 +26,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
+#include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
 namespace dmt::algorithms::sdmt_gpu {
@@ -99,18 +102,25 @@ struct Plan {
  * @param active Active (unmasked) channel indices.
  * @return The plan; arena > max_arena if even one channel does not fit.
  */
-inline Plan build_plan(std::span<const int> delays,
+inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
+                       std::span<const SizeType> dm_order,
                        std::span<const int> active,
-                       SizeType nchans,
-                       SizeType ndm,
                        int tdm,
                        int bt,
                        int max_arena,
-                       int max_nodes) {
+                       int max_nodes,
+                       int align_w = 1) {
+    auto pad_len = [align_w](int len) {
+        if (align_w <= 1) {
+            return len;
+        }
+        return (((len + align_w - 1) / align_w) + 1) * align_w;
+    };
     Plan p;
-    p.tdm         = tdm;
-    p.bt          = bt;
-    const auto na = static_cast<int>(active.size());
+    p.tdm          = tdm;
+    p.bt           = bt;
+    const auto ndm = dm_order.size();
+    const auto na  = static_cast<int>(active.size());
     const int ntile =
         static_cast<int>((ndm + static_cast<SizeType>(tdm) - 1) / tdm);
     p.ddmt = static_cast<double>(ntile) * tdm * na * bt;
@@ -120,6 +130,9 @@ inline Plan build_plan(std::span<const int> delays,
     std::vector<int> m2(static_cast<SizeType>(tdm));
     std::vector<int> id2(static_cast<SizeType>(tdm));
     std::vector<int> key;
+    std::vector<SizeType> tile_dms(static_cast<SizeType>(tdm));
+    std::vector<int> sub_chans;
+    std::vector<int32_t> sub_delays;
 
     struct Tmp {
         int lo;
@@ -136,14 +149,36 @@ inline Plan build_plan(std::span<const int> delays,
 
     p.tile_sub.push_back(0);
     for (int t = 0; t < ntile; ++t) {
-        auto delay = [&](int d, int k) {
-            const auto dm = std::min<SizeType>(
+        for (int d = 0; d < tdm; ++d) {
+            const auto slot = std::min<SizeType>(
                 static_cast<SizeType>((t * tdm) + d), ndm - 1);
-            return delays[(dm * nchans) + static_cast<SizeType>(active[k])];
-        };
+            tile_dms[static_cast<SizeType>(d)] = dm_order[slot];
+        }
         // Appends the program of active channels [k0, k0 + nc); returns its
         // arena size and adds its operations to ops.
         auto build_sub = [&](int k0, int nc, double& ops) {
+            sub_chans.resize(static_cast<SizeType>(nc));
+            for (int j = 0; j < nc; ++j) {
+                sub_chans[static_cast<SizeType>(j)] = active[k0 + j];
+            }
+            sub_delays.resize(static_cast<SizeType>(tdm) *
+                              static_cast<SizeType>(nc));
+            ddmt_plan.fill_delays_indexed(tile_dms, sub_chans, sub_delays);
+            auto delay = [&](int d, int j) {
+                return sub_delays[(static_cast<SizeType>(d) *
+                                   static_cast<SizeType>(nc)) +
+                                  static_cast<SizeType>(j)];
+            };
+            constexpr auto kMaxNodesTotal =
+                static_cast<SizeType>(std::numeric_limits<int>::max() / 8);
+            constexpr auto kMaxInt =
+                static_cast<SizeType>(std::numeric_limits<int>::max());
+            if (p.wins.size() + static_cast<SizeType>(nc) > kMaxInt ||
+                p.trials.size() + static_cast<SizeType>(tdm) > kMaxInt ||
+                p.subs.size() + 1 > kMaxInt) {
+                throw std::overflow_error(
+                    "SDMT (gpu): shared-sum plan exceeds 32-bit table index");
+            }
             int arena = 0;
             SubProg sp{};
             sp.win0 = static_cast<int>(p.wins.size());
@@ -155,25 +190,26 @@ inline Plan build_plan(std::span<const int> delays,
             std::vector<int> waddr(static_cast<SizeType>(nc));
             int wlen = bt;
             for (int j = 0; j < nc; ++j) {
-                int mn = delay(0, k0 + j);
+                int mn = delay(0, j);
                 int mx = mn;
                 for (int d = 1; d < tdm; ++d) {
-                    const int v = delay(d, k0 + j);
+                    const int v = delay(d, j);
                     mn          = std::min(mn, v);
                     mx          = std::max(mx, v);
                 }
                 wbase[j] = mn;
                 wlen     = std::max(wlen, bt + (mx - mn));
             }
+            const int wstride = pad_len(wlen);
             for (int j = 0; j < nc; ++j) {
-                waddr[j] = j * wlen;
+                waddr[j] = j * wstride;
                 p.wins.push_back({active[k0 + j], wbase[j]});
             }
             sp.wlen           = wlen;
             sp.bmin           = *std::ranges::min_element(wbase);
             sp.bmax           = *std::ranges::max_element(wbase);
-            const int arena_a = nc * wlen;
-            ops += arena_a;
+            const int arena_a = nc * wstride;
+            ops += static_cast<double>(nc) * wlen;
             const int ng = (nc + kGroup - 1) / kGroup;
             // L1 nodes, per group.
             t1.clear();
@@ -182,13 +218,13 @@ inline Plan build_plan(std::span<const int> delays,
                 const int j1 = std::min(j0 + kGroup, nc);
                 map1.clear();
                 for (int d = 0; d < tdm; ++d) {
-                    int mn = delay(d, k0 + j0);
+                    int mn = delay(d, j0);
                     for (int j = j0 + 1; j < j1; ++j) {
-                        mn = std::min(mn, delay(d, k0 + j));
+                        mn = std::min(mn, delay(d, j));
                     }
                     key.clear();
                     for (int j = j0; j < j1; ++j) {
-                        key.push_back(delay(d, k0 + j) - mn);
+                        key.push_back(delay(d, j) - mn);
                     }
                     auto [it, fresh] =
                         map1.try_emplace(key, static_cast<int>(t1.size()));
@@ -246,6 +282,10 @@ inline Plan build_plan(std::span<const int> delays,
             // window src[k] at lo + i + off[k] - wbase: address waddr +
             // lo + off - wbase. Aliases (one source) take no space. L2 nodes
             // overlay the windows unless an alias still points into them.
+            if (p.nodes.size() + t1.size() + t2.size() > kMaxNodesTotal) {
+                throw std::overflow_error(
+                    "SDMT (gpu): shared-sum node table exceeds 32-bit index");
+            }
             bool alias_win = false;
             int pos        = arena_a; // L1 region after the windows
             sp.n1_0        = static_cast<int>(p.nodes.size());
@@ -270,7 +310,7 @@ inline Plan build_plan(std::span<const int> delays,
                 }
                 p.nodes.push_back(nd);
                 ops += static_cast<double>(n.nsrc + 1) * len;
-                pos += len;
+                pos += pad_len(len);
             }
             sp.n1            = static_cast<int>(p.nodes.size()) - sp.n1_0;
             const int l1_end = pos;
@@ -282,7 +322,8 @@ inline Plan build_plan(std::span<const int> delays,
             int hi_pos       = l1_end;
             sp.n2_0          = static_cast<int>(p.nodes.size());
             for (auto& n : t2) {
-                const int len = bt + (n.hi - n.lo);
+                const int len  = bt + (n.hi - n.lo);
+                const int plen = pad_len(len);
                 int s[4]{};
                 for (int g = 0; g < n.nsrc; ++g) {
                     const auto& c = t1[n.src[g]];
@@ -293,9 +334,9 @@ inline Plan build_plan(std::span<const int> delays,
                     n.addr = s[0];
                     continue;
                 }
-                int& pos_ref = lo_pos + len <= lo_end ? lo_pos : hi_pos;
+                int& pos_ref = lo_pos + plen <= lo_end ? lo_pos : hi_pos;
                 n.addr       = pos_ref;
-                pos_ref += len;
+                pos_ref += plen;
                 Node nd{};
                 nd.dst  = n.addr;
                 nd.len  = len;

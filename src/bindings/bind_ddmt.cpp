@@ -64,72 +64,82 @@ template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
                         float dm_max, float dm_step, float dm_min, int nthreads,
                         SizeType nbits, const py::object& kill_mask,
                         SizeType nbeams, std::string_view backend, int device,
-                        std::optional<float> f_ref) {
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
                 const auto km_vec = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
                 return T(f_min, f_max, nchans, tsamp, dm_max, dm_step, dm_min,
                          make_exec(backend, nthreads, device), nbits, km_vec,
-                         nbeams, f_ref);
+                         nbeams, f_ref, max_memory_bytes);
             }),
             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_max"_a,
             "dm_step"_a, "dm_min"_a = 0.0F, "nthreads"_a = 1, "nbits"_a = 32,
             "kill_mask"_a = py::none(), "nbeams"_a = 1, py::kw_only(),
-            "backend"_a = "cpu", "device"_a = 0, "f_ref"_a = py::none())
-        .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
-                         const py::array_t<float>& dm_arr, int nthreads,
-                         SizeType nbits, const py::object& kill_mask,
-                         SizeType nbeams, std::string_view backend, int device,
-                         std::optional<float> f_ref) {
-                 const auto km_vec = extract_kill_mask(kill_mask);
-                 const auto dms    = copy_native_1d<float>(dm_arr, "dm_arr");
-                 // Pure C++ from here: other Python threads run meanwhile.
-                 const py::gil_scoped_release release;
-                 return T(f_min, f_max, nchans, tsamp,
-                          std::span<const float>(dms.data(), dms.size()),
-                          make_exec(backend, nthreads, device), nbits, km_vec,
-                          nbeams, f_ref);
-             }),
-             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_arr"_a,
-             "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
-             "nbeams"_a = 1, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
-             "f_ref"_a = py::none())
-        .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
-                         const LevinConfig& levin, int nthreads, SizeType nbits,
-                         const py::object& kill_mask, SizeType nbeams,
-                         std::string_view backend, int device,
-                         std::optional<float> f_ref) {
-                 const auto km_vec = extract_kill_mask(kill_mask);
-                 // Pure C++ from here: other Python threads run meanwhile.
-                 const py::gil_scoped_release release;
-                 return T(f_min, f_max, nchans, tsamp, levin,
-                          make_exec(backend, nthreads, device), nbits, km_vec,
-                          nbeams, f_ref);
-             }),
-             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "levin"_a,
-             "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
-             "nbeams"_a = 1, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
-             "f_ref"_a = py::none())
+            "backend"_a = "cpu", "device"_a = 0, "f_ref"_a = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTDefaultMaxMemory)
+        .def(
+            py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
+                        const py::array_t<float>& dm_arr, int nthreads,
+                        SizeType nbits, const py::object& kill_mask,
+                        SizeType nbeams, std::string_view backend, int device,
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
+                const auto km_vec = extract_kill_mask(kill_mask);
+                const auto dms    = copy_native_1d<float>(dm_arr, "dm_arr");
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return T(f_min, f_max, nchans, tsamp,
+                         std::span<const float>(dms.data(), dms.size()),
+                         make_exec(backend, nthreads, device), nbits, km_vec,
+                         nbeams, f_ref, max_memory_bytes);
+            }),
+            "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_arr"_a,
+            "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
+            "nbeams"_a = 1, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
+            "f_ref"_a            = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTDefaultMaxMemory)
+        .def(
+            py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
+                        const LevinConfig& levin, int nthreads, SizeType nbits,
+                        const py::object& kill_mask, SizeType nbeams,
+                        std::string_view backend, int device,
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
+                const auto km_vec = extract_kill_mask(kill_mask);
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return T(f_min, f_max, nchans, tsamp, levin,
+                         make_exec(backend, nthreads, device), nbits, km_vec,
+                         nbeams, f_ref, max_memory_bytes);
+            }),
+            "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "levin"_a,
+            "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
+            "nbeams"_a = 1, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
+            "f_ref"_a            = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTDefaultMaxMemory)
         .def(py::init([](const DDMTPlan& plan, int nthreads, SizeType nbeams,
-                         std::string_view backend, int device) {
+                         std::string_view backend, int device,
+                         SizeType max_memory_bytes) {
                  // Pure C++ from here: other Python threads run meanwhile.
                  const py::gil_scoped_release release;
-                 return T(plan, make_exec(backend, nthreads, device), nbeams);
+                 return T(plan, make_exec(backend, nthreads, device), nbeams,
+                          max_memory_bytes);
              }),
              "plan"_a, "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
-             "backend"_a = "cpu", "device"_a = 0);
+             "backend"_a = "cpu", "device"_a = 0,
+             "max_memory_bytes"_a = algorithms::kDDMTDefaultMaxMemory);
     cls.def_static(
         "estimate_memory",
         [](const DDMTPlan& plan, SizeType nsamps, int nthreads, SizeType nbeams,
-           SizeType gulp_size, std::string_view backend, int device) {
+           SizeType gulp_size, std::string_view backend, int device,
+           SizeType max_memory_bytes) {
             // Pure C++ from here: other Python threads run meanwhile.
             const py::gil_scoped_release release;
             return T::estimate_memory(plan, nsamps,
                                       make_exec(backend, nthreads, device),
-                                      nbeams, gulp_size);
+                                      nbeams, gulp_size, max_memory_bytes);
         },
         "plan"_a, "nsamps"_a, "nthreads"_a = 1, "nbeams"_a = 1,
         "gulp_size"_a = 0, py::kw_only(), "backend"_a = "cpu", "device"_a = 0,
+        "max_memory_bytes"_a = algorithms::kDDMTDefaultMaxMemory,
         R"doc(
         Memory an instance built from ``plan`` with these arguments (and
         ``set_gulp_size(gulp_size)``) holds when making calls of ``nsamps``
@@ -137,7 +147,9 @@ template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
 
         Exact: ``memory_usage`` of such an instance equals ``usage`` plus the
         staging fields of the kind of call made. On the CPU nothing depends
-        on ``nsamps``; a GPU backend allocates nothing.
+        on ``nsamps``; a GPU backend allocates nothing. Raises
+        :class:`MemoryBudgetError` when ``max_memory_bytes`` is positive and
+        exceeded.
         )doc");
 }
 
@@ -283,6 +295,20 @@ void bind_ddmt(py::module_& mod) {
         .def_property_readonly("nthreads", &DDMT::nthreads)
         .def_property_readonly("device", &DDMT::device)
         .def_property_readonly("plan", &DDMT::get_plan)
+        .def_property_readonly("max_delay", &DDMT::get_max_delay,
+                               "Largest integer sample delay of the plan.")
+        .def_property_readonly(
+            "dm_grid_final",
+            [](const DDMT& ddmt) {
+                return as_pyarray(ddmt.get_dm_grid_final());
+            },
+            "Trial DM grid in pc cm^-3.")
+        .def_property_readonly("max_memory_bytes", &DDMT::get_max_memory_bytes,
+                               "Memory budget in bytes (0 = unlimited).")
+        .def_property_readonly(
+            "selected_path", &DDMT::selected_path,
+            "Execution path chosen for this engine ('direct', 'tiled_wide', "
+            "'tiled_narrow', or 'shared_sums').")
         .def_property_readonly("nbeams", &DDMT::get_nbeams)
         .def_property_readonly(
             "memory_usage", &DDMT::get_memory_usage,
@@ -660,11 +686,10 @@ void bind_ddmt(py::module_& mod) {
         a per-trial base) have identical partial sums, computed once.
         Nothing is approximated. Integer output is bit-identical to DDMT;
         float32 output differs only by rounding (order of additions).
-        Dense DM grids save the most additions (~7x fewer additions at 4096
-        channels and 2049 trials: ~3-3.5x faster than DDMT on a CPU, ~2x on
-        an NVIDIA RTX 6000 Ada); coarse or sparse grids fall back to direct
-        sums per subband (where DDMT's uninterpreted loop has lower
-        overhead).
+        Dense DM grids save the most additions; coarse or sparse grids fall
+        back to direct sums per subband (where DDMT's uninterpreted loop has
+        lower overhead). Inspect ``selected_path`` or ``summary()`` to see
+        which path was chosen.
 
         Same parameters, methods, backends and streaming behaviour as
         :class:`DDMT`. On a GPU, grids that share too little (sparse or

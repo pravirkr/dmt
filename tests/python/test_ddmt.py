@@ -1,7 +1,14 @@
 import numpy as np
 import pytest
 
-from dmtlib import DDMT, SDMT, DDMTPlan, LevinConfig, available_backends
+from dmtlib import (
+    DDMT,
+    SDMT,
+    DDMTPlan,
+    LevinConfig,
+    MemoryBudgetError,
+    available_backends,
+)
 
 
 class TestDDMT:
@@ -304,9 +311,15 @@ class TestDDMT:
         ddmt1 = DDMT(plan)
         state_sz = ddmt1.history_state_size()
 
-        # Before warm-up, save_history raises runtime_error
-        with pytest.raises(RuntimeError):
-            ddmt1.save_history()
+        # Cold save succeeds (validated header records hist_len = 0), while
+        # loading an all-zero buffer is rejected.
+        with pytest.raises(ValueError):
+            ddmt1.load_history(np.zeros(state_sz, dtype=np.uint8))
+        cold_hist = ddmt1.save_history()
+        assert cold_hist.dtype == np.uint8
+        assert cold_hist.size == state_sz
+        ddmt1.load_history(cold_hist)
+        assert ddmt1.get_output_nsamps(32) < 32
 
         chunk1_samps = 64
         mask = (1 << nbits) - 1
@@ -593,3 +606,75 @@ def test_estimate_memory_matches_instance_cpu() -> None:
 
 def test_estimate_memory_matches_instance_gpu(gpu_backend: str) -> None:
     _check_estimate(gpu_backend)
+
+
+def test_lazy_plan_and_observability_getters() -> None:
+    dms = np.array([15.0, 0.0, 7.5], dtype=np.float32)
+    plan = DDMTPlan(1000.0, 1500.0, 16, 0.001, dms)
+    table = plan.delay_table
+    assert table.shape == (3, 16)
+    assert plan.max_delay == int(table.max())
+    for idm in range(3):
+        for ch in range(16):
+            assert plan.delay(idm, ch) == int(table[idm, ch])
+
+    eng = DDMT(plan)
+    assert eng.max_delay == plan.max_delay
+    assert eng.max_memory_bytes == 10 * 1024**3
+    assert eng.selected_path == "direct"
+    np.testing.assert_array_equal(eng.dm_grid_final, dms)
+    assert "path direct" in eng.summary()
+
+    with pytest.raises(MemoryBudgetError):
+        DDMT(plan, max_memory_bytes=64)
+    with pytest.raises(MemoryBudgetError):
+        SDMT.estimate_memory(plan, 1000, max_memory_bytes=64)
+
+
+def test_partial_warmup_and_header_validation_python() -> None:
+    dms = np.array([0.0, 5.0, 10.0, 20.0], dtype=np.float32)
+    plan = DDMTPlan(1000.0, 1500.0, 16, 0.001, dms)
+    max_d = plan.max_delay
+    b1 = max_d // 2
+    b2 = max_d + 16
+    rng = np.random.default_rng(123)
+    wf = rng.standard_normal((16, b1 + b2)).astype(np.float32)
+
+    expected = DDMT(plan).execute(wf)
+    a = DDMT(plan)
+    cold = a.save_history()
+    assert cold.size == a.history_state_size()
+    a.load_history(cold)
+    assert a.execute(np.ascontiguousarray(wf[:, :b1])).shape[1] == 0
+    partial = a.save_history()
+
+    b = SDMT(plan)
+    b.load_history(partial)
+    got = b.execute(np.ascontiguousarray(wf[:, b1:]))
+    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-4)
+
+    with pytest.raises(ValueError):
+        b.load_history(np.zeros_like(partial))
+
+
+def test_gpu_unsorted_dms_and_cross_backend_history(gpu_backend: str) -> None:
+    rng = np.random.default_rng(55)
+    dms = rng.permutation(np.arange(128, dtype=np.float32) * 0.5)
+    plan = DDMTPlan(1000.0, 1500.0, 64, 0.001, dms, nbits=8)
+    gpu_d = DDMT(plan, backend=gpu_backend)
+    gpu_s = SDMT(plan, backend=gpu_backend)
+    assert gpu_d.selected_path != "direct"
+    assert gpu_s.selected_path != "direct"
+
+    max_d = plan.max_delay
+    b1 = max_d // 2
+    b2 = max_d + 32
+    wf = rng.integers(0, 256, (64, b1 + b2), dtype=np.uint8)
+    expected = DDMT(plan).execute(wf, nsamps=b1 + b2)
+
+    gpu_d.execute(np.ascontiguousarray(wf[:, :b1]), nsamps=b1)
+    snap = gpu_d.save_history()
+    cpu_s = SDMT(plan, backend="cpu")
+    cpu_s.load_history(snap)
+    got = cpu_s.execute(np.ascontiguousarray(wf[:, b1:]), nsamps=b2)
+    np.testing.assert_array_equal(got, expected)

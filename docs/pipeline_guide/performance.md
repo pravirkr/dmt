@@ -469,14 +469,15 @@ estimate's `usage` (for `CohFDMT`, `estimate_memory()` returns a
 `CohFDMTMemoryUsage` equal to `coh.memory_usage`). Memory follows the
 arguments alone; no engine sizes itself to the free memory of the device.
 
-Across all six budgeted engines (`FDMT`, `FDMTBoxcar`, `FDMTFFT`,
-`FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`), `max_memory_bytes = 0` means
-unlimited, and exceeding a positive budget raises `MemoryBudgetError` (a
-`std::invalid_argument` / `ValueError` subclass with `required_bytes` and
-`budget_bytes`). An estimate raises what the constructor would raise,
-including `MemoryBudgetError` when nothing fits `max_memory_bytes` (pass a
-larger budget or `0` to get the full estimate). On a GPU an estimate makes
-the cuFFT plans, but not their work areas, to know their exact size.
+Across all eight budgeted engines (`FDMT`, `FDMTBoxcar`, `FDMTFFT`,
+`FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`, `DDMT`, `SDMT`),
+`max_memory_bytes = 0` means unlimited (default 10 GiB), and exceeding a
+positive budget raises `MemoryBudgetError` (a `std::invalid_argument` /
+`ValueError` subclass with `required_bytes` and `budget_bytes`). An estimate
+raises what the constructor would raise, including `MemoryBudgetError` when
+nothing fits `max_memory_bytes` (pass a larger budget or `0` to get the full
+estimate). On a GPU an estimate makes the cuFFT plans, but not their work
+areas, to know their exact size.
 
 - `FDMT`, `FDMTFFT`, `FDMTBoxcar`, `FDMTFFTBoxcar`: the constructor's
   arguments; everything is allocated at construction. On a GPU,
@@ -491,12 +492,14 @@ the cuFFT plans, but not their work areas, to know their exact size.
 - `CohFDMT`: the configuration and backend (reports `pinned` and
   `host_pinned` alongside device categories).
 - `DDMTFFT`, `DDMT`, `SDMT`: the plan plus the call length `nsamps` (and
-  `gulp_size` for DDMT and SDMT), because some buffers are made by the
-  first calls that need them and then kept. `usage` is what the instance
-  holds while making calls of that length; the extra buffers of host-memory
-  (`host_staging`, `host_pinned`), time-major or packed calls are separate
-  fields. `DDMTFFT` counts a stream from a cold start: its first calls use a
-  few extra transform lengths.
+  `gulp_size` and `max_memory_bytes` for `DDMT` and `SDMT`), because some
+  buffers are made by the first calls that need them and then kept. `usage` is
+  what the instance holds while making calls of that length; the extra buffers
+  of host-memory (`host_staging`, `host_pinned`, staged one beam at a time on
+  the GPU for `DDMT` and `SDMT`), time-major or packed calls are separate
+  fields. `DDMTPlan` computes delays lazily (`delay()`, `max_delay`),
+  materializing `delay_table` only on demand. `DDMTFFT` counts a stream from a
+  cold start: its first calls use a few extra transform lengths.
 
 ```python
 plan = dmtlib.DDMTPlan(1200.0, 1600.0, 4096, 64e-6, 1000.0, 0.5)
