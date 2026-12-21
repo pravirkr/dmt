@@ -28,22 +28,24 @@ import statistics
 import sys
 import time
 from collections import Counter
+from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 
 import numpy as np
 
-# Ensure local build/src takes precedence
+# Prefer a compatible in-tree build. Otherwise retain the editable loader,
+# which locates the extension built for this Python interpreter.
 repo_root = Path(__file__).resolve().parents[2]
-build_src = repo_root / "build" / "src"
-src_dir = repo_root / "src"
-
-sys.meta_path = [
-    f for f in sys.meta_path if "ScikitBuildRedirectingFinder" not in type(f).__name__
-]
-
-for p in (build_src, src_dir):
-    if str(p) not in sys.path:
-        sys.path.insert(0, str(p))
+if any(
+    (repo_root / "src/dmtlib" / f"libdmt{suffix}").is_file()
+    for suffix in EXTENSION_SUFFIXES
+):
+    sys.meta_path = [
+        f
+        for f in sys.meta_path
+        if "ScikitBuildRedirectingFinder" not in type(f).__name__
+    ]
+sys.path.insert(0, str(repo_root / "src"))
 
 from dmtlib import FDMT, FDMTPlan  # noqa: E402
 

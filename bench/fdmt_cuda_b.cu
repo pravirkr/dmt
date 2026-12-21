@@ -34,7 +34,6 @@ thrust::device_vector<T> generate_vector_device(size_t size) {
 namespace dmt {
 using algorithms::FDMT;
 using algorithms::kFDMTAutoFuse;
-using plans::FDMTPlan;
 
 class FDMTCUDAFixture : public benchmark::Fixture {
 public:
@@ -63,49 +62,6 @@ public:
     size_t nchans{}, dt_max{}, nsamps{};
     thrust::device_vector<float> waterfall_d;
 };
-
-BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_planBuffer_cuda)
-(benchmark::State& state) {
-    for (auto _ : state) {
-        GPUEventTimer raii{state};
-        FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                  "valid", bench_gpu_exec());
-    }
-}
-
-BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda)
-(benchmark::State& state) {
-    FDMT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                   "valid", bench_gpu_exec());
-    thrust::device_vector<float> dmt_d(fdmt_cuda.get_plan().get_buffer_size(),
-                                       0.0F);
-    for (auto _ : state) {
-        GPUEventTimer raii{state};
-        fdmt_cuda.execute(
-            DeviceSpan<const float>(
-                thrust::raw_pointer_cast(waterfall_d.data()),
-                waterfall_d.size()),
-            DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()),
-                              dmt_d.size()));
-    }
-}
-
-BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_overall_cuda)
-(benchmark::State& state) {
-    FDMTPlan tmp_plan(f_min, f_max, nchans, nsamps, tsamp, dt_max);
-    thrust::device_vector<float> dmt_d(tmp_plan.get_buffer_size(), 0.0F);
-    for (auto _ : state) {
-        GPUEventTimer raii{state};
-        FDMT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                       "valid", bench_gpu_exec());
-        fdmt_cuda.execute(
-            DeviceSpan<const float>(
-                thrust::raw_pointer_cast(waterfall_d.data()),
-                waterfall_d.size()),
-            DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()),
-                              dmt_d.size()));
-    }
-}
 
 // Packed low-bit input and level fusion. Args: (nsamps, nbits [32 = float
 // reference], int_tree, fuse_levels [-1 = kFDMTAutoFuse, the default]).
@@ -147,21 +103,6 @@ BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed)
     gpu_timed_loop(state,
                    [&] { fdmt_cuda.execute(packed_span, nbits, dmt_span); });
 }
-
-constexpr size_t kMinNsamps = 1 << 11;
-constexpr size_t kMaxNsamps = 1 << 15;
-
-BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_planBuffer_cuda) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2)})
-    ->UseManualTime();
-
-BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_execute_cuda) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2)})
-    ->UseManualTime();
-
-BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_overall_cuda) // NOLINT
-    ->ArgsProduct({benchmark::CreateRange(kMinNsamps, kMaxNsamps, 2)})
-    ->UseManualTime();
 
 // Fusion depth sweep (float and 1-bit + int tree) calibrates kFDMTAutoFuse;
 // then the other bit depths at the default (automatic) and unfused depth.

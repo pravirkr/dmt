@@ -150,17 +150,18 @@ Requirements, CMake options and development installs are in the
 Measured with dmt 0.9.5 on one node: an AMD EPYC 9654 (8 threads, one per
 CCD) and an NVIDIA RTX 6000 Ada (device-resident data). The `meerkat_lband`
 preset is a typical L-band survey setup: 4096 channels at 856–1712 MHz and
-612.48 µs, processed as a stream of 20.1 s blocks, with up to 4057 DM trials
-from 0 to 2000 pc cm⁻³.
+612.48 µs, processed as a stream of 20.1 s blocks, with 9158 DM trials from
+0 to 3000 pc cm⁻³ (5% max S/N loss).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="bench/results/meerkat_lband/plots/dark/readme_highlight.png">
   <img alt="Time per block vs number of DM trials for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT, and FDMT real-time factor vs input bit width" src="bench/results/meerkat_lband/plots/light/readme_highlight.png">
 </picture>
 
-Every engine runs faster than real time on both backends. FDMT is the
-fastest, at 107× real time on 8 CPU threads and 707× on the RTX 6000 Ada: 20×
-faster than brute-force DDMT on the CPU and 6× on the GPU. Sweeps over DM range,
+Every engine runs faster than real time on both backends. On float32 input,
+FDMT is the fastest on both backends, at 68× real time on 8 CPU threads
+(23× faster than brute-force DDMT) and 416× on the RTX 6000 Ada (6.9× faster
+than DDMT). Sweeps over DM range,
 block length and input width, the other presets (including the 6656-channel
 Parkes UWL search within a 10 GiB memory budget), and CohFDMT are on the
 [Benchmarks](https://dmt.readthedocs.io/en/latest/benchmarks.html) page;

@@ -35,6 +35,7 @@
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/build_info.hpp"
 #include "dmt/common/candidate.hpp"
+#include "dmt/common/dm_grids.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -72,24 +73,25 @@ inline double grid_fingerprint(const std::vector<float>& grid) {
     return static_cast<double>(h);
 }
 
-// Configurations selected with DMT_BENCH_CONFIG (run_suite.py --config),
-// all on the piecewise-uniform Levin grid
-// from DM 0 (every engine gets the same grid; the FDMT engines round it to
-// integer delays, and DDMT-FFT runs one NUFFT per uniform segment):
-// - "cryopaf_low": 512 channels over 704-1216 MHz at 512 us,
-//   DM 0-2000, tolerance 1.1.
-// - "cryopaf_lband": 1152 channels over 1100-1714 MHz at 455.6 us,
-//   DM 0-2000, tolerance 1.1, with one search subband level.
-// - "parkes_uwl": 6656 channels over 704-4032 MHz at 64 us, searched at
-//   subband depth 4,
-//   DM 0-2000, tolerance 1.6 (4749 trials; 1.1 would need 12941). The
-//   dispersion sweep spans multiple blocks.
-// - "meerkat_lband" (default): 4096 channels over 856-1712 MHz at 612.48 us
-// (the
-//   MeerTRAP / TRAPUM filterbank mode, downsampled by two in time),
-//   DM 0-2000, tolerance 1.1: 12 tree levels on a 4057-trial grid, uniform
-//   at 3.28 delay samples to DM 1836 and 6.56 beyond, 101x fewer
-//   operations than brute force.
+// Configurations selected with DMT_BENCH_CONFIG (run_suite.py --config).
+// Every preset uses dmt's piecewise all-channel S/N-loss DM grid
+// (generate_dm_grid, piecewise=true, box_smearing=true, pulse_width=tsamp)
+// and the default 10 GiB memory budget:
+// - "cryopaf_low": 512 channels over 704-1216 MHz at 512 us, DM 0-3000 ref
+//   (swept 250-5000), max_snr_loss 0.05 (2803 trials), subband depth 3 (64
+//   MHz).
+// - "cryopaf_lband": 1152 channels over 1100-1714 MHz at 455.6 us, DM 0-3000
+//   ref (swept 250-5000), max_snr_loss 0.05 (4192 trials), subband depth 3
+//   (77 MHz).
+// - "meerkat_lband" (default): 4096 channels over 856-1712 MHz at 612.48 us,
+//   DM 0-3000 ref (swept 250-5000), max_snr_loss 0.05 (9158 trials), subband
+//   depth 3 (107 MHz).
+// - "dsa_full": DSA / Chronoscope full band, 10752 channels (21 * 512) over
+//   700-2000 MHz at 1 ms, DM 0-3000 ref (swept 250-5000), max_snr_loss 0.05
+//   (11852 trials), subband depth 4 (81 MHz).
+// - "parkes_uwl": 6656 channels over 704-4032 MHz at 64 us, DM 0-2000,
+//   max_snr_loss 0.10 (12002 trials), searched at subband depth 4 (208 MHz).
+//   The dispersion sweep spans multiple blocks.
 // The benchmark names do not carry the configuration; run_suite.py writes
 // each one to its own results tree.
 struct SuiteConfig {
@@ -98,44 +100,29 @@ struct SuiteConfig {
     float f_max;
     float tsamp;
     SizeType nchans;
-    float levin_tol;
+    float max_snr_loss;
     // Reference point every sweep passes through.
     SizeType nsamps_ref;
     float dm_max_ref;
     std::vector<SizeType> nsamps_sweep;
     std::vector<float> dm_max_sweep;
-    /// FDMTBoxcar search depth (plan subband_depth); transform-only runs
-    /// are unchanged.
+    /// Maximum FDMTBoxcar search depth (swept 0..subband_depth at wtsp=1.5);
+    /// transform-only runs are unchanged.
     SizeType subband_depth{0};
 };
 
 inline const SuiteConfig& suite_config() {
     static const SuiteConfig cfg = [] {
+        const std::vector<SizeType> kDefaultNsamps{8192, 16384, 32768, 65536};
+        const std::vector<float> kDefaultDms{250.0F,  500.0F,  1000.0F,
+                                             2000.0F, 3000.0F, 5000.0F};
         // Reference blocks retain 32768 samples for all presets.
-        SuiteConfig cryopaf_low{"cryopaf_low",
-                                704.0F,
-                                1216.0F,
-                                5.12e-4F,
-                                512,
-                                1.1F,
-                                32768,
-                                2000.0F,
-                                {8192, 16384, 32768, 65536},
-                                {125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F}};
-        // DM 2000 sweeps 4.03365 s (8853.49 samples); the covering
-        // Levin grid ends at DM 2005.36 (8877 rounded delay samples).
-        // The 32768-sample reference block spans 14.9291 seconds.
-        SuiteConfig cryopaf_lband{"cryopaf_lband",
-                                  1100.0F,
-                                  1714.0F,
-                                  455.6e-6F,
-                                  1152,
-                                  1.1F,
-                                  32768,
-                                  2000.0F,
-                                  {8192, 16384, 32768, 65536},
-                                  {125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F},
-                                  1};
+        SuiteConfig cryopaf_low{
+            "cryopaf_low", 704.0F,  1216.0F,        5.12e-4F,    512, 0.05F,
+            32768,         3000.0F, kDefaultNsamps, kDefaultDms, 3};
+        SuiteConfig cryopaf_lband{
+            "cryopaf_lband", 1100.0F, 1714.0F,        455.6e-6F,   1152, 0.05F,
+            32768,           3000.0F, kDefaultNsamps, kDefaultDms, 3};
         // The UWL search: FDMTBoxcar at subband depth 4 (16 subbands and
         // their staggered neighbours down to the full band).
         SuiteConfig parkes_uwl{"parkes_uwl",
@@ -143,25 +130,18 @@ inline const SuiteConfig& suite_config() {
                                4032.0F,
                                64e-6F,
                                6656,
-                               1.6F,
+                               0.10F,
                                32768,
                                2000.0F,
-                               {8192, 16384, 32768, 65536},
+                               kDefaultNsamps,
                                {125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F},
                                4};
-        // DM 2000 sweeps 8.49428 s (13868.67 samples); the covering Levin
-        // grid ends at DM 2001.10. The 32768-sample reference block spans
-        // 20.06974 seconds.
-        SuiteConfig meerkat_lband{"meerkat_lband",
-                                  856.0F,
-                                  1712.0F,
-                                  612.48e-6F,
-                                  4096,
-                                  1.1F,
-                                  32768,
-                                  2000.0F,
-                                  {8192, 16384, 32768, 65536},
-                                  {125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F}};
+        SuiteConfig meerkat_lband{
+            "meerkat_lband", 856.0F,  1712.0F,        612.48e-6F,  4096, 0.05F,
+            32768,           3000.0F, kDefaultNsamps, kDefaultDms, 3};
+        SuiteConfig dsa_full{"dsa_full",     700.0F,      2000.0F, 1.0e-3F,
+                             10752,          0.05F,       32768,   3000.0F,
+                             kDefaultNsamps, kDefaultDms, 4};
         const char* env = std::getenv("DMT_BENCH_CONFIG"); // NOLINT
         const std::string_view sel =
             (env != nullptr && *env != '\0') ? env : "meerkat_lband";
@@ -177,9 +157,12 @@ inline const SuiteConfig& suite_config() {
         if (sel == "meerkat_lband") {
             return meerkat_lband;
         }
+        if (sel == "dsa_full") {
+            return dsa_full;
+        }
         throw std::invalid_argument(fmt::format(
             "DMT_BENCH_CONFIG={}: expected cryopaf_low, cryopaf_lband, "
-            "parkes_uwl or meerkat_lband",
+            "parkes_uwl, meerkat_lband or dsa_full",
             sel));
     }();
     return cfg;
@@ -190,7 +173,7 @@ inline const float kFMin                         = suite_config().f_min;
 inline const float kFMax                         = suite_config().f_max;
 inline const float kTsamp                        = suite_config().tsamp;
 inline const SizeType kNchans                    = suite_config().nchans;
-inline const float kLevinTol                     = suite_config().levin_tol;
+inline const float kMaxSnrLoss                   = suite_config().max_snr_loss;
 inline const SizeType kNsampsRef                 = suite_config().nsamps_ref;
 inline const float kDmMaxRef                     = suite_config().dm_max_ref;
 inline const std::vector<SizeType>& kNsampsSweep = suite_config().nsamps_sweep;
@@ -250,6 +233,7 @@ inline const Point kRefPoint{Sweep::kRef, kNsampsRef, kDmMaxRef, 32};
 /// The points of one sweep, without the reference point (registered once,
 /// as Sweep::kRef); sweep_points(Sweep::kRef) is that point alone.
 inline std::vector<Point> sweep_points(Sweep sweep) {
+    constexpr SizeType kNbitsRef = 32;
     std::vector<Point> points;
     switch (sweep) {
     case Sweep::kRef:
@@ -258,20 +242,20 @@ inline std::vector<Point> sweep_points(Sweep sweep) {
     case Sweep::kNsamps:
         for (const auto n : kNsampsSweep) {
             if (n != kNsampsRef) {
-                points.push_back({sweep, n, kDmMaxRef, 32});
+                points.push_back({sweep, n, kDmMaxRef, kNbitsRef});
             }
         }
         break;
     case Sweep::kNdms:
         for (const auto dm : kDmMaxSweep) {
             if (dm != kDmMaxRef) {
-                points.push_back({sweep, kNsampsRef, dm, 32});
+                points.push_back({sweep, kNsampsRef, dm, kNbitsRef});
             }
         }
         break;
     case Sweep::kNbits:
         for (const auto b : kNbitsSweep) {
-            if (b != 32) {
+            if (b != kNbitsRef) {
                 points.push_back({sweep, kNsampsRef, kDmMaxRef, b});
             }
         }
@@ -305,11 +289,30 @@ bench_name(Algo algo, std::string_view backend, const Point& p) {
                        p.dm_max, p.nbits);
 }
 
-/// The DM grid of a point: the piecewise-uniform Levin grid from 0 to
-/// dm_max (pulse width one sample), given to every engine.
+/// The DM grid of a point: dmt's piecewise all-channel S/N-loss grid from 0
+/// to dm_max (pulse width one sample, box smearing), given to every engine.
+inline std::vector<float> make_dm_grid(float tsamp, float dm_max) {
+    plans::DMGridConfig cfg;
+    cfg.f_min        = static_cast<double>(kFMin);
+    cfg.f_max        = static_cast<double>(kFMax);
+    cfg.nchans       = kNchans;
+    cfg.tsamp        = static_cast<double>(tsamp);
+    cfg.pulse_width  = static_cast<double>(tsamp);
+    cfg.max_snr_loss = static_cast<double>(kMaxSnrLoss);
+    cfg.piecewise    = true;
+    cfg.box_smearing = true;
+    const auto dms =
+        plans::generate_dm_grid(cfg, 0.0, static_cast<double>(dm_max));
+    std::vector<float> out;
+    out.reserve(dms.size());
+    for (const double dm : dms) {
+        out.push_back(static_cast<float>(dm));
+    }
+    return out;
+}
+
 inline std::vector<float> dm_grid(const Point& p) {
-    return plans::DDMTPlan::generate_levin_dm_grid_piecewise(
-        0.0F, p.dm_max, kTsamp, kTsamp, kFMin, kFMax, kNchans, kLevinTol);
+    return make_dm_grid(kTsamp, p.dm_max);
 }
 
 /// The FDMT plan of a point (its grid rounds dm_grid() to integer delays,
@@ -444,17 +447,17 @@ inline void set_counters(benchmark::State& state,
                          const plans::FDMTPlan& plan,
                          const Point& p,
                          int nthreads) {
-    state.counters["nsamps"]    = static_cast<double>(p.nsamps);
-    state.counters["ndms"]      = static_cast<double>(plan.get_dmt_ndms());
-    state.counters["nchans"]    = static_cast<double>(kNchans);
-    state.counters["f_min"]     = kFMin;
-    state.counters["f_max"]     = kFMax;
-    state.counters["tsamp"]     = kTsamp;
-    state.counters["levin_tol"] = kLevinTol;
-    state.counters["dm_max"]    = static_cast<double>(p.dm_max);
-    state.counters["nbits"]     = static_cast<double>(p.nbits);
-    state.counters["nthreads"]  = static_cast<double>(nthreads);
-    state.counters["block_s"]   = static_cast<double>(p.nsamps) * kTsamp;
+    state.counters["nsamps"]       = static_cast<double>(p.nsamps);
+    state.counters["ndms"]         = static_cast<double>(plan.get_dmt_ndms());
+    state.counters["nchans"]       = static_cast<double>(kNchans);
+    state.counters["f_min"]        = kFMin;
+    state.counters["f_max"]        = kFMax;
+    state.counters["tsamp"]        = kTsamp;
+    state.counters["max_snr_loss"] = kMaxSnrLoss;
+    state.counters["dm_max"]       = static_cast<double>(p.dm_max);
+    state.counters["nbits"]        = static_cast<double>(p.nbits);
+    state.counters["nthreads"]     = static_cast<double>(nthreads);
+    state.counters["block_s"]      = static_cast<double>(p.nsamps) * kTsamp;
     set_grid_counters(state, plan, p);
 }
 
@@ -547,8 +550,7 @@ inline constexpr SizeType kRtSubbandDepth = 4;
 inline constexpr float kRtWtsp            = 1.5F;
 
 inline plans::FDMTPlan make_rt_plan(const RtPoint& p) {
-    const auto grid = plans::DDMTPlan::generate_levin_dm_grid_piecewise(
-        0.0F, kDmMaxRef, p.tsamp, p.tsamp, kFMin, kFMax, kNchans, kLevinTol);
+    const auto grid = make_dm_grid(p.tsamp, kDmMaxRef);
     return {kFMin,   kFMax, kNchans, p.nsamps,
             p.tsamp, grid,  "valid", kRtSubbandDepth};
 }
@@ -592,11 +594,11 @@ std::shared_ptr<T> cached_context(const std::string& key, Make&& make) {
     return std::static_pointer_cast<T>(slot);
 }
 
-/// Boxcar width spacings: every width and ~1.5x at coarse sampling; 1.5x
-/// only for parkes_uwl's 64 us (its real-time sweep runs at 1.5 too).
+/// Boxcar width spacings: every width (sb=0) and ~1.5x (sb=0..subband_depth);
+/// 1.5x only for parkes_uwl.
 inline std::vector<float> wtsp_sweep() {
-    return suite_config().name == "parkes_uwl" ? std::vector<float>{kRtWtsp}
-                                               : std::vector<float>{1.0F, 1.5F};
+    return rt_sweep_enabled() ? std::vector<float>{kRtWtsp}
+                              : std::vector<float>{1.0F, 1.5F};
 }
 
 inline std::string_view screen_mode_name(BoxcarScreenMode mode) {

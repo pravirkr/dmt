@@ -7,11 +7,11 @@ differently.
 
 ## Setup
 
-| preset | band | channels | sampling | DM trials (0–2000) | 32K-sample block |
+| preset | band | channels | sampling | DM trials (0–3000) | 32K-sample block |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `meerkat_lband` | 856–1712 MHz | 4096 | 612.48 µs | 4057 | 20.1 s |
-| `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 1941 | 14.9 s |
-| `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 1545 | 16.8 s |
+| `meerkat_lband` | 856–1712 MHz | 4096 | 612.48 µs | 9158 | 20.1 s |
+| `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 4192 | 14.9 s |
+| `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 2803 | 16.8 s |
 
 - **Timing.** Steady-state streaming (valid mode, box smearing):
   `execute()` calls on a 32 768-sample block after the stream's history is
@@ -19,9 +19,9 @@ differently.
 - **GPU.** Device-resident input and output, timed with CUDA events. Copying
   data to and from the GPU is part of the caller's pipeline and is not
   benchmarked.
-- **Grid.** Every engine gets the same piecewise-uniform Levin grid
-  (tolerance 1.1); the FDMT engines round it to integer delays and keep every
-  trial.
+- **Grid.** Every engine gets the same piecewise all-channel S/N-loss grid
+  (`generate_dm_grid`, `max_snr_loss = 0.05`, box smearing); the FDMT engines
+  round it to integer delays and keep every trial.
 - **Reading the figures.** Colour is the engine. The grey line is real time
   (the duration of one block); below it, or above 1×, keeps up.
 
@@ -56,16 +56,22 @@ differently.
 :alt: Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on three presets, on 8 CPU threads and on the GPU
 ```
 
-- **Every engine keeps up** on both backends at the reference point.
-- **FDMT's lead grows with the channel count.** It is the fastest engine on
-  `meerkat_lband` and `cryopaf_lband` on both backends; on the GPU SDMT comes
-  close on `cryopaf_lband`. Brute-force DDMT takes 20× FDMT's time on the
-  CPU with 4096 channels, 4× with 1152 and 1.2× with 512.
-- **With few channels the engines converge.** On `cryopaf_low` long
-  dispersion sweeps make every tree level large and memory-bound, while DDMT
-  and SDMT reuse each input window from cache. All five are within 2× of
-  each other on the CPU and 3.8× on the GPU, and DDMT-FFT is the fastest on
-  both backends.
+- **Every engine keeps up** on both backends at the reference point, and all
+  points across the three presets (up to DM 5000 and 65 536 samples) fit
+  within the 10 GiB memory budget.
+- **FDMT leads at high channel counts.** On `meerkat_lband` (4096 channels),
+  FDMT is fastest on both backends (294 ms / 68× real time on CPU; 48.2 ms /
+  416× on GPU), ahead of FDMT-FFT (382 ms CPU, 52.2 ms GPU) and DDMT-FFT
+  (408 ms CPU, 64.0 ms GPU). Brute-force DDMT takes 23× FDMT's time on the
+  CPU with 4096 channels, 6.5× with 1152 and 1.4× with 512.
+- **With fewer channels the engines converge and trade places.** On
+  `cryopaf_lband` (1152 channels), FDMT (139 ms) and DDMT-FFT (142 ms) lead
+  on the CPU, while FDMT-FFT (19.1 ms) and DDMT-FFT (20.0 ms) lead on the GPU
+  ahead of SDMT (24.7 ms) and FDMT (24.9 ms). On `cryopaf_low` (512 channels),
+  long dispersion sweeps make every tree level large and memory-bound while
+  direct engines reuse each input window from cache: DDMT-FFT is fastest on
+  the CPU (all five within 2.8×) and SDMT/DDMT are fastest on the GPU (all
+  five within 2.6×).
 
 :::::{dropdown} Exact numbers (time per block, memory, input widths)
 :icon: table
@@ -188,11 +194,10 @@ differently.
 :::
 ::::
 
-- **FDMT** is linear in the block length on both backends, and so are DDMT
-  and SDMT on the CPU: their distance to real time stays constant, so choose
-  the block for latency. On the GPU, DDMT and SDMT cost more per sample on
-  long blocks with few channels (about 1.5× from 8192 to 65536 samples on
-  `cryopaf_low`).
+- **FDMT** is linear in the block length on both backends (`1.00×` per sample
+  from 8192 to 65536 samples), and **DDMT and SDMT** stay linear on the CPU
+  and within 10–15% per sample across 8192–65536 samples on the GPU: their
+  distance to real time stays nearly constant, so choose the block for latency.
 - **The Fourier-domain engines** get cheaper per sample with longer blocks,
   which amortise the overlap (the dispersion sweep).
 
@@ -237,15 +242,17 @@ differently.
 :::
 ::::
 
-- **CPU.** Packed 1–4-bit input runs the FDMT tree in narrow integer lanes,
-  1.1–1.4× faster than float32 (least on `meerkat_lband`).
-- **GPU.** Packed 1–4-bit input is 1.1–1.2× faster than float32 across all
-  three presets, using the same direct bottom and top kernels.
-- **16-bit** input is no faster than float32 for FDMT (slower on the GPU);
-  on the CPU DDMT and SDMT gain 3–17%.
-- **DDMT** sums packed input two samples per instruction; **SDMT** shares sums
-  only for float32 and 16-bit input on the GPU. **The Fourier-domain engines**
-  transform complex floats whatever the input, so their curves are flat.
+- **FDMT on packed 1–4-bit input** runs its early tree levels in narrow
+  integer lanes, 1.2–1.5× faster than float32 on 8 CPU threads (1.17–1.46×)
+  and 1.35–1.5× faster on the GPU (1.36–1.49×) across all three presets.
+- **16-bit** input is within a few per cent of float32 for FDMT (0.98–1.02×
+  across both backends) and 0.93–1.24× for DDMT and SDMT.
+- **DDMT and SDMT on low-bit input** use bit-parallel and narrow integer
+  kernels: 1–4-bit input accelerates DDMT by 2.6–9.5× on the CPU and 1.5–11×
+  on the GPU (SDMT by 2.3–2.8× on the CPU and 1.5–5.8× on the GPU), making
+  1-bit GPU DDMT and SDMT the fastest engines on all three presets. **The
+  Fourier-domain engines** transform complex floats whatever the input, so
+  their curves are flat.
 
 ## Operation count
 
@@ -299,11 +306,12 @@ is compute-bound and reuses its input from cache.
 
 ## Parkes UWL search
 
-6656 channels over 704–4032 MHz at 64 µs, DM 0–2000 (4749 trials), searched
-by `FDMTBoxcar` at subband depth 4 (about 218 000 searched rows) with
-boxcars to 100 ms, within the default 10 GiB memory budget. The sweep repeats
-the search downsampled to 256, 512 and 1024 µs, on 2.1 s blocks. The other
-engines are not run here (FDMT-FFT does not fit the budget).
+6656 channels over 704–4032 MHz at 64 µs, DM 0–2000 (`max_snr_loss = 0.10`,
+12 002 trials), searched by `FDMTBoxcar` at subband depth 4 (about 385 000
+searched rows) with boxcars to 100 ms, within the default 10 GiB memory
+budget. The sweep repeats the search downsampled to 256, 512 and 1024 µs, on
+2.1 s blocks. The other engines are not run here (plain float32 FDMT-FFT
+exceeds the 10 GiB budget).
 
 ```{image} ../bench/results/parkes_uwl/plots/light/uwl_realtime.png
 :class: only-light
@@ -314,16 +322,17 @@ engines are not run here (FDMT-FFT does not fit the budget).
 :alt: Real-time factor of the Parkes UWL depth-4 search against time resolution, GPU and 8 CPU threads, uint8 and float32
 ```
 
-- **The GPU keeps up at the native 64 µs on 8-bit input** (2.1× real time).
-  Float32 fits the budget only with short chunks and runs at about real
-  time.
-- **From 256 µs on, each halving of the resolution is 3.8–4.4× cheaper on
-  the GPU and 3.3–5× on the CPU.** From 256 µs, 8 CPU threads keep up. At high DM the bottom
-  channels are smeared far beyond 256 µs anyway, so a real-time system can
-  search at 256–512 µs and keep the 64 µs data around triggers.
-- **On the CPU, 64 µs** is for offline processing. From 512 µs on, 8-bit
-  input is no faster than float32 on the CPU (1.1× at 512 µs, 1.0× at
-  1024 µs).
+- **The GPU keeps up at the native 64 µs on 8-bit input** (1.72× real time,
+  8.88 GiB peak device memory). Float32 fits the budget only at 512-sample
+  chunks and runs at 0.55× real time.
+- **From 256 µs on, each halving of the resolution is 3.0–4.1× cheaper on
+  the GPU and 2.7–4.2× on the CPU.** From 256 µs, 8 CPU threads keep up
+  (4.2–5.1×). At high DM the bottom channels are smeared far beyond 256 µs
+  anyway, so a real-time system can search at 256–512 µs and keep the 64 µs
+  data around triggers.
+- **On the CPU, 64 µs** is for offline processing (0.45× uint8, 0.10×
+  float32). From 512 µs on, 8-bit and float32 run at comparable speed on the
+  CPU (0.92–0.96×).
 
 :::{dropdown} Exact numbers
 :icon: table
@@ -355,6 +364,13 @@ stage. Each extra
 coarse trial for a wider range adds its own inverse transforms and one fine
 FDMT.
 
+:::{dropdown} Exact numbers (CohFDMT reference point)
+:icon: table
+
+```{include} ../bench/results/cfdmt/plots/cfdmt_summary.md
+```
+:::
+
 ### GUPPI 820 MHz baseband search matrix
 
 The `cfdmt_boxcar` suite (`run_suite.py --suite cfdmt_boxcar`) measures the
@@ -363,20 +379,20 @@ stitched GBT 820 MHz GUPPI band (96 × 2.93 MHz, 660.84–942.09 MHz, int8 FTPRI
 descending + lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`,
 10 GiB budget). The noise gives no candidates above the threshold:
 
-- **Single-stage skewed `CohFDMTBoxcar`** runs at 9.7–23.8× real time on the
-  GPU at 21.8 µs (`n_p = 64`), 5.0–20.2× at 10.9 µs (`n_p = 32`), 2.2–14.8× at
-  5.5 µs (`n_p = 16`), and 2.2–4.7× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
+- **Single-stage skewed `CohFDMTBoxcar`** runs at 9.8–24.8× real time on the
+  GPU at 21.8 µs (`n_p = 64`), 5.1–20.8× at 10.9 µs (`n_p = 32`), 2.2–15.1× at
+  5.5 µs (`n_p = 16`), and 2.2–4.8× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
   1.4–1.6 GiB of engine memory on the fused kernel. Eight CPU threads run above
   real time at 21.8 µs and 10.9 µs for ΔDM ≤ 5 (1.4–1.9× RT) and at 5.5 µs for
-  ΔDM = 2 (1.25× RT).
+  ΔDM = 2 (1.27× RT).
 - **Two-stage `BasebandDechirp(500)` + `CohFDMTBoxcar(0, ΔDM)`** avoids the
   long channel FFT at high DM for `n_p <= 4`: at 1.37 µs (`n_p = 4`), it is
-  4.7–5.4× faster than single-stage (1.70× real time at ΔDM = 2) with 3.7–10×
-  less engine memory (0.6–1.6 GiB vs 5.9 GiB; peak device memory 1.9–4.5×
-  lower), and stays on the fused GPU kernel down to 0.68 µs (`n_p = 2`).
+  4.0–4.6× faster than single-stage (1.73× real time at ΔDM = 2) with 3.5–10×
+  less engine memory (0.54–1.53 GiB vs 5.34–5.35 GiB; peak device memory
+  1.8–4.4× lower), and stays on the fused GPU kernel down to 0.68 µs (`n_p = 2`).
 - **`BasebandFilterbank`** produces diagnostic and RFI views of a 179 ms raw
-  block in 3.8–4.2 ms on the GPU (42–47× real time, 64–72 MiB workspace) and
-  38–88 ms on 8 CPU threads (2.0–4.8× real time).
+  block in 1.4–3.9 ms on the GPU (46–128× real time, < 1 MiB fused workspace)
+  and 29–43 ms on 8 CPU threads (4.2–6.2× real time).
 
 :::{dropdown} Exact numbers (GUPPI 820 MHz matrix)
 :icon: table

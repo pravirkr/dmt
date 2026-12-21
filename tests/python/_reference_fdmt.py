@@ -1,8 +1,7 @@
-"""Minimal pure-NumPy recursive FDMT, for tests and the correction study.
+"""Minimal pure-NumPy recursive FDMT for tests.
 
 `reference_fdmt` applies dmt's dyadic level-0 box-mean weights and, with
-`correction`, the classic +/-dF/2 midpoint correction
-(bench/scripts/fdmt_correction_redundancy.py studies it).
+`correction`, the classic +/-dF/2 midpoint correction.
 """
 
 from __future__ import annotations

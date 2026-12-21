@@ -250,29 +250,27 @@ float and packed, CPU and GPU.
 
 ## Memory
 
-`parkes_uwl` (32768-sample blocks, DM 0–2000, 4749 trials), FDMTBoxcar with
-boxcars to 100 ms at wtsp 1.5, default budget (10 GiB); working memory is
-`get_memory_usage().total()` plus the input block (GiB = $2^{30}$ bytes), from
-`estimate_memory()`:
+`parkes_uwl` (32768-sample blocks, DM 0–2000, 12 002 trials, `max_snr_loss = 0.10`),
+FDMTBoxcar with boxcars to 100 ms at wtsp 1.5, default budget (10 GiB);
+working memory is `get_memory_usage().total()` plus the input block
+(GiB = $2^{30}$ bytes, so it includes host tables and the input block outside
+the 10 GiB device budget), from the boxcar suite (`parkes_uwl/plots/summary.md`):
 
-| search | backend | chunk | path | search latency | working memory |
+| search | backend | chunk | path | working memory | peak |
 | :--- | :--- | ---: | :--- | ---: | ---: |
-| full band, uint8 | CPU, 8 threads | 4096 | skewed | 0 | 5.2 GiB |
-| full band, float32 | CPU, 8 threads | 4096 | skewed | 0 | 9.9 GiB |
-| depth 4, uint8 | CPU, 8 threads | 4096 | skewed | 252888 | 6.6 GiB |
-| depth 4, float32 | CPU, 8 threads | 2048 | skewed | 252888 | 9.7 GiB |
-| full band, uint8 | GPU | 1024 | skewed, direct top | 0 | 2.1 GiB |
-| full band, float32 | GPU | 1024 | skewed, direct top | 0 | 2.8 GiB |
-| depth 4, uint8 | GPU | 4096 | skewed, windowed top | 252888 | 9.8 GiB |
-| depth 4, float32 | GPU | 1024 | skewed, windowed top | 252888 | 9.6 GiB |
-| depth 5, uint8 | GPU | 2048 | skewed, windowed top | 253132 | 8.5 GiB |
+| depth 4, uint8 | CPU, 8 threads | 4096 | skewed | 9.6 GiB | 9.7 GiB |
+| depth 4, float32 | CPU, 8 threads | 256 | skewed | 10.8 GiB | 11.0 GiB |
+| full band, uint8 | GPU | 2048 | skewed, direct top | 4.6 GiB | 4.2 GiB |
+| full band, float32 | GPU | 2048 | skewed, direct top | 5.3 GiB | 4.9 GiB |
+| depth 4, uint8 | GPU | 2048 | skewed, windowed top | 9.5 GiB | 8.9 GiB |
+| depth 4, float32 | GPU | 512 | skewed, windowed top | 10.7 GiB | 10.2 GiB |
 
-The GPU direct path for the depth-4 searches needs more than the default
-budget here: with 64 GiB they take it at chunk 4096 (17.7 GiB uint8,
-18.4 GiB float32, no search latency), and the CPU float32 depth-4 search
-takes the tree path (16.6 GiB). `estimate_memory()` shows the parts: the
-streaming history (`usage.history`) is the largest, 7.4 of the GPU float32
-depth-4 search's 8.8 GiB.
+Both the GPU direct path and the CPU tree path for the depth-4 searches
+exceed the 10 GiB default budget here, so both backends automatically
+select the skewed-window path; raising `max_memory_bytes` switches back
+to the zero-latency direct / tree paths when enough memory is available.
+`estimate_memory()` reports the breakdown, with streaming history
+(`usage.history`) dominating the footprint.
 
 ## Throughput
 
@@ -282,15 +280,16 @@ the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
 
 | search | GPU | CPU, 8 threads |
 | :--- | ---: | ---: |
-| full band, uint8 | 0.31 s per block (6.9× real time) | – |
-| full band, float32 | 0.34 s (6.2×) | – |
-| depth 4, uint8 | 0.83 s (2.52×) | 3.73 s (0.56×) |
-| depth 4, float32 | ~2.0–2.3 s (~0.9–1.0×) | 6.42 s (0.33×) |
+| full band, uint8 | 0.54 s per block (3.89× real time) | – |
+| full band, float32 | 0.59 s (3.58×) | – |
+| depth 4, uint8 | 1.22 s (1.72×) | 4.70 s (0.45×) |
+| depth 4, float32 | 3.84 s (0.55×) | 20.87 s (0.10×) |
 
 (The suite does not time the CPU full-band search.)
 
 The GPU searches depth 4 at the native 64 µs faster than real time within
-10 GiB on 8-bit input; float32 input runs at about real time. The CPU
+10 GiB on 8-bit input (1.72×); float32 input needs 512-sample chunks and runs
+at 0.55× real time. The CPU
 does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
 [Benchmarks](../benchmarks.md#parkes-uwl-search) page).
 

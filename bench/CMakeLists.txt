@@ -9,20 +9,18 @@ CPMFindPackage(
 set(TARGET_BENCHMARKS ${PROJECT_NAME}_bench)
 set(TARGET_BENCHMARKS_MEM ${PROJECT_NAME}_bench_mem)
 
-# Developer microbenchmarks (dmt_bench): kernel and fusion calibration,
-# the skewed-window stage breakdown and the CohFDMT stages. The published,
+# Developer microbenchmarks (dmt_bench): FDMT CPU/GPU fusion & packed studies,
+# the skewed-window stage breakdown, and CohFDMT GPU stages. The published,
 # preset-based numbers come from dmt_bench_suite (bench/suite).
 set(BENCH_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cpu_b.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cpu_b.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cpu_b.cpp
 )
 
-# GPU benchmark sources (CUDA source, built for CUDA or HIP): the same
-# algorithms, plus CohFDMT.
+# GPU benchmark sources (CUDA source, built for CUDA or HIP): FDMT packed/fusion
+# and CohFDMT stages.
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_CUDA
-      ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cuda_b.cu ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cuda_b.cu
-      ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_b.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cuda_b.cu ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_b.cu
   )
   list(APPEND BENCH_SOURCES ${BENCH_SOURCES_CUDA})
 

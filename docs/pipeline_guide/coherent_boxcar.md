@@ -178,8 +178,8 @@ sizing VRAM for two-stage runs, budget for `BasebandDechirp.memory_usage.total`
 (`output_size * 8` bytes) plus Stage 2's `CohFDMTBoxcar.memory_usage.budgeted`.
 For coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
 single-stage skewed `CohFDMTBoxcar` is faster. Two-stage is 1.4× faster at
-`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.7–5.4× faster and
-uses 3.7–10× less engine memory.
+`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.0–4.6× faster and
+uses 3.5–10× less engine memory.
 
 ## Pre-search RFI inspection (`BasebandFilterbank`)
 

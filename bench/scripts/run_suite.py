@@ -308,14 +308,21 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
     ap.add_argument(
         "--config",
         default="meerkat_lband",
-        choices=["meerkat_lband", "cryopaf_lband", "cryopaf_low", "parkes_uwl"],
+        choices=[
+            "meerkat_lband",
+            "cryopaf_lband",
+            "cryopaf_low",
+            "parkes_uwl",
+            "dsa_full",
+        ],
         help="data configuration of --suite main / boxcar "
         "(bench/suite/suite_common.hpp): meerkat_lband (default; 4096 "
-        "channels, 856-1712 MHz at 612.48 us), cryopaf_lband (1152 channels, "
-        "1100-1714 MHz at 455.6 us, subband depth 1), cryopaf_low (512 "
-        "channels, 704-1216 MHz at 512 us) or parkes_uwl (6656 channels, "
-        "704-4032 MHz at 64 us, subband depth 4; boxcar suite only); all DM "
-        "0-2000, Levin tolerance 1.1 (UWL: 1.6)",
+        "channels, 856-1712 MHz at 612.48 us, subband depth 3), "
+        "cryopaf_lband (1152 channels, 1100-1714 MHz at 455.6 us, subband "
+        "depth 3), cryopaf_low (512 channels, 704-1216 MHz at 512 us, "
+        "subband depth 3), dsa_full (10752 channels, 700-2000 MHz at 1 ms, "
+        "subband depth 4), or parkes_uwl (6656 channels, 704-4032 MHz at "
+        "64 us, max_snr_loss 0.10, subband depth 4; boxcar suite only)",
     )
     ap.add_argument("--filter", default="", help="extra regex AND-ed with the suite")
     ap.add_argument(

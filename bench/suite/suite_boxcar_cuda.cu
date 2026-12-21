@@ -95,13 +95,30 @@ thrust::device_vector<float> make_noise(SizeType n) {
     return v;
 }
 
-/// make_noise() quantised to 8 bits (127 + 12 x, clamped), generated
-/// directly so no float copy of the block is ever resident (it would show
-/// in the point's peak device memory).
-thrust::device_vector<uint8_t> make_packed_noise(SizeType n) {
-    thrust::device_vector<uint8_t> v(n);
+/// make_noise() quantised to 8 bits (127 + 12 x) or LSB-first packed 4 bits
+/// (7 + 2 x, two samples per byte), generated directly so no float copy of
+/// the block is ever resident.
+thrust::device_vector<uint8_t> make_packed_noise(SizeType nbytes,
+                                                 SizeType nbits = 8) {
+    thrust::device_vector<uint8_t> v(nbytes);
+    if (nbits == 4) {
+        thrust::transform(
+            thrust::counting_iterator<SizeType>(0),
+            thrust::counting_iterator<SizeType>(nbytes), v.begin(),
+            [] __device__(SizeType i) {
+                thrust::default_random_engine rng(1234);
+                rng.discard(4 * i);
+                thrust::normal_distribution<float> dist;
+                const auto lo = static_cast<uint8_t>(
+                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
+                const auto hi = static_cast<uint8_t>(
+                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
+                return static_cast<uint8_t>(lo | (hi << 4U));
+            });
+        return v;
+    }
     thrust::transform(thrust::counting_iterator<SizeType>(0),
-                      thrust::counting_iterator<SizeType>(n), v.begin(),
+                      thrust::counting_iterator<SizeType>(nbytes), v.begin(),
                       [] __device__(SizeType i) {
                           thrust::default_random_engine rng(1234);
                           rng.discard(2 * i);
@@ -114,19 +131,28 @@ thrust::device_vector<uint8_t> make_packed_noise(SizeType n) {
 }
 
 BoxcarConfig make_config(float wtsp,
-                         bool packed,
+                         SizeType input_nbits,
                          BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
                          bool trapezoid               = false) {
+    float mean  = 0.0F;
+    float sigma = 1.0F;
+    if (input_nbits == 8) {
+        mean  = 127.0F;
+        sigma = 12.0F;
+    } else if (input_nbits == 4) {
+        mean  = 7.0F;
+        sigma = 2.0F;
+    }
     return BoxcarConfig{.max_boxcar    = max_boxcar_100ms(),
                         .wtsp          = wtsp,
                         .detect_thresh = 6.0F,
-                        .noise_sigma   = packed ? 12.0F : 1.0F,
+                        .noise_sigma   = sigma,
                         .peak_mode = PeakFindingMode::kContiguousPeakPerWidth,
                         .max_candidates   = 131072,
                         .max_cands_per_dm = 0,
                         .skip_cold_prefix = true,
-                        .input_nbits      = packed ? SizeType{8} : SizeType{32},
-                        .input_mean       = packed ? 127.0F : 0.0F,
+                        .input_nbits      = input_nbits,
+                        .input_mean       = mean,
                         .use_trapezoid    = trapezoid,
                         .overflow_policy  = OverflowPolicy::kDropNew,
                         .screen_mode      = screen_mode};
@@ -156,35 +182,50 @@ uint64_t warmup_samples(std::span<const plans::BoxcarPlanePlan> planes) {
 void common_counters(benchmark::State& state,
                      const plans::FDMTPlan& plan,
                      SizeType bytes,
-                     SizeType nwidths) {
-    set_counters(state, plan, ref_point(), 0);
+                     SizeType nwidths,
+                     const Point& p = ref_point()) {
+    set_counters(state, plan, p, 0);
     state.counters["realtime_factor"] =
-        benchmark::Counter(static_cast<double>(kNsampsRef) * kTsamp,
+        benchmark::Counter(static_cast<double>(p.nsamps) * kTsamp,
                            benchmark::Counter::kIsIterationInvariantRate);
     state.counters["working_bytes"] = static_cast<double>(bytes);
     state.counters["max_boxcar"]    = static_cast<double>(max_boxcar_100ms());
     state.counters["nwidths"]       = static_cast<double>(nwidths);
     state.SetItemsProcessed(state.iterations() *
-                            static_cast<int64_t>(kNchans * kNsampsRef));
+                            static_cast<int64_t>(kNchans * p.nsamps));
 }
 
 void bench_transform(benchmark::State& state) {
     GpuPeakMemory mem;
     mem.begin();
-    const auto plan = make_plan(ref_point());
-    FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(ref_point()),
-              true, "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse,
-              true, bench_chunk(), engine_budget());
-    const auto wf = make_noise(kNchans * kNsampsRef);
+    const auto& p   = ref_point();
+    const auto plan = make_plan(p);
+    FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(p), true,
+              "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse, true,
+              bench_chunk(), engine_budget());
     thrust::device_vector<float> dmt(plan.get_dmt_size());
-    fdmt.execute(dspan_c(wf), dspan(dmt));
-    BENCH_GPU_TRY(cudaDeviceSynchronize());
-    mem.pause();
-    gpu_timed_loop(state, [&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
+    SizeType input_bytes = 0;
+    if (p.nbits == 32) {
+        const auto wf = make_noise(kNchans * kNsampsRef);
+        input_bytes   = wf.size() * sizeof(float);
+        fdmt.execute(dspan_c(wf), dspan(dmt));
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        mem.pause();
+        gpu_timed_loop(state, [&] { fdmt.execute(dspan_c(wf), dspan(dmt)); });
+    } else {
+        const auto wf =
+            make_packed_noise(packed_bytes(kNsampsRef, p.nbits), p.nbits);
+        input_bytes = wf.size();
+        fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt));
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        mem.pause();
+        gpu_timed_loop(state,
+                       [&] { fdmt.execute(dspan_c(wf), p.nbits, dspan(dmt)); });
+    }
     mem.report(state);
     common_counters(state, plan,
                     fdmt.get_memory_usage().total() +
-                        dmt.size() * sizeof(float) + wf.size() * sizeof(float),
+                        dmt.size() * sizeof(float) + input_bytes,
                     0);
     state.counters["chunk_nsamps"] =
         static_cast<double>(fdmt.get_chunk_nsamps());
@@ -198,11 +239,15 @@ void bench_separate(benchmark::State& state,
     context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
-    const auto plan   = make_plan(ref_point());
-    const auto config = make_config(wtsp, false, screen_mode, trapezoid);
-    FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(ref_point()),
-              true, "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse,
-              true, 0, engine_budget());
+    // Float input at every preset: the two-stage scorer takes float rows
+    // only, so the point is labelled 32-bit (dsa_full's other points are
+    // 4-bit).
+    const Point p{Sweep::kNdms, kNsampsRef, kDmMaxRef, 32};
+    const auto plan   = make_plan(p);
+    const auto config = make_config(wtsp, 32, screen_mode, trapezoid);
+    FDMT fdmt(kFMin, kFMax, kNchans, kNsampsRef, kTsamp, dm_grid(p), true,
+              "valid", bench_gpu_exec(), 1, algorithms::kFDMTAutoFuse, true, 0,
+              engine_budget());
     const auto planes =
         algorithms::detail::make_boxcar_plans(plan, config, true);
     algorithms::detail::FDMTEngineConfig cfg;
@@ -241,7 +286,8 @@ void bench_separate(benchmark::State& state,
     common_counters(state, plan,
                     transform + score + dmt.size() * sizeof(float) +
                         wf.size() * sizeof(float),
-                    planes.front().widths.size());
+                    planes.front().widths.size(), p);
+    state.counters["input_nbits"]   = 32.0;
     state.counters["screen_mode"]   = static_cast<double>(screen_mode);
     state.counters["use_trapezoid"] = trapezoid ? 1.0 : 0.0;
 }
@@ -249,20 +295,34 @@ void bench_separate(benchmark::State& state,
 void bench_fft_transform(benchmark::State& state) {
     GpuPeakMemory mem;
     mem.begin();
-    const auto plan = make_plan(ref_point());
+    const auto& p   = ref_point();
+    const auto plan = make_plan(p);
     algorithms::FDMTFFT fft(kFMin, kFMax, kNchans, kNsampsRef, kTsamp,
-                            dm_grid(ref_point()), true, "valid",
-                            bench_gpu_exec(), 1, true, {}, engine_budget());
-    const auto wf = make_noise(kNchans * kNsampsRef);
+                            dm_grid(p), true, "valid", bench_gpu_exec(), 1,
+                            true, {}, engine_budget());
     thrust::device_vector<float> dmt(plan.get_dmt_size());
-    fft.execute(dspan_c(wf), dspan(dmt));
-    BENCH_GPU_TRY(cudaDeviceSynchronize());
-    mem.pause();
-    gpu_timed_loop(state, [&] { fft.execute(dspan_c(wf), dspan(dmt)); });
+    SizeType input_bytes = 0;
+    if (p.nbits == 32) {
+        const auto wf = make_noise(kNchans * kNsampsRef);
+        input_bytes   = wf.size() * sizeof(float);
+        fft.execute(dspan_c(wf), dspan(dmt));
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        mem.pause();
+        gpu_timed_loop(state, [&] { fft.execute(dspan_c(wf), dspan(dmt)); });
+    } else {
+        const auto wf =
+            make_packed_noise(packed_bytes(kNsampsRef, p.nbits), p.nbits);
+        input_bytes = wf.size();
+        fft.execute(dspan_c(wf), p.nbits, dspan(dmt));
+        BENCH_GPU_TRY(cudaDeviceSynchronize());
+        mem.pause();
+        gpu_timed_loop(state,
+                       [&] { fft.execute(dspan_c(wf), p.nbits, dspan(dmt)); });
+    }
     mem.report(state);
     common_counters(state, plan,
                     fft.get_memory_usage().total() +
-                        dmt.size() * sizeof(float) + wf.size() * sizeof(float),
+                        dmt.size() * sizeof(float) + input_bytes,
                     0);
 }
 
@@ -273,30 +333,52 @@ void bench_fft_fused(benchmark::State& state,
     context_slot() = {};
     GpuPeakMemory mem;
     mem.begin();
-    auto plan         = make_plan(ref_point());
-    const auto config = make_config(wtsp, false, screen_mode, trapezoid);
+    const auto& p     = ref_point();
+    auto plan         = make_plan(p);
+    const auto config = make_config(wtsp, p.nbits, screen_mode, trapezoid);
     algorithms::FDMTFFTBoxcar search(std::move(plan), config, true,
                                      bench_gpu_exec(), 1, true,
                                      engine_budget());
-    const auto wf = make_noise(kNchans * kNsampsRef);
     cudaStream_t stream{};
     BENCH_GPU_TRY(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    const auto run = [&] { (void)search.execute(dspan_c(wf), Stream{stream}); };
-    for (uint64_t filled = 0;
-         filled < warmup_samples(search.get_search_plans()) + kNsampsRef;
-         filled += kNsampsRef) {
-        run();
+    SizeType input_bytes = 0;
+    if (p.nbits == 32) {
+        const auto wf  = make_noise(kNchans * kNsampsRef);
+        input_bytes    = wf.size() * sizeof(float);
+        const auto run = [&] {
+            (void)search.execute(dspan_c(wf), Stream{stream});
+        };
+        for (uint64_t filled = 0;
+             filled < warmup_samples(search.get_search_plans()) + kNsampsRef;
+             filled += kNsampsRef) {
+            run();
+        }
+        BENCH_GPU_TRY(cudaStreamSynchronize(stream));
+        mem.pause();
+        gpu_timed_loop(state, run, stream);
+    } else {
+        const auto wf =
+            make_packed_noise(packed_bytes(kNsampsRef, p.nbits), p.nbits);
+        input_bytes    = wf.size();
+        const auto run = [&] {
+            (void)search.execute(dspan_c(wf), Stream{stream});
+        };
+        for (uint64_t filled = 0;
+             filled < warmup_samples(search.get_search_plans()) + kNsampsRef;
+             filled += kNsampsRef) {
+            run();
+        }
+        BENCH_GPU_TRY(cudaStreamSynchronize(stream));
+        mem.pause();
+        gpu_timed_loop(state, run, stream);
     }
-    BENCH_GPU_TRY(cudaStreamSynchronize(stream));
-    mem.pause();
-    gpu_timed_loop(state, run, stream);
     mem.report(state);
     const auto emitted = search.copy_result(Stream{stream}).emitted_count;
     BENCH_GPU_TRY(cudaStreamDestroy(stream));
     common_counters(state, search.get_plan(),
-                    search.get_memory_usage().total() +
-                        wf.size() * sizeof(float),
+                    search.get_memory_usage().total() + input_bytes,
                     search.get_search_plans().front().widths.size());
+    state.counters["input_nbits"]   = static_cast<double>(p.nbits);
     state.counters["screen_mode"]   = static_cast<double>(screen_mode);
     state.counters["use_trapezoid"] = trapezoid ? 1.0 : 0.0;
     state.counters["chunk_nsamps"] =
@@ -338,8 +420,8 @@ std::shared_ptr<GpuContext> gpu_context(const std::string& key,
     return cached_context<GpuContext>(key, [&] {
         auto ctx = std::make_shared<GpuContext>();
         ctx->mem.begin();
-        const SizeType n     = plan.get_nchans() * plan.get_nsamps();
-        const SizeType block = plan.get_nsamps();
+        const SizeType nchans = plan.get_nchans();
+        const SizeType block  = plan.get_nsamps();
         try {
             ctx->search = std::make_unique<FDMTBoxcar>(
                 std::move(plan), config, true, bench_gpu_exec(), 1,
@@ -349,9 +431,11 @@ std::shared_ptr<GpuContext> gpu_context(const std::string& key,
             return ctx;
         }
         if (config.input_nbits != 32) {
-            ctx->wf8 = make_packed_noise(n);
+            const SizeType row_bytes = ((block * config.input_nbits) + 7) / 8;
+            ctx->wf8 =
+                make_packed_noise(nchans * row_bytes, config.input_nbits);
         } else {
-            ctx->wf = make_noise(n);
+            ctx->wf = make_noise(nchans * block);
         }
         BENCH_GPU_TRY(
             cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking));
@@ -369,14 +453,16 @@ std::shared_ptr<GpuContext> gpu_context(const std::string& key,
 void bench_fused(benchmark::State& state,
                  float wtsp,
                  SizeType subband_depth,
-                 bool packed,
+                 SizeType input_nbits,
                  BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
-                 bool trapezoid               = false) {
-    auto plan         = make_plan(ref_point(), subband_depth);
-    const auto config = make_config(wtsp, packed, screen_mode, trapezoid);
+                 bool trapezoid               = false,
+                 float dm_max                 = kDmMaxRef) {
+    const Point pt{Sweep::kNdms, kNsampsRef, dm_max, input_nbits};
+    auto plan         = make_plan(pt, subband_depth);
+    const auto config = make_config(wtsp, input_nbits, screen_mode, trapezoid);
     auto ctx          = gpu_context(
-        fmt::format("fused/{}/{}/{}/{}/{}", wtsp, subband_depth, packed,
-                    screen_mode_name(screen_mode), trapezoid),
+        fmt::format("fused/{}/{}/{}/{}/{}/{}", wtsp, subband_depth, input_nbits,
+                    screen_mode_name(screen_mode), trapezoid, dm_max),
         std::move(plan), config);
     if (!ctx->error.empty()) {
         state.SkipWithError(ctx->error);
@@ -388,10 +474,11 @@ void bench_fused(benchmark::State& state,
         search.copy_result(Stream{ctx->stream}).emitted_count;
     const auto mem = search.get_memory_usage();
     const SizeType input_bytes =
-        packed ? ctx->wf8.size() : ctx->wf.size() * sizeof(float);
+        input_nbits != 32 ? ctx->wf8.size() : ctx->wf.size() * sizeof(float);
     common_counters(state, search.get_plan(), mem.total() + input_bytes,
-                    search.get_search_plans().front().widths.size());
-    state.counters["input_nbits"]   = packed ? 8 : 32;
+                    search.get_search_plans().front().widths.size(), pt);
+    state.counters["engine_bytes"]  = static_cast<double>(mem.total());
+    state.counters["input_nbits"]   = static_cast<double>(input_nbits);
     state.counters["subband_depth"] = static_cast<double>(subband_depth);
     state.counters["screen_mode"]   = static_cast<double>(screen_mode);
     state.counters["use_trapezoid"] = trapezoid ? 1.0 : 0.0;
@@ -399,6 +486,13 @@ void bench_fused(benchmark::State& state,
         static_cast<double>(search.get_chunk_nsamps());
     state.counters["fuse_levels"] =
         static_cast<double>(search.get_fuse_levels());
+    state.counters["search_latency"] =
+        static_cast<double>(search.get_search_latency());
+    SizeType rows = 0;
+    for (const auto& plane : search.get_search_plans()) {
+        rows += plane.dm_grid.size();
+    }
+    state.counters["search_rows"]          = static_cast<double>(rows);
     state.counters["candidates_per_block"] = static_cast<double>(emitted);
     ctx->mem.report(state);
 }
@@ -515,8 +609,14 @@ void bench_rt(benchmark::State& state,
             }
         }
         std::vector<SizeType> depths{0};
-        if (suite_config().subband_depth != 0) {
-            depths.push_back(suite_config().subband_depth);
+        if (rt_sweep_enabled()) {
+            if (suite_config().subband_depth != 0) {
+                depths.push_back(suite_config().subband_depth);
+            }
+        } else if (wtsp == kRtWtsp) {
+            for (SizeType d = 1; d <= suite_config().subband_depth; ++d) {
+                depths.push_back(d);
+            }
         }
         // DMT_BENCH_SB adds one more subband depth (developer runs).
         if (const char* env = std::getenv("DMT_BENCH_SB")) { // NOLINT
@@ -537,17 +637,17 @@ void bench_rt(benchmark::State& state,
                         continue;
                     }
                     const auto suffix = boxcar_mode_suffix(screen, trap);
-                    reg(fmt::format(
-                            "BM_fdmt_boxcar_cuda/{}/fused/wtsp:{:g}/sb:{}{}",
-                            cfg, wtsp, sb, suffix),
+                    reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused/"
+                                    "wtsp:{:g}/sb:{}{}",
+                                    cfg, wtsp, sb, suffix),
                         [wtsp, sb, screen, trap](benchmark::State& s) {
-                            bench_fused(s, wtsp, sb, false, screen, trap);
+                            bench_fused(s, wtsp, sb, 32, screen, trap);
                         });
                     reg(fmt::format("BM_fdmt_boxcar_cuda/{}/fused_uint8/"
                                     "wtsp:{:g}/sb:{}{}",
                                     cfg, wtsp, sb, suffix),
                         [wtsp, sb, screen, trap](benchmark::State& s) {
-                            bench_fused(s, wtsp, sb, true, screen, trap);
+                            bench_fused(s, wtsp, sb, 8, screen, trap);
                         });
                 }
             }
