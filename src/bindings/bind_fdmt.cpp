@@ -248,7 +248,8 @@ py::object fdmt_execute_tail_host(Engine& eng,
             in_span.data(), in_span.size_bytes(), out,
             [&](std::span<float> dmt) {
                 eng.execute_tail(in_span, *nbits, n_tail, dmt);
-            });
+            },
+            "execute_tail");
     }
     const auto waterfall = require_float_waterfall(eng, what, waterfall_obj);
     const std::span<const float> in_span(waterfall.data(), waterfall.size());
@@ -257,7 +258,8 @@ py::object fdmt_execute_tail_host(Engine& eng,
         static_cast<SizeType>(waterfall.size()),
         eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(),
         in_span.data(), in_span.size_bytes(), out,
-        [&](std::span<float> dmt) { eng.execute_tail(in_span, n_tail, dmt); });
+        [&](std::span<float> dmt) { eng.execute_tail(in_span, n_tail, dmt); },
+        "execute_tail");
 }
 
 // Device-memory reset() of the FDMT and FDMTFFT steppers. Both buffers are
@@ -1346,7 +1348,8 @@ void bind_fdmt(py::module_& mod) {
         FFT-domain FDMT.
 
         Same interface as :class:`FDMT`, but delay shifts are applied
-        with FFTs. Numerically close to ``mode='roll'`` on :class:`FDMT`.
+        with FFTs (overlap-save in ``mode='valid'``, zero-padded linear
+        convolution in ``mode='full'``, cyclic in ``mode='roll'``).
 
         Parameters
         ----------
@@ -1402,13 +1405,14 @@ void bind_fdmt(py::module_& mod) {
             channels read as zero.
         max_memory_bytes : int, optional
             Keyword-only. Budget for what the constructor allocates
-            (``memory_usage.total``; default 10 GiB). Over it, the
-            overlap-save segments are shortened (each try halves the
-            transform length) until the instance fits; ``ValueError`` when
-            nothing fits (mode ``'roll'`` cannot be segmented). Under the
-            budget the output does not depend on it. The stepper state, the
-            time-major unpack buffer and GPU host-call staging are
-            allocated on first use, outside the budget.
+            (``memory_usage.total``; default 10 GiB; ``0`` = unlimited). Over
+            it, the overlap-save segments are shortened (each try halves the
+            transform length) until the instance fits; raises
+            :class:`MemoryBudgetError` (a ``ValueError`` subclass) when nothing
+            fits (mode ``'roll'`` cannot be segmented). Under the budget the
+            output does not depend on it. The stepper state, the time-major
+            unpack buffer and GPU host-call staging are allocated on first use,
+            outside the budget.
 
         On a GPU backend :meth:`execute`, :meth:`reset` and the history
         methods also take device arrays without a copy, as for :class:`FDMT`.
@@ -1536,8 +1540,9 @@ void bind_fdmt(py::module_& mod) {
             every working buffer is sized, not allocated. GPU backends make
             their cuFFT plans (for the exact work-area sizes) but allocate no
             buffer or work area; the CUDA context is not counted. One overload
-            per constructor, with the same arguments; raises ``ValueError``
-            as the constructor would when nothing fits ``max_memory_bytes``.
+            per constructor, with the same arguments; raises
+            :class:`MemoryBudgetError` as the constructor would when nothing
+            fits ``max_memory_bytes``.
             )doc")
         .def_static(
             "estimate_memory",
@@ -1596,11 +1601,100 @@ void bind_fdmt(py::module_& mod) {
             "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
             "device"_a = 0, "fractional_delays"_a = true,
             "kill_mask"_a = py::none(),
-             "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory)
+            "max_memory_bytes"_a = algorithms::kFDMTDefaultMaxMemory)
+        .def_static(
+            "estimate_minimum_memory",
+            [](float f_min, float f_max, SizeType nchans, SizeType nsamps,
+               float tsamp, IndexType dt_max, IndexType dt_min,
+               SizeType dt_step, bool use_box_smearing, std::string_view mode,
+               int nthreads, SizeType nbeams, std::string_view backend,
+               int device, bool fractional_delays,
+               const py::object& kill_mask) {
+                const auto mask = extract_kill_mask(kill_mask);
+                const py::gil_scoped_release release;
+                return FDMTFFT::estimate_minimum_memory(
+                    f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
+                    dt_step, use_box_smearing, mode,
+                    make_exec(backend, nthreads, device), nbeams,
+                    fractional_delays, mask);
+            },
+            "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a, "dt_max"_a,
+            "dt_min"_a = 0, "dt_step"_a = 1, "use_box_smearing"_a = true,
+            "mode"_a = "valid", "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
+            "backend"_a = "cpu", "device"_a = 0, "fractional_delays"_a = true,
+            "kill_mask"_a = py::none(),
+            R"doc(
+            The smallest configuration of these arguments: what
+            :meth:`estimate_memory` returns at the smallest
+            ``max_memory_bytes`` an ``FDMTFFT`` can be built with (the
+            result's ``max_memory_bytes``; one byte less raises
+            :class:`MemoryBudgetError`).
+            )doc")
+        .def_static(
+            "estimate_minimum_memory",
+            [](float f_min, float f_max, SizeType nchans, SizeType nsamps,
+               float tsamp, const py::object& dt_grid, const py::object& dt_arr,
+               const py::object& dm_grid, const py::object& dm_arr,
+               bool use_box_smearing, std::string_view mode, int nthreads,
+               SizeType nbeams, std::string_view backend, int device,
+               bool fractional_delays, const py::object& kill_mask) {
+                const auto [type, obj] =
+                    resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
+                const auto exec = make_exec(backend, nthreads, device);
+                const auto mask = extract_kill_mask(kill_mask);
+                if (type == CustomGridType::kDt) {
+                    const auto dt_grid_v = extract_dt_grid(obj);
+                    const py::gil_scoped_release release;
+                    return FDMTFFT::estimate_minimum_memory(
+                        f_min, f_max, nchans, nsamps, tsamp, dt_grid_v,
+                        use_box_smearing, mode, exec, nbeams,
+                        fractional_delays, mask);
+                }
+                const auto dm_grid_v = extract_dm_grid(obj);
+                const py::gil_scoped_release release;
+                return FDMTFFT::estimate_minimum_memory(
+                    f_min, f_max, nchans, nsamps, tsamp, dm_grid_v,
+                    use_box_smearing, mode, exec, nbeams, fractional_delays,
+                    mask);
+            },
+            py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
+            py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
+            py::arg("dt_grid") = py::none(), py::arg("dt_arr") = py::none(),
+            py::arg("dm_grid") = py::none(), py::arg("dm_arr") = py::none(),
+            py::arg("use_box_smearing") = true, py::arg("mode") = "valid",
+            py::arg("nthreads") = 1, py::arg("nbeams") = 1,
+            py::arg("backend") = "cpu", py::arg("device") = 0,
+            py::arg("fractional_delays") = true,
+            py::arg("kill_mask")         = py::none())
+        .def_static(
+            "estimate_minimum_memory",
+            [](const FDMTPlan& plan, bool use_box_smearing, int nthreads,
+               SizeType nbeams, std::string_view backend, int device,
+               bool fractional_delays, const py::object& kill_mask) {
+                const auto mask = extract_kill_mask(kill_mask);
+                const py::gil_scoped_release release;
+                return FDMTFFT::estimate_minimum_memory(
+                    plan, use_box_smearing,
+                    make_exec(backend, nthreads, device), nbeams,
+                    fractional_delays, mask);
+            },
+            "plan"_a, py::kw_only(), "use_box_smearing"_a = true,
+            "nthreads"_a = 1, "nbeams"_a = 1, "backend"_a = "cpu",
+            "device"_a = 0, "fractional_delays"_a = true,
+            "kill_mask"_a = py::none())
         .def_property_readonly(
             "memory_usage", &FDMTFFT::get_memory_usage,
             "Engine-owned buffers in bytes (:class:`FDMTMemoryUsage`), "
             "excluding the caller's input and DM-time output.")
+        .def_property_readonly(
+            "max_memory_bytes", &FDMTFFT::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly(
+            "chunk_nsamps", &FDMTFFT::get_chunk_nsamps,
+            "Output samples per overlap-save segment of execute().")
+        .def_property_readonly(
+            "selected_path", &FDMTFFT::selected_path,
+            "Transform path chosen for this instance.")
         .def_property_readonly(
             "backend",
             [](const FDMTFFT& fdmt) {
@@ -1733,7 +1827,8 @@ void bind_fdmt(py::module_& mod) {
                     in_span.data(), in_span.size_bytes(), out,
                     [&](std::span<float> dmt) {
                         fdmt.execute_time_major(in_span, nbits, dmt);
-                    });
+                    },
+                    "execute_time_major");
             },
             py::arg("filterbank_packed").noconvert(), py::kw_only(),
             py::arg("nbits"), py::arg("out") = py::none(),
@@ -1831,21 +1926,24 @@ void bind_fdmt(py::module_& mod) {
             py::arg("waterfall").noconvert(), py::kw_only(),
             py::arg("out") = py::none(),
             R"doc(
-            Run the FFT-domain FDMT transform.
+            Run the FFT-domain FDMT transform on float32 or packed low-bit
+            input, in host or device memory.
 
             Parameters
             ----------
-            waterfall : numpy.ndarray, dtype float32
-                C-contiguous ``(nchans, nsamps)`` or
-                ``(nbeams, nchans, nsamps)``.
-            out : numpy.ndarray, optional
+            waterfall : numpy.ndarray or device array
+                C-contiguous float32 ``(nchans, nsamps)`` or
+                ``(nbeams, nchans, nsamps)``; packed uint8 requires ``nbits=``.
+                On GPU backends, device arrays (DLPack / CUDA array interface)
+                execute asynchronously on keyword-only ``stream``.
+            out : numpy.ndarray or device array, optional
                 Writeable C-contiguous float32 buffer of at least
                 ``nbeams * plan.dmt_size`` elements, reused instead of
                 allocating a new one per call.
 
             Returns
             -------
-            numpy.ndarray
+            numpy.ndarray or device array
                 ``(n_delays, n_times)`` or ``(nbeams, n_delays, n_times)``.
             )doc")
         .def(
@@ -2037,9 +2135,9 @@ void bind_fdmt(py::module_& mod) {
         .def("reset_history", &FDMTFFT::reset_history,
              py::call_guard<py::gil_scoped_release>())
         .def("history_state_size", &FDMTFFT::history_state_size,
-             "Floats of the valid-mode streaming history (0 in full and roll "
-             "mode); the layout (beam, channel, sample) is the same on every "
-             "backend.")
+             "Floats of the valid-mode streaming history (16-float validated "
+             "header + nbeams * nchans * overlap; 0 in full and roll mode). "
+             "Portable across backends.")
         .def(
             "save_history",
             [](const FDMTFFT& fdmt) {

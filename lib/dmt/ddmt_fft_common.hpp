@@ -195,14 +195,11 @@ private:
                     }
                     ++j;
                 }
-                if (!fits(i, j)) {
-                    SizeType lo = i + 1; // always fits (two points)
-                    SizeType hi = j;     // does not fit
-                    while (hi - lo > 1) {
-                        const SizeType mid       = lo + ((hi - lo) / 2);
-                        (fits(i, mid) ? lo : hi) = mid;
-                    }
-                    j = lo;
+                // Backward scan from j: endpoint-line tolerance fits(i, mid)
+                // can be non-monotonic under float rounding jitter, so binary
+                // search can discard the longest valid prefix.
+                while (j > i + 1 && !fits(i, j)) {
+                    --j;
                 }
             }
             UniformRun r{.begin = i, .count = j - i + 1, .dm0 = dm[i]};

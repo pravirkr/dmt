@@ -27,6 +27,7 @@
 #include "dmt/fdmt_fft_tree.hpp"
 #include "dmt/fdmt_tree.hpp"
 #include "dmt/fft.hpp"
+#include "dmt/fourier_history.hpp"
 #include "dmt/logging.hpp"
 #include "dmt/modes.hpp"
 #include "dmt/planned_vector.hpp"
@@ -77,18 +78,128 @@ using fft_cpu::cscale;
 using fft_cpu::Source;
 using utils::FFTVector;
 
-// Bins per tile: one AVX-512 register (two AVX2, four NEON) per component
-// and one 128-byte cache line (ARM64) per tree node. 8, 16 and 32 measure
-// the same for integer delays on an ARM64 (NEON) machine (the tree is not
-// the bottleneck);
-// wider tiles amortise the per-merge phasor set-up of fractional delays.
-constexpr int kTile        = 16;
+// Bins per tile: 64 bins = 4 AVX-512 (8 AVX2, 16 NEON) vectors per component.
+// Cuts forward/root scatter TLB misses 4x and amortises per-op 16-lane
+// fractional anchor sincos across 4 register-resident vector steps.
+constexpr int kTile        = 64;
 constexpr SizeType kTileFl = 2 * kTile;
-// Largest per-group level slice (tree nodes) kept in L1-sized scratch by the
-// depth-first lower levels: 128 * 16 bins * 8 B = 16 KB per buffer.
-constexpr SizeType kMaxSlice = 2048 / kTile;
+// Largest per-group level slice (tree nodes) kept in L2 scratch by the
+// depth-first lower levels: 512 * 64 bins * 8 B = 256 KB per buffer (fits in
+// every modern CPU's L2 cache and fuses 3 extra tree levels on wide plans).
+constexpr SizeType kMaxSlice = 512;
 // Channels per forward-FFT task (see forward()): their rows stay in L2.
 constexpr SizeType kFwdBatch = 8;
+
+inline std::uint64_t phase_inc_u64(double shift, SizeType n_fft) noexcept {
+    const double t = simd::wrap_turns(-shift / static_cast<double>(n_fft));
+    constexpr double kScale = 18446744073709551616.0; // 2^64
+    const double scaled     = std::nearbyint(t * kScale);
+    if (scaled <= -9223372036854775808.0) {
+        return std::uint64_t{1} << 63U;
+    }
+    return static_cast<std::uint64_t>(static_cast<std::int64_t>(scaled));
+}
+
+// Compute 16-lane anchor phasor W^(s * (k0 + j)) via exact uint64 wrap for k0
+// truncated to pure 32-bit integer turns inside the SIMD loop, then fuse
+// 4x16-bin complex multiply-add with register-resident w16 rotation.
+inline void cmadd_frac(float* __restrict__ out,
+                       const float* __restrict__ tail,
+                       const float* __restrict__ head,
+                       std::uint64_t inc,
+                       ComplexType w16,
+                       SizeType k0) noexcept {
+    constexpr float kTurnScale32 = 2.3283064365386963e-10F; // 2^-32
+    const std::uint64_t base     = static_cast<std::uint64_t>(k0) * inc;
+    const auto b32               = static_cast<std::uint32_t>(base >> 32U);
+    const auto i32 =
+        static_cast<std::uint32_t>((inc + (std::uint64_t{1} << 31U)) >> 32U);
+    alignas(64) float pr[16];
+    alignas(64) float pi[16];
+#pragma omp simd
+    for (int j = 0; j < 16; ++j) {
+        const auto ph = static_cast<std::int32_t>(
+            b32 + (static_cast<std::uint32_t>(j) * i32));
+        simd::sincos_turns(static_cast<float>(ph) * kTurnScale32, pi[j], pr[j]);
+    }
+    const float wr = w16.real();
+    const float wi = w16.imag();
+#pragma GCC unroll 4
+    for (int s = 0; s < kTile; s += 16) {
+#pragma omp simd
+        for (int j = 0; j < 16; ++j) {
+            const int idx    = s + j;
+            const float hr   = head[idx];
+            const float hi   = head[kTile + idx];
+            const float cr   = pr[j];
+            const float ci   = pi[j];
+            out[idx]         = tail[idx] + ((hr * cr) - (hi * ci));
+            out[kTile + idx] = tail[kTile + idx] + ((hr * ci) + (hi * cr));
+        }
+        if (s + 16 < kTile) {
+#pragma omp simd
+            for (int j = 0; j < 16; ++j) {
+                const float cr = pr[j];
+                const float ci = pi[j];
+                pr[j]          = (cr * wr) - (ci * wi);
+                pi[j]          = (cr * wi) + (ci * wr);
+            }
+        }
+    }
+}
+
+inline void cmadd_level1_frac(float* __restrict__ out,
+                              const float* __restrict__ xt,
+                              const float* __restrict__ wt,
+                              const float* __restrict__ xh,
+                              const float* __restrict__ wh,
+                              std::uint64_t inc,
+                              ComplexType w16,
+                              SizeType k0) noexcept {
+    constexpr float kTurnScale32 = 2.3283064365386963e-10F; // 2^-32
+    const std::uint64_t base     = static_cast<std::uint64_t>(k0) * inc;
+    const auto b32               = static_cast<std::uint32_t>(base >> 32U);
+    const auto i32 =
+        static_cast<std::uint32_t>((inc + (std::uint64_t{1} << 31U)) >> 32U);
+    alignas(64) float pr[16];
+    alignas(64) float pi[16];
+#pragma omp simd
+    for (int j = 0; j < 16; ++j) {
+        const auto ph = static_cast<std::int32_t>(
+            b32 + (static_cast<std::uint32_t>(j) * i32));
+        simd::sincos_turns(static_cast<float>(ph) * kTurnScale32, pi[j], pr[j]);
+    }
+    const float wr = w16.real();
+    const float wi = w16.imag();
+#pragma GCC unroll 4
+    for (int s = 0; s < kTile; s += 16) {
+#pragma omp simd
+        for (int j = 0; j < 16; ++j) {
+            const int idx = s + j;
+            const float tr =
+                (xt[idx] * wt[idx]) - (xt[kTile + idx] * wt[kTile + idx]);
+            const float ti =
+                (xt[idx] * wt[kTile + idx]) + (xt[kTile + idx] * wt[idx]);
+            const float hr =
+                (xh[idx] * wh[idx]) - (xh[kTile + idx] * wh[kTile + idx]);
+            const float hi =
+                (xh[idx] * wh[kTile + idx]) + (xh[kTile + idx] * wh[idx]);
+            const float cr   = pr[j];
+            const float ci   = pi[j];
+            out[idx]         = tr + ((hr * cr) - (hi * ci));
+            out[kTile + idx] = ti + ((hr * ci) + (hi * cr));
+        }
+        if (s + 16 < kTile) {
+#pragma omp simd
+            for (int j = 0; j < 16; ++j) {
+                const float cr = pr[j];
+                const float ci = pi[j];
+                pr[j]          = (cr * wr) - (ci * wi);
+                pi[j]          = (cr * wi) + (ci * wr);
+            }
+        }
+    }
+}
 
 // Slides the overlap window of one channel (row `row` of `src`) forward by
 // the block.
@@ -182,12 +293,21 @@ public:
           m_nsamps(plan.get_nsamps()),
           m_nbeams(cfg.nbeams),
           m_nthreads(std::max(1, cfg.exec.nthreads)),
+          m_tree_threads(
+              cfg.max_slab_bins > 0
+                  ? std::min(
+                        std::max(1, cfg.exec.nthreads),
+                        std::max(1, static_cast<int>(cfg.max_slab_bins / 16)))
+                  : std::max(1, cfg.exec.nthreads)),
           m_use_box_smearing(cfg.use_box_smearing),
           m_mode(cfg.mode),
           m_frac(cfg.fractional_delays),
           m_kill(cfg.kill_mask),
           m_max_segment(cfg.max_segment),
+          m_max_dm_batch(cfg.max_dm_batch),
           m_search(cfg.search),
+          m_search_nbits(cfg.search_nbits),
+          m_search_mean(cfg.search_mean),
           m_plan(&plan) {
         // Deferred: the working buffers are sized, not allocated, until
         // allocate() (the plan tables are built).
@@ -202,6 +322,7 @@ public:
         }
         const auto planned = memory_usage();
         m_deferred.materialize();
+        parallel_first_touch();
         m_geo->build();
         fill_tables();
         const auto got = memory_usage();
@@ -243,20 +364,31 @@ public:
         check_buffers(m_nbeams * m_nchans * m_nsamps, dmt,
                       "execute_time_major");
         m_unpacked.resize(m_nbeams * m_nchans * m_nsamps);
-        const auto n = static_cast<std::int64_t>(m_nbeams * m_nsamps);
+        constexpr SizeType kTB = 32;
+        const auto n_blocks =
+            static_cast<std::int64_t>(m_nbeams * ((m_nsamps + kTB - 1) / kTB));
+        const SizeType t_blocks = (m_nsamps + kTB - 1) / kTB;
 #pragma omp parallel num_threads(m_nthreads)
         {
-            std::vector<float> spectrum(m_nchans);
+            std::vector<float> tile(kTB * m_nchans);
 #pragma omp for schedule(static)
-            for (std::int64_t i = 0; i < n; ++i) {
-                const auto b = static_cast<SizeType>(i) / m_nsamps;
-                const auto t = static_cast<SizeType>(i) % m_nsamps;
-                bit_pack_utils::unpack_row(
-                    packed.data() + (((b * m_nsamps) + t) * samp_bytes), nbits,
-                    m_nchans, spectrum.data());
-                float* dst = m_unpacked.data() + (b * m_nchans * m_nsamps) + t;
+            for (std::int64_t bi = 0; bi < n_blocks; ++bi) {
+                const auto b  = static_cast<SizeType>(bi) / t_blocks;
+                const auto t0 = (static_cast<SizeType>(bi) % t_blocks) * kTB;
+                const auto nt = std::min(kTB, m_nsamps - t0);
+                for (SizeType dt = 0; dt < nt; ++dt) {
+                    bit_pack_utils::unpack_row(
+                        packed.data() +
+                            (((b * m_nsamps) + t0 + dt) * samp_bytes),
+                        nbits, m_nchans, tile.data() + (dt * m_nchans));
+                }
+                float* base =
+                    m_unpacked.data() + (b * m_nchans * m_nsamps) + t0;
                 for (SizeType c = 0; c < m_nchans; ++c) {
-                    dst[c * m_nsamps] = spectrum[c];
+                    float* dst = base + (c * m_nsamps);
+                    for (SizeType dt = 0; dt < nt; ++dt) {
+                        dst[dt] = tile[(dt * m_nchans) + c];
+                    }
                 }
             }
         }
@@ -282,9 +414,68 @@ public:
                 "FDMTFFT::execute_search: expected {} samples, got {}",
                 m_nbeams * m_nchans * m_nsamps, waterfall.size()));
         }
-        const auto src     = float_source(waterfall);
+        const auto src = float_source(waterfall);
+        run_search_source(src, sink);
+    }
+
+    void execute_search(std::span<const uint8_t> packed,
+                        SizeType nbits,
+                        detail::FDMTSearchSink& sink) override {
+        if (m_mode != FDMTMode::kValid) {
+            throw std::logic_error("FDMTFFT: search requires valid mode");
+        }
+        check_nbits(nbits, "execute_search");
+        const auto row_bytes =
+            bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
+        if (packed.size() != m_nbeams * m_nchans * row_bytes) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTFFT::execute_search: expected {} packed bytes, got {}",
+                m_nbeams * m_nchans * row_bytes, packed.size()));
+        }
+        const Source src{.p         = packed.data(),
+                         .row_bytes = row_bytes,
+                         .nbits     = nbits,
+                         .nsamps    = m_nsamps,
+                         .n_valid   = m_valid_nsamps,
+                         .bias      = m_search_mean};
+        run_search_source(src, sink);
+    }
+
+    [[nodiscard]] SizeType search_nbits() const noexcept override {
+        return m_search ? m_search_nbits : SizeType{32};
+    }
+
+    [[nodiscard]] bool search_zero_supported() const noexcept override {
+        return true;
+    }
+
+    void execute_search_zero(detail::FDMTSearchSink& sink) override {
+        if (m_mode != FDMTMode::kValid) {
+            throw std::logic_error("FDMTFFT: search requires valid mode");
+        }
+        const SizeType saved = m_valid_nsamps;
+        struct Guard {
+            SizeType& slot;
+            SizeType prev;
+            ~Guard() { slot = prev; }
+        } guard{m_valid_nsamps, saved};
+        m_valid_nsamps = 0;
+        const Source zero_src{.f = nullptr, .nsamps = m_nsamps, .n_valid = 0};
+        run_search_source(zero_src, sink);
+    }
+
+    [[nodiscard]] std::string selected_path() const override {
+        if (m_dm_batch < m_ndms) {
+            return fmt::format("fft-{} (seg={}, dm_batch={})",
+                               m_frac ? "frac" : "int", m_seg_hop, m_dm_batch);
+        }
+        return fmt::format("fft-{} (seg={})", m_frac ? "frac" : "int",
+                           m_seg_hop);
+    }
+
+    void run_search_source(const Source& src, detail::FDMTSearchSink& sink) {
         const auto latency = m_geom.latency;
-        m_search_rows.resize(m_ndms * m_seg_hop);
+        m_search_rows.resize(m_dm_batch * m_seg_hop);
         for (SizeType b = 0; b < m_nbeams; ++b) {
             for (SizeType seg = 0; seg < m_nseg; ++seg) {
                 const auto o0  = seg * m_seg_hop;
@@ -298,21 +489,35 @@ public:
                     continue; // all before stream sample 0
                 }
                 forward(src, b, seg);
-                run_tiles();
-                inverse_rows(drop, cnt - drop);
-                const detail::FDMTSearchInput input{
-                    .state             = m_search_rows.data(),
-                    .row_stride        = m_seg_hop,
-                    .beam_stride       = 0,
-                    .nsamps            = cnt - drop,
-                    .sample_begin      = pos + drop - latency,
-                    .materialized_root = true,
-                    .beam_begin        = b,
-                    .beam_count        = 1,
-                };
-                sink.consume(m_plan->get_niters(), input);
+                for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
+                    const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
+                    run_tiles(dm0, nd);
+                    inverse_rows(drop, cnt - drop, nd);
+                    const detail::FDMTSearchInput input{
+                        .state             = m_search_rows.data(),
+                        .row_stride        = m_seg_hop,
+                        .beam_stride       = 0,
+                        .nsamps            = cnt - drop,
+                        .sample_begin      = pos + drop - latency,
+                        .materialized_root = true,
+                        .beam_begin        = b,
+                        .beam_count        = 1,
+                        .row_begin         = dm0,
+                        .row_count         = nd,
+                    };
+                    sink.consume(m_plan->get_niters(), input);
+                }
             }
             update_overlap(src, b);
+        }
+        if (compact_overlap() && m_overlap_len > 0 && m_nsamps > 0) {
+            m_overlap_head = m_nsamps >= m_overlap_len
+                                 ? SizeType{0}
+                                 : (m_overlap_head + m_nsamps) % m_overlap_len;
+            const SizeType n_val = std::min(m_nsamps, src.n_valid);
+            if (n_val < m_nsamps) {
+                m_eof_pos = std::min(m_eof_pos, m_search_pos + n_val);
+            }
         }
         m_search_pos += m_nsamps;
     }
@@ -333,22 +538,23 @@ public:
                      m_deferred.size(w.buf_b) + m_deferred.size(w.s0) +
                      m_deferred.size(w.s1) + m_deferred.size(w.p)) *
                         sizeof(float) +
-                    (m_deferred.size(w.cplx) + m_deferred.size(w.batch) +
-                     m_deferred.size(w.anchor)) *
+                    (m_deferred.size(w.cplx) + m_deferred.size(w.batch)) *
                         sizeof(ComplexType);
         }
-        return {.plan =
-                    (m_deferred.size(m_r_table) + m_deferred.size(m_frac_r)) *
-                        sizeof(float) +
-                    m_frac_s.size() * sizeof(double) +
-                    (m_geo ? m_geo->twiddle_bytes() : 0) +
-                    (m_step_geo ? m_step_geo->twiddle_bytes() : 0),
+        return {.plan  = (m_deferred.size(m_r_table) * sizeof(float)) +
+                         (m_deferred.size(m_frac_inc) * sizeof(std::uint64_t)) +
+                         (m_deferred.size(m_frac_w16) * sizeof(ComplexType)) +
+                         (m_frac_s.size() * sizeof(double)) +
+                         (m_geo ? m_geo->twiddle_bytes() : 0) +
+                         (m_step_geo ? m_step_geo->twiddle_bytes() : 0),
                 .state = (m_deferred.size(m_spectra) + m_step_overlap.size()) *
                              sizeof(float) +
                          (m_deferred.size(m_out_spec) + m_step_spectra.size() +
                           m_state_a.size() + m_state_b.size()) *
                              sizeof(ComplexType),
-                .history   = m_deferred.size(m_overlap) * sizeof(float),
+                .history = (m_deferred.size(m_overlap) * sizeof(float)) +
+                           (m_deferred.size(m_overlap_u8) * sizeof(uint8_t)) +
+                           (m_deferred.size(m_overlap_u16) * sizeof(uint16_t)),
                 .workspace = work,
                 .output    = m_nbeams * m_plan->get_dmt_size() * sizeof(float)};
     }
@@ -464,23 +670,60 @@ public:
 
     void reset_history() noexcept override {
         std::ranges::fill(m_overlap, 0.0F);
-        m_search_pos = 0;
+        std::ranges::fill(m_overlap_u8, uint8_t{0});
+        std::ranges::fill(m_overlap_u16, uint16_t{0});
+        m_overlap_head = 0;
+        m_search_pos   = 0;
+        m_eof_pos      = std::numeric_limits<uint64_t>::max();
         // Abandons any unfinished stepper block along with its stream.
         m_is_initialized = false;
         m_view_valid     = false;
     }
 
     [[nodiscard]] SizeType history_state_size() const noexcept override {
-        return m_overlap.size();
+        return m_overlap_len == 0
+                   ? 0
+                   : detail::kFourierHistHeaderFloats + m_overlap.size();
     }
     void save_history(std::span<float> out) const override {
         check_previous_block_finished();
         check_history(out.size(), "save_history");
-        std::ranges::copy(m_overlap, out.begin());
+        if (out.empty()) {
+            return;
+        }
+        detail::write_fourier_history_header(
+            out.first(detail::kFourierHistHeaderFloats),
+            detail::kFDMTFFTHistMagic, m_hist_hash, m_search_pos);
+        auto payload = out.subspan(detail::kFourierHistHeaderFloats);
+        if (m_kill.empty()) {
+            std::ranges::copy(m_overlap, payload.begin());
+            return;
+        }
+        for (SizeType b = 0; b < m_nbeams; ++b) {
+            for (SizeType c = 0; c < m_nchans; ++c) {
+                const SizeType off = ((b * m_nchans) + c) * m_overlap_len;
+                if (m_kill[c] == 0) {
+                    std::fill_n(payload.data() + off, m_overlap_len, 0.0F);
+                } else {
+                    std::copy_n(m_overlap.data() + off, m_overlap_len,
+                                payload.data() + off);
+                }
+            }
+        }
     }
     void load_history(std::span<const float> in) override {
         check_history(in.size(), "load_history");
-        std::ranges::copy(in, m_overlap.begin());
+        if (in.empty()) {
+            m_is_initialized = false;
+            m_view_valid     = false;
+            return;
+        }
+        const uint64_t pos = detail::check_fourier_history_header(
+            in.first(detail::kFourierHistHeaderFloats),
+            detail::kFDMTFFTHistMagic, m_hist_hash, 0, false, "FDMTFFT");
+        const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
+        std::ranges::copy(payload, m_overlap.begin());
+        m_search_pos     = pos;
         m_is_initialized = false;
         m_view_valid     = false;
     }
@@ -494,23 +737,23 @@ private:
     // Per-thread scratch. The tile buffers are split-layout rows of kTileFl
     // floats.
     struct Workspace {
-        FFTVector<float> time;         // one real row (longest transform)
-        FFTVector<ComplexType> cplx;   // one complex row (widest spectrum)
-        FFTVector<ComplexType> batch;  // kFwdBatch complex rows (execute)
-        FFTVector<float> q;            // phasors, (max_s + 1) tiles
-        FFTVector<float> w0;           // level-0 windows, (dt0_max + 1) tiles
-        FFTVector<float> buf_a;        // upper tree state, m_upper_max tiles
-        FFTVector<float> buf_b;        // upper tree state, m_upper_max tiles
-        FFTVector<float> s0;           // group-local state, m_slice_max tiles
-        FFTVector<float> s1;           // group-local state, m_slice_max tiles
-        FFTVector<ComplexType> anchor; // fractional: W^(s * k0) per merge op
-        FFTVector<float> p;            // fractional: one phasor tile
+        FFTVector<float> time;        // one real row (longest transform)
+        FFTVector<ComplexType> cplx;  // one complex row (widest spectrum)
+        FFTVector<ComplexType> batch; // kFwdBatch complex rows (execute)
+        FFTVector<float> q;           // phasors, (max_s + 1) tiles
+        FFTVector<float> w0;          // level-0 windows, (dt0_max + 1) tiles
+        FFTVector<float> buf_a;       // upper tree state, m_upper_max tiles
+        FFTVector<float> buf_b;       // upper tree state, m_upper_max tiles
+        FFTVector<float> s0;          // group-local state, m_slice_max tiles
+        FFTVector<float> s1;          // group-local state, m_slice_max tiles
+        FFTVector<float> p;           // fractional: one phasor tile
     };
 
     SizeType m_nchans;
     SizeType m_nsamps;
     SizeType m_nbeams;
     int m_nthreads;
+    int m_tree_threads;
     bool m_use_box_smearing;
     std::vector<float> m_box_wf; // level-0 box-mean weights by |dt|
     // chan_dm plans: the distinct level-0 windows, which
@@ -520,7 +763,12 @@ private:
     bool m_frac;                 // exact merge delays
     std::vector<uint8_t> m_kill; // per channel, 1 = keep (empty: all)
     SizeType m_max_segment;      // transform length cap (0: none)
+    SizeType m_max_dm_batch{0};  // DM batch cap (0: all DMs at once)
+    SizeType m_dm_batch{1};      // active DM batch width
     bool m_search;               // allocate the search rows up front
+    SizeType m_search_nbits{32}; // packed bit depth for fused boxcar search
+    float m_search_mean{0.0F};   // mean subtracted from packed search codes
+    uint64_t m_eof_pos{std::numeric_limits<uint64_t>::max()};
     // Samples per row that are data (execute_tail()); later ones read zero.
     SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
 
@@ -528,13 +776,15 @@ private:
     fdmt_fft::Geometry m_geom;     // single-transform geometry
     SizeType m_q_max{};            // largest integer shift in the Q table
     // Fractional delays: MergeOp::delay is an op id into these.
-    std::vector<double> m_frac_s; // exact shift per merge op
-    FFTVector<float> m_frac_r;    // W^(s * j), j < kTile, per op (tiles)
+    std::vector<double> m_frac_s;          // exact shift per merge op
+    std::vector<std::uint64_t> m_frac_inc; // -s / N in 2^-64 turns
+    std::vector<ComplexType> m_frac_w16;   // W^(16 * s) per merge op
     SizeType m_ndms{};
     SizeType m_max_s{};
     SizeType m_dt0_max{};
     SizeType m_max_coords{};
     SizeType m_overlap_len{};
+    uint64_t m_hist_hash{0};
     SizeType m_nsamps_out{};
     uint64_t m_search_pos{};          // execute_search(): stream position
     std::vector<float> m_search_rows; // execute_search(): one segment
@@ -568,9 +818,12 @@ private:
     // Tile-major split layout [n_tiles][nchans][kTileFl]: one tile's input
     // is a single stream.
     FFTVector<float> m_spectra;
-    // Interleaved DM rows [ndms][bins_stride], the inverse FFT's input.
+    // Interleaved DM rows [dm_batch][bins_stride], the inverse FFT's input.
     FFTVector<ComplexType> m_out_spec;
     std::vector<float> m_overlap;
+    std::vector<uint8_t> m_overlap_u8;
+    std::vector<uint16_t> m_overlap_u16;
+    SizeType m_overlap_head{0};
     std::vector<float> m_unpacked; // time-major input, channel-major
     std::vector<Workspace> m_ws;
     /// Working buffers a deferred construction sized for allocate().
@@ -597,6 +850,9 @@ private:
     void initialize() {
         const auto& plan_c = m_plan->get_container();
         m_ndms             = m_plan->get_dmt_ndms();
+        m_dm_batch         = (m_max_dm_batch > 0 && m_max_dm_batch < m_ndms)
+                                 ? m_max_dm_batch
+                                 : m_ndms;
         m_max_s            = m_plan->get_max_shift();
         m_dt0_max          = plan_c.state_shape[0].dt_max;
         // Level-0 box-mean weights w(s + 1) * 2^-b by |dt| = s, the FDMT's
@@ -613,6 +869,9 @@ private:
         m_geom        = fdmt_fft::make_geometry(*m_plan, m_mode, m_frac,
                                                 m_use_box_smearing);
         m_overlap_len = m_geom.overlap;
+        m_hist_hash   = detail::fdmt_fft_history_hash(
+            *m_plan, m_nbeams, m_use_box_smearing, m_frac, m_geom.overlap,
+            m_geom.guard, m_geom.latency);
         m_nsamps_out  = m_plan->get_dmt_nsamps();
         m_single_skip = m_geom.skip;
         if (m_mode == FDMTMode::kValid && m_nsamps_out != m_nsamps) {
@@ -636,44 +895,96 @@ private:
         const auto& g = *m_geo;
         m_deferred.assign(m_r_table, (m_q_max + 1) * kTileFl, 0.0F);
         if (m_frac) {
-            m_deferred.assign(m_frac_r, m_frac_s.size() * kTileFl, 0.0F);
+            m_deferred.assign(m_frac_inc, m_frac_s.size(), std::uint64_t{0});
+            m_deferred.assign(m_frac_w16, m_frac_s.size(), ComplexType{});
         }
         if (!m_deferred.deferring()) {
             fill_tables();
         }
         m_deferred.assign(m_spectra, g.n_tiles * m_nchans * kTileFl, 0.0F);
-        m_deferred.assign(m_out_spec, m_ndms * g.bins_stride, ComplexType{});
+        m_deferred.assign(m_out_spec, m_dm_batch * g.bins_stride,
+                          ComplexType{});
         if (m_mode == FDMTMode::kValid) {
-            m_deferred.assign(m_overlap, m_nbeams * m_nchans * m_overlap_len,
-                              0.0F);
+            const SizeType ov_elems = m_nbeams * m_nchans * m_overlap_len;
+            if (m_search && m_search_nbits <= 8) {
+                m_deferred.assign(m_overlap_u8, ov_elems, uint8_t{0});
+            } else if (m_search && m_search_nbits == 16) {
+                m_deferred.assign(m_overlap_u16, ov_elems, uint16_t{0});
+            } else {
+                m_deferred.assign(m_overlap, ov_elems, 0.0F);
+            }
         }
         if (m_search && m_mode == FDMTMode::kValid) {
-            // One segment of DM rows for execute_search(); counted by
+            // One segment of DM-batch rows for execute_search(); counted by
             // memory_usage() from construction (the boxcar's budget).
-            m_deferred.assign(m_search_rows, m_ndms * m_seg_hop, 0.0F);
+            m_deferred.assign(m_search_rows, m_dm_batch * m_seg_hop, 0.0F);
         }
 
         // Pad bins [n_bins, bins_stride) of the per-thread rows are never
         // written by FFTW and stay zero; tiles read them harmlessly.
         m_ws.resize(static_cast<SizeType>(m_nthreads));
-        for (auto& ws : m_ws) {
+        for (SizeType ti = 0; ti < m_ws.size(); ++ti) {
+            auto& ws = m_ws[ti];
             m_deferred.assign(ws.time, utils::fft_row_stride<float>(g.n_fft),
                               0.0F);
             m_deferred.assign(ws.cplx, g.bins_stride, ComplexType{});
             m_deferred.assign(ws.batch, kFwdBatch * g.bins_stride,
                               ComplexType{});
-            m_deferred.assign(ws.q, (m_q_max + 1) * kTileFl, 0.0F);
-            m_deferred.assign(ws.anchor, m_frac ? m_frac_s.size() : 0,
-                              ComplexType{});
-            m_deferred.assign(ws.p, kTileFl, 0.0F);
-            m_deferred.assign(
-                ws.w0,
-                (m_l0_win.empty() ? m_dt0_max + 1 : m_l0_win.size()) * kTileFl,
-                0.0F);
-            m_deferred.assign(ws.buf_a, m_upper_max * kTileFl, 0.0F);
-            m_deferred.assign(ws.buf_b, m_upper_max * kTileFl, 0.0F);
-            m_deferred.assign(ws.s0, m_slice_max * kTileFl, 0.0F);
-            m_deferred.assign(ws.s1, m_slice_max * kTileFl, 0.0F);
+            if (static_cast<int>(ti) < m_tree_threads) {
+                m_deferred.assign(ws.q, (m_q_max + 1) * kTileFl, 0.0F);
+                m_deferred.assign(ws.p, kTileFl, 0.0F);
+                m_deferred.assign(
+                    ws.w0,
+                    (m_l0_win.empty() ? m_dt0_max + 1 : m_l0_win.size()) *
+                        kTileFl,
+                    0.0F);
+                m_deferred.assign(ws.buf_a, m_upper_max * kTileFl, 0.0F);
+                m_deferred.assign(ws.buf_b, m_upper_max * kTileFl, 0.0F);
+                m_deferred.assign(ws.s0, m_slice_max * kTileFl, 0.0F);
+                m_deferred.assign(ws.s1, m_slice_max * kTileFl, 0.0F);
+            }
+        }
+        if (!m_deferred.deferring()) {
+            parallel_first_touch();
+        }
+    }
+
+    void parallel_first_touch() {
+        if (m_nthreads <= 1) {
+            return;
+        }
+        if (!m_spectra.empty()) {
+            const auto n = static_cast<std::int64_t>(m_spectra.size());
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+            for (std::int64_t i = 0; i < n; i += 1024) {
+                m_spectra[static_cast<SizeType>(i)] = 0.0F;
+            }
+        }
+        if (!m_out_spec.empty()) {
+            const auto n = static_cast<std::int64_t>(m_out_spec.size());
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+            for (std::int64_t i = 0; i < n; i += 512) {
+                m_out_spec[static_cast<SizeType>(i)] = ComplexType{};
+            }
+        }
+        if (!m_overlap.empty()) {
+            const auto n = static_cast<std::int64_t>(m_overlap.size());
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+            for (std::int64_t i = 0; i < n; i += 1024) {
+                m_overlap[static_cast<SizeType>(i)] = 0.0F;
+            }
+        } else if (!m_overlap_u8.empty()) {
+            const auto n = static_cast<std::int64_t>(m_overlap_u8.size());
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+            for (std::int64_t i = 0; i < n; i += 4096) {
+                m_overlap_u8[static_cast<SizeType>(i)] = 0;
+            }
+        } else if (!m_overlap_u16.empty()) {
+            const auto n = static_cast<std::int64_t>(m_overlap_u16.size());
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+            for (std::int64_t i = 0; i < n; i += 2048) {
+                m_overlap_u16[static_cast<SizeType>(i)] = 0;
+            }
         }
     }
 
@@ -690,17 +1001,14 @@ private:
                 r[kTile + j] = w.imag();
             }
         }
-        // Per merge: W^(s * j) for j < kTile, exact in double.
-        for (SizeType op = 0; op < m_frac_r.size() / kTileFl; ++op) {
-            for (SizeType j = 0; j < static_cast<SizeType>(kTile); ++j) {
-                const double a =
-                    -2.0 * std::numbers::pi *
-                    simd::wrap_turns(m_frac_s[op] * static_cast<double>(j) /
-                                     static_cast<double>(g.n_fft));
-                m_frac_r[(op * kTileFl) + j] = static_cast<float>(std::cos(a));
-                m_frac_r[(op * kTileFl) + kTile + j] =
-                    static_cast<float>(std::sin(a));
-            }
+        // Per merge: exact wrapping 2^-64-turn increment and 16-bin step.
+        const double inv_n = 1.0 / static_cast<double>(g.n_fft);
+        for (SizeType op = 0; op < m_frac_inc.size(); ++op) {
+            m_frac_inc[op]   = phase_inc_u64(m_frac_s[op], g.n_fft);
+            const double a16 = -2.0 * std::numbers::pi *
+                               simd::wrap_turns(m_frac_s[op] * 16.0 * inv_n);
+            m_frac_w16[op]   = ComplexType(static_cast<float>(std::cos(a16)),
+                                           static_cast<float>(std::sin(a16)));
         }
     }
 
@@ -815,15 +1123,23 @@ private:
         // are global, so a staggered merge of two channels needs no group.
         const SizeType deepest =
             std::max<SizeType>(1, m_plan->get_max_fuse_levels());
+        // Keep L2-resident slices (<= kMaxSlice) when upper state is already
+        // modest; for huge high-DM plans where upper >> kMaxSlice, search all
+        // legal fuse depths to minimise total per-thread scratch (upper + sl).
+        SizeType best_cost = std::numeric_limits<SizeType>::max();
         for (SizeType f = 1; f <= deepest; ++f) {
-            if (f > 1 && slice_for(f) > kMaxSlice) {
+            const SizeType sl = f > 1 ? slice_for(f) : SizeType{1};
+            // Prefer slice <= kMaxSlice unless upper is much larger (> 8192).
+            if (f > 1 && sl > kMaxSlice && best_upper <= 8192) {
                 break;
             }
             SizeType upper = 0;
             for (SizeType l = f; l <= niters; ++l) {
                 upper = std::max(upper, plan_c.state_shape[l].ncoords);
             }
-            if (upper < best_upper) {
+            const SizeType cost = upper + sl;
+            if (cost < best_cost) {
+                best_cost  = cost;
                 best_upper = upper;
                 best_f     = f;
             }
@@ -911,10 +1227,10 @@ private:
     }
 
     void check_history(SizeType size, std::string_view what) const {
-        if (size != m_overlap.size()) {
+        if (size != history_state_size()) {
             throw std::invalid_argument(
                 fmt::format("FDMTFFT::{}: expected {} floats, got {}", what,
-                            m_overlap.size(), size));
+                            history_state_size(), size));
         }
     }
 
@@ -949,8 +1265,11 @@ private:
             float* out = dmt.data() + (b * m_ndms * m_nsamps_out);
             for (SizeType seg = 0; seg < m_nseg; ++seg) {
                 forward(src, b, seg);
-                run_tiles();
-                inverse(out, seg);
+                for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
+                    const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
+                    run_tiles(dm0, nd);
+                    inverse(out, seg, dm0, nd);
+                }
             }
             if (m_mode == FDMTMode::kValid) {
                 update_overlap(src, b);
@@ -1005,8 +1324,49 @@ private:
         return m_ws[static_cast<SizeType>(omp_get_thread_num())];
     }
 
+    [[nodiscard]] bool compact_overlap() const noexcept {
+        return m_search && m_search_nbits < 32;
+    }
+
     [[nodiscard]] const float* overlap_row(SizeType beam, SizeType c) const {
         return m_overlap.data() + (((beam * m_nchans) + c) * m_overlap_len);
+    }
+
+    void read_compact_overlap(SizeType src_row,
+                              SizeType k0,
+                              SizeType len,
+                              float* __restrict__ dst) const noexcept {
+        const SizeType lov = m_overlap_len;
+        const SizeType off = src_row * lov;
+        const float bias   = m_search_mean;
+        const auto base_t  = static_cast<std::int64_t>(m_search_pos) -
+                             static_cast<std::int64_t>(lov) +
+                             static_cast<std::int64_t>(k0);
+        if (m_search_nbits <= 8) {
+            const uint8_t* h = m_overlap_u8.data() + off;
+            for (SizeType i = 0; i < len; ++i) {
+                const auto t = base_t + static_cast<std::int64_t>(i);
+                if (t < 0 || static_cast<uint64_t>(t) >= m_eof_pos) {
+                    dst[i] = 0.0F;
+                } else {
+                    dst[i] =
+                        static_cast<float>(h[(m_overlap_head + k0 + i) % lov]) -
+                        bias;
+                }
+            }
+        } else {
+            const uint16_t* h = m_overlap_u16.data() + off;
+            for (SizeType i = 0; i < len; ++i) {
+                const auto t = base_t + static_cast<std::int64_t>(i);
+                if (t < 0 || static_cast<uint64_t>(t) >= m_eof_pos) {
+                    dst[i] = 0.0F;
+                } else {
+                    dst[i] =
+                        static_cast<float>(h[(m_overlap_head + k0 + i) % lov]) -
+                        bias;
+                }
+            }
+        }
     }
 
     // Transform input of segment `seg` of one channel: the samples
@@ -1016,25 +1376,35 @@ private:
                       SizeType src_row,
                       const float* ov,
                       SizeType seg) const {
-        const auto n    = m_geo->n_fft;
-        const auto lov  = (m_mode == FDMTMode::kValid) ? m_overlap_len : 0;
-        const auto z    = m_seg_zeros;
-        const auto p0   = seg * m_seg_hop;
-        const auto part = [&](SizeType begin, SizeType len, const float* src) {
-            // Copy v[begin, begin + len) = src[0, len) where it meets the
-            // segment [p0, p0 + n).
-            const auto lo = std::max(begin, p0);
-            const auto hi = std::min(begin + len, p0 + n);
-            if (lo < hi) {
-                std::copy_n(src + (lo - begin), hi - lo, row + (lo - p0));
-            }
-        };
-        std::fill_n(row, n, 0.0F);
+        const auto n   = m_geo->n_fft;
+        const auto lov = (m_mode == FDMTMode::kValid) ? m_overlap_len : 0;
+        const auto z   = m_seg_zeros;
+        const auto p0  = seg * m_seg_hop;
         if (killed(src_row % m_nchans)) {
+            std::fill_n(row, n, 0.0F);
             return;
         }
+        // Only zero the regions outside [z, z + lov + nsamps) instead of
+        // double-writing the entire row before copying overlap + block.
+        const auto data_lo = std::clamp(z, p0, p0 + n) - p0;
+        const auto data_hi = std::clamp(z + lov + m_nsamps, p0, p0 + n) - p0;
+        if (data_lo > 0) {
+            std::fill_n(row, data_lo, 0.0F);
+        }
+        if (data_hi < n) {
+            std::fill_n(row + data_hi, n - data_hi, 0.0F);
+        }
         if (lov > 0) {
-            part(z, lov, ov);
+            const auto lo = std::max(z, p0);
+            const auto hi = std::min(z + lov, p0 + n);
+            if (lo < hi) {
+                if (compact_overlap()) {
+                    read_compact_overlap(src_row, lo - z, hi - lo,
+                                         row + (lo - p0));
+                } else {
+                    std::copy_n(ov + (lo - z), hi - lo, row + (lo - p0));
+                }
+            }
         }
         // Block samples v[z + lov, z + lov + nsamps).
         const auto begin = z + lov;
@@ -1062,19 +1432,23 @@ private:
                 for (SizeType i = 0; i < nc; ++i) {
                     const auto c = c0 + i;
                     fill_segment(w.time.data(), src, (beam * m_nchans) + c,
-                                 m_overlap_len > 0 ? overlap_row(beam, c)
-                                                   : nullptr,
+                                 (m_overlap_len > 0 && !compact_overlap())
+                                     ? overlap_row(beam, c)
+                                     : nullptr,
                                  seg);
                     g.r2c->r2c(w.time.data(),
                                w.batch.data() + (i * g.bins_stride));
                 }
-                float* dst = m_spectra.data() + (c0 * kTileFl);
+                float* dst    = m_spectra.data() + (c0 * kTileFl);
+                const bool nt = m_spectra.size() * sizeof(float) >
+                                fft_cpu::kStreamStoreBytes;
                 for (SizeType t = 0; t < g.n_tiles; ++t) {
                     float* d = dst + (t * m_nchans * kTileFl);
                     for (SizeType i = 0; i < nc; ++i) {
                         fft_cpu::stream_split<kTile>(
                             d + (i * kTileFl),
-                            w.batch.data() + (i * g.bins_stride) + (t * kTile));
+                            w.batch.data() + (i * g.bins_stride) + (t * kTile),
+                            nt);
                     }
                 }
             }
@@ -1082,8 +1456,86 @@ private:
         }
     }
 
+    template <typename T>
+    void write_compact_span(const Source& src,
+                            SizeType src_row,
+                            SizeType s0,
+                            SizeType len,
+                            T* dst) const noexcept {
+        if (len == 0) {
+            return;
+        }
+        const SizeType n_val = std::min(src.nsamps, src.n_valid);
+        const SizeType keep  = s0 < n_val ? std::min(len, n_val - s0) : 0;
+        if (keep < len) {
+            std::fill_n(dst + keep, len - keep, T{0});
+        }
+        if (keep == 0 || src.p == nullptr) {
+            std::fill_n(dst, keep, T{0});
+            return;
+        }
+        const uint8_t* r = src.p + (src_row * src.row_bytes);
+        if constexpr (sizeof(T) == 2) {
+            std::memcpy(dst, r + (s0 * 2), keep * sizeof(uint16_t));
+        } else {
+            switch (src.nbits) {
+            case 1:
+                for (SizeType i = 0; i < keep; ++i) {
+                    dst[i] = static_cast<uint8_t>(
+                        bit_pack_utils::read_packed_sample<1>(r, s0 + i));
+                }
+                break;
+            case 2:
+                for (SizeType i = 0; i < keep; ++i) {
+                    dst[i] = static_cast<uint8_t>(
+                        bit_pack_utils::read_packed_sample<2>(r, s0 + i));
+                }
+                break;
+            case 4:
+                for (SizeType i = 0; i < keep; ++i) {
+                    dst[i] = static_cast<uint8_t>(
+                        bit_pack_utils::read_packed_sample<4>(r, s0 + i));
+                }
+                break;
+            case 8:
+                std::memcpy(dst, r + s0, keep);
+                break;
+            default:
+                std::abort();
+            }
+        }
+    }
+
     void update_overlap(const Source& src, SizeType beam) {
-        advance_overlap(src, beam, m_overlap);
+        if (m_overlap_len == 0) {
+            return;
+        }
+        if (!compact_overlap()) {
+            advance_overlap(src, beam, m_overlap);
+            return;
+        }
+        const SizeType lov     = m_overlap_len;
+        const SizeType count   = std::min(m_nsamps, lov);
+        const SizeType src_off = m_nsamps >= lov ? (m_nsamps - lov) : 0;
+        const SizeType wstart  = m_nsamps >= lov ? 0 : m_overlap_head;
+        const SizeType n1      = std::min(count, lov - wstart);
+        const SizeType n2      = count - n1;
+        const auto nchans      = static_cast<std::int64_t>(m_nchans);
+#pragma omp parallel for schedule(static) num_threads(m_nthreads)
+        for (std::int64_t ci = 0; ci < nchans; ++ci) {
+            const auto c       = static_cast<SizeType>(ci);
+            const auto src_row = (beam * m_nchans) + c;
+            const auto off     = src_row * lov;
+            if (m_search_nbits <= 8) {
+                uint8_t* h = m_overlap_u8.data() + off;
+                write_compact_span(src, src_row, src_off, n1, h + wstart);
+                write_compact_span(src, src_row, src_off + n1, n2, h);
+            } else {
+                uint16_t* h = m_overlap_u16.data() + off;
+                write_compact_span(src, src_row, src_off, n1, h + wstart);
+                write_compact_span(src, src_row, src_off + n1, n2, h);
+            }
+        }
     }
 
     // Shifts one beam's block into `overlap` (m_overlap's layout).
@@ -1155,66 +1607,35 @@ private:
         }
     }
 
-    void run_tiles() {
+    void run_tiles(SizeType dm_begin, SizeType dm_count) {
         const auto n_tiles = static_cast<std::int64_t>(m_geo->n_tiles);
-#pragma omp parallel num_threads(m_nthreads)
+#pragma omp parallel num_threads(m_tree_threads)
         {
 #pragma omp for schedule(dynamic, 4) nowait
             for (std::int64_t t = 0; t < n_tiles; ++t) {
-                run_tile(ws(), static_cast<SizeType>(t) * kTile);
+                run_tile(ws(), static_cast<SizeType>(t) * kTile, dm_begin,
+                         dm_count);
             }
             fft_cpu::stream_fence();
         }
     }
 
-    void run_tile(Workspace& w, SizeType k0) {
+    void
+    run_tile(Workspace& w, SizeType k0, SizeType dm_begin, SizeType dm_count) {
         if (m_frac) {
-            run_tile_impl<true>(w, k0);
+            run_tile_impl<true>(w, k0, dm_begin, dm_count);
         } else {
-            run_tile_impl<false>(w, k0);
+            run_tile_impl<false>(w, k0, dm_begin, dm_count);
         }
     }
 
-    // Fractional delays: W^(s * k0) of every merge op for this tile, the
-    // turn count reduced exactly in double, one vectorised sincos.
-    void build_anchors(Workspace& w, SizeType k0) const {
-        const double kn =
-            static_cast<double>(k0) / static_cast<double>(m_geo->n_fft);
-        const auto nops  = m_frac_s.size();
-        ComplexType* out = w.anchor.data();
-        auto* f          = reinterpret_cast<float*>(out);
-#pragma omp simd
-        for (SizeType op = 0; op < nops; ++op) {
-            float sn = 0.0F;
-            float cs = 0.0F;
-            simd::sincos_turns(
-                static_cast<float>(simd::wrap_turns(-m_frac_s[op] * kn)), sn,
-                cs);
-            f[2 * op]       = cs;
-            f[(2 * op) + 1] = sn;
-        }
-    }
-
-    // Phasor tile of merge `op`: exact per-op table (fractional) or the
-    // tile's integer-shift table.
     template <bool FRAC>
-    [[nodiscard]] const float*
-    phasor(Workspace& w, const float* q, std::uint32_t delay) const noexcept {
-        if constexpr (FRAC) {
-            cscale<kTile>(w.p.data(), w.anchor[delay],
-                          &m_frac_r[delay * kTileFl]);
-            return w.p.data();
-        } else {
-            return q + (delay * kTileFl);
-        }
-    }
-
-    template <bool FRAC> void run_tile_impl(Workspace& w, SizeType k0) {
+    void run_tile_impl(Workspace& w,
+                       SizeType k0,
+                       SizeType dm_begin,
+                       SizeType dm_count) {
         const auto& g = *m_geo;
         build_tile_tables(w, k0);
-        if constexpr (FRAC) {
-            build_anchors(w, k0);
-        }
         const float* q  = w.q.data();
         const float* w0 = w.w0.data();
         const float* spec =
@@ -1223,7 +1644,7 @@ private:
         float* upper_out = w.buf_b.data();
 
         // Lower levels, depth-first: one group of 2^m_fuse channels at a
-        // time through L1-sized scratch; level m_fuse lands in upper_in.
+        // time through L1/L2 scratch; level m_fuse lands in upper_in.
         for (const auto& group : m_groups) {
             float* prev = w.s0.data();
             float* cur  = w.s1.data();
@@ -1231,40 +1652,57 @@ private:
                 const auto& ops = group[l - 1];
                 float* dst      = (l == m_fuse) ? upper_in : cur;
                 if (l == 1) {
-                    run_level1<FRAC>(w, ops, spec, w0, q, dst);
+                    run_level1<FRAC>(w, ops, spec, w0, q, k0, dst);
                 } else {
-                    run_merges<FRAC>(w, ops, prev, dst, q);
+                    run_merges<FRAC>(w, ops, prev, dst, q, k0);
                 }
                 std::swap(prev, cur);
             }
         }
         for (SizeType l = m_fuse + 1; l < m_levels.size(); ++l) {
-            run_merges<FRAC>(w, m_levels[l], upper_in, upper_out, q);
+            run_merges<FRAC>(w, m_levels[l], upper_in, upper_out, q, k0);
             std::swap(upper_in, upper_out);
         }
         ComplexType* dst = m_out_spec.data() + k0;
-        for (SizeType dm = 0; dm < m_ndms; ++dm) {
-            fft_cpu::stream_interleaved<kTile>(dst + (dm * g.bins_stride),
-                                               upper_in + (dm * kTileFl));
+        const bool nt    = m_out_spec.size() * sizeof(ComplexType) >
+                           fft_cpu::kStreamStoreBytes;
+        for (SizeType i = 0; i < dm_count; ++i) {
+            fft_cpu::stream_interleaved<kTile>(
+                dst + (i * g.bins_stride),
+                upper_in + ((dm_begin + i) * kTileFl), nt);
         }
     }
 
     // Level 1 straight from the spectra: level-0 nodes are formed on the fly
     // (spectrum tile times its window).
     template <bool FRAC>
-    void run_level1(Workspace& w,
+    void run_level1(Workspace& /*w*/,
                     const LevelOps& ops,
                     const float* spec,
                     const float* w0,
                     const float* q,
+                    SizeType k0,
                     float* out) const {
-        for (const auto& op : ops.sum) {
-            const auto& t = m_level0[op.tail];
-            const auto& h = m_level0[op.head];
-            cmadd_level1<kTile>(
-                out + (op.cur * kTileFl), spec + (t.chan * kTileFl),
-                w0 + (t.shift * kTileFl), spec + (h.chan * kTileFl),
-                w0 + (h.shift * kTileFl), phasor<FRAC>(w, q, op.delay));
+        if constexpr (FRAC) {
+            for (const auto& op : ops.sum) {
+                const auto& t = m_level0[op.tail];
+                const auto& h = m_level0[op.head];
+                cmadd_level1_frac(
+                    out + (op.cur * kTileFl), spec + (t.chan * kTileFl),
+                    w0 + (t.shift * kTileFl), spec + (h.chan * kTileFl),
+                    w0 + (h.shift * kTileFl), m_frac_inc[op.delay],
+                    m_frac_w16[op.delay], k0);
+            }
+        } else {
+            (void)k0;
+            for (const auto& op : ops.sum) {
+                const auto& t = m_level0[op.tail];
+                const auto& h = m_level0[op.head];
+                cmadd_level1<kTile>(
+                    out + (op.cur * kTileFl), spec + (t.chan * kTileFl),
+                    w0 + (t.shift * kTileFl), spec + (h.chan * kTileFl),
+                    w0 + (h.shift * kTileFl), q + (op.delay * kTileFl));
+            }
         }
         for (const auto& op : ops.copy) {
             const auto& t = m_level0[op.tail];
@@ -1274,15 +1712,25 @@ private:
     }
 
     template <bool FRAC>
-    void run_merges(Workspace& w,
+    void run_merges(Workspace& /*w*/,
                     const LevelOps& ops,
                     const float* in,
                     float* out,
-                    const float* q) const noexcept {
-        for (const auto& op : ops.sum) {
-            cmadd<kTile>(out + (op.cur * kTileFl), in + (op.tail * kTileFl),
-                         in + (op.head * kTileFl),
-                         phasor<FRAC>(w, q, op.delay));
+                    const float* q,
+                    SizeType k0) const noexcept {
+        if constexpr (FRAC) {
+            for (const auto& op : ops.sum) {
+                cmadd_frac(out + (op.cur * kTileFl), in + (op.tail * kTileFl),
+                           in + (op.head * kTileFl), m_frac_inc[op.delay],
+                           m_frac_w16[op.delay], k0);
+            }
+        } else {
+            (void)k0;
+            for (const auto& op : ops.sum) {
+                cmadd<kTile>(out + (op.cur * kTileFl), in + (op.tail * kTileFl),
+                             in + (op.head * kTileFl),
+                             q + (op.delay * kTileFl));
+            }
         }
         for (const auto& op : ops.copy) {
             copy_tile<kTile>(out + (op.cur * kTileFl),
@@ -1294,29 +1742,33 @@ private:
     // samples [seg * hop, min((seg + 1) * hop, nsamps_out)).
     // execute_search(): rows of `cnt` samples from output sample `drop` of
     // the segment into m_search_rows (row stride m_seg_hop).
-    void inverse_rows(SizeType drop, SizeType cnt) {
-        const auto& g   = *m_geo;
-        const auto ndms = static_cast<std::int64_t>(m_ndms);
+    void inverse_rows(SizeType drop, SizeType cnt, SizeType dm_count) {
+        const auto& g = *m_geo;
+        const auto nd = static_cast<std::int64_t>(dm_count);
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t di = 0; di < ndms; ++di) {
-            const auto dm = static_cast<SizeType>(di);
-            float* row    = ws().time.data();
-            g.c2r->c2r(&m_out_spec[dm * g.bins_stride], row);
+        for (std::int64_t di = 0; di < nd; ++di) {
+            const auto i = static_cast<SizeType>(di);
+            float* row   = ws().time.data();
+            g.c2r->c2r(&m_out_spec[i * g.bins_stride], row);
             std::copy_n(row + m_seg_skip + drop, cnt,
-                        m_search_rows.data() + (dm * m_seg_hop));
+                        m_search_rows.data() + (i * m_seg_hop));
         }
     }
 
-    void inverse(float* dmt_ptr, SizeType seg) {
-        const auto& g   = *m_geo;
-        const auto o0   = seg * m_seg_hop;
-        const auto cnt  = std::min(m_seg_hop, m_nsamps_out - o0);
-        const auto ndms = static_cast<std::int64_t>(m_ndms);
+    void inverse(float* dmt_ptr,
+                 SizeType seg,
+                 SizeType dm_begin,
+                 SizeType dm_count) {
+        const auto& g  = *m_geo;
+        const auto o0  = seg * m_seg_hop;
+        const auto cnt = std::min(m_seg_hop, m_nsamps_out - o0);
+        const auto nd  = static_cast<std::int64_t>(dm_count);
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t di = 0; di < ndms; ++di) {
-            const auto dm = static_cast<SizeType>(di);
+        for (std::int64_t di = 0; di < nd; ++di) {
+            const auto i  = static_cast<SizeType>(di);
+            const auto dm = dm_begin + i;
             float* row    = ws().time.data();
-            g.c2r->c2r(&m_out_spec[dm * g.bins_stride], row);
+            g.c2r->c2r(&m_out_spec[i * g.bins_stride], row);
             std::copy_n(row + m_seg_skip, cnt,
                         dmt_ptr + (dm * m_nsamps_out) + o0);
         }

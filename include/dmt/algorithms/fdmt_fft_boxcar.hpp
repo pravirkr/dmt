@@ -178,6 +178,12 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// Output samples per overlap-save segment, the unit of one search pass.
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
+    /// Memory budget this instance was constructed with (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// Transform path chosen for this instance.
+    [[nodiscard]] std::string selected_path() const;
+    /// True if merges use fractional delays (the default).
+    [[nodiscard]] bool fractional_delays() const noexcept;
     /// Samples by which the search lags the input (0 with integer delays).
     [[nodiscard]] SizeType get_output_latency() const noexcept;
     /// The same value under FDMTBoxcar's name (and

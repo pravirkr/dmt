@@ -198,7 +198,7 @@ DMT_HD inline float boxcar_sample(const FDMTSearchInput& input,
                                   SizeType ring0 = SIZE_MAX) noexcept {
     if (!(row.unmaterialized || root) || input.materialized_root) {
         const float* state = input.state + beam * input.beam_stride;
-        return state[row.row * input.row_stride + t];
+        return state[(row.row - input.row_begin) * input.row_stride + t];
     }
     const float* prev =
         (input.prev_state != nullptr ? input.prev_state : input.state) +
@@ -587,6 +587,12 @@ public:
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
+    /// True when the driver accepts packed uint8 input directly for a float
+    /// search (FDMTFFTBoxcar fusing `code - input_mean` into FFT fill).
+    [[nodiscard]] virtual bool packed_float_search() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
     /// FDMTEngine::set_search_keep(): kill-mask rows read as zero by the
     /// transform itself, without a staging copy. False where unsupported.
     virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {

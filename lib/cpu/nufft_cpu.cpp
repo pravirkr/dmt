@@ -40,6 +40,10 @@ constexpr int kMaxWidth = 8;
 // sizes in explicit specializations stay real vectors on GCC and Clang.
 template <int KP> struct kernel_vec_type;
 
+template <> struct kernel_vec_type<4> {
+    using type = float __attribute__((vector_size(16)));
+};
+
 template <> struct kernel_vec_type<8> {
     using type = float __attribute__((vector_size(32)));
 };
@@ -64,7 +68,32 @@ inline void spread_point(float* __restrict__ dst,
                          const float* __restrict__ v,
                          float ar,
                          float ai) noexcept {
+#if defined(__AVX512F__)
+    if constexpr (KP == 8) {
+        const __m128 a2 = _mm_unpacklo_ps(_mm_set_ss(ar), _mm_set_ss(ai));
+        const __m512 a =
+            _mm512_castpd_ps(_mm512_broadcastsd_pd(_mm_castps_pd(a2)));
+        const __m256 kv = _mm256_loadu_ps(v);
+        const __m512 kv2 =
+            _mm512_insertf32x8(_mm512_castps256_ps512(kv), kv, 1);
+        const __m512i idx =
+            _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+        const __m512 d = _mm512_permutexvar_ps(idx, kv2);
+        _mm512_storeu_ps(dst, _mm512_fmadd_ps(d, a, _mm512_loadu_ps(dst)));
+        return;
+    }
+#endif
 #if defined(__AVX2__)
+    if constexpr (KP == 4) {
+        const __m256 a  = _mm256_setr_ps(ar, ai, ar, ai, ar, ai, ar, ai);
+        const __m128 kv = _mm_loadu_ps(v);
+        const __m128 lo = _mm_unpacklo_ps(kv, kv); // k0 k0 k1 k1
+        const __m128 hi = _mm_unpackhi_ps(kv, kv); // k2 k2 k3 k3
+        const __m256 d =
+            _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+        _mm256_storeu_ps(dst, _mm256_fmadd_ps(d, a, _mm256_loadu_ps(dst)));
+        return;
+    }
     const __m256 a = _mm256_setr_ps(ar, ai, ar, ai, ar, ai, ar, ai);
     for (int k = 0; k < KP; k += 8) {
         const __m256 kv = _mm256_loadu_ps(v + k);
@@ -231,12 +260,33 @@ public:
                     static_cast<float>(mono[static_cast<SizeType>(q)]);
             }
         }
-        // Transposed [n][kp] copy, zero past w, for the per-point Horner.
-        m_coef_t.assign(static_cast<SizeType>(np * kMaxWidth), 0.0F);
+        // Transposed [n][kp] copy, zero past w, for the per-point Horner,
+        // plus even/odd symmetric half-width tables [ne][4] / [no][4] using
+        // p_{w-1-k}(u) = p_k(-u) for KP == 8 (w in 5..8).
+        const int kp = (m_w <= 4) ? 4 : kMaxWidth;
+        m_coef_t.assign(static_cast<SizeType>(np * kp), 0.0F);
         for (int k = 0; k < m_w; ++k) {
             for (int q = 0; q < np; ++q) {
-                m_coef_t[static_cast<SizeType>((q * kMaxWidth) + k)] =
+                m_coef_t[static_cast<SizeType>((q * kp) + k)] =
                     m_cheb[static_cast<SizeType>((k * np) + q)];
+            }
+        }
+        const int n_even = (np + 1) / 2;
+        const int n_odd  = np / 2;
+        const int half_w = (m_w + 1) / 2;
+        m_even_t.assign(static_cast<SizeType>(n_even * 4), 0.0F);
+        m_odd_t.assign(static_cast<SizeType>(n_odd * 4), 0.0F);
+        for (int k = 0; k < half_w && k < 4; ++k) {
+            for (int m = 0; m < n_even; ++m) {
+                m_even_t[static_cast<SizeType>((m * 4) + k)] =
+                    m_cheb[static_cast<SizeType>((k * np) + (2 * m))];
+            }
+            const bool is_mid = ((m_w & 1) != 0) && (k == m_w / 2);
+            for (int m = 0; m < n_odd; ++m) {
+                m_odd_t[static_cast<SizeType>((m * 4) + k)] =
+                    is_mid
+                        ? 0.0F
+                        : m_cheb[static_cast<SizeType>((k * np) + (2 * m) + 1)];
             }
         }
     }
@@ -282,18 +332,213 @@ public:
                         const float* ar,
                         const float* ai,
                         SizeType np,
-                        float* g0,
-                        float* g1) const noexcept {
-        // KP-lane kernel vectors as compiler vector types (GCC/Clang), so
-        // the kP accumulators stay in registers on every ISA: kP * KP /
-        // lanes independent Horner chains keep the FMA pipes busy (one point
-        // alone is latency bound).
+                        float* g0) const noexcept {
+#if defined(__AVX512F__)
+        if constexpr (KP == 8) {
+            constexpr int kNE = (NC + 1) / 2;
+            constexpr int kNO = NC / 2;
+            const int half_w  = (m_w + 1) / 2;
+            const auto wmask  = static_cast<__mmask16>((1U << (2 * m_w)) - 1U);
+            const __m512i u_bcast = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2,
+                                                      2, 2, 2, 3, 3, 3, 3);
+            __m512i perm[4];
+            for (int p = 0; p < 4; ++p) {
+                alignas(64) int idx[16];
+                const int base = 4 * p;
+                for (int c = 0; c < 8; ++c) {
+                    const int src =
+                        (c < half_w)
+                            ? (base + c)
+                            : ((c < m_w) ? (16 + base + (m_w - 1 - c)) : 0);
+                    idx[2 * c]     = src;
+                    idx[2 * c + 1] = src;
+                }
+                perm[p] = _mm512_load_si512(idx);
+            }
+            __m512 ce[kNE];
+            for (int m = 0; m < kNE; ++m) {
+                ce[m] = _mm512_broadcast_f32x4(
+                    _mm_loadu_ps(m_even_t.data() + (m * 4)));
+            }
+            __m512 co[kNO];
+            for (int m = 0; m < kNO; ++m) {
+                co[m] = _mm512_broadcast_f32x4(
+                    _mm_loadu_ps(m_odd_t.data() + (m * 4)));
+            }
+            const auto spread_quad = [&](__m512 lo, __m512 hi, SizeType j0,
+                                         SizeType j1, SizeType j2,
+                                         SizeType j3) {
+                const SizeType js[4] = {j0, j1, j2, j3};
+                for (int p = 0; p < 4; ++p) {
+                    const SizeType idx_j = js[p];
+                    const __m512 d =
+                        _mm512_maskz_permutex2var_ps(wmask, lo, perm[p], hi);
+                    const __m128 as = _mm_unpacklo_ps(_mm_set_ss(ar[idx_j]),
+                                                      _mm_set_ss(ai[idx_j]));
+                    const __m512 a  = _mm512_castpd_ps(
+                        _mm512_broadcastsd_pd(_mm_castps_pd(as)));
+                    float* dst = g0 + (2 * l0[idx_j]);
+                    _mm512_storeu_ps(
+                        dst, _mm512_fmadd_ps(d, a, _mm512_loadu_ps(dst)));
+                }
+            };
+            // Interleave 8 strided point streams (distance Q = np / 8) using
+            // even/odd symmetric Horner (4 points per zmm, ~40% fewer FMAs).
+            const SizeType q = np / 8;
+            for (SizeType j = 0; j < q; ++j) {
+                const SizeType i0 = j;
+                const SizeType i1 = j + q;
+                const SizeType i2 = j + (2 * q);
+                const SizeType i3 = j + (3 * q);
+                const SizeType i4 = j + (4 * q);
+                const SizeType i5 = j + (5 * q);
+                const SizeType i6 = j + (6 * q);
+                const SizeType i7 = j + (7 * q);
+                const __m512 u0   = _mm512_permutexvar_ps(
+                    u_bcast, _mm512_castps128_ps512(
+                                 _mm_setr_ps(u[i0], u[i1], u[i2], u[i3])));
+                const __m512 u1 = _mm512_permutexvar_ps(
+                    u_bcast, _mm512_castps128_ps512(
+                                 _mm_setr_ps(u[i4], u[i5], u[i6], u[i7])));
+                const __m512 u2_0 = _mm512_mul_ps(u0, u0);
+                const __m512 u2_1 = _mm512_mul_ps(u1, u1);
+                __m512 e0         = ce[kNE - 1];
+                __m512 e1         = ce[kNE - 1];
+                __m512 o0         = co[kNO - 1];
+                __m512 o1         = co[kNO - 1];
+#pragma GCC unroll 8
+                for (int m = kNE - 2; m >= 0; --m) {
+                    const __m512 em = ce[m];
+                    e0              = _mm512_fmadd_ps(e0, u2_0, em);
+                    e1              = _mm512_fmadd_ps(e1, u2_1, em);
+                }
+#pragma GCC unroll 8
+                for (int m = kNO - 2; m >= 0; --m) {
+                    const __m512 om = co[m];
+                    o0              = _mm512_fmadd_ps(o0, u2_0, om);
+                    o1              = _mm512_fmadd_ps(o1, u2_1, om);
+                }
+                const __m512 lo0 = _mm512_fmadd_ps(u0, o0, e0);
+                const __m512 hi0 = _mm512_fnmadd_ps(u0, o0, e0);
+                const __m512 lo1 = _mm512_fmadd_ps(u1, o1, e1);
+                const __m512 hi1 = _mm512_fnmadd_ps(u1, o1, e1);
+                spread_quad(lo0, hi0, i0, i1, i2, i3);
+                spread_quad(lo1, hi1, i4, i5, i6, i7);
+            }
+            const __m512i idx_lo = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4,
+                                                     4, 5, 5, 6, 6, 7, 7);
+            for (SizeType j = 8 * q; j < np; ++j) {
+                __m256 w = _mm256_loadu_ps(m_coef_t.data() + ((NC - 1) * 8));
+                const __m256 uj = _mm256_set1_ps(u[j]);
+                for (int n = NC - 2; n >= 0; --n) {
+                    w = _mm256_fmadd_ps(
+                        w, uj, _mm256_loadu_ps(m_coef_t.data() + (n * 8)));
+                }
+                const __m512 d0 = _mm512_permutexvar_ps(
+                    idx_lo,
+                    _mm512_insertf32x8(_mm512_castps256_ps512(w), w, 1));
+                const __m128 a0s =
+                    _mm_unpacklo_ps(_mm_set_ss(ar[j]), _mm_set_ss(ai[j]));
+                const __m512 a0 =
+                    _mm512_castpd_ps(_mm512_broadcastsd_pd(_mm_castps_pd(a0s)));
+                float* p0 = g0 + (2 * l0[j]);
+                _mm512_storeu_ps(p0,
+                                 _mm512_fmadd_ps(d0, a0, _mm512_loadu_ps(p0)));
+            }
+            return;
+        }
+#elif defined(__AVX2__)
+        if constexpr (KP == 8) {
+            constexpr int kNE = (NC + 1) / 2;
+            constexpr int kNO = NC / 2;
+            __m256 ce[kNE];
+            for (int m = 0; m < kNE; ++m) {
+                const __m128 cm = _mm_loadu_ps(m_even_t.data() + (m * 4));
+                ce[m] = _mm256_insertf128_ps(_mm256_castps128_ps256(cm), cm, 1);
+            }
+            __m256 co[kNO];
+            for (int m = 0; m < kNO; ++m) {
+                const __m128 cm = _mm_loadu_ps(m_odd_t.data() + (m * 4));
+                co[m] = _mm256_insertf128_ps(_mm256_castps128_ps256(cm), cm, 1);
+            }
+            const auto unpack_spread_pair = [&](__m256 lo, __m256 hi,
+                                                SizeType j0, SizeType j1) {
+                alignas(32) float vlo[8];
+                alignas(32) float vhi[8];
+                _mm256_store_ps(vlo, lo);
+                _mm256_store_ps(vhi, hi);
+                const int half_w     = (m_w + 1) / 2;
+                const SizeType js[2] = {j0, j1};
+                for (int p = 0; p < 2; ++p) {
+                    alignas(32) float t0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    const int off           = 4 * p;
+                    for (int c = 0; c < half_w; ++c) {
+                        t0[c] = vlo[off + c];
+                    }
+                    for (int c = half_w; c < m_w; ++c) {
+                        t0[c] = vhi[off + (m_w - 1 - c)];
+                    }
+                    spread_point<8>(g0 + (2 * l0[js[p]]), t0, ar[js[p]],
+                                    ai[js[p]]);
+                }
+            };
+            const SizeType q = np / 8;
+            for (SizeType j = 0; j < q; ++j) {
+                const SizeType idx[8] = {j,           j + q,       j + (2 * q),
+                                         j + (3 * q), j + (4 * q), j + (5 * q),
+                                         j + (6 * q), j + (7 * q)};
+                __m256 uv[4];
+                __m256 u2[4];
+                __m256 ev[4];
+                __m256 ov[4];
+                for (int p = 0; p < 4; ++p) {
+                    uv[p] = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(u[idx[2 * p]])),
+                        _mm_set1_ps(u[idx[2 * p + 1]]), 1);
+                    u2[p] = _mm256_mul_ps(uv[p], uv[p]);
+                    ev[p] = ce[kNE - 1];
+                    ov[p] = co[kNO - 1];
+                }
+#pragma GCC unroll 8
+                for (int m = kNE - 2; m >= 0; --m) {
+                    const __m256 em = ce[m];
+                    for (int p = 0; p < 4; ++p) {
+                        ev[p] = _mm256_fmadd_ps(ev[p], u2[p], em);
+                    }
+                }
+#pragma GCC unroll 8
+                for (int m = kNO - 2; m >= 0; --m) {
+                    const __m256 om = co[m];
+                    for (int p = 0; p < 4; ++p) {
+                        ov[p] = _mm256_fmadd_ps(ov[p], u2[p], om);
+                    }
+                }
+                for (int p = 0; p < 4; ++p) {
+                    const __m256 lo = _mm256_fmadd_ps(uv[p], ov[p], ev[p]);
+                    const __m256 hi = _mm256_fnmadd_ps(uv[p], ov[p], ev[p]);
+                    unpack_spread_pair(lo, hi, idx[2 * p], idx[2 * p + 1]);
+                }
+            }
+            for (SizeType j = 8 * q; j < np; ++j) {
+                __m256 w = _mm256_loadu_ps(m_coef_t.data() + ((NC - 1) * 8));
+                const __m256 uj = _mm256_set1_ps(u[j]);
+                for (int n = NC - 2; n >= 0; --n) {
+                    w = _mm256_fmadd_ps(
+                        w, uj, _mm256_loadu_ps(m_coef_t.data() + (n * 8)));
+                }
+                alignas(32) float t0[8];
+                _mm256_store_ps(t0, w);
+                spread_point<8>(g0 + (2 * l0[j]), t0, ar[j], ai[j]);
+            }
+            return;
+        }
+#endif
         using V          = kernel_vec_t<KP>;
         constexpr int kP = 8;
         const auto* c    = reinterpret_cast<const V*>(m_coef_t.data());
         V v[kP];
-        SizeType j = 0;
-        for (; j + kP <= np; j += kP) {
+        const SizeType q = np / kP;
+        for (SizeType j = 0; j < q; ++j) {
             for (int p = 0; p < kP; ++p) {
                 v[p] = c[NC - 1];
             }
@@ -301,21 +546,17 @@ public:
             for (int n = NC - 2; n >= 0; --n) {
                 const V cn = c[n];
                 for (int p = 0; p < kP; ++p) {
-                    v[p] = (v[p] * u[j + p]) + cn;
+                    v[p] = (v[p] * u[j + (static_cast<SizeType>(p) * q)]) + cn;
                 }
             }
-            for (int p = 0; p < kP; p += 2) {
+            for (int p = 0; p < kP; ++p) {
+                const SizeType idx = j + (static_cast<SizeType>(p) * q);
                 alignas(64) float t0[KP];
-                alignas(64) float t1[KP];
                 store_kernel_lanes<KP>(v[p], t0);
-                store_kernel_lanes<KP>(v[p + 1], t1);
-                spread_point<KP>(g0 + (2 * l0[j + p]), t0, ar[j + p],
-                                 ai[j + p]);
-                spread_point<KP>(g1 + (2 * l0[j + p + 1]), t1, ar[j + p + 1],
-                                 ai[j + p + 1]);
+                spread_point<KP>(g0 + (2 * l0[idx]), t0, ar[idx], ai[idx]);
             }
         }
-        for (; j < np; ++j) {
+        for (SizeType j = kP * q; j < np; ++j) {
             V w = c[NC - 1];
             for (int n = NC - 2; n >= 0; --n) {
                 w = (w * u[j]) + c[n];
@@ -332,12 +573,11 @@ public:
                            const float* ar,
                            const float* ai,
                            SizeType np,
-                           float* g0,
-                           float* g1) const noexcept {
+                           float* g0) const noexcept {
         switch (m_deg + 1) {
 #define DMT_NUFFT_NC(n)                                                        \
     case n:                                                                    \
-        spread_located<KP, n>(l0, u, ar, ai, np, g0, g1);                      \
+        spread_located<KP, n>(l0, u, ar, ai, np, g0);                          \
         return;
             DMT_NUFFT_NC(6)
             DMT_NUFFT_NC(7)
@@ -352,7 +592,7 @@ public:
     }
 
     [[nodiscard]] SizeType points_scratch_size() const noexcept {
-        return 2 * (m_nf + (2 * kPad));
+        return m_nf + (2 * kPad);
     }
 
     void execute_points(const std::int32_t* l0,
@@ -361,35 +601,28 @@ public:
                         const float* ai,
                         SizeType np,
                         std::span<ComplexType> f,
-                        utils::FFTVector<ComplexType>& scratch) const {
+                        utils::FFTVector<ComplexType>& scratch,
+                        float scale = 1.0F) const {
         const auto ext_n = m_nf + (2 * kPad);
-        if (scratch.size() < 2 * ext_n) {
-            scratch.assign(2 * ext_n, ComplexType{});
+        if (scratch.size() < ext_n) {
+            scratch.assign(ext_n, ComplexType{});
         }
         ComplexType* e0 = scratch.data();
-        ComplexType* e1 = e0 + ext_n;
-        std::fill_n(e0, 2 * ext_n, ComplexType{});
+        std::fill_n(e0, ext_n, ComplexType{});
         auto* g0 = reinterpret_cast<float*>(e0 + kPad);
-        auto* g1 = reinterpret_cast<float*>(e1 + kPad);
-        spread_located_nc<kMaxWidth>(l0, u, ar, ai, np, g0, g1);
-        // Merge the copies, then fold the pads onto the periodic grid.
-        auto* a       = reinterpret_cast<float*>(e0);
-        const auto* b = reinterpret_cast<const float*>(e1);
-#pragma omp simd
-        for (SizeType i = 0; i < 2 * ext_n; ++i) {
-            a[i] += b[i];
+        if (m_w <= 4) {
+            spread_located_nc<4>(l0, u, ar, ai, np, g0);
+        } else {
+            spread_located_nc<kMaxWidth>(l0, u, ar, ai, np, g0);
         }
-        finish(e0, f);
+        finish(e0, f, scale);
     }
 
     // Pads -> periodic grid, FFT, deconvolution of the wanted modes.
-    void finish(ComplexType* ext, std::span<ComplexType> f) const {
-        ComplexType* grid = ext + kPad;
-        // Pad cell l sits at grid index nf + l (right) or l - kPad (left).
-        // Grids shorter than the pad (nf < kPad: a few modes, e.g. m = 1) need
-        // both indices reduced modulo nf; nf - kPad + l would wrap the
-        // unsigned offset (UB). (l + nf - kPad % nf) % nf == (l - kPad) mod nf.
-        // Sources (pads) and targets ([0, nf)) never overlap.
+    void finish(ComplexType* ext,
+                std::span<ComplexType> f,
+                float scale = 1.0F) const {
+        ComplexType* grid         = ext + kPad;
         const SizeType left_shift = m_nf - (kPad % m_nf);
         for (SizeType l = 0; l < kPad; ++l) {
             grid[l % m_nf] += grid[m_nf + l];        // right overflow
@@ -403,10 +636,10 @@ public:
         const auto half = static_cast<SizeType>(m_half);
         // m = d - half >= 0: grid[m]; m < 0: grid[nf + m].
         for (SizeType d = 0; d < std::min(half, m_modes); ++d) {
-            f[d] = grid[m_nf - half + d] * m_inv_psi[d];
+            f[d] = grid[m_nf - half + d] * (m_inv_psi[d] * scale);
         }
         for (SizeType d = half; d < m_modes; ++d) {
-            f[d] = grid[d - half] * m_inv_psi[d];
+            f[d] = grid[d - half] * (m_inv_psi[d] * scale);
         }
     }
 
@@ -416,6 +649,8 @@ public:
     std::vector<float> m_cheb; // [w][deg + 1] monomial coefficients
     utils::FFTVector<float>
         m_coef_t; // [deg + 1][kMaxWidth], zero past w (64 B aligned)
+    utils::FFTVector<float> m_even_t; // [(deg + 2) / 2][4] symmetric even terms
+    utils::FFTVector<float> m_odd_t;  // [(deg + 1) / 2][4] symmetric odd terms
     double m_beta{};
     SizeType m_nf{};
     SizeType m_half{};
@@ -434,6 +669,7 @@ SizeType Type1Plan::scratch_size() const noexcept {
 }
 SizeType Type1Plan::memory_bytes() const noexcept {
     return (m_impl->m_cheb.size() + m_impl->m_coef_t.size() +
+            m_impl->m_even_t.size() + m_impl->m_odd_t.size() +
             m_impl->m_inv_psi.size()) *
            sizeof(float);
 }
@@ -446,8 +682,18 @@ int Type1Plan::width_for(double tol) {
                       kMaxWidth);
 }
 
+SizeType Type1Plan::memory_bytes_for(SizeType modes, double tol) {
+    const int w  = width_for(tol);
+    const int np = w + 3;
+    const int kp = (w <= 4) ? 4 : kMaxWidth;
+    return (static_cast<SizeType>(w * np) + static_cast<SizeType>(np * kp) +
+            static_cast<SizeType>(np * 4) + modes) *
+           sizeof(float);
+}
+
 // Fine grid: >= 2 M cells; among the FFT-friendly lengths up to 15% longer,
-// the one FFTW expects to transform fastest.
+// pick the lowest arithmetic radix-weighted n log n cost (portable across
+// FFTW, cuFFT and rocFFT, with zero FFTW planner calls or mutex contention).
 SizeType Type1Plan::fine_grid_for(SizeType modes, double tol) {
     const auto w         = static_cast<SizeType>(width_for(tol));
     const SizeType n_min = std::max<SizeType>(2 * modes, 2 * w);
@@ -455,8 +701,32 @@ SizeType Type1Plan::fine_grid_for(SizeType modes, double tol) {
     double best          = std::numeric_limits<double>::max();
     for (SizeType n = nf; n <= n_min + (n_min / 7);
          n          = utils::next_fft_size(n + 1)) {
-        const double nd   = static_cast<double>(n);
-        const double cost = utils::r2c_cost_per_nlogn(n) * nd * std::log2(nd);
+        SizeType t = n;
+        int c3     = 0;
+        int c5     = 0;
+        int c7     = 0;
+        while ((t & 1U) == 0U) {
+            t >>= 1U;
+        }
+        while (t % 3U == 0U) {
+            t /= 3U;
+            ++c3;
+        }
+        while (t % 5U == 0U) {
+            t /= 5U;
+            ++c5;
+        }
+        while (t % 7U == 0U) {
+            t /= 7U;
+            ++c7;
+        }
+        const double nd = static_cast<double>(n);
+        // For large C2C grids (> 8192), mixed radix-5 factors (e.g. 15360 =
+        // 2^10*3*5) trigger multi-pass fallbacks in GPU FFT libraries; gently
+        // prefer 3-smooth / power-of-2 sizes (e.g. 12288, 16384) there.
+        const double w5     = (n > 8192) ? 0.20 : 0.08;
+        const double factor = 1.0 + (0.04 * c3) + (w5 * c5) + (0.25 * c7);
+        const double cost   = factor * nd * std::log2(nd);
         if (cost < best) {
             best = cost;
             nf   = n;
@@ -489,14 +759,15 @@ void Type1Plan::execute_points(std::span<const std::int32_t> l0,
                                std::span<const float> ar,
                                std::span<const float> ai,
                                std::span<ComplexType> f,
-                               utils::FFTVector<ComplexType>& scratch) const {
+                               utils::FFTVector<ComplexType>& scratch,
+                               float scale) const {
     const auto np = l0.size();
     if (u.size() != np || ar.size() != np || ai.size() != np ||
         f.size() != m_impl->m_modes) {
         throw std::invalid_argument("NUFFT: size mismatch in execute_points()");
     }
     m_impl->execute_points(l0.data(), u.data(), ar.data(), ai.data(), np, f,
-                           scratch);
+                           scratch, scale);
 }
 double Type1Plan::beta() const noexcept { return m_impl->m_beta; }
 std::span<const float> Type1Plan::deconvolution() const noexcept {

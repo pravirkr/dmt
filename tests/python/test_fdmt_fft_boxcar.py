@@ -187,7 +187,10 @@ def test_packed_input_is_code_minus_mean(backend: str, nbits: int) -> None:
     )
     f = FDMTFFTBoxcar(plan, fcfg, backend=backend)
     p = FDMTFFTBoxcar(plan, pcfg, backend=backend)
-    assert p.memory_usage.staging > f.memory_usage.staging
+    # Packed input unpacks fused on the fly (no float32 staging copy) and keeps
+    # compact integer overlap history.
+    assert p.memory_usage.staging <= f.memory_usage.staging
+    assert p.memory_usage.history < f.memory_usage.history
     assert f"packed {nbits}-bit input" in p.summary()
     got, want = [], []
     for k in range(3):

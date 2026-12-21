@@ -37,6 +37,11 @@ struct FDMTSearchInput {
     /// state + b * beam_stride (beam_stride 0 for a single-beam buffer).
     SizeType beam_begin = 0;
     SizeType beam_count = SIZE_MAX;
+    /// Rows [row_begin, row_begin + row_count) of the level are present when
+    /// materialized_root is set; row r is at state + (r - row_begin) *
+    /// row_stride.
+    SizeType row_begin = 0;
+    SizeType row_count = SIZE_MAX;
     Stream stream{};
     const uint64_t* integer_state        = nullptr;
     const uint64_t* integer_prev_state   = nullptr;

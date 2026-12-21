@@ -209,7 +209,38 @@ DDMTFFTMemoryEstimate DDMTFFT::estimate_memory(const plans::DDMTPlan& plan,
                                                SizeType nbeams,
                                                DDMTFFTOptions options) {
     Impl impl(plan, exec, nbeams, options, /*estimate_only=*/true);
-    return impl.m_engine->estimate(nsamps);
+    auto e             = impl.m_engine->estimate(nsamps);
+    e.max_memory_bytes = options.max_memory_bytes;
+    e.selected_path    = impl.m_engine->selected_path();
+    return e;
+}
+
+DDMTFFTMemoryEstimate
+DDMTFFT::estimate_minimum_memory(const plans::DDMTPlan& plan,
+                                 SizeType nsamps,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 DDMTFFTOptions options) {
+    options.max_memory_bytes = 0;
+    auto e        = estimate_memory(plan, nsamps, exec, nbeams, options);
+    SizeType best = e.usage.total();
+    for (;;) {
+        if (best <= 1) {
+            break;
+        }
+        options.max_memory_bytes = best - 1;
+        try {
+            e = estimate_memory(plan, nsamps, exec, nbeams, options);
+        } catch (const MemoryBudgetError&) {
+            break;
+        }
+        if (e.usage.total() >= best) {
+            break;
+        }
+        best = e.usage.total();
+    }
+    options.max_memory_bytes = best;
+    return estimate_memory(plan, nsamps, exec, nbeams, options);
 }
 
 DDMTFFT::~DDMTFFT()                                   = default;
@@ -234,6 +265,12 @@ DDMTFFTMemoryUsage DDMTFFT::get_memory_usage() const noexcept {
 DDMTFFTOptions DDMTFFT::get_options() const noexcept {
     return m_impl->m_cfg.options;
 }
+SizeType DDMTFFT::get_max_memory_bytes() const noexcept {
+    return m_impl->m_cfg.options.max_memory_bytes;
+}
+std::string DDMTFFT::selected_path() const {
+    return m_impl->m_engine->selected_path();
+}
 std::string DDMTFFT::summary() const {
     const auto mem = get_memory_usage();
     const auto mib = [](SizeType b) {
@@ -245,17 +282,21 @@ std::string DDMTFFT::summary() const {
                "*** DDMTFFT ({}) ***\n{}, nbeams {}, method {} (tolerance "
                "{:g}), guard {}, max delay {} samples, suggested block {} "
                "samples\n"
+               "Path: {}\n"
                "Memory: plan {:.1f} MiB, history {:.1f} MiB, transform {:.1f} "
                "MiB, workspace {:.1f} MiB, staging {:.1f} MiB (total {:.1f} "
-               "MiB)\n",
+               "MiB, budget {})\n",
                to_string(backend()),
                backend() == Backend::kCPU
                    ? fmt::format("{} threads", nthreads())
                    : fmt::format("device {}", device()),
                get_nbeams(), method_used(), opt.tolerance, opt.guard,
-               get_max_delay(), get_suggested_nsamps(), mib(mem.plan),
-               mib(mem.history), mib(mem.transform), mib(mem.workspace),
-               mib(mem.staging), mib(mem.total()));
+               get_max_delay(), get_suggested_nsamps(), selected_path(),
+               mib(mem.plan), mib(mem.history), mib(mem.transform),
+               mib(mem.workspace), mib(mem.staging), mib(mem.total()),
+               opt.max_memory_bytes == 0
+                   ? std::string("unlimited")
+                   : fmt::format("{:.1f} MiB", mib(opt.max_memory_bytes)));
 }
 std::string_view DDMTFFT::method_used() const noexcept {
     return m_impl->m_engine->method_used();

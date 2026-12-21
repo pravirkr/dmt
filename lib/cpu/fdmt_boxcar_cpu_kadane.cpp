@@ -33,7 +33,7 @@ const Elem* stage_row_typed(const Elem* state_base,
                             Elem* dst) noexcept {
     if (!row.unmaterialized || in.materialized_root) {
         return state_base + (beam * in.beam_stride) +
-               (row.row * in.row_stride) + t0;
+               ((row.row - in.row_begin) * in.row_stride) + t0;
     }
     const Elem* prev = (prev_base != nullptr ? prev_base : state_base) +
                        (beam * in.beam_stride);
@@ -210,7 +210,7 @@ FDMTBoxcarCpuEngine::stage_row_int_centered_f32(const FDMTSearchInput& in,
                             const auto* hist_base) {
         if (!row.unmaterialized || in.materialized_root) {
             const auto* s = state_base + (beam * in.beam_stride) +
-                            (row.row * in.row_stride) + t0;
+                            ((row.row - in.row_begin) * in.row_stride) + t0;
 #pragma omp simd
             for (SizeType j = 0; j < n; ++j) {
                 dst[j] =
@@ -322,7 +322,8 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
     if (!(row.unmaterialized || root) || in.materialized_root) {
         const auto copy_mat = [&](const auto* state_base) {
             const auto* src = state_base + (beam * in.beam_stride) +
-                              (row.row * in.row_stride) + t_first;
+                              ((row.row - in.row_begin) * in.row_stride) +
+                              t_first;
             using Src = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
             if constexpr (std::is_same_v<Src, C>) {
                 std::memcpy(carry + slot, src, first * sizeof(C));

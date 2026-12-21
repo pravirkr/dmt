@@ -685,7 +685,8 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         // by the first call that needs them.
         m_keep_d.resize(m_beams * plan.get_nchans());
     }
-    if (!m_keep_in_transform && config.input_nbits == 32) {
+    if (!m_keep_in_transform && config.input_nbits == 32 &&
+        !m_driver->stages_host_input()) {
         // The float block the driver reads (FDMT-FFT segments): host input is
         // copied here and killed rows are zeroed here, inside the budget.
         m_input_d.resize(m_beams * plan.get_nchans() * plan.get_nsamps());
@@ -1090,13 +1091,16 @@ FDMTBoxcarCudaEngine::execute(std::span<const uint8_t> waterfall) {
     }
     const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
+    const SizeType nbits = m_driver->packed_float_search()
+                               ? m_driver->search_nbits()
+                               : m_config.input_nbits;
     (void)run_search({}, m_plan.get_nsamps(), [&] {
-        if (!keep_rows({})) {
+        if (!m_driver->packed_float_search() && !keep_rows({})) {
             throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                    "): host staging "
                                    "without kept rows");
         }
-        m_driver->search(waterfall, m_config.input_nbits, *this);
+        m_driver->search(waterfall, nbits, *this);
     });
     return copy_result({});
 }
@@ -1105,14 +1109,17 @@ CandidateDeviceResultView
 FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
                               Stream queue) {
     validate_packed(waterfall.size());
+    const SizeType nbits = m_driver->packed_float_search()
+                               ? m_driver->search_nbits()
+                               : m_config.input_nbits;
     return run_search(queue, m_plan.get_nsamps(), [&] {
-        if (!keep_rows(queue)) {
+        if (!m_driver->packed_float_search() && !keep_rows(queue)) {
             throw std::logic_error(
                 "FDMTBoxcar (" DMT_GPU_NAME
                 "): packed input requires a driver with kept "
                 "rows");
         }
-        m_driver->search(waterfall, m_config.input_nbits, *this, queue);
+        m_driver->search(waterfall, nbits, *this, queue);
     });
 }
 
@@ -1150,8 +1157,9 @@ FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
 }
 
 bool FDMTBoxcarCudaEngine::zero_blocks() const noexcept {
-    return m_keep_in_transform &&
-           m_keep_d.size() == m_beams * m_plan.get_nchans();
+    return (m_keep_in_transform &&
+            m_keep_d.size() == m_beams * m_plan.get_nchans()) ||
+           m_driver->search_zero_supported();
 }
 
 CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
@@ -1161,10 +1169,17 @@ CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
     }
     const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
+    const SizeType rows = m_beams * m_plan.get_nchans();
+    if (!m_keep_in_transform) {
+        // FDMTFFTBoxcar: search one all-zero block inside the FFT engine
+        // without allocating or copying a full input buffer.
+        (void)run_search({}, m_plan.get_nsamps(),
+                         [&] { m_driver->search_zero(*this); });
+        return copy_result({});
+    }
     // Any valid device address: every row is killed, so the transform reads
     // no sample of the block (FDMTInputF32/FDMTInputPacked::load).
-    const SizeType rows = m_beams * m_plan.get_nchans();
-    m_zero_block        = true;
+    m_zero_block = true;
     try {
         if (m_config.input_nbits == 32) {
             (void)execute(DeviceSpan<const float>(
@@ -1409,34 +1424,41 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
         if (g.level != level) {
             continue;
         }
+        const SizeType r0 = std::min(input.row_begin, g.row_count);
+        const SizeType rc = std::min(input.row_count, g.row_count - r0);
+        if (rc == 0) {
+            continue;
+        }
+        const LevelGroup sub{
+            .level = g.level, .row_begin = g.row_begin + r0, .row_count = rc};
         const SizeType beams =
             std::min(input.beam_count, m_beams - input.beam_begin);
-        const dim3 grid(g.row_count * beams);
+        const dim3 grid(sub.row_count * beams);
         const dim3 block(m_block_threads);
         gpu_utils::check_kernel_launch_params(grid, block);
         if (m_config.screen_mode == BoxcarScreenMode::kKadane &&
             !m_kadane_fallback) {
             if (m_config.input_nbits == 32) {
-                launch_score_kadane<float>(input, g, grid, block,
+                launch_score_kadane<float>(input, sub, grid, block,
                                            raw(m_carry_d));
             } else if (!m_integer_carry32.empty()) {
-                launch_score_kadane<uint64_t, uint32_t>(input, g, grid, block,
+                launch_score_kadane<uint64_t, uint32_t>(input, sub, grid, block,
                                                         raw(m_integer_carry32));
             } else {
-                launch_score_kadane<uint64_t>(input, g, grid, block,
+                launch_score_kadane<uint64_t>(input, sub, grid, block,
                                               raw(m_integer_carry));
             }
         } else {
             if (m_config.input_nbits == 32) {
-                launch_score<float>(input, g, grid, block, raw(m_carry_d));
+                launch_score<float>(input, sub, grid, block, raw(m_carry_d));
             } else if (m_prefix32) {
-                launch_score<uint32_t, uint32_t>(input, g, grid, block,
+                launch_score<uint32_t, uint32_t>(input, sub, grid, block,
                                                  raw(m_integer_carry32));
             } else if (!m_integer_carry32.empty()) {
-                launch_score<uint64_t, uint32_t>(input, g, grid, block,
+                launch_score<uint64_t, uint32_t>(input, sub, grid, block,
                                                  raw(m_integer_carry32));
             } else {
-                launch_score<uint64_t>(input, g, grid, block,
+                launch_score<uint64_t>(input, sub, grid, block,
                                        raw(m_integer_carry));
             }
         }
@@ -1923,10 +1945,12 @@ void FDMTBoxcarCudaEngine::release_slots(cudaStream_t stream) {
 }
 
 void FDMTBoxcarCudaEngine::validate_packed(SizeType size) const {
-    if (m_config.input_nbits == 32 ||
-        size != m_beams * m_plan.get_nchans() *
-                    bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(),
-                                                     m_config.input_nbits)) {
+    const SizeType nbits = m_driver->packed_float_search()
+                               ? m_driver->search_nbits()
+                               : m_config.input_nbits;
+    if (nbits == 32 || size != m_beams * m_plan.get_nchans() *
+                                   bit_pack_utils::packed_row_bytes(
+                                       m_plan.get_nsamps(), nbits)) {
         throw std::invalid_argument(
             "FDMTBoxcar: packed input size or bit depth mismatch");
     }

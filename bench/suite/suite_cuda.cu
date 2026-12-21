@@ -200,7 +200,8 @@ void bench_ddmt_fft_cuda(benchmark::State& state, Point p) {
         const auto dms = dm_grid(p);
         DDMTFFT eng(kFMin, kFMax, kNchans, kTsamp, std::span<const float>(dms),
                     bench_gpu_exec(), p.nbits, {}, 1,
-                    DDMTFFTOptions{.method = DDMTFFTMethod::kNUFFT});
+                    DDMTFFTOptions{.method           = DDMTFFTMethod::kNUFFT,
+                                   .max_memory_bytes = engine_budget()});
         const auto ndms   = dms.size();
         const auto n_warm = ndms * p.nsamps;
         const bool packed = p.nbits != 32;

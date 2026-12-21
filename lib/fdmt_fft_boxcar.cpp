@@ -36,7 +36,9 @@ public:
           config(config),
           search_config(float_search_config(config)),
           exec(exec),
-          beams(beams) {
+          beams(beams),
+          frac(frac),
+          max_memory(max_memory) {
         if (this->plan.get_subband_depth() != 0) {
             // The FFT engines inverse-transform only the root rows of each
             // segment; a subband search would need every searched level's
@@ -57,7 +59,7 @@ public:
         }
         // Band-limited (fractional) shifts need context beyond the integer
         // tree's support: hold detections until the FFT support is warm.
-        const auto geom =
+        geom =
             fdmt_fft::make_geometry(this->plan, FDMTMode::kValid, frac, smear);
         latency                = geom.latency;
         const uint64_t integer = this->plan.get_fft_support();
@@ -66,44 +68,29 @@ public:
         // Packed input is searched as float rows of code - input_mean.
         planes = detail::make_boxcar_plans(this->plan, search_config, smear,
                                            kill, extra);
-        const SizeType block =
-            beams * this->plan.get_nchans() * this->plan.get_nsamps();
+        std::vector<uint8_t> compressed_kill;
+        if (!kill.empty() &&
+            !std::ranges::all_of(kill, [](uint8_t v) { return v != 0; })) {
+            compressed_kill.assign(kill.begin(), kill.end());
+        }
         detail::FDMTFFTEngineConfig fft_cfg{
             .use_box_smearing  = smear,
             .mode              = FDMTMode::kValid,
             .nbeams            = beams,
             .exec              = exec,
             .fractional_delays = frac,
-            .kill_mask         = std::vector<uint8_t>(kill.begin(), kill.end()),
+            .kill_mask         = std::move(compressed_kill),
             .search            = true,
+            .search_nbits      = config.input_nbits,
+            .search_mean       = config.input_mean,
             // Candidates are sized, not allocated: only the chosen one is.
             .defer_allocation = true,
         };
         engine = make_engine(fft_cfg);
-        // Packed blocks are unpacked into a float block: on a GPU the
-        // engine's own (its host-input staging), with a device copy of a
-        // packed host block; on the CPU `unpacked`.
-        if (packed()) {
-            if (exec.backend == Backend::kCPU) {
-                stage_bytes = block * sizeof(float);
-            }
-#ifdef DMT_ENABLE_GPU
-            if (exec.backend == detail::kGPUBackend) {
-                if (!engine->has_float_staging()) {
-                    throw std::logic_error(
-                        "FDMTFFTBoxcar: the GPU search has no float block");
-                }
-                stager = detail::make_packed_float_block_gpu(
-                    beams * this->plan.get_nchans(), this->plan.get_nsamps(),
-                    config.input_nbits, config.input_mean, exec.device,
-                    /*defer=*/true);
-                stage_bytes = stager->bytes();
-            }
-#endif
-        }
-        // Budget: shorten the overlap-save segments (halving the transform
-        // length) while the instance is over it. The boxcar buffers do not
-        // depend on the segment, so fail at once when they alone are over.
+        // Budget: shrink GPU DM-batch / bin-slab first, then shorten the
+        // overlap-save segments while the instance is over it. The boxcar
+        // buffers do not depend on the segment, so fail at once when they
+        // alone are over.
         const auto used = engine->memory_usage();
         // Budgeted bytes only: on a GPU the host result storage
         // (max_candidates) is reported, not budgeted.
@@ -111,8 +98,7 @@ public:
             exec.backend == Backend::kCPU
                 ? SizeType{0}
                 : config.max_candidates * sizeof(RawCandidate);
-        if (const SizeType fixed =
-                used.peaks + used.candidates - host_cands + stage_bytes;
+        if (const SizeType fixed = used.peaks + used.candidates - host_cands;
             max_memory > 0 && fixed >= max_memory) {
             detail::throw_memory_budget_error(
                 fmt::format(
@@ -123,22 +109,49 @@ public:
                     detail::bytes_to_gib(max_memory)),
                 fixed + 1, max_memory);
         }
-        fdmt_fft::fit_segments(
-            geom, FDMTMode::kValid, max_memory, "FDMTFFTBoxcar",
-            fft_cfg.max_segment,
-            [&] {
-                engine.reset();
-                engine = make_engine(fft_cfg);
-            },
-            [&] { return engine->memory_usage().budgeted() + stage_bytes; },
-            [&] { return engine->chunk_nsamps(); });
-        if (!estimate_only) {
-            engine->allocate(stager ? stage_bytes : 0);
-            if (stager) {
-                stager->allocate();
-            } else if (packed()) {
-                unpacked.resize(block);
+        const auto rebuild = [&] {
+            engine.reset();
+            engine = make_engine(fft_cfg);
+        };
+        const auto budgeted = [&] { return engine->memory_usage().budgeted(); };
+        if (max_memory > 0 && budgeted() > max_memory) {
+            const SizeType ndms = this->plan.get_dmt_ndms();
+            if (ndms > 512) {
+                for (SizeType q = std::max<SizeType>(256, ndms / 2);
+                     budgeted() > max_memory;) {
+                    fft_cfg.max_dm_batch = q;
+                    rebuild();
+                    if (q <= 256) {
+                        break;
+                    }
+                    q = std::max<SizeType>(256, q / 2);
+                }
             }
+            if (budgeted() > max_memory) {
+                fft_cfg.max_slab_bins = 32;
+                rebuild();
+            }
+            if (exec.backend == Backend::kCPU && budgeted() > max_memory) {
+                fft_cfg.max_slab_bins = 16;
+                rebuild();
+            }
+            if (exec.backend != Backend::kCPU) {
+                for (const SizeType se : {SizeType{16} << 20, SizeType{8} << 20,
+                                          SizeType{4} << 20}) {
+                    if (budgeted() <= max_memory) {
+                        break;
+                    }
+                    fft_cfg.max_strip_elems = se;
+                    rebuild();
+                }
+            }
+        }
+        fdmt_fft::fit_segments(geom, FDMTMode::kValid, max_memory,
+                               "FDMTFFTBoxcar", fft_cfg.max_segment, rebuild,
+                               budgeted,
+                               [&] { return engine->chunk_nsamps(); });
+        if (!estimate_only) {
+            engine->allocate(0);
         }
     }
     // The search runs on float rows: packed input becomes code - mean.
@@ -179,68 +192,25 @@ public:
                 plan.get_nsamps(), n_tail));
         }
     }
-    // CPU: a packed host block as float rows of code - mean in `unpacked`;
-    // samples from n_valid on read zero.
-    std::span<const float> unpack_host(std::span<const uint8_t> packed_block,
-                                       SizeType n_valid) {
-        const SizeType nsamps = plan.get_nsamps();
-        const SizeType rows   = beams * plan.get_nchans();
-        const SizeType row_bytes =
-            bit_pack_utils::packed_row_bytes(nsamps, config.input_nbits);
-        if (packed_block.size() != rows * row_bytes) {
-            throw std::invalid_argument(
-                fmt::format("FDMTFFTBoxcar: expected {} packed bytes, got {}",
-                            rows * row_bytes, packed_block.size()));
-        }
-        const SizeType keep = std::min(n_valid, nsamps);
-        const float mean    = config.input_mean;
-        const auto nbits    = config.input_nbits;
-        const auto n        = static_cast<std::int64_t>(rows);
-#pragma omp parallel for num_threads(std::max(1, exec.nthreads))               \
-    schedule(static)
-        for (std::int64_t r = 0; r < n; ++r) {
-            float* out = unpacked.data() + (static_cast<SizeType>(r) * nsamps);
-            bit_pack_utils::unpack_row(
-                packed_block.data() + (static_cast<SizeType>(r) * row_bytes),
-                nbits, nsamps, out);
-            for (SizeType t = 0; t < keep; ++t) {
-                out[t] -= mean;
-            }
-            std::fill(out + keep, out + nsamps, 0.0F);
-        }
-        return unpacked;
-    }
-    // A packed host block: searched as float rows (host results).
+    // A packed host block: fused `code - mean` inside the FFT engine.
     CandidateResultView run_packed_host(std::span<const uint8_t> packed_block,
-                                        SizeType n_valid) {
-        if (stager) {
-            const auto rows =
-                stager->upload(packed_block, n_valid, engine->float_staging());
-            static_cast<void>(engine->execute(rows, Stream{}));
-            stager->release(Stream{});
-            return engine->copy_result(Stream{});
-        }
-        return engine->execute(unpack_host(packed_block, n_valid));
+                                        SizeType /*n_valid*/) {
+        return engine->execute(packed_block);
     }
-    // A packed device block (GPU): the device result of its search.
-    // Not const: it runs the engine and the stager (owned through pointers).
+    // A packed device block (GPU): fused `code - mean` inside the FFT engine.
     // NOLINTNEXTLINE(readability-make-member-function-const)
-    CandidateDeviceResultView run_packed_device(
-        DeviceSpan<const uint8_t> packed_block, SizeType n_valid, Stream s) {
-        if (!stager) {
+    CandidateDeviceResultView
+    run_packed_device(DeviceSpan<const uint8_t> packed_block,
+                      SizeType /*n_valid*/,
+                      Stream s) {
+        if (exec.backend == Backend::kCPU) {
             throw std::invalid_argument(
                 "FDMTFFTBoxcar: device memory needs a GPU backend");
         }
-        const auto rows =
-            stager->unpack(packed_block, n_valid, engine->float_staging(), s);
-        const auto result = engine->execute(rows, s);
-        stager->release(s);
-        return result;
+        return engine->execute(packed_block, s);
     }
     [[nodiscard]] FDMTBoxcarMemoryUsage usage() const noexcept {
-        auto u = engine->memory_usage();
-        u.staging += stage_bytes;
-        return u;
+        return engine->memory_usage();
     }
     [[nodiscard]] std::unique_ptr<detail::FDMTBoxcarEngine>
     make_engine(const detail::FDMTFFTEngineConfig& fft_cfg) const {
@@ -278,15 +248,13 @@ public:
     BoxcarConfig search_config; ///< float search (packed: code - mean)
     Exec exec;
     SizeType beams;
+    bool frac{true};
+    SizeType max_memory{kFDMTDefaultMaxMemory};
+    fdmt_fft::Geometry geom;
     SizeType latency = 0;
     std::vector<plans::BoxcarPlanePlan> planes;
     std::unique_ptr<detail::FDMTBoxcarEngine> engine;
     detail::DrainState drain_state;
-    /// Packed input, budgeted: a float block (CPU) or a device copy of a
-    /// packed host block (GPU, unpacked into the engine's float block).
-    SizeType stage_bytes = 0;
-    std::vector<float> unpacked;
-    std::unique_ptr<detail::PackedFloatBlock> stager;
 };
 
 FDMTFFTBoxcar::FDMTFFTBoxcar(plans::FDMTPlan plan,
@@ -331,27 +299,69 @@ FDMTFFTBoxcar::estimate_minimum_memory(const plans::FDMTPlan& plan,
                                        SizeType nbeams,
                                        bool fractional_delays,
                                        std::span<const uint8_t> kill_mask) {
-    // Walk the constructor's segment halving: each budget one byte under
-    // the last configuration's builds the next shorter one, until none
-    // fits. The smallest budget that builds is the least of them.
-    const auto estimate = [&](SizeType budget) {
-        return estimate_memory(plan, config, use_box_smearing, exec, nbeams,
-                               fractional_delays, budget, kill_mask);
-    };
-    auto e        = estimate(0);
-    SizeType best = e.usage.budgeted();
-    for (;;) {
-        if (e.usage.budgeted() <= 1) {
-            break;
-        }
-        try {
-            e = estimate(e.usage.budgeted() - 1);
-        } catch (const MemoryBudgetError&) {
-            break;
-        }
-        best = std::min(best, e.usage.budgeted());
+    // Build geometry, boxcar plans and stager once, then walk the halving
+    // ladder once (O(K) instead of restarting fit_segments O(K^2) times).
+    Impl impl(plan, config, use_box_smearing, exec, nbeams, fractional_delays,
+              kill_mask, /*max_memory=*/0, /*estimate_only=*/true);
+    const auto& geom = impl.geom;
+    std::vector<uint8_t> compressed_kill;
+    if (!kill_mask.empty() &&
+        !std::ranges::all_of(kill_mask, [](uint8_t v) { return v != 0; })) {
+        compressed_kill.assign(kill_mask.begin(), kill_mask.end());
     }
-    return estimate(best);
+    detail::FDMTFFTEngineConfig fft_cfg{
+        .use_box_smearing  = use_box_smearing,
+        .mode              = FDMTMode::kValid,
+        .nbeams            = nbeams,
+        .exec              = exec,
+        .fractional_delays = fractional_delays,
+        .kill_mask         = std::move(compressed_kill),
+        .max_dm_batch = plan.get_dmt_ndms() > 512 ? SizeType{256} : SizeType{0},
+        .max_slab_bins =
+            exec.backend == Backend::kCPU ? SizeType{16} : SizeType{32},
+        .max_strip_elems =
+            exec.backend != Backend::kCPU ? (SizeType{4} << 20) : SizeType{0},
+        .search           = true,
+        .search_nbits     = config.input_nbits,
+        .search_mean      = config.input_mean,
+        .defer_allocation = true,
+    };
+    if (fft_cfg.max_dm_batch > 0 || fft_cfg.max_slab_bins > 0 ||
+        fft_cfg.max_strip_elems > 0) {
+        impl.engine.reset();
+        impl.engine = impl.make_engine(fft_cfg);
+    }
+    auto best_u            = impl.usage();
+    auto best_hop          = impl.engine->chunk_nsamps();
+    auto best_path         = impl.engine->search_path();
+    SizeType best          = best_u.budgeted();
+    const SizeType discard = std::max(geom.skip, geom.support);
+    const SizeType n_min   = fdmt_fft::min_segment_length(geom);
+    for (;;) {
+        const SizeType cur_hop = impl.engine->chunk_nsamps();
+        const SizeType n = std::min(geom.n_fft, cur_hop + discard + geom.guard);
+        if (n <= n_min) {
+            break;
+        }
+        fft_cfg.max_segment = std::max(n / 2, n_min);
+        impl.engine.reset();
+        impl.engine  = impl.make_engine(fft_cfg);
+        const auto u = impl.usage();
+        if (u.budgeted() < best) {
+            best      = u.budgeted();
+            best_u    = u;
+            best_hop  = impl.engine->chunk_nsamps();
+            best_path = impl.engine->search_path();
+        }
+        if (impl.engine->chunk_nsamps() >= cur_hop) {
+            break;
+        }
+    }
+    return {.usage            = best_u,
+            .chunk_nsamps     = best_hop,
+            .search_path      = std::move(best_path),
+            .search_latency   = impl.latency,
+            .max_memory_bytes = best};
 }
 FDMTFFTBoxcar::~FDMTFFTBoxcar()                                   = default;
 FDMTFFTBoxcar::FDMTFFTBoxcar(FDMTFFTBoxcar&&) noexcept            = default;
@@ -490,6 +500,13 @@ SizeType FDMTFFTBoxcar::get_nbeams() const noexcept { return m_impl->beams; }
 SizeType FDMTFFTBoxcar::get_chunk_nsamps() const noexcept {
     return m_impl->engine->chunk_nsamps();
 }
+SizeType FDMTFFTBoxcar::get_max_memory_bytes() const noexcept {
+    return m_impl->max_memory;
+}
+std::string FDMTFFTBoxcar::selected_path() const {
+    return m_impl->engine->selected_path();
+}
+bool FDMTFFTBoxcar::fractional_delays() const noexcept { return m_impl->frac; }
 SizeType FDMTFFTBoxcar::get_output_latency() const noexcept {
     return m_impl->latency;
 }
@@ -507,16 +524,29 @@ FDMTBoxcarMemoryUsage FDMTFFTBoxcar::get_memory_usage() const noexcept {
     return m_impl->usage();
 }
 std::string FDMTFFTBoxcar::summary() const {
+    const auto mem = get_memory_usage();
+    const auto mib = [](SizeType b) {
+        return static_cast<double>(b) / 1048576.0;
+    };
     return fmt::format(
-        "{}*** FDMTFFTBoxcar ({}) ***\n{} beams, {} widths, segment {}, "
-        "latency {}, {} input\nAllocated {:.2f} MiB; no DM-time output\n",
-        get_plan().summary(), to_string(backend()), get_nbeams(),
-        m_impl->planes.front().widths.size(), get_chunk_nsamps(),
+        "{}*** FDMTFFTBoxcar ({}) ***\n"
+        "{}, {} beams, {} widths, {} delays, segment {}, latency {}, {} input\n"
+        "Path: {}\n"
+        "Allocated {:.2f} MiB (budgeted {:.2f} MiB, budget {}); no DM-time "
+        "output\n",
+        get_plan().summary(), to_string(backend()),
+        backend() == Backend::kCPU ? fmt::format("{} threads", nthreads())
+                                   : fmt::format("device {}", device()),
+        get_nbeams(), m_impl->planes.front().widths.size(),
+        fractional_delays() ? "fractional" : "integer", get_chunk_nsamps(),
         get_output_latency(),
         m_impl->packed()
             ? fmt::format("packed {}-bit", m_impl->config.input_nbits)
             : std::string("float32"),
-        static_cast<double>(get_memory_usage().total()) / 1048576.0);
+        selected_path(), mib(mem.total()), mib(mem.budgeted()),
+        m_impl->max_memory == 0
+            ? std::string("unlimited")
+            : fmt::format("{:.1f} MiB", mib(m_impl->max_memory)));
 }
 
 } // namespace dmt::algorithms

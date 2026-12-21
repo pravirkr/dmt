@@ -117,12 +117,13 @@ struct FDMTMemoryEstimate {
     /// execute_time_major() on packed input adds (its float32 block), outside
     /// the budget. 0 for FDMT and on the CPU.
     SizeType device_staging{0};
-    /// Transform path chosen for this configuration ("tree", "fused 0-F",
-    /// "direct levels ...", or "skewed ..."; empty for FDMTFFT).
+    /// Transform path chosen for this configuration (FDMT: "tree",
+    /// "fused 0-F", "direct levels ...", or "skewed ..."; FDMTFFT:
+    /// "single ..." or "segmented ...").
     std::string selected_path{};
     /// The max_memory_bytes it was made with; from
-    /// FDMT::estimate_minimum_memory(), the smallest that builds (one byte
-    /// less throws MemoryBudgetError).
+    /// estimate_minimum_memory(), the smallest that builds (one byte less
+    /// throws MemoryBudgetError).
     SizeType max_memory_bytes{0};
 };
 

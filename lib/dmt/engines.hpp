@@ -468,6 +468,7 @@ public:
     // Estimate-only engines: sizes what a cold stream of calls of `nsamps`
     // holds once warm, replaying the calls' buffer requests.
     [[nodiscard]] virtual DDMTFFTMemoryEstimate estimate(SizeType nsamps) = 0;
+    [[nodiscard]] virtual std::string selected_path() const               = 0;
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -503,12 +504,23 @@ struct FDMTFFTEngineConfig {
     // Per channel, 1 = keep (empty: keep all); killed channels read as zero.
     std::vector<uint8_t> kill_mask;
     // Longest overlap-save transform execute() may use (0: no cap). The
-    // FDMTFFTBoxcar memory budget sets it.
+    // memory budget sets it.
     SizeType max_segment{0};
+    // Maximum root DM trials processed per tree+C2R pass (0: all ndms).
+    SizeType max_dm_batch{0};
+    // Maximum frequency bins per tree slab for inner stage buffers (0: auto
+    // L2).
+    SizeType max_slab_bins{0};
+    // Target elements per strip-mined GPU FFT batch (0: default 32M).
+    SizeType max_strip_elems{0};
     // The engine drives a boxcar search (execute_search()): allocate the
     // search's row buffer at construction, so memory_usage() is complete
     // before the first block (the budget compares against it).
     bool search{false};
+    // Packed bit depth and mean for fused `code - search_mean` boxcar search
+    // (32: float32 input).
+    SizeType search_nbits{32};
+    float search_mean{0.0F};
     // Size every buffer (memory_usage() reports them) but allocate them
     // only on allocate(): the memory estimate and the budget search.
     bool defer_allocation{false};
@@ -537,6 +549,23 @@ public:
                                 Stream /*unused*/) {
         throw_no_device_memory("FDMTFFT search device execution", backend());
     }
+    virtual void execute_search(std::span<const uint8_t> /*unused*/,
+                                SizeType /*nbits*/,
+                                FDMTSearchSink& /*unused*/) {
+        throw_no_device_memory("FDMTFFT packed search host execution",
+                               backend());
+    }
+    virtual void execute_search(DeviceSpan<const uint8_t> /*unused*/,
+                                SizeType /*nbits*/,
+                                FDMTSearchSink& /*unused*/,
+                                Stream /*unused*/) {
+        throw_no_device_memory("FDMTFFT packed search device execution",
+                               backend());
+    }
+    [[nodiscard]] virtual bool stages_host_input() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
     /// Clears the overlap history and restarts the search stream at 0.
     virtual void reset_search_history(Stream /*unused*/) { reset_history(); }
     /// Engine-owned buffers (output: the caller's DM-time plane).
@@ -548,6 +577,17 @@ public:
     virtual void allocate() = 0;
     /// Output samples per overlap-save segment (the search chunk).
     [[nodiscard]] virtual SizeType segment_nsamps() const noexcept { return 0; }
+    /// Human-readable transform path selected for this engine.
+    [[nodiscard]] virtual std::string selected_path() const = 0;
+    /// True when execute_search_zero() can search an all-zero block without
+    /// allocating or copying a full block of zeros (B37).
+    [[nodiscard]] virtual bool search_zero_supported() const noexcept {
+        return false;
+    }
+    /// Host search of one all-zero block (used by FDMTFFTBoxcar::drain()).
+    virtual void execute_search_zero(FDMTSearchSink& /*unused*/) {
+        throw std::logic_error("FDMTFFT: zero-block search not supported");
+    }
     /// Input samples per channel row that are data (FDMTFFT::execute_tail()):
     /// later samples of a block read as zero, in the transform and in the
     /// history it keeps. SIZE_MAX (the default) reads whole blocks.

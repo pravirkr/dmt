@@ -78,8 +78,8 @@ private:
     std::unique_ptr<FDMTEngine> m_fdmt;
 };
 
-// FDMT-FFT: the root rows of each overlap-save segment, float input only
-// (FDMTFFTBoxcar converts packed blocks first).
+// FDMT-FFT: the root rows of each overlap-save segment, float or fused packed
+// `code - mean` input.
 class FDMTFFTDriver final : public BoxcarDriver {
 public:
     explicit FDMTFFTDriver(std::unique_ptr<FDMTFFTEngine> fft)
@@ -92,8 +92,34 @@ public:
                 Stream stream) override {
         m_fft->execute_search(in, sink, stream);
     }
+    void search(std::span<const uint8_t> in,
+                SizeType nbits,
+                FDMTSearchSink& sink) override {
+        m_fft->execute_search(in, nbits, sink);
+    }
+    void search(DeviceSpan<const uint8_t> in,
+                SizeType nbits,
+                FDMTSearchSink& sink,
+                Stream stream) override {
+        m_fft->execute_search(in, nbits, sink, stream);
+    }
     void reset(Stream stream) override { m_fft->reset_search_history(stream); }
     void allocate() override { m_fft->allocate(); }
+    [[nodiscard]] bool stages_host_input() const noexcept override {
+        return m_fft->stages_host_input();
+    }
+    [[nodiscard]] bool packed_float_search() const noexcept override {
+        return m_fft->search_nbits() != 32;
+    }
+    [[nodiscard]] SizeType search_nbits() const noexcept override {
+        return m_fft->search_nbits();
+    }
+    [[nodiscard]] bool search_zero_supported() const noexcept override {
+        return m_fft->search_zero_supported();
+    }
+    void search_zero(FDMTSearchSink& sink) override {
+        m_fft->execute_search_zero(sink);
+    }
     void set_valid_nsamps(SizeType n_valid) noexcept override {
         m_fft->set_valid_nsamps(n_valid);
     }
@@ -104,6 +130,12 @@ public:
         return m_fft->segment_nsamps();
     }
     [[nodiscard]] SizeType fuse_levels() const noexcept override { return 0; }
+    [[nodiscard]] std::string search_path() const override {
+        return m_fft->selected_path();
+    }
+    [[nodiscard]] std::string selected_path() const override {
+        return m_fft->selected_path();
+    }
 
 private:
     std::unique_ptr<FDMTFFTEngine> m_fft;

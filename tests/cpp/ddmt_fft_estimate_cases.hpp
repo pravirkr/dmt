@@ -251,8 +251,9 @@ inline void check_call_lengths(const Exec& exec) {
 /// A configuration whose history alone (two copies of nbeams x 16 channels
 /// x context floats) is `nbeams` x 7.7 kB.
 inline Case many_beams(SizeType nbeams) {
-    return {"many beams", plan_of(20.0F, 32), nbeams,
-            with(DDMTFFTMethod::kBrute), 1000};
+    auto o             = with(DDMTFFTMethod::kBrute);
+    o.max_memory_bytes = 0; // unlimited: tests zero-alloc sizing > device RAM
+    return {"many beams", plan_of(20.0F, 32), nbeams, o, 1000};
 }
 
 } // namespace dmt::ddmt_fft_estimate

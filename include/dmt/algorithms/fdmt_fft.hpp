@@ -255,6 +255,60 @@ public:
                     std::span<const uint8_t> kill_mask = {},
                     SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
+    /**
+     * @brief Smallest configuration for these arguments: estimate_memory() at
+     * the smallest max_memory_bytes an instance can be built with (the
+     * result's max_memory_bytes; one byte less throws MemoryBudgetError).
+     */
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            IndexType dt_max,
+                            IndexType dt_min                   = 0,
+                            SizeType dt_step                   = 1,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<IndexType>& dt_grid,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<float>& dm_grid,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(const plans::FDMTPlan& plan,
+                            bool use_box_smearing              = true,
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+
     ~FDMTFFT();
     FDMTFFT(FDMTFFT&&) noexcept;
     FDMTFFT& operator=(FDMTFFT&&) noexcept;
@@ -266,6 +320,12 @@ public:
     /// @brief Engine-owned buffers, in bytes. Excludes the caller's input
     /// and DM-time output.
     [[nodiscard]] FDMTMemoryUsage get_memory_usage() const noexcept;
+    /// @brief Memory budget this instance was constructed with (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Output samples per overlap-save segment of execute().
+    [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
+    /// @brief Transform path chosen for this instance.
+    [[nodiscard]] std::string selected_path() const;
     /// @brief Number of beams processed together
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
@@ -492,17 +552,19 @@ public:
     /// @brief Resets cross-block streaming history to cold start
     void reset_history() noexcept;
 
-    /// @brief Floats of the valid-mode streaming history (nbeams * nchans *
-    /// overlap; 0 in full and roll mode), as used by save_history() and
-    /// load_history(). The layout is [beam][channel][sample] on every
-    /// backend, so a history can move between backends.
+    /// @brief Floats of the valid-mode streaming history (16-float validated
+    /// header + nbeams * nchans * overlap; 0 in full and roll mode), as used
+    /// by save_history() and load_history(). The layout is portable across
+    /// backends.
     [[nodiscard]] SizeType history_state_size() const noexcept;
-    /// @brief Copies the streaming history out (e.g. to multiplex several
-    /// streams through one instance). @throws std::invalid_argument if
-    /// out.size() != history_state_size().
+    /// @brief Copies the streaming history (with its 64-byte header) out
+    /// (e.g. to multiplex several streams through one instance).
+    /// @throws std::invalid_argument if out.size() != history_state_size().
     void save_history(std::span<float> out) const;
-    /// @brief Restores a history saved by save_history(), resuming that
-    /// stream. @throws std::invalid_argument on a size mismatch.
+    /// @brief Restores a history saved by save_history(), validating its
+    /// header and plan compatibility before resuming that stream.
+    /// @throws std::invalid_argument on a size mismatch or invalid/incompatible
+    /// header.
     void load_history(std::span<const float> in);
     /// @brief Device-memory analogues (GPU backends), enqueued on @p stream.
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;

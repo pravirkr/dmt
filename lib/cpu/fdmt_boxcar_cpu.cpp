@@ -220,11 +220,13 @@ FDMTBoxcarCpuEngine::execute(DeviceSpan<const float> /*unused*/,
 
 CandidateResultView
 FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
-    if (m_config.input_nbits == 32 ||
+    const bool packed_float = m_driver->packed_float_search();
+    const SizeType nbits =
+        packed_float ? m_driver->search_nbits() : m_config.input_nbits;
+    if (nbits == 32 ||
         waterfall.size() !=
             m_beams * m_plan.get_nchans() *
-                bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(),
-                                                 m_config.input_nbits)) {
+                bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits)) {
         throw std::invalid_argument(
             "FDMTBoxcar: packed input size or bit depth mismatch");
     }
@@ -233,15 +235,16 @@ FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
     }
     m_noise_ring.commit(m_position, m_kill_runs);
     begin_result(m_plan.get_nsamps());
-    if (m_rows_kept) {
+    if (packed_float) {
+        m_driver->search(waterfall, nbits, *this);
+    } else if (m_rows_kept) {
         const auto& runs = m_noise_ring.enabled()
                                ? m_noise_ring.current_kill_runs()
                                : m_kill_runs;
         set_keep(runs, /*call_fill=*/m_noise_ring.enabled());
-        m_driver->search(waterfall, m_config.input_nbits, *this);
+        m_driver->search(waterfall, nbits, *this);
     } else {
-        m_driver->search(masked(waterfall, m_masked_packed),
-                         m_config.input_nbits, *this);
+        m_driver->search(masked(waterfall, m_masked_packed), nbits, *this);
     }
     m_noise_ring.finish_commit();
     m_position += m_plan.get_nsamps();
@@ -576,8 +579,16 @@ void FDMTBoxcarCpuEngine::consume(SizeType level,
         m_level_rows[level].first == m_level_rows[level].second) {
         return;
     }
-    const SizeType row_lo = m_level_rows[level].first;
-    const SizeType row_hi = m_level_rows[level].second;
+    const SizeType base_lo = m_level_rows[level].first;
+    const SizeType base_hi = m_level_rows[level].second;
+    const SizeType total_r = base_hi - base_lo;
+    const SizeType r0      = std::min(input.row_begin, total_r);
+    const SizeType rc      = std::min(input.row_count, total_r - r0);
+    if (rc == 0) {
+        return;
+    }
+    const SizeType row_lo = base_lo + r0;
+    const SizeType row_hi = row_lo + rc;
     const SizeType first  = input.beam_begin;
     const SizeType beams =
         std::min(input.beam_count, m_beams - input.beam_begin);

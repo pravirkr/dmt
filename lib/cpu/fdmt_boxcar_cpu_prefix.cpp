@@ -128,7 +128,8 @@ void FDMTBoxcarCpuEngine::prefix_tile(const FDMTSearchInput& input,
         };
         if (!(row.unmaterialized || root) || input.materialized_root) {
             const auto* s = state_base + (beam * input.beam_stride) +
-                            (row.row * input.row_stride) + t0;
+                            ((row.row - input.row_begin) * input.row_stride) +
+                            t0;
             for (SizeType i = 0; i < n; ++i) {
                 out[i + 1] = out[i] + static_cast<Prefix>(value(s[i]));
             }

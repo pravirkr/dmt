@@ -31,12 +31,15 @@ using namespace pybind11::literals; // NOLINT
 
 namespace {
 
-DDMTFFTOptions
-make_options(std::string_view method, double tolerance, SizeType guard) {
+DDMTFFTOptions make_options(std::string_view method,
+                            double tolerance,
+                            SizeType guard,
+                            SizeType max_memory_bytes) {
     return DDMTFFTOptions{
-        .method    = algorithms::parse_ddmt_fft_method(method),
-        .tolerance = tolerance,
-        .guard     = guard,
+        .method           = algorithms::parse_ddmt_fft_method(method),
+        .tolerance        = tolerance,
+        .guard            = guard,
+        .max_memory_bytes = max_memory_bytes,
     };
 }
 
@@ -75,8 +78,10 @@ void bind_ddmt_fft(py::module_& mod) {
         )doc");
     mod.def("get_fft_planner", &fft::get_planner);
     mod.def("import_fft_wisdom", &fft::import_wisdom, "path"_a,
+            py::call_guard<py::gil_scoped_release>(),
             "Load FFTW wisdom from a file; returns True on success.");
     mod.def("export_fft_wisdom", &fft::export_wisdom, "path"_a,
+            py::call_guard<py::gil_scoped_release>(),
             "Save the FFTW wisdom of this process; returns True on success.");
     mod.def("forget_fft_wisdom", &fft::forget_wisdom,
             "Discard all accumulated FFTW wisdom.");
@@ -121,12 +126,17 @@ void bind_ddmt_fft(py::module_& mod) {
         .def_readonly("time_major_staging",
                       &DDMTFFTMemoryEstimate::time_major_staging)
         .def_readonly("device_staging", &DDMTFFTMemoryEstimate::device_staging)
+        .def_readonly("max_memory_bytes",
+                      &DDMTFFTMemoryEstimate::max_memory_bytes)
+        .def_readonly("selected_path", &DDMTFFTMemoryEstimate::selected_path)
         .def("__repr__", [](const DDMTFFTMemoryEstimate& e) {
-            return fmt::format("DDMTFFTMemoryEstimate(total={}, "
-                               "host_staging={}, host_pinned={}, "
-                               "time_major_staging={}, device_staging={})",
-                               e.usage.total(), e.host_staging, e.host_pinned,
-                               e.time_major_staging, e.device_staging);
+            return fmt::format(
+                "DDMTFFTMemoryEstimate(total={}, host_staging={}, "
+                "host_pinned={}, time_major_staging={}, device_staging={}, "
+                "max_memory_bytes={}, selected_path='{}')",
+                e.usage.total(), e.host_staging, e.host_pinned,
+                e.time_major_staging, e.device_staging, e.max_memory_bytes,
+                e.selected_path);
         });
 
     py::class_<DDMTFFT> cls(mod, "DDMTFFT",
@@ -183,100 +193,121 @@ void bind_ddmt_fft(py::module_& mod) {
                         SizeType nbeams, std::string_view method,
                         double tolerance, SizeType guard,
                         std::string_view backend, int device,
-                        std::optional<float> f_ref) {
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
                 const auto kill_vec = extract_kill_mask(kill_mask);
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
-                return DDMTFFT(f_min, f_max, nchans, tsamp, dm_max, dm_step,
-                               dm_min, make_exec(backend, nthreads, device),
-                               nbits, kill_vec, nbeams,
-                               make_options(method, tolerance, guard), f_ref);
+                return DDMTFFT(
+                    f_min, f_max, nchans, tsamp, dm_max, dm_step, dm_min,
+                    make_exec(backend, nthreads, device), nbits, kill_vec,
+                    nbeams,
+                    make_options(method, tolerance, guard, max_memory_bytes),
+                    f_ref);
             }),
             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_max"_a,
             "dm_step"_a, "dm_min"_a = 0.0F, "nthreads"_a = 1, "nbits"_a = 32,
             "kill_mask"_a = py::none(), "nbeams"_a = 1, py::kw_only(),
             "method"_a = "auto", "tolerance"_a = 1e-6, "guard"_a = 64,
-            "backend"_a = "cpu", "device"_a = 0, "f_ref"_a = py::none())
-        .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
-                         const py::array_t<float>& dm_arr, int nthreads,
-                         SizeType nbits, const py::object& kill_mask,
-                         SizeType nbeams, std::string_view method,
-                         double tolerance, SizeType guard,
-                         std::string_view backend, int device,
-                         std::optional<float> f_ref) {
-                 const auto dms      = copy_native_1d<float>(dm_arr, "dm_arr");
-                 const auto kill_vec = extract_kill_mask(kill_mask);
-                 // Pure C++ from here: other Python threads run meanwhile.
-                 const py::gil_scoped_release release;
-                 return DDMTFFT(f_min, f_max, nchans, tsamp,
-                                std::span<const float>(dms.data(), dms.size()),
-                                make_exec(backend, nthreads, device), nbits,
-                                kill_vec, nbeams,
-                                make_options(method, tolerance, guard), f_ref);
-             }),
-             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_arr"_a,
-             "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
-             "nbeams"_a = 1, py::kw_only(), "method"_a = "auto",
-             "tolerance"_a = 1e-6, "guard"_a = 64, "backend"_a = "cpu",
-             "device"_a = 0, "f_ref"_a = py::none())
-        .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
-                         const LevinConfig& levin, int nthreads, SizeType nbits,
-                         const py::object& kill_mask, SizeType nbeams,
-                         std::string_view method, double tolerance,
-                         SizeType guard, std::string_view backend, int device,
-                         std::optional<float> f_ref) {
-                 const auto kill_vec = extract_kill_mask(kill_mask);
-                 // Pure C++ from here: other Python threads run meanwhile.
-                 const py::gil_scoped_release release;
-                 return DDMTFFT(f_min, f_max, nchans, tsamp, levin,
-                                make_exec(backend, nthreads, device), nbits,
-                                kill_vec, nbeams,
-                                make_options(method, tolerance, guard), f_ref);
-             }),
-             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "levin"_a,
-             "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
-             "nbeams"_a = 1, py::kw_only(), "method"_a = "auto",
-             "tolerance"_a = 1e-6, "guard"_a = 64, "backend"_a = "cpu",
-             "device"_a = 0, "f_ref"_a = py::none())
+            "backend"_a = "cpu", "device"_a = 0, "f_ref"_a = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTFFTDefaultMaxMemory)
+        .def(
+            py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
+                        const py::array_t<float>& dm_arr, int nthreads,
+                        SizeType nbits, const py::object& kill_mask,
+                        SizeType nbeams, std::string_view method,
+                        double tolerance, SizeType guard,
+                        std::string_view backend, int device,
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
+                const auto dms      = copy_native_1d<float>(dm_arr, "dm_arr");
+                const auto kill_vec = extract_kill_mask(kill_mask);
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return DDMTFFT(
+                    f_min, f_max, nchans, tsamp,
+                    std::span<const float>(dms.data(), dms.size()),
+                    make_exec(backend, nthreads, device), nbits, kill_vec,
+                    nbeams,
+                    make_options(method, tolerance, guard, max_memory_bytes),
+                    f_ref);
+            }),
+            "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_arr"_a,
+            "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
+            "nbeams"_a = 1, py::kw_only(), "method"_a = "auto",
+            "tolerance"_a = 1e-6, "guard"_a = 64, "backend"_a = "cpu",
+            "device"_a = 0, "f_ref"_a = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTFFTDefaultMaxMemory)
+        .def(
+            py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
+                        const LevinConfig& levin, int nthreads, SizeType nbits,
+                        const py::object& kill_mask, SizeType nbeams,
+                        std::string_view method, double tolerance,
+                        SizeType guard, std::string_view backend, int device,
+                        std::optional<float> f_ref, SizeType max_memory_bytes) {
+                const auto kill_vec = extract_kill_mask(kill_mask);
+                // Pure C++ from here: other Python threads run meanwhile.
+                const py::gil_scoped_release release;
+                return DDMTFFT(
+                    f_min, f_max, nchans, tsamp, levin,
+                    make_exec(backend, nthreads, device), nbits, kill_vec,
+                    nbeams,
+                    make_options(method, tolerance, guard, max_memory_bytes),
+                    f_ref);
+            }),
+            "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "levin"_a,
+            "nthreads"_a = 1, "nbits"_a = 32, "kill_mask"_a = py::none(),
+            "nbeams"_a = 1, py::kw_only(), "method"_a = "auto",
+            "tolerance"_a = 1e-6, "guard"_a = 64, "backend"_a = "cpu",
+            "device"_a = 0, "f_ref"_a = py::none(),
+            "max_memory_bytes"_a = algorithms::kDDMTFFTDefaultMaxMemory)
         .def(py::init([](const DDMTPlan& plan, int nthreads, SizeType nbeams,
                          std::string_view method, double tolerance,
-                         SizeType guard, std::string_view backend, int device) {
+                         SizeType guard, std::string_view backend, int device,
+                         SizeType max_memory_bytes) {
                  // Pure C++ from here: other Python threads run meanwhile.
                  const py::gil_scoped_release release;
-                 return DDMTFFT(plan, make_exec(backend, nthreads, device),
-                                nbeams, make_options(method, tolerance, guard));
+                 return DDMTFFT(
+                     plan, make_exec(backend, nthreads, device), nbeams,
+                     make_options(method, tolerance, guard, max_memory_bytes));
              }),
              "plan"_a, "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
              "method"_a = "auto", "tolerance"_a = 1e-6, "guard"_a = 64,
-             "backend"_a = "cpu", "device"_a = 0)
+             "backend"_a = "cpu", "device"_a = 0,
+             "max_memory_bytes"_a = algorithms::kDDMTFFTDefaultMaxMemory)
         .def_static(
             "estimate_memory",
             [](const DDMTPlan& plan, SizeType nsamps, int nthreads,
                SizeType nbeams, std::string_view method, double tolerance,
-               SizeType guard, std::string_view backend, int device) {
+               SizeType guard, std::string_view backend, int device,
+               SizeType max_memory_bytes) {
                 // Pure C++ from here: other Python threads run meanwhile.
                 const py::gil_scoped_release release;
                 return DDMTFFT::estimate_memory(
                     plan, nsamps, make_exec(backend, nthreads, device), nbeams,
-                    make_options(method, tolerance, guard));
+                    make_options(method, tolerance, guard, max_memory_bytes));
             },
             "plan"_a, "nsamps"_a, "nthreads"_a = 1, "nbeams"_a = 1,
             py::kw_only(), "method"_a = "auto", "tolerance"_a = 1e-6,
             "guard"_a = 64, "backend"_a = "cpu", "device"_a = 0,
+            "max_memory_bytes"_a = algorithms::kDDMTFFTDefaultMaxMemory,
             R"doc(
             Memory a ``DDMTFFT(plan, nthreads, nbeams, ...)`` would hold once
             a stream of calls of ``nsamps`` input samples each is warm,
             without allocating it (:class:`DDMTFFTMemoryEstimate`).
-
-            Buffers are made by the first calls that need them and kept: each
-            transform length a call uses adds its spectra, up to four
-            lengths. A stream started cold (or after ``reset_history``) uses
-            the steady-state length and those of its shorter first outputs;
-            the estimate counts exactly those. Exact: ``memory_usage`` of
-            such an instance equals ``usage`` plus the staging of the calls
-            made. GPU backends make their cuFFT plans (for their work-area
-            sizes) but allocate nothing.
             )doc")
+        .def_static(
+            "estimate_minimum_memory",
+            [](const DDMTPlan& plan, SizeType nsamps, int nthreads,
+               SizeType nbeams, std::string_view method, double tolerance,
+               SizeType guard, std::string_view backend, int device) {
+                const py::gil_scoped_release release;
+                return DDMTFFT::estimate_minimum_memory(
+                    plan, nsamps, make_exec(backend, nthreads, device), nbeams,
+                    make_options(method, tolerance, guard, 0));
+            },
+            "plan"_a, "nsamps"_a, "nthreads"_a = 1, "nbeams"_a = 1,
+            py::kw_only(), "method"_a = "auto", "tolerance"_a = 1e-6,
+            "guard"_a = 64, "backend"_a = "cpu", "device"_a = 0,
+            "Minimum feasible memory estimate for streaming calls of nsamps.")
         .def_property_readonly(
             "memory_usage", &DDMTFFT::get_memory_usage,
             "DDMTFFTMemoryUsage: bytes held now (buffers are made by the "
@@ -303,6 +334,12 @@ void bind_ddmt_fft(py::module_& mod) {
             [](const DDMTFFT& e) { return std::string(e.method_used()); },
             "How the channel sum runs: 'nufft', 'piecewise_nufft' or "
             "'brute'.")
+        .def_property_readonly(
+            "selected_path", &DDMTFFT::selected_path,
+            "Human-readable transform path selected for this engine.")
+        .def_property_readonly("max_memory_bytes",
+                               &DDMTFFT::get_max_memory_bytes,
+                               "Memory budget in bytes (0 = unlimited).")
         .def_property_readonly(
             "dm_grid_final",
             [](const DDMTFFT& e) { return as_pyarray(e.get_dm_grid_final()); },
@@ -438,8 +475,8 @@ void bind_ddmt_fft(py::module_& mod) {
                const py::object& out, const py::object& stream) {
                 const DeviceCall call = device_call(
                     "DDMTFFT.execute", e.backend(), e.device(), packed, stream);
-                const auto input =
-                    call.consume<uint8_t>(packed.obj, "waterfall", false);
+                const auto input = call.consume<uint8_t>(
+                    packed.obj, "waterfall_packed", false);
                 const auto& dl = input.tensor();
                 check_ddmt_packed_shape(
                     e, "DDMTFFT.execute", "waterfall_packed",

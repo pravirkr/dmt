@@ -279,7 +279,8 @@ inline py::array_t<float, py::array::c_style>
 float_output_buffer(SizeType needed,
                     std::string_view name,
                     std::string_view size_expr,
-                    const std::optional<py::array>& out) {
+                    const std::optional<py::array>& out,
+                    std::string_view method = "execute") {
     if (!out.has_value()) {
         return py::array_t<float, py::array::c_style>(
             static_cast<py::ssize_t>(needed));
@@ -287,18 +288,18 @@ float_output_buffer(SizeType needed,
     const auto& arr = *out;
     if (!arr.dtype().equal(py::dtype::of<float>())) {
         throw py::type_error(
-            fmt::format("{}.execute: out must have dtype float32, got {}", name,
-                        std::string(py::str(arr.dtype()))));
+            fmt::format("{}.{}: out must have dtype float32, got {}", name,
+                        method, std::string(py::str(arr.dtype()))));
     }
     if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(fmt::format(
-            "{}.execute: out must be a writeable, C-contiguous float32 array",
-            name));
+            "{}.{}: out must be a writeable, C-contiguous float32 array", name,
+            method));
     }
     if (std::cmp_less(arr.size(), needed)) {
-        throw std::invalid_argument(fmt::format(
-            "{}.execute: out has {} elements, needs at least {} = {}", name,
-            arr.size(), size_expr, needed));
+        throw std::invalid_argument(
+            fmt::format("{}.{}: out has {} elements, needs at least {} = {}",
+                        name, method, arr.size(), size_expr, needed));
     }
     return py::reinterpret_borrow<py::array_t<float, py::array::c_style>>(arr);
 }
@@ -414,10 +415,11 @@ template <typename Engine>
 py::array_t<float, py::array::c_style>
 fdmt_output_buffer(const Engine& fdmt,
                    std::string_view name,
-                   const std::optional<py::array>& out) {
+                   const std::optional<py::array>& out,
+                   std::string_view method = "execute") {
     return float_output_buffer(fdmt.get_nbeams() *
                                    fdmt.get_plan().get_dmt_size(),
-                               name, "nbeams * plan.dmt_size", out);
+                               name, "nbeams * plan.dmt_size", out, method);
 }
 
 // FDMT execute(): runs `run(dmt_span)` into the output buffer
@@ -434,7 +436,8 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
                                  const void* in_ptr,
                                  SizeType in_bytes,
                                  const std::optional<py::array>& out,
-                                 Run&& run) {
+                                 Run&& run,
+                                 std::string_view method = "execute") {
     const auto nbeams   = fdmt.get_nbeams();
     const auto& plan    = fdmt.get_plan();
     const auto ncoords  = static_cast<py::ssize_t>(plan.get_dmt_ndms());
@@ -446,9 +449,10 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
             fmt::format("{}: Invalid size of waterfall. Expected {}, got {}",
                         name, expected_size, input_size));
     }
-    auto buf = fdmt_output_buffer(fdmt, name, out);
+    auto buf = fdmt_output_buffer(fdmt, name, out, method);
     check_disjoint_bytes(in_ptr, in_bytes, buf.data(),
-                         static_cast<SizeType>(buf.nbytes()), name);
+                         static_cast<SizeType>(buf.nbytes()),
+                         fmt::format("{}.{}", name, method));
     const std::span<float> dmt_span(buf.mutable_data(), buf.size());
     {
         const py::gil_scoped_release release;

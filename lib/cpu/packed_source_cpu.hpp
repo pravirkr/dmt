@@ -24,6 +24,8 @@ struct Source {
     /// Samples from n_valid on read as zero (the padding of a stream's short
     /// last block).
     SizeType n_valid{std::numeric_limits<SizeType>::max()};
+    /// Optional mean subtracted from valid packed samples (`code - bias`).
+    float bias{0.0F};
 };
 
 // Samples [s0, s0 + n) of packed row @p row as float.
@@ -77,6 +79,13 @@ inline void copy_samples(
         break;
     default:
         std::abort();
+    }
+    if (src.bias != 0.0F) {
+        const float b = src.bias;
+#pragma omp simd
+        for (SizeType i = 0; i < n; ++i) {
+            out[i] -= b;
+        }
     }
 }
 

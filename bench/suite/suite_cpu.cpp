@@ -173,7 +173,8 @@ void bench_ddmt_fft(benchmark::State& state, Point p, int nthreads) {
         const auto dms = dm_grid(p);
         DDMTFFT eng(kFMin, kFMax, kNchans, kTsamp, std::span<const float>(dms),
                     Exec::cpu(nthreads), p.nbits, {}, 1,
-                    DDMTFFTOptions{.method = DDMTFFTMethod::kNUFFT});
+                    DDMTFFTOptions{.method           = DDMTFFTMethod::kNUFFT,
+                                   .max_memory_bytes = engine_budget()});
         const auto ndms = dms.size();
         std::vector<float> dmt(ndms * p.nsamps);
         if (p.nbits == 32) {

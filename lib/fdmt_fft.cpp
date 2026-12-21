@@ -92,8 +92,41 @@ public:
               m_plan, m_cfg.mode, fractional_delays, use_box_smearing)),
           m_engine(make_fdmt_fft_engine(m_plan, m_cfg)),
           m_max_memory(max_memory) {
-        // Budget: shorten the overlap-save segments (halving the transform
-        // length) while the sized instance is over it.
+        // Budget: first shrink DM batch Q (keeping FFT length N' and output
+        // bits unchanged), plus GPU bin slab B / FFT strip width, then shorten
+        // overlap-save segments N' if still over budget.
+        if (max_memory > 0 && m_engine->memory_usage().total() > max_memory) {
+            const SizeType ndms = m_plan.get_dmt_ndms();
+            SizeType q          = ndms;
+            while (m_engine->memory_usage().total() > max_memory && q > 128) {
+                q                  = std::max<SizeType>(128, q / 2);
+                m_cfg.max_dm_batch = q;
+                m_engine.reset();
+                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+            }
+            if (m_engine->memory_usage().total() > max_memory) {
+                m_cfg.max_slab_bins = 32;
+                m_engine.reset();
+                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+            }
+            if (m_cfg.exec.backend == Backend::kCPU &&
+                m_engine->memory_usage().total() > max_memory) {
+                m_cfg.max_slab_bins = 16;
+                m_engine.reset();
+                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+            }
+            if (m_cfg.exec.backend != Backend::kCPU) {
+                for (const SizeType se : {SizeType{16} << 20, SizeType{8} << 20,
+                                          SizeType{4} << 20}) {
+                    if (m_engine->memory_usage().total() <= max_memory) {
+                        break;
+                    }
+                    m_cfg.max_strip_elems = se;
+                    m_engine.reset();
+                    m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+                }
+            }
+        }
         fdmt_fft::fit_segments(
             m_geom, m_cfg.mode, max_memory, "FDMTFFT", m_cfg.max_segment,
             [&] {
@@ -362,10 +395,162 @@ FDMTMemoryEstimate FDMTFFT::estimate_memory(const plans::FDMTPlan& plan,
     const Impl impl(plan, use_box_smearing, plan.get_mode(), exec, nbeams,
                     fractional_delays, kill_mask, max_memory_bytes,
                     /*estimate_only=*/true);
-    FDMTMemoryEstimate e{.usage        = impl.m_engine->memory_usage(),
-                         .chunk_nsamps = impl.m_engine->segment_nsamps()};
+    FDMTMemoryEstimate e{
+        .usage            = impl.m_engine->memory_usage(),
+        .chunk_nsamps     = impl.m_engine->segment_nsamps(),
+        .selected_path    = impl.m_engine->selected_path(),
+        .max_memory_bytes = max_memory_bytes,
+    };
     if (exec.backend != Backend::kCPU) {
         // The float input block and the output plane, staged on the device.
+        const SizeType out_bytes = nbeams * plan.get_dmt_size() * sizeof(float);
+        e.host_staging =
+            (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
+            out_bytes;
+        e.host_pinned = detail::host_staging_pinned_bytes(out_bytes);
+        e.device_staging =
+            nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float);
+    }
+    return e;
+}
+
+FDMTMemoryEstimate
+FDMTFFT::estimate_minimum_memory(float f_min,
+                                 float f_max,
+                                 SizeType nchans,
+                                 SizeType nsamps,
+                                 float tsamp,
+                                 IndexType dt_max,
+                                 IndexType dt_min,
+                                 SizeType dt_step,
+                                 bool use_box_smearing,
+                                 std::string_view mode,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 bool fractional_delays,
+                                 std::span<const uint8_t> kill_mask) {
+    return estimate_minimum_memory(
+        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
+                        dt_step, mode),
+        use_box_smearing, exec, nbeams, fractional_delays, kill_mask);
+}
+
+FDMTMemoryEstimate
+FDMTFFT::estimate_minimum_memory(float f_min,
+                                 float f_max,
+                                 SizeType nchans,
+                                 SizeType nsamps,
+                                 float tsamp,
+                                 const std::vector<IndexType>& dt_grid,
+                                 bool use_box_smearing,
+                                 std::string_view mode,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 bool fractional_delays,
+                                 std::span<const uint8_t> kill_mask) {
+    return estimate_minimum_memory(
+        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_grid, mode),
+        use_box_smearing, exec, nbeams, fractional_delays, kill_mask);
+}
+
+FDMTMemoryEstimate
+FDMTFFT::estimate_minimum_memory(float f_min,
+                                 float f_max,
+                                 SizeType nchans,
+                                 SizeType nsamps,
+                                 float tsamp,
+                                 const std::vector<float>& dm_grid,
+                                 bool use_box_smearing,
+                                 std::string_view mode,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 bool fractional_delays,
+                                 std::span<const uint8_t> kill_mask) {
+    return estimate_minimum_memory(
+        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dm_grid, mode),
+        use_box_smearing, exec, nbeams, fractional_delays, kill_mask);
+}
+
+FDMTMemoryEstimate
+FDMTFFT::estimate_minimum_memory(const plans::FDMTPlan& plan,
+                                 bool use_box_smearing,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 bool fractional_delays,
+                                 std::span<const uint8_t> kill_mask) {
+    const auto mode = parse_fdmt_mode(plan.get_mode());
+    detail::FDMTFFTEngineConfig cfg{
+        .use_box_smearing  = use_box_smearing,
+        .mode              = mode,
+        .nbeams            = checked_nbeams(nbeams),
+        .exec              = exec,
+        .fractional_delays = fractional_delays,
+        .kill_mask         = checked_kill_mask(kill_mask, plan.get_nchans()),
+        .defer_allocation  = true,
+    };
+    const auto geom = fdmt_fft::make_geometry(plan, mode, fractional_delays,
+                                              use_box_smearing);
+    auto eng        = make_fdmt_fft_engine(plan, cfg);
+    auto best_u     = eng->memory_usage();
+    auto best_hop   = eng->segment_nsamps();
+    auto best_path  = eng->selected_path();
+    SizeType best   = best_u.total();
+    auto consider   = [&] {
+        const auto u = eng->memory_usage();
+        if (u.total() < best) {
+            best      = u.total();
+            best_u    = u;
+            best_hop  = eng->segment_nsamps();
+            best_path = eng->selected_path();
+        }
+    };
+    {
+        const SizeType ndms = plan.get_dmt_ndms();
+        SizeType q          = ndms;
+        while (q > 128) {
+            q                = std::max<SizeType>(128, q / 2);
+            cfg.max_dm_batch = q;
+            eng.reset();
+            eng = make_fdmt_fft_engine(plan, cfg);
+            consider();
+        }
+        cfg.max_slab_bins = exec.backend == Backend::kCPU ? 16 : 32;
+        eng.reset();
+        eng = make_fdmt_fft_engine(plan, cfg);
+        consider();
+        if (exec.backend != Backend::kCPU) {
+            cfg.max_strip_elems = SizeType{4} << 20;
+            eng.reset();
+            eng = make_fdmt_fft_engine(plan, cfg);
+            consider();
+        }
+    }
+    if (mode != FDMTMode::kRoll) {
+        const SizeType discard = std::max(geom.skip, geom.support);
+        const SizeType n_min   = fdmt_fft::min_segment_length(geom);
+        for (;;) {
+            const SizeType cur_hop = eng->segment_nsamps();
+            const SizeType n =
+                std::min(geom.n_fft, cur_hop + discard + geom.guard);
+            if (n <= n_min) {
+                break;
+            }
+            cfg.max_segment = std::max(n / 2, n_min);
+            eng.reset();
+            eng = make_fdmt_fft_engine(plan, cfg);
+            consider();
+            if (eng->segment_nsamps() >= cur_hop) {
+                break;
+            }
+        }
+    }
+    FDMTMemoryEstimate e{
+        .usage            = best_u,
+        .chunk_nsamps     = best_hop,
+        .selected_path    = std::move(best_path),
+        .max_memory_bytes = best,
+    };
+    if (exec.backend != Backend::kCPU) {
         const SizeType out_bytes = nbeams * plan.get_dmt_size() * sizeof(float);
         e.host_staging =
             (nbeams * plan.get_nchans() * plan.get_nsamps() * sizeof(float)) +
@@ -386,6 +571,15 @@ const plans::FDMTPlan& FDMTFFT::get_plan() const noexcept {
 }
 FDMTMemoryUsage FDMTFFT::get_memory_usage() const noexcept {
     return m_impl->m_engine->memory_usage();
+}
+SizeType FDMTFFT::get_max_memory_bytes() const noexcept {
+    return m_impl->m_max_memory;
+}
+SizeType FDMTFFT::get_chunk_nsamps() const noexcept {
+    return m_impl->m_engine->segment_nsamps();
+}
+std::string FDMTFFT::selected_path() const {
+    return m_impl->m_engine->selected_path();
 }
 SizeType FDMTFFT::get_nbeams() const noexcept { return m_impl->m_cfg.nbeams; }
 Backend FDMTFFT::backend() const noexcept { return m_impl->m_cfg.exec.backend; }
@@ -424,6 +618,7 @@ std::string FDMTFFT::summary() const {
                "*** FDMTFFT ({}) ***\n"
                "Mode: {}, {}, nbeams {}, {} delays, {} segment(s) of {} "
                "output samples, latency {}\n"
+               "Path: {}\n"
                "Memory: plan {:.1f} MiB, state {:.1f} MiB, history {:.1f} "
                "MiB, workspace {:.1f} MiB (total {:.1f} MiB, budget {}); "
                "output buffer {:.1f} MiB per execute()\n",
@@ -431,8 +626,9 @@ std::string FDMTFFT::summary() const {
                m_impl->on_cpu() ? fmt::format("{} threads", nthreads())
                                 : fmt::format("device {}", device()),
                get_nbeams(), fractional_delays() ? "fractional" : "integer",
-               nseg, hop, get_output_latency(), mib(mem.plan), mib(mem.state),
-               mib(mem.history), mib(mem.workspace), mib(mem.total()),
+               nseg, hop, get_output_latency(), selected_path(), mib(mem.plan),
+               mib(mem.state), mib(mem.history), mib(mem.workspace),
+               mib(mem.total()),
                m_impl->m_max_memory == 0
                    ? std::string("unlimited")
                    : fmt::format("{:.1f} MiB", mib(m_impl->m_max_memory)),

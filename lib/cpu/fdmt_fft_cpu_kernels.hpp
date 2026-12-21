@@ -95,30 +95,48 @@ inline void cscale(float* __restrict__ out,
     }
 }
 
-/// Split -> interleaved (FFTW): K complex values to @p dst, with
-/// non-temporal stores where the ISA has them: for write-once rows that are
-/// read back only after the whole pass (skips the read-for-ownership of the
-/// destination line). @p dst must be
-/// 64-byte aligned when 8 * K is a multiple of 64. Call stream_fence()
-/// before the data is read by another thread.
+/// Threshold above which write-once spectrum scatters use non-temporal stores
+/// (avoids evicting cache-resident working sets on small presets).
+inline constexpr SizeType kStreamStoreBytes = SizeType{16} << 20;
+
+/// Split -> interleaved (FFTW): K complex values to @p dst, with optional
+/// non-temporal stores when @p non_temporal is true (for write-once rows
+/// larger than LLC). @p dst must be 32-byte aligned when K % 8 == 0.
+/// Call stream_fence() before the data is read by another thread.
 template <int K>
 inline void stream_interleaved(ComplexType* __restrict__ dst,
-                               const float* __restrict__ in) noexcept {
+                               const float* __restrict__ in,
+                               bool non_temporal = true) noexcept {
 #if defined(__AVX2__)
     if constexpr (K % 8 == 0) {
         auto* f = reinterpret_cast<float*>(dst);
-        for (int j = 0; j < K; j += 8) {
-            const __m256 re = _mm256_loadu_ps(in + j);
-            const __m256 im = _mm256_loadu_ps(in + K + j);
-            const __m256 lo = _mm256_unpacklo_ps(re, im); // 0 1 4 5 (pairs)
-            const __m256 hi = _mm256_unpackhi_ps(re, im); // 2 3 6 7
-            _mm256_stream_ps(f + (2 * j), _mm256_permute2f128_ps(lo, hi, 0x20));
-            _mm256_stream_ps(f + (2 * j) + 8,
-                             _mm256_permute2f128_ps(lo, hi, 0x31));
+        if (non_temporal) {
+            for (int j = 0; j < K; j += 8) {
+                const __m256 re = _mm256_loadu_ps(in + j);
+                const __m256 im = _mm256_loadu_ps(in + K + j);
+                const __m256 lo = _mm256_unpacklo_ps(re, im);
+                const __m256 hi = _mm256_unpackhi_ps(re, im);
+                _mm256_stream_ps(f + (2 * j),
+                                 _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_stream_ps(f + (2 * j) + 8,
+                                 _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+        } else {
+            for (int j = 0; j < K; j += 8) {
+                const __m256 re = _mm256_loadu_ps(in + j);
+                const __m256 im = _mm256_loadu_ps(in + K + j);
+                const __m256 lo = _mm256_unpacklo_ps(re, im);
+                const __m256 hi = _mm256_unpackhi_ps(re, im);
+                _mm256_storeu_ps(f + (2 * j),
+                                 _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(f + (2 * j) + 8,
+                                 _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
         }
         return;
     }
 #elif defined(__ARM_NEON)
+    (void)non_temporal;
     if constexpr (K % 4 == 0) {
         auto* f = reinterpret_cast<float*>(dst);
         for (int j = 0; j < K; j += 4) {
@@ -127,6 +145,8 @@ inline void stream_interleaved(ComplexType* __restrict__ dst,
         }
         return;
     }
+#else
+    (void)non_temporal;
 #endif
     auto* f = reinterpret_cast<float*>(dst);
     for (int j = 0; j < K; ++j) {
@@ -135,30 +155,47 @@ inline void stream_interleaved(ComplexType* __restrict__ dst,
     }
 }
 
-/// Interleaved -> split with non-temporal stores: K complex values of
+/// Interleaved -> split with optional non-temporal stores: K complex values of
 /// @p src to dst[0..K) (real) and dst[K..2K) (imaginary). @p dst must be
-/// 32-byte aligned.
+/// 32-byte aligned when @p non_temporal is true.
 template <int K>
 inline void stream_split(float* __restrict__ dst,
-                         const ComplexType* __restrict__ src) noexcept {
+                         const ComplexType* __restrict__ src,
+                         bool non_temporal = true) noexcept {
     const auto* f = reinterpret_cast<const float*>(src);
 #if defined(__AVX2__)
     if constexpr (K % 8 == 0) {
-        for (int j = 0; j < K; j += 8) {
-            const __m256 a = _mm256_loadu_ps(f + (2 * j));     // c0..c3
-            const __m256 b = _mm256_loadu_ps(f + (2 * j) + 8); // c4..c7
-            // shuffle within 128-bit lanes, then fix the lane order.
-            const __m256 re = _mm256_shuffle_ps(a, b, 0x88);
-            const __m256 im = _mm256_shuffle_ps(a, b, 0xDD);
-            _mm256_stream_ps(dst + j, _mm256_castpd_ps(_mm256_permute4x64_pd(
-                                          _mm256_castps_pd(re), 0xD8)));
-            _mm256_stream_ps(dst + K + j,
-                             _mm256_castpd_ps(_mm256_permute4x64_pd(
-                                 _mm256_castps_pd(im), 0xD8)));
+        if (non_temporal) {
+            for (int j = 0; j < K; j += 8) {
+                const __m256 a  = _mm256_loadu_ps(f + (2 * j));
+                const __m256 b  = _mm256_loadu_ps(f + (2 * j) + 8);
+                const __m256 re = _mm256_shuffle_ps(a, b, 0x88);
+                const __m256 im = _mm256_shuffle_ps(a, b, 0xDD);
+                _mm256_stream_ps(dst + j,
+                                 _mm256_castpd_ps(_mm256_permute4x64_pd(
+                                     _mm256_castps_pd(re), 0xD8)));
+                _mm256_stream_ps(dst + K + j,
+                                 _mm256_castpd_ps(_mm256_permute4x64_pd(
+                                     _mm256_castps_pd(im), 0xD8)));
+            }
+        } else {
+            for (int j = 0; j < K; j += 8) {
+                const __m256 a  = _mm256_loadu_ps(f + (2 * j));
+                const __m256 b  = _mm256_loadu_ps(f + (2 * j) + 8);
+                const __m256 re = _mm256_shuffle_ps(a, b, 0x88);
+                const __m256 im = _mm256_shuffle_ps(a, b, 0xDD);
+                _mm256_storeu_ps(dst + j,
+                                 _mm256_castpd_ps(_mm256_permute4x64_pd(
+                                     _mm256_castps_pd(re), 0xD8)));
+                _mm256_storeu_ps(dst + K + j,
+                                 _mm256_castpd_ps(_mm256_permute4x64_pd(
+                                     _mm256_castps_pd(im), 0xD8)));
+            }
         }
         return;
     }
 #elif defined(__ARM_NEON)
+    (void)non_temporal;
     if constexpr (K % 4 == 0) {
         for (int j = 0; j < K; j += 4) {
             const float32x4x2_t v = vld2q_f32(f + (2 * j));
@@ -167,6 +204,8 @@ inline void stream_split(float* __restrict__ dst,
         }
         return;
     }
+#else
+    (void)non_temporal;
 #endif
     for (int j = 0; j < K; ++j) {
         dst[j]     = f[2 * j];

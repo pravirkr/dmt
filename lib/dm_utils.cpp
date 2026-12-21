@@ -370,13 +370,38 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
 
 SizeType next_fft_size(SizeType n) {
     // Even lengths only: R2C/C2R of an odd length loses the Nyquist bin
-    // symmetry FFTW exploits. Search m = 2 * (7-smooth) >= n.
+    // symmetry FFTW/cuFFT exploit. Find the smallest 2 * (7-smooth) >= n;
+    // when >= 64, promote to the smallest 8 * (5-smooth) within 3% length
+    // overhead (avoids slow radix-7 stages on cuFFT, FFTW and rocFFT while
+    // staying strictly monotone and idempotent).
     const SizeType half = std::max<SizeType>(1, (n + 1) / 2);
+    SizeType n7         = 0;
     for (SizeType m = half;; ++m) {
         if (is_smooth7(m)) {
-            return 2 * m;
+            n7 = 2 * m;
+            break;
         }
     }
+    if (n7 < 64) {
+        return n7;
+    }
+    const auto is_smooth5 = [](SizeType v) noexcept {
+        for (const SizeType p : {SizeType{2}, SizeType{3}, SizeType{5}}) {
+            while (v % p == 0) {
+                v /= p;
+            }
+        }
+        return v == 1;
+    };
+    const SizeType max_n5 = n7 + ((n7 * 3) / 100);
+    const SizeType e0     = (n7 + 7) / 8;
+    const SizeType e1     = max_n5 / 8;
+    for (SizeType e = e0; e <= e1; ++e) {
+        if (is_smooth5(e)) {
+            return 8 * e;
+        }
+    }
+    return n7;
 }
 
 } // namespace dmt::utils

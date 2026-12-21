@@ -286,3 +286,21 @@ TEST_CASE("FDMTFFTBoxcar GPU device packed blocks and tails match host ones",
     REQUIRE(fa.size() > 2);
     compare_exact(fb, fa);
 }
+
+TEST_CASE("FDMTFFTBoxcar GPU drain() allocates no extra memory (B37)",
+          "[boxcar][gpu][budget]") {
+    const auto gpu = test::gpu_exec();
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 512, 0.001F, 64);
+    BoxcarConfig cfg;
+    cfg.max_boxcar  = 8;
+    cfg.input_nbits = 8;
+    cfg.input_mean  = 127.5F;
+    FDMTFFTBoxcar search(plan, cfg, true, gpu);
+    const std::vector<uint8_t> block(32 * 512, 128);
+    (void)search.execute(std::span<const uint8_t>(block));
+    const auto before = search.get_memory_usage();
+    (void)search.drain();
+    const auto after = search.get_memory_usage();
+    CHECK(after.total() == before.total());
+    CHECK(after.budgeted() == before.budgeted());
+}

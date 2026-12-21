@@ -20,6 +20,10 @@
 
 namespace dmt::algorithms {
 
+/// Default memory budget for DDMTFFT (10 GiB; 0 = unlimited), matching
+/// kFDMTDefaultMaxMemory and kDDMTDefaultMaxMemory across all budgeted engines.
+inline constexpr SizeType kDDMTFFTDefaultMaxMemory = SizeType{10} << 30;
+
 /// @brief Algorithm used by DDMTFFT for the per-bin channel sum.
 enum class DDMTFFTMethod : std::uint8_t {
     /// NUFFT on every uniformly spaced run of at least 32 DM trials (a linear
@@ -48,6 +52,9 @@ struct DDMTFFTOptions {
     /// truncation error to roughly 1 / (pi * sqrt(guard)) of the per-sample
     /// noise at the edges and much less inside. 0 is allowed.
     SizeType guard{64};
+    /// Memory budget in bytes (0 = unlimited; default 10 GiB). Bounds
+    /// get_memory_usage().total() (device memory on GPU, host RAM on CPU).
+    SizeType max_memory_bytes{kDDMTFFTDefaultMaxMemory};
 };
 
 /**
@@ -99,6 +106,10 @@ struct DDMTFFTMemoryEstimate {
     /// Staging such a stream of device-memory execute() calls on packed
     /// input adds (GPU packed plans; 0 otherwise).
     SizeType device_staging{0};
+    /// Budget in bytes used to produce this estimate (0 = unlimited).
+    SizeType max_memory_bytes{0};
+    /// Human-readable transform path selected for this configuration.
+    std::string selected_path;
 };
 
 /// @brief Parses "auto", "brute" or "nufft".
@@ -211,6 +222,19 @@ public:
                     SizeType nbeams        = 1,
                     DDMTFFTOptions options = {});
 
+    /**
+     * @brief Minimum feasible memory estimate for streaming calls of @p nsamps
+     * samples: estimate_memory() at the smallest max_memory_bytes that builds
+     * (reported in the returned max_memory_bytes; one byte less throws
+     * MemoryBudgetError).
+     */
+    [[nodiscard]] static DDMTFFTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec              = {},
+                            SizeType nbeams        = 1,
+                            DDMTFFTOptions options = {});
+
     ~DDMTFFT();
     DDMTFFT(DDMTFFT&&) noexcept;
     DDMTFFT& operator=(DDMTFFT&&) noexcept;
@@ -235,6 +259,10 @@ public:
     [[nodiscard]] std::string summary() const;
     /// @brief Options in effect (method resolved: never kAuto).
     [[nodiscard]] DDMTFFTOptions get_options() const noexcept;
+    /// @brief Memory budget in bytes (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Human-readable transform path chosen for this engine.
+    [[nodiscard]] std::string selected_path() const;
     /// @brief How the channel sum runs: "nufft" (one uniform grid),
     /// "piecewise_nufft" (one NUFFT per uniform run of the grid, trials
     /// outside such runs by brute force) or "brute".
@@ -295,12 +323,12 @@ public:
     /// @brief Discards the retained history (cold start).
     void reset_history() noexcept;
 
-    /// @brief Floats in a fully warmed-up history: nbeams * nchans *
-    /// (get_max_delay() + guard).
+    /// @brief Floats in a saved history snapshot: 0 when context is 0, else
+    /// 16-float validated header + nbeams * nchans * (get_max_delay() + guard).
     [[nodiscard]] SizeType history_state_size() const noexcept;
-    /// @brief Saves the history (throws std::logic_error before warm-up).
+    /// @brief Saves the streaming history (works cold, partial, or warm).
     void save_history(std::span<float> out) const;
-    /// @brief Restores a history saved by save_history().
+    /// @brief Restores a history saved by save_history() (validates header).
     void load_history(std::span<const float> in);
     /// @brief Device-memory analogues (GPU backends).
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;

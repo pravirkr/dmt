@@ -50,10 +50,18 @@ per-sample noise.
   are the stream's. A tail longer than `nsamps - 64` leaves its last samples
   past that block: run it, zero padded, through `execute()` and end with
   `execute_tail()` of a zero block and `n_tail + 64 - nsamps`.
-- **Memory.** `max_memory_bytes` (default 10 GiB) bounds what the constructor
-  allocates; over it the overlap-save segments are shortened, as on
-  `FDMTFFTBoxcar`. The stepper's state is allocated on its first use,
-  outside the budget.
+- **Memory.** `max_memory_bytes` (default 10 GiB; `0` means unlimited) bounds
+  working memory across `FDMTFFT`, `FDMTFFTBoxcar` and `DDMTFFT`, raising
+  `MemoryBudgetError` if even the minimum floor cannot fit. Use
+  `estimate_memory()` and `estimate_minimum_memory()` to inspect planned
+  usage and `selected_path` before allocating. Under tight budgets, `FDMTFFT`
+  and `FDMTFFTBoxcar` shrink DM batches, bin slabs / workspace threads and
+  FFT strip width before shortening overlap-save segments; `DDMTFFT` slabs
+  channels in the time domain and caps NUFFT sub-runs before shortening
+  segments, keeping commercial 6–10 GiB GPUs and CPU hosts within budget.
+  Packed `DDMTFFT` and `FDMTFFTBoxcar` keep compact 8/16-bit circular history
+  rings (`uint8_t` for ≤ 8-bit, `uint16_t` for 16-bit). The `FDMTFFT` stepper's
+  state is allocated on its first use, outside the budget.
 - **Box smearing.** `FDMTFFT` uses the FDMT's dyadic box-mean weights
   ({ref}`box means <box-mean>`) but never rounds the means, for packed input
   too.
@@ -169,10 +177,12 @@ wrappers stand in for FFTW: transforms work, but the wisdom functions return
 :::{dropdown} Transform lengths
 :icon: info
 
-Lengths are even with prime factors 2, 3, 5 and 7 only. `FDMTFFT` in valid and
-full mode transforms long blocks in overlap-save segments sized by FFTW's own
-cost estimate, so memory stays bounded and the result is the same linear
-convolution.
+Lengths are even 7-smooth integers (prime factors 2, 3, 5, 7), promoted to
+the smallest `8 * (5-smooth)` length whenever within 3% (avoiding slow
+radix-7 stages on cuFFT, FFTW and rocFFT while staying monotone and
+idempotent). `FDMTFFT` in valid and full mode transforms long blocks in
+overlap-save segments sized by a portable radix-weighted cost model, so
+memory stays bounded and the result is the same linear convolution.
 :::
 
 ## Performance

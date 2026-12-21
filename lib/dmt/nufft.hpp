@@ -54,6 +54,7 @@ public:
     /// building it (no tables, no FFT plan); tol as the constructor checks.
     [[nodiscard]] static SizeType fine_grid_for(SizeType modes, double tol);
     [[nodiscard]] static int width_for(double tol);
+    [[nodiscard]] static SizeType memory_bytes_for(SizeType modes, double tol);
 
     /// @brief Mode offset of the centred transform: f(d) is computed as the
     /// centred mode m = d - half().
@@ -98,7 +99,8 @@ public:
                         std::span<const float> ar,
                         std::span<const float> ai,
                         std::span<ComplexType> f,
-                        utils::FFTVector<ComplexType>& scratch) const;
+                        utils::FFTVector<ComplexType>& scratch,
+                        float scale = 1.0F) const;
 
 private:
     class Impl;

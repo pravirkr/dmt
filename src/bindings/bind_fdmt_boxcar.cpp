@@ -713,9 +713,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``memory_usage.budgeted``, as on FDMTBoxcar (device memory on a
         GPU):
         over it the overlap-save segments are shortened (:attr:`chunk_nsamps`)
-        until it fits. Raises ``ValueError`` when even the shortest segment
-        does not fit. On a GPU the device copy of a host (NumPy) block is
-        reserved inside that budget at construction. ``config.screen_mode``
+        until it fits. Raises :class:`MemoryBudgetError` when even the shortest
+        segment does not fit. On a GPU the device copy of a host (NumPy) block
+        is reserved inside that budget at construction. ``config.screen_mode``
         (:class:`BoxcarScreenMode`) applies to every segment's DM-row search
         as on :class:`FDMTBoxcar`.
         )doc");
@@ -875,7 +875,15 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def_property_readonly(
             "search_latency", &FDMTFFTBoxcar::get_search_latency,
             "Alias of :attr:`output_latency` under :class:`FDMTBoxcar`'s "
-            "name (and :attr:`FDMTBoxcarMemoryEstimate.search_latency`).");
+            "name (and :attr:`FDMTBoxcarMemoryEstimate.search_latency`).")
+        .def_property_readonly(
+            "max_memory_bytes", &FDMTFFTBoxcar::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly("selected_path", &FDMTFFTBoxcar::selected_path,
+                               "Transform path chosen for this instance.")
+        .def_property_readonly(
+            "fractional_delays", &FDMTFFTBoxcar::fractional_delays,
+            "True if merges use fractional delays (the default).");
     bind_boxcar_common(fdmt_fft_boxcar_cls,
                        R"doc(
             End of stream: search the stream up to its last sample and emit
