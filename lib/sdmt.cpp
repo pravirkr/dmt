@@ -89,4 +89,17 @@ DDMTMemoryEstimate SDMT::estimate_memory(const plans::DDMTPlan& plan,
                                  EngineKind::kSharedSums, max_memory_bytes);
 }
 
+DDMTMemoryEstimate SDMT::estimate_minimum_memory(const plans::DDMTPlan& plan,
+                                                 SizeType nsamps,
+                                                 Exec exec,
+                                                 SizeType nbeams) {
+    const auto e0 = DDMT::estimate_memory(plan, nsamps, exec, nbeams, 0,
+                                          EngineKind::kSharedSums, 0);
+    const SizeType min_bytes = e0.usage.total();
+    return min_bytes > 0
+               ? DDMT::estimate_memory(plan, nsamps, exec, nbeams, 0,
+                                       EngineKind::kSharedSums, min_bytes)
+               : e0;
+}
+
 } // namespace dmt::algorithms

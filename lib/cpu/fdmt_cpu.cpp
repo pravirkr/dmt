@@ -47,7 +47,8 @@ FDMTCpuEngine::FDMTCpuEngine(const plans::FDMTPlan& plan,
       m_search_upper(cfg.search_upper_levels),
       m_search_u32(detail::int_search_fits_u32(
           m_plan, m_use_box_smearing, m_search_nbits)),
-      m_skew_leaf(skew_leaf) {
+      m_skew_leaf(skew_leaf),
+      m_max_memory(cfg.max_memory_bytes) {
     if (m_nbeams == 0) {
         throw std::invalid_argument("FDMT: nbeams must be at least 1");
     }

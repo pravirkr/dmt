@@ -780,7 +780,8 @@ auto fit_minimum_block(const CohFDMTConfig& config,
     };
 
     auto best = min_for(true);
-    if (Access::used_mbin_preference(plan_of(best))) {
+    if (config.block_nsamps == 0 &&
+        Access::used_mbin_preference(plan_of(best))) {
         try {
             auto alt = min_for(false);
             if (budgeted(alt) < budgeted(best)) {

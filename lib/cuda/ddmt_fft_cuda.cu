@@ -1076,10 +1076,11 @@ public:
             const auto tm_beam  = nsamps * bit_pack_utils::packed_row_bytes(
                                                m_nchans, m_plan.get_nbits());
             // Channel-major packed is unpacked on the fly inside fill/history;
-            // time-major packed stages one beam's unpacked float block.
+            // time-major packed stages one beam's unpacked float block (both
+            // host and device execute_time_major).
             e.host_staging       = cm_beam + out;
             e.time_major_staging = tm_beam + unpacked + out;
-            e.device_staging     = 0;
+            e.device_staging     = unpacked;
         }
         return e;
     }
@@ -1336,6 +1337,11 @@ public:
                 m_host.to_host(std::span(&seg, 1));
             }
         }
+        if (beam_out == 0) {
+            // No to_host() ran: finish upload and ring update before returning.
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(st),
+                                      "DDMTFFT: host call sync failed");
+        }
         advance_history_meta(nsamps);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
@@ -1452,6 +1458,18 @@ public:
     [[nodiscard]] Stream beam_host_stream() noexcept override {
         return Stream{m_host.stream()};
     }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override {
+        const uint64_t head_bound =
+            static_cast<uint64_t>(std::max<SizeType>(m_ctx, 1));
+        if (sc.words[0] >= head_bound ||
+            sc.words[1] < static_cast<uint64_t>(m_model.guard) ||
+            sc.words[1] > static_cast<uint64_t>(m_ctx)) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
+                "len={}, guard={}, ctx={})",
+                sc.words[0], sc.words[1], m_model.guard, m_ctx));
+        }
+    }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream s_in) override {
@@ -1459,13 +1477,15 @@ public:
         if (bytes > 0) {
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto st = to_cuda(s_in);
-            void* dst_h   = m_hist_u8.bytes() > 0
-                                ? static_cast<void*>(m_hist_u8.data())
-                                : (m_hist_u16.bytes() > 0
-                                       ? static_cast<void*>(m_hist_u16.data())
-                                       : static_cast<void*>(hist()));
+            gpu_utils::ScopedDeviceWork work(m_device_work, st);
+            void* dst_h = m_hist_u8.bytes() > 0
+                              ? static_cast<void*>(m_hist_u8.data())
+                              : (m_hist_u16.bytes() > 0
+                                     ? static_cast<void*>(m_hist_u16.data())
+                                     : static_cast<void*>(hist()));
             gpu_utils::check_gpu_call(cudaMemcpyAsync(
                 dst_h, src, bytes, cudaMemcpyDeviceToDevice, st));
+            work.mark();
         }
         m_hist_head = static_cast<SizeType>(sc.words[0]);
         m_hist_len  = static_cast<SizeType>(sc.words[1]);
@@ -1478,6 +1498,7 @@ public:
         if (bytes > 0) {
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto st = to_cuda(s_in);
+            gpu_utils::ScopedDeviceWork work(m_device_work, st);
             if (m_hist_zero) {
                 gpu_utils::check_gpu_call(cudaMemsetAsync(dst, 0, bytes, st));
             } else {
@@ -1490,6 +1511,7 @@ public:
                 gpu_utils::check_gpu_call(cudaMemcpyAsync(
                     dst, src_h, bytes, cudaMemcpyDeviceToDevice, st));
             }
+            work.mark();
         }
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_hist_head);
@@ -2091,8 +2113,11 @@ private:
                 }
                 g.initialized = true;
             } catch (...) {
-                m_geos.erase(n);
-                std::erase(m_geo_lru, n);
+                // Growing shared buffers may have freed earlier allocations
+                // before throwing; invalidate all cached geometries so the
+                // next call rebuilds plans and re-reserves cleanly.
+                m_geos.clear();
+                m_geo_lru.clear();
                 throw;
             }
         }
@@ -2360,6 +2385,11 @@ private:
                     beam_out * sizeof(float)};
                 m_host.to_host(std::span(&seg, 1));
             }
+        }
+        if (beam_out == 0) {
+            // No to_host() ran: finish upload and ring update before returning.
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(st),
+                                      "DDMTFFT: host call sync failed");
         }
         advance_history_meta(nsamps);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");

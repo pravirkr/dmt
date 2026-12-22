@@ -133,6 +133,10 @@ struct FDMTMemoryEstimate {
     /// GPU backends: device bytes lazily allocated on the first host/pinned
     /// BeamState swap (2 * beam_state_bytes); 0 on CPU or when payload is 0.
     SizeType beam_swap_slots_bytes{0};
+    /// Extra state bytes lazily allocated on the first stepper reset() when
+    /// nbeams > 1 (subject to max_memory_bytes); 0 for single-beam, chunked,
+    /// or skewed plans.
+    SizeType stepper_state{0};
 };
 
 /**

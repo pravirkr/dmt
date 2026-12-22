@@ -172,7 +172,8 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
                                std::span<const double> integer_mean_lut,
                                std::span<const uint64_t> integer_thresh_lut,
                                bool enable_int32_gate,
-                               uint64_t max_int_sample)
+                               uint64_t max_int_sample,
+                               int nthreads)
     : use_trapezoid(use_trapezoid_in),
       widths(widths_in.begin(), widths_in.end()) {
     validate_gate_widths(widths_in);
@@ -328,7 +329,9 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
     bias.assign(num_buckets * row_stride, 0.0F);
     cut.assign(num_buckets * row_stride, std::numeric_limits<float>::max());
 
-#pragma omp parallel if (active_rows.size() >= 1024)
+    const int omp_threads = std::max(1, nthreads);
+#pragma omp parallel num_threads(                                              \
+        omp_threads) if (omp_threads > 1 && active_rows.size() >= 1024)
     {
         decltype(hull) local_hull;
 #pragma omp for schedule(static)
@@ -594,10 +597,11 @@ make_kadane_gate_plan(std::span<const uint32_t> widths,
                       std::span<const double> integer_mean_lut,
                       std::span<const uint64_t> integer_thresh_lut,
                       bool enable_int32_gate,
-                      uint64_t max_int_sample) {
+                      uint64_t max_int_sample,
+                      int nthreads) {
     return KadaneGatePlan(widths, use_trapezoid, n_rows, raw_thresh_lut,
                           integer_mean_lut, integer_thresh_lut,
-                          enable_int32_gate, max_int_sample);
+                          enable_int32_gate, max_int_sample, nthreads);
 }
 
 } // namespace dmt::kadane

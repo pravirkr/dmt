@@ -674,7 +674,7 @@ public:
         }
         detail::write_fourier_history_header(
             out.first(detail::kFourierHistHeaderFloats),
-            detail::kFDMTFFTHistMagic, m_hist_hash, m_search_pos);
+            detail::kFDMTFFTHistMagic, m_hist_hash, 0);
         auto payload = out.subspan(detail::kFourierHistHeaderFloats);
         if (m_kill.empty()) {
             std::ranges::copy(m_overlap, payload.begin());
@@ -699,12 +699,12 @@ public:
             m_view_valid     = false;
             return;
         }
-        const uint64_t pos = detail::check_fourier_history_header(
+        static_cast<void>(detail::check_fourier_history_header(
             in.first(detail::kFourierHistHeaderFloats),
-            detail::kFDMTFFTHistMagic, m_hist_hash, 0, false, "FDMTFFT");
+            detail::kFDMTFFTHistMagic, m_hist_hash, 0, true, "FDMTFFT"));
         const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
         std::ranges::copy(payload, m_overlap.begin());
-        m_search_pos     = pos;
+        m_search_pos     = 0;
         m_is_initialized = false;
         m_view_valid     = false;
     }
@@ -727,6 +727,16 @@ public:
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
         return m_hist_hash;
     }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override {
+        const uint64_t head_bound =
+            static_cast<uint64_t>(std::max<SizeType>(m_overlap_len, 1));
+        if (sc.words[0] >= head_bound) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTFFT::load_beam_state: invalid history head {} (overlap "
+                "{})",
+                sc.words[0], m_overlap_len));
+        }
+    }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream /*s*/) override {
@@ -740,11 +750,22 @@ public:
                 }
             } else {
                 std::memcpy(m_overlap.data(), src, bytes);
+                if (const auto h = static_cast<SizeType>(sc.words[0]); h != 0) {
+                    if (h >= m_overlap_len) {
+                        throw std::invalid_argument(
+                            "FDMTFFT: beam state has an invalid history head");
+                    }
+                    for (SizeType c = 0; c < m_nchans; ++c) {
+                        float* p = m_overlap.data() + (c * m_overlap_len);
+                        std::rotate(p, p + h, p + m_overlap_len);
+                    }
+                }
             }
         }
-        m_overlap_head   = static_cast<SizeType>(sc.words[0]);
-        m_search_pos     = sc.words[1];
-        m_eof_pos        = sc.words[2];
+        m_overlap_head = compact_overlap() ? static_cast<SizeType>(sc.words[0])
+                                           : SizeType{0};
+        m_search_pos   = sc.words[1];
+        m_eof_pos      = sc.words[2];
         m_is_initialized = false;
         m_view_valid     = false;
     }
@@ -1375,40 +1396,64 @@ private:
         return m_overlap.data() + (((beam * m_nchans) + c) * m_overlap_len);
     }
 
-    void read_compact_overlap(SizeType src_row,
-                              SizeType k0,
-                              SizeType len,
-                              float* __restrict__ dst) const noexcept {
+    template <typename Elem>
+    void read_compact_overlap_typed(const Elem* __restrict__ h,
+                                    SizeType k0,
+                                    SizeType len,
+                                    float* __restrict__ dst) const noexcept {
         const SizeType lov = m_overlap_len;
-        const SizeType off = src_row * lov;
         const float bias   = m_search_mean;
         const auto base_t  = static_cast<std::int64_t>(m_search_pos) -
                              static_cast<std::int64_t>(lov) +
                              static_cast<std::int64_t>(k0);
+        const auto slen    = static_cast<std::int64_t>(len);
+        const auto lo_s    = std::clamp<std::int64_t>(-base_t, 0, slen);
+        const auto eof_s =
+            m_eof_pos >= static_cast<uint64_t>(
+                             std::numeric_limits<std::int64_t>::max())
+                ? slen
+                : std::clamp<std::int64_t>(
+                      static_cast<std::int64_t>(m_eof_pos) - base_t, lo_s,
+                      slen);
+        const auto lo = static_cast<SizeType>(lo_s);
+        const auto hi = static_cast<SizeType>(eof_s);
+        if (lo > 0) {
+            std::fill_n(dst, lo, 0.0F);
+        }
+        if (hi < len) {
+            std::fill_n(dst + hi, len - hi, 0.0F);
+        }
+        if (lo < hi) {
+            const SizeType count = hi - lo;
+            const SizeType p     = (m_overlap_head + k0 + lo) % lov;
+            const SizeType n1    = std::min(count, lov - p);
+            float* out1          = dst + lo;
+            const Elem* in1      = h + p;
+#pragma omp simd
+            for (SizeType i = 0; i < n1; ++i) {
+                out1[i] = static_cast<float>(in1[i]) - bias;
+            }
+            const SizeType n2 = count - n1;
+            if (n2 > 0) {
+                float* out2 = out1 + n1;
+#pragma omp simd
+                for (SizeType i = 0; i < n2; ++i) {
+                    out2[i] = static_cast<float>(h[i]) - bias;
+                }
+            }
+        }
+    }
+
+    void read_compact_overlap(SizeType src_row,
+                              SizeType k0,
+                              SizeType len,
+                              float* __restrict__ dst) const noexcept {
+        const SizeType off = src_row * m_overlap_len;
         if (m_search_nbits <= 8) {
-            const uint8_t* h = m_overlap_u8.data() + off;
-            for (SizeType i = 0; i < len; ++i) {
-                const auto t = base_t + static_cast<std::int64_t>(i);
-                if (t < 0 || static_cast<uint64_t>(t) >= m_eof_pos) {
-                    dst[i] = 0.0F;
-                } else {
-                    dst[i] =
-                        static_cast<float>(h[(m_overlap_head + k0 + i) % lov]) -
-                        bias;
-                }
-            }
+            read_compact_overlap_typed(m_overlap_u8.data() + off, k0, len, dst);
         } else {
-            const uint16_t* h = m_overlap_u16.data() + off;
-            for (SizeType i = 0; i < len; ++i) {
-                const auto t = base_t + static_cast<std::int64_t>(i);
-                if (t < 0 || static_cast<uint64_t>(t) >= m_eof_pos) {
-                    dst[i] = 0.0F;
-                } else {
-                    dst[i] =
-                        static_cast<float>(h[(m_overlap_head + k0 + i) % lov]) -
-                        bias;
-                }
-            }
+            read_compact_overlap_typed(m_overlap_u16.data() + off, k0, len,
+                                       dst);
         }
     }
 
@@ -1829,8 +1874,8 @@ private:
         if (m_step_geo) {
             return;
         }
-        m_step_geo    = std::make_unique<Geometry>(m_geom.n_fft);
-        const auto& g = *m_step_geo;
+        auto geo      = std::make_unique<Geometry>(m_geom.n_fft);
+        const auto& g = *geo;
         m_step_spectra.assign(m_nchans * g.bins_stride, ComplexType{});
         m_state_stride = m_max_coords * g.n_bins;
         m_state_a.assign(m_nbeams * m_state_stride, ComplexType{});
@@ -1847,6 +1892,7 @@ private:
                 ws.cplx.assign(g.bins_stride, ComplexType{});
             }
         }
+        m_step_geo = std::move(geo);
     }
 
     // Channel rows of one beam -> m_step_spectra (single transform window).

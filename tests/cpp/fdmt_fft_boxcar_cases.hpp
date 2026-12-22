@@ -102,7 +102,7 @@ inline void check_packed(const dmt::Exec& exec) {
             CHECK(p.get_config().input_nbits == w.nbits);
             // Packed blocks are fused directly (`code - mean`) into the FFT
             // fill without allocating an unpacked float32 copy of the block:
-            // packed staging is strictly smaller than float32.
+            // packed staging is zero and budgeted memory never exceeds float32.
             const SizeType rows = w.beams * plan.get_nchans();
             CHECK(p.get_memory_usage().staging == 0);
             CHECK(p.get_memory_usage().budgeted() <=

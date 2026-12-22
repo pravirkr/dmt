@@ -523,10 +523,10 @@ TEST_CASE(
         CHECK(tight_est.usage.total() + tight_est.host_staging <= tight_budget);
         CHECK(tight_est.host_staging < base_est.host_staging);
 
-        // Explicit gulp that cannot fit in tight_budget must throw.
-        CHECK_THROWS_AS(DDMT::estimate_memory(plan, nsamps, exec, /*nbeams=*/2,
-                                              nsamps, tight_budget),
-                        MemoryBudgetError);
+        // Explicit gulp stays honoured (host staging sits outside the budget).
+        const auto explicit_est = DDMT::estimate_memory(
+            plan, nsamps, exec, /*nbeams=*/2, nsamps, tight_budget);
+        CHECK(explicit_est.host_staging >= tight_est.host_staging);
 
         DDMT unbounded(plan, exec, /*nbeams=*/2);
         DDMT budgeted(plan, exec, /*nbeams=*/2, tight_budget);

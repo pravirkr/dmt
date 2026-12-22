@@ -107,8 +107,10 @@ template <int I = 0, typename F> void with_sdmt_cfg(int i, F&& f) {
 /// Grow-only raw device byte buffer (exact reserve to avoid 2x over-alloc).
 class DeviceBytes {
 public:
+    void release() { thrust::device_vector<uint8_t>().swap(m_buf); }
     void reserve(SizeType n) {
         if (n > m_buf.capacity()) {
+            release();
             m_buf.reserve(n);
         }
         if (n > m_buf.size()) {
@@ -453,12 +455,27 @@ public:
                                     1048576.0),
                     fixed + need, m_max_memory_bytes);
             }
-            const auto mem_before = gpu_utils::device_memory_info();
-            gpu_utils::check_free_memory(tag(), need - m_tm_scratch.bytes(),
-                                         mem_before, gpu_utils::kAdviceBudget);
             // Wait for any previous async user of m_tm_scratch before freeing
             // and reallocating it from the host.
             gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
+            if (m_max_memory_bytes > 0) {
+                SizeType host_dev = 0;
+                for (int i = 0; i < 2; ++i) {
+                    host_dev += m_d_in[i].bytes() + m_d_out[i].bytes() +
+                                m_d_cm[i].bytes();
+                }
+                if (fixed + need + host_dev > m_max_memory_bytes) {
+                    for (int i = 0; i < 2; ++i) {
+                        m_d_in[i].release();
+                        m_d_out[i].release();
+                        m_d_cm[i].release();
+                    }
+                }
+            }
+            m_tm_scratch.release();
+            const auto mem_before = gpu_utils::device_memory_info();
+            gpu_utils::check_free_memory(tag(), need, mem_before,
+                                         gpu_utils::kAdviceBudget);
             m_tm_scratch.reserve(need);
         }
         // Order this call after any previous user of m_tm_scratch / history.
@@ -502,15 +519,16 @@ public:
         const auto nsamps = waterfall.size() / rows;
         check_size(dmt.size(), out_size(nsamps), "execute (output)");
         run_host<32>(nsamps, dmt.data(),
-                     [&](SizeType beam, SizeType n0, SizeType n1,
+                     [&](SizeType beam0, SizeType nb, SizeType n0, SizeType n1,
                          uint8_t* h_dst, SizeType& bytes) {
-                         const auto cnt  = n1 - n0;
-                         bytes           = nchans * cnt * sizeof(float);
-                         auto* dst       = reinterpret_cast<float*>(h_dst);
-                         const auto row0 = beam * nchans;
-                         for (SizeType c = 0; c < nchans; ++c) {
-                             std::memcpy(dst + (c * cnt),
-                                         &waterfall[((row0 + c) * nsamps) + n0],
+                         const auto cnt   = n1 - n0;
+                         const auto nrows = nb * nchans;
+                         bytes            = nrows * cnt * sizeof(float);
+                         auto* dst        = reinterpret_cast<float*>(h_dst);
+                         const auto row0  = beam0 * nchans;
+                         for (SizeType r = 0; r < nrows; ++r) {
+                             std::memcpy(dst + (r * cnt),
+                                         &waterfall[((row0 + r) * nsamps) + n0],
                                          cnt * sizeof(float));
                          }
                          return cnt * sizeof(float);
@@ -534,19 +552,20 @@ public:
                 // Chunk starts are multiples of 8 samples, so byte-aligned.
                 run_host<NBITS>(
                     nsamps, dmt.data(),
-                    [&](SizeType beam, SizeType n0, SizeType n1, uint8_t* h_dst,
-                        SizeType& bytes) {
+                    [&](SizeType beam0, SizeType nb, SizeType n0, SizeType n1,
+                        uint8_t* h_dst, SizeType& bytes) {
                         const auto b0 =
                             bit_pack_utils::packed_row_bytes(n0, NBITS);
                         const auto b1 =
                             bit_pack_utils::packed_row_bytes(n1, NBITS);
-                        const auto cnt  = b1 - b0;
-                        bytes           = nchans * cnt;
-                        const auto row0 = beam * nchans;
-                        for (SizeType c = 0; c < nchans; ++c) {
+                        const auto cnt   = b1 - b0;
+                        const auto nrows = nb * nchans;
+                        bytes            = nrows * cnt;
+                        const auto row0  = beam0 * nchans;
+                        for (SizeType r = 0; r < nrows; ++r) {
                             std::memcpy(
-                                h_dst + (c * cnt),
-                                &waterfall_packed[((row0 + c) * row_bytes) +
+                                h_dst + (r * cnt),
+                                &waterfall_packed[((row0 + r) * row_bytes) +
                                                   b0],
                                 cnt);
                         }
@@ -571,15 +590,18 @@ public:
             if constexpr (NBITS != 32) {
                 run_host<NBITS>(
                     nsamps, dmt.data(),
-                    [&](SizeType beam, SizeType n0, SizeType n1, uint8_t* h_dst,
-                        SizeType& bytes) {
+                    [&](SizeType beam0, SizeType nb, SizeType n0, SizeType n1,
+                        uint8_t* h_dst, SizeType& bytes) {
                         const auto cnt = (n1 - n0) * samp_bytes;
-                        bytes          = cnt;
-                        std::memcpy(
-                            h_dst,
-                            &filterbank_packed[(beam * nsamps * samp_bytes) +
-                                               (n0 * samp_bytes)],
-                            cnt);
+                        bytes          = nb * cnt;
+                        for (SizeType bi = 0; bi < nb; ++bi) {
+                            std::memcpy(
+                                h_dst + (bi * cnt),
+                                &filterbank_packed[((beam0 + bi) * nsamps *
+                                                    samp_bytes) +
+                                                   (n0 * samp_bytes)],
+                                cnt);
+                        }
                         // Time-major chunk: transposed on the device.
                         return SizeType{0};
                     },
@@ -600,6 +622,13 @@ public:
     }
     [[nodiscard]] Stream beam_host_stream() noexcept override {
         return Stream{m_exec_stream};
+    }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override {
+        if (sc.words[0] > static_cast<uint64_t>(m_max_delay)) {
+            throw std::invalid_argument(fmt::format(
+                "{}::load_beam_state: invalid history length {} (max {})",
+                name(), sc.words[0], m_max_delay));
+        }
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
@@ -760,17 +789,16 @@ private:
         if (beam_bytes == 0 || m_nbeams <= 1) {
             return m_nbeams;
         }
-        const auto u         = memory_usage();
-        const SizeType fixed = u.plan + u.history;
-        if (m_max_memory_bytes > 0) {
-            if (fixed >= m_max_memory_bytes) {
-                return 1;
-            }
-            const SizeType avail = m_max_memory_bytes - fixed;
-            return std::clamp<SizeType>(avail / beam_bytes, 1, m_nbeams);
-        }
         constexpr SizeType kUnlimTmTarget = SizeType{128} << 20U;
-        return std::clamp<SizeType>(kUnlimTmTarget / beam_bytes, 1, m_nbeams);
+        const auto u                      = memory_usage();
+        const SizeType fixed              = u.plan + u.history;
+        const SizeType avail =
+            m_max_memory_bytes == 0
+                ? kUnlimTmTarget
+                : (fixed < m_max_memory_bytes ? m_max_memory_bytes - fixed
+                                              : SizeType{0});
+        return std::clamp<SizeType>(
+            std::min(avail, kUnlimTmTarget) / beam_bytes, 1, m_nbeams);
     }
 
     // Device scratch of a device-memory time-major call.
@@ -779,33 +807,38 @@ private:
                bit_pack_utils::packed_row_bytes(nsamps, m_plan.get_nbits());
     }
 
-    // Host-path chunk and per-buffer bytes of a call of nsamps samples,
-    // staged one beam at a time (samp_bytes > 0: time-major input).
+    // Host-path chunk, beam slab, and per-buffer bytes of a call of nsamps
+    // samples (samp_bytes > 0: time-major input).
+    static constexpr SizeType kMaxHostSlabBytes = SizeType{64} << 20;
     struct HostCaps {
         SizeType chunk{};
-        SizeType in{};  // pinned and device input (1 beam)
-        SizeType out{}; // pinned and device output (1 beam)
-        SizeType cm{};  // device channel-major copy (time-major, 1 beam)
+        SizeType nb_slab{1}; // beams staged together per chunk
+        SizeType in{};       // pinned and device input (nb_slab beams)
+        SizeType out{};      // pinned and device output (nb_slab beams)
+        SizeType cm{};       // device channel-major copy (time-major)
     };
     template <unsigned NBITS>
     [[nodiscard]] HostCaps host_caps_for(SizeType nsamps,
                                          SizeType chunk,
+                                         SizeType nb_slab,
                                          SizeType samp_bytes) const noexcept {
         const auto nchans = m_plan.get_nchans();
         HostCaps c;
         c.chunk           = chunk;
+        c.nb_slab         = nb_slab;
         const auto n      = std::min(c.chunk, nsamps);
         const auto cm_row = row_bytes_for(n, NBITS);
-        c.in              = samp_bytes > 0 ? n * samp_bytes : nchans * cm_row;
-        c.out             = m_ndm * n * sizeof(DDMTAcc<NBITS>);
-        c.cm              = samp_bytes > 0 ? nchans * cm_row : 0;
+        c.in  = nb_slab * (samp_bytes > 0 ? n * samp_bytes : nchans * cm_row);
+        c.out = nb_slab * m_ndm * n * sizeof(DDMTAcc<NBITS>);
+        c.cm  = nb_slab * (samp_bytes > 0 ? nchans * cm_row : 0);
         return c;
     }
     template <unsigned NBITS>
     [[nodiscard]] HostCaps host_caps(SizeType nsamps,
                                      SizeType samp_bytes) const {
         if (nsamps == 0) {
-            return HostCaps{.chunk = 8, .in = 0, .out = 0, .cm = 0};
+            return HostCaps{
+                .chunk = 8, .nb_slab = 1, .in = 0, .out = 0, .cm = 0};
         }
         auto gulp = m_gulp;
         if (m_gulp_is_default) {
@@ -813,60 +846,56 @@ private:
                 std::clamp<SizeType>((nsamps + 2) / 3, kMinAutoChunk, m_gulp);
         }
         const SizeType desired = std::max<SizeType>(8, (gulp + 7) / 8 * 8);
-        auto c = host_caps_for<NBITS>(nsamps, desired, samp_bytes);
-        if (m_max_memory_bytes == 0) {
-            return c;
-        }
-        const auto base_u  = m_estimate_only ? m_planned : held();
-        const auto fixed   = base_u.plan + base_u.history;
-        const auto staging = [&](const HostCaps& hc) {
+        const auto base_u      = m_estimate_only ? m_planned : held();
+        const auto fixed       = base_u.plan + base_u.history;
+        const auto staging     = [&](const HostCaps& hc) {
             return 2 * (hc.in + hc.out + hc.cm);
         };
-        if (fixed + staging(c) <= m_max_memory_bytes) {
-            return c;
+        const auto with_slab = [&](const HostCaps& c1) {
+            const SizeType per_beam = staging(c1);
+            SizeType limit          = kMaxHostSlabBytes;
+            if (m_max_memory_bytes > 0) {
+                const SizeType rem =
+                    m_max_memory_bytes > fixed ? m_max_memory_bytes - fixed : 0;
+                limit = std::min(limit, rem);
+            }
+            const SizeType nb_slab =
+                per_beam > 0
+                    ? std::clamp<SizeType>(limit / per_beam, 1, m_nbeams)
+                    : m_nbeams;
+            return nb_slab == 1 ? c1
+                                : host_caps_for<NBITS>(nsamps, c1.chunk,
+                                                       nb_slab, samp_bytes);
+        };
+        auto c = host_caps_for<NBITS>(nsamps, desired, 1, samp_bytes);
+        if (m_max_memory_bytes == 0 ||
+            fixed + staging(c) <= m_max_memory_bytes) {
+            return with_slab(c);
         }
         if (!m_gulp_is_default) {
-            const SizeType req = fixed + staging(c);
-            throw MemoryBudgetError(
-                fmt::format(
-                    "{} (" DMT_GPU_NAME
-                    "): host-call staging at gulp_size={} requires "
-                    "{:.2f} MiB total device memory (fixed {:.2f} MiB "
-                    "+ staging {:.2f} MiB), exceeding max_memory_bytes "
-                    "({:.2f} MiB)",
-                    name(), m_gulp, static_cast<double>(req) / 1048576.0,
-                    static_cast<double>(fixed) / 1048576.0,
-                    static_cast<double>(staging(c)) / 1048576.0,
-                    static_cast<double>(m_max_memory_bytes) / 1048576.0),
-                req, m_max_memory_bytes);
+            // Host staging sits outside max_memory_bytes: honour explicit gulp.
+            return c;
         }
         // Binary-search the largest 8-sample-aligned chunk that fits the
-        // budget.
-        const auto min_c = host_caps_for<NBITS>(nsamps, 8, samp_bytes);
+        // budget; if even 8 samples exceed it, return the 8-sample floor
+        // without throwing (host staging sits outside the budget).
+        const auto min_c = host_caps_for<NBITS>(nsamps, 8, 1, samp_bytes);
         if (fixed + staging(min_c) > m_max_memory_bytes) {
-            const SizeType req = fixed + staging(min_c);
-            throw MemoryBudgetError(
-                fmt::format("{} (" DMT_GPU_NAME
-                            "): minimum 8-sample host-call staging requires "
-                            "{:.2f} MiB total device memory, exceeding "
-                            "max_memory_bytes ({:.2f} MiB)",
-                            name(), static_cast<double>(req) / 1048576.0,
-                            static_cast<double>(m_max_memory_bytes) /
-                                1048576.0),
-                req, m_max_memory_bytes);
+            return min_c;
         }
         SizeType lo = 1; // in units of 8 samples
         SizeType hi = desired / 8;
         while (lo < hi) {
             const SizeType mid = lo + ((hi - lo + 1) / 2);
-            const auto cand = host_caps_for<NBITS>(nsamps, mid * 8, samp_bytes);
+            const auto cand =
+                host_caps_for<NBITS>(nsamps, mid * 8, 1, samp_bytes);
             if (fixed + staging(cand) <= m_max_memory_bytes) {
                 lo = mid;
             } else {
                 hi = mid - 1;
             }
         }
-        return host_caps_for<NBITS>(nsamps, lo * 8, samp_bytes);
+        return with_slab(host_caps_for<NBITS>(nsamps, lo * 8, 1, samp_bytes));
     }
 
     [[nodiscard]] const uint8_t* hist_cur() const noexcept {
@@ -1773,6 +1802,27 @@ private:
         const auto caps    = host_caps<NBITS>(nsamps, samp_bytes);
         const auto chunk   = caps.chunk;
         const auto nchunk  = (nsamps + chunk - 1) / chunk;
+        if (m_max_memory_bytes > 0) {
+            const auto fixed    = held().plan + held().history;
+            const SizeType need = 2 * (caps.in + caps.out + caps.cm);
+            SizeType cur_host   = 0;
+            for (int i = 0; i < 2; ++i) {
+                cur_host +=
+                    m_d_in[i].bytes() + m_d_out[i].bytes() + m_d_cm[i].bytes();
+            }
+            if (m_tm_scratch.bytes() > 0 &&
+                fixed + need + m_tm_scratch.bytes() > m_max_memory_bytes) {
+                gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
+                m_tm_scratch.release();
+            }
+            if (fixed + std::max(cur_host, need) > m_max_memory_bytes) {
+                for (int i = 0; i < 2; ++i) {
+                    m_d_in[i].release();
+                    m_d_out[i].release();
+                    m_d_cm[i].release();
+                }
+            }
+        }
         for (int i = 0; i < 2; ++i) {
             m_h_in[i].reserve(caps.in);
             m_d_in[i].reserve(caps.in);
@@ -1788,7 +1838,8 @@ private:
             cudaStreamWaitEvent(m_exec_stream, m_hist_ready, 0));
 
         struct Pending {
-            SizeType beam{0};
+            SizeType beam0{0};
+            SizeType nb{0};
             SizeType n_out{0};
             SizeType pos{0};
             int buf{0};
@@ -1801,20 +1852,25 @@ private:
             gpu_utils::check_gpu_call(cudaEventSynchronize(m_dtoh_done[p.buf]));
             const auto* src =
                 reinterpret_cast<const Acc*>(m_h_out[p.buf].data());
-            auto* beam_out = h_out + (p.beam * m_ndm * n_total);
-            for (SizeType dm = 0; dm < m_ndm; ++dm) {
-                std::memcpy(beam_out + (dm * n_total) + p.pos,
-                            src + (dm * p.n_out), p.n_out * sizeof(Acc));
+            for (SizeType bi = 0; bi < p.nb; ++bi) {
+                const auto* src_b = src + (bi * m_ndm * p.n_out);
+                auto* beam_out    = h_out + ((p.beam0 + bi) * m_ndm * n_total);
+                for (SizeType dm = 0; dm < m_ndm; ++dm) {
+                    std::memcpy(beam_out + (dm * n_total) + p.pos,
+                                src_b + (dm * p.n_out), p.n_out * sizeof(Acc));
+                }
             }
         };
 
         const SizeType start_len  = m_history_len;
         SizeType final_len        = start_len;
         SizeType global_chunk_idx = 0;
+        const SizeType nb_slab    = caps.nb_slab;
 
-        for (SizeType beam = 0; beam < m_nbeams; ++beam) {
-            SizeType cur_len = start_len;
-            SizeType out_pos = 0;
+        for (SizeType beam0 = 0; beam0 < m_nbeams; beam0 += nb_slab) {
+            const SizeType nb = std::min(nb_slab, m_nbeams - beam0);
+            SizeType cur_len  = start_len;
+            SizeType out_pos  = 0;
             for (SizeType k = 0; k < nchunk; ++k, ++global_chunk_idx) {
                 const int buf = static_cast<int>(global_chunk_idx % 2);
                 const auto n0 = k * chunk;
@@ -1827,7 +1883,7 @@ private:
                 }
                 SizeType bytes = 0;
                 const auto row_str =
-                    stage(beam, n0, n1, m_h_in[buf].data(), bytes);
+                    stage(beam0, nb, n0, n1, m_h_in[buf].data(), bytes);
                 gpu_utils::check_gpu_call(
                     cudaMemcpyAsync(m_d_in[buf].data(), m_h_in[buf].data(),
                                     bytes, cudaMemcpyHostToDevice,
@@ -1845,13 +1901,13 @@ private:
                         cm_stride = row_bytes_for(nn, NBITS);
                         launch_transpose<NBITS>(
                             m_d_in[buf].data(), samp_bytes, nn * samp_bytes, nn,
-                            1, m_d_cm[buf].data(), cm_stride, m_exec_stream);
+                            nb, m_d_cm[buf].data(), cm_stride, m_exec_stream);
                         d_cm = m_d_cm[buf].data();
                     }
                 }
                 auto* d_out = reinterpret_cast<Acc*>(m_d_out[buf].data());
                 const auto n_out =
-                    core_beams<NBITS>(beam, 1, cur_len, d_cm, cm_stride, nn,
+                    core_beams<NBITS>(beam0, nb, cur_len, d_cm, cm_stride, nn,
                                       d_out, m_exec_stream);
                 cur_len = std::min(cur_len + nn, m_max_delay);
 
@@ -1862,7 +1918,7 @@ private:
                 if (n_out > 0) {
                     gpu_utils::check_gpu_call(
                         cudaMemcpyAsync(m_h_out[buf].data(), d_out,
-                                        m_ndm * n_out * sizeof(Acc),
+                                        nb * m_ndm * n_out * sizeof(Acc),
                                         cudaMemcpyDeviceToHost, m_dtoh_stream),
                         fmt::format("{}: D2H copy failed", name()));
                 }
@@ -1870,7 +1926,7 @@ private:
                     cudaEventRecord(m_dtoh_done[buf], m_dtoh_stream));
 
                 drain(prev);
-                prev = {beam, n_out, out_pos, buf, n_out > 0};
+                prev = {beam0, nb, n_out, out_pos, buf, n_out > 0};
                 out_pos += n_out;
             }
             final_len = cur_len;

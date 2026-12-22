@@ -124,15 +124,15 @@ void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
         m_kadane_plan = kadane::make_kadane_gate_plan(
             m_planes.front().widths, m_config.use_trapezoid, n_rows,
             eff_raw_thresh, m_integer_means, all_int_thresh, m_carry32,
-            max_int_sample);
+            max_int_sample, m_threads);
         m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
         if (!m_kadane_int32) {
             populate_row_int_m1();
         }
     } else {
-        m_kadane_plan  = kadane::make_kadane_gate_plan(m_planes.front().widths,
-                                                       m_config.use_trapezoid,
-                                                       n_rows, all_raw_thresh);
+        m_kadane_plan = kadane::make_kadane_gate_plan(
+            m_planes.front().widths, m_config.use_trapezoid, n_rows,
+            all_raw_thresh, {}, {}, false, 0, m_threads);
         m_kadane_int32 = false;
     }
 
@@ -161,6 +161,11 @@ void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
             m_deferred.resize(m_lag_f32, rows * nb);
         }
     }
+    const SizeType max_s = std::max<SizeType>(
+        {m_plan.get_nsamps(), m_driver->chunk_nsamps(), SizeType{1}});
+    m_hit_stride = (max_s + kGateTile - 1) / kGateTile;
+    m_deferred.resize(m_hit_masks,
+                      static_cast<SizeType>(m_threads) * m_hit_stride);
 }
 
 void FDMTBoxcarCpuEngine::populate_row_int_m1() {
@@ -628,13 +633,8 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
             const SizeType sub_n  = q1 - q0;
             const SizeType r_off  = b_lo + q0;
             const SizeType ntiles = (total_nsamps + kGateTile - 1) / kGateTile;
-            std::array<uint32_t, 256> hit_stack{};
-            std::vector<uint32_t> hit_heap;
-            uint32_t* hit_masks = hit_stack.data();
-            if (ntiles > hit_stack.size()) {
-                hit_heap.resize(ntiles, 0U);
-                hit_masks = hit_heap.data();
-            }
+            uint32_t* hit_masks   = m_hit_masks.data() + (tid * m_hit_stride);
+            std::fill_n(hit_masks, ntiles, 0U);
             uint32_t any_hit = 0U;
 
             SizeType ti = 0;

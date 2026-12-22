@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <span>
@@ -14,10 +15,6 @@
 
 #include <fmt/format.h>
 #include <omp.h>
-
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
 
 #if defined(__AVX2__)
 #include "dmt/x86_intrinsics.hpp"
@@ -531,8 +528,8 @@ public:
                    "execute_time_major (input)");
         check_size(dmt.size(), m_nbeams * m_ndm * get_output_nsamps(nsamps),
                    "execute_time_major (output)");
+        const auto call = prepare_call(m_hist_len, nsamps);
         m_unpacked.resize(unpacked_size(nsamps));
-        const auto call           = prepare_call(m_hist_len, nsamps);
         const SizeType beam_bytes = nsamps * samp_bytes;
         const SizeType beam_out   = m_ndm * call.n_out;
         const Source src{.f = m_unpacked.data(), .nsamps = nsamps};
@@ -564,6 +561,18 @@ public:
     }
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
         return m_hist_hash;
+    }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override {
+        const uint64_t head_bound =
+            static_cast<uint64_t>(std::max<SizeType>(m_ctx, 1));
+        if (sc.words[0] >= head_bound ||
+            sc.words[1] < static_cast<uint64_t>(m_model.guard) ||
+            sc.words[1] > static_cast<uint64_t>(m_ctx)) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
+                "len={}, guard={}, ctx={})",
+                sc.words[0], sc.words[1], m_model.guard, m_ctx));
+        }
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
@@ -715,9 +724,22 @@ private:
             }
             return;
         }
+        std::exception_ptr err;
 #pragma omp parallel for schedule(static, 1) num_threads(m_nthreads)
         for (std::int64_t i = 0; i < nws; ++i) {
-            size_scratch(m_ws[static_cast<SizeType>(i)], acc, nph, nu);
+            try {
+                size_scratch(m_ws[static_cast<SizeType>(i)], acc, nph, nu);
+            } catch (...) {
+#pragma omp critical
+                {
+                    if (!err) {
+                        err = std::current_exception();
+                    }
+                }
+            }
+        }
+        if (err) {
+            std::rethrow_exception(err);
         }
     }
     void size_scratch(Workspace& w, SizeType acc, SizeType nph, SizeType nu) {
@@ -841,8 +863,7 @@ private:
                  std::max(m_deferred.size(w.nu_ybuf), ybn)) *
                     sizeof(ComplexType);
         }
-        return base + spec_bytes + out_bytes + work +
-               (m_unpacked.capacity() * sizeof(float));
+        return base + spec_bytes + out_bytes + work;
     }
 
     struct CallPlan {
@@ -985,13 +1006,6 @@ private:
         const auto spec_floats = spectra_floats_for(n, ch_slab);
         if (m_deferred.size(m_spectra) < spec_floats) {
             m_deferred.assign(m_spectra, spec_floats, 0.0F);
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-            if (!m_deferred.deferring() &&
-                m_spectra.size() * sizeof(float) >= (SizeType{4} << 20)) {
-                ::madvise(m_spectra.data(), m_spectra.size() * sizeof(float),
-                          MADV_HUGEPAGE);
-            }
-#endif
         }
         const auto out_elems = dm_cap * g->bins_stride;
         if (m_deferred.size(m_out_spec) < out_elems) {
@@ -1034,9 +1048,22 @@ private:
             }
         } else {
             const auto nws = static_cast<std::int64_t>(m_ws.size());
+            std::exception_ptr err;
 #pragma omp parallel for schedule(static, 1) num_threads(m_nthreads)
             for (std::int64_t i = 0; i < nws; ++i) {
-                grow_ws(m_ws[static_cast<SizeType>(i)]);
+                try {
+                    grow_ws(m_ws[static_cast<SizeType>(i)]);
+                } catch (...) {
+#pragma omp critical
+                    {
+                        if (!err) {
+                            err = std::current_exception();
+                        }
+                    }
+                }
+            }
+            if (err) {
+                std::rethrow_exception(err);
             }
         }
         m_last_seg_n   = n;

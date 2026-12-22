@@ -159,6 +159,22 @@ template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
         :class:`MemoryBudgetError` when ``max_memory_bytes`` is positive and
         exceeded.
         )doc");
+    cls.def_static(
+        "estimate_minimum_memory",
+        [](const DDMTPlan& plan, SizeType nsamps, int nthreads, SizeType nbeams,
+           std::string_view backend, int device) {
+            const py::gil_scoped_release release;
+            return T::estimate_minimum_memory(
+                plan, nsamps, make_exec(backend, nthreads, device), nbeams);
+        },
+        "plan"_a, "nsamps"_a, "nthreads"_a = 1, "nbeams"_a = 1, py::kw_only(),
+        "backend"_a = "cpu", "device"_a = 0,
+        R"doc(
+        Memory of the smallest configuration that builds for these arguments
+        (:class:`DDMTMemoryEstimate`): ``usage.total`` is the minimum
+        ``max_memory_bytes`` that succeeds (one byte less raises
+        :class:`MemoryBudgetError`).
+        )doc");
 }
 
 } // namespace
@@ -208,14 +224,16 @@ void bind_ddmt(py::module_& mod) {
         .def_readonly("beam_state_bytes", &DDMTMemoryEstimate::beam_state_bytes)
         .def_readonly("beam_swap_slots_bytes",
                       &DDMTMemoryEstimate::beam_swap_slots_bytes)
+        .def_readonly("selected_path", &DDMTMemoryEstimate::selected_path)
         .def("__repr__", [](const DDMTMemoryEstimate& e) {
             return fmt::format("DDMTMemoryEstimate(total={}, host_staging={}, "
                                "host_pinned={}, time_major_staging={}, "
                                "time_major_pinned={}, "
-                               "device_time_major_staging={})",
+                               "device_time_major_staging={}, "
+                               "selected_path='{}')",
                                e.usage.total(), e.host_staging, e.host_pinned,
                                e.time_major_staging, e.time_major_pinned,
-                               e.device_time_major_staging);
+                               e.device_time_major_staging, e.selected_path);
         });
 
     py::class_<DDMT> ddmt_cls(mod, "DDMT",

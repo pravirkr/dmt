@@ -250,22 +250,26 @@ TEST_CASE("DDMTFFT (gpu) estimate_memory equals a warm stream",
                                                     c.nbeams, c.options);
             DDMTFFT eng(c.plan, exec, c.nbeams, c.options);
             ddmt_fft_estimate::check_stream(
-                eng, c.nsamps, e, e.device_staging, 0, [&](SizeType out) {
+                eng, c.nsamps, e, 0, 0, [&](SizeType out) {
                     device_call(eng, c.plan, c.nbeams, c.nsamps, out);
                 });
             if (c.plan.get_nbits() == 32) {
                 CHECK(e.device_staging == 0);
+            } else {
+                CHECK(e.device_staging > 0);
             }
         } else {
             const auto e = ddmt_fft_estimate::make_capped_engine(c, exec, true)
                                ->estimate(c.nsamps);
             auto eng = ddmt_fft_estimate::make_capped_engine(c, exec, false);
             ddmt_fft_estimate::check_stream(
-                *eng, c.nsamps, e, e.device_staging, 0, [&](SizeType out) {
+                *eng, c.nsamps, e, 0, 0, [&](SizeType out) {
                     device_call(*eng, c.plan, c.nbeams, c.nsamps, out);
                 });
             if (c.plan.get_nbits() == 32) {
                 CHECK(e.device_staging == 0);
+            } else {
+                CHECK(e.device_staging > 0);
             }
         }
     }

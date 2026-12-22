@@ -97,6 +97,13 @@ public:
                     SizeType nbeams           = 1,
                     SizeType gulp_size        = 0,
                     SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
+
+    /// @brief DDMT::estimate_minimum_memory() for an SDMT.
+    [[nodiscard]] static DDMTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec       = {},
+                            SizeType nbeams = 1);
 };
 
 } // namespace dmt::algorithms

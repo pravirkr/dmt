@@ -496,6 +496,19 @@ void fdmt_reset_device(const py::object& self,
     self.attr("_dmt_buffer") = result.array;
 }
 
+inline void release_stepper_input(const py::object& self, Stream s) {
+    if (!py::hasattr(self, "_waterfall_buffer")) {
+        return;
+    }
+    const py::object held = self.attr("_waterfall_buffer");
+    if (py::isinstance<py::tuple>(held)) {
+        for (const auto& item : py::reinterpret_borrow<py::tuple>(held)) {
+            retarget_keep_alive(item, s);
+        }
+    }
+    self.attr("_waterfall_buffer") = py::none();
+}
+
 // finalize() after a device reset(): the transform as a view of the dmt
 // buffer, (ndms, dmt_nsamps) for one beam or (nbeams, ndms, dmt_nsamps).
 template <typename Engine>
@@ -563,6 +576,7 @@ void bind_fdmt(py::module_& mod) {
         .def_readonly("beam_state_bytes", &FDMTMemoryEstimate::beam_state_bytes)
         .def_readonly("beam_swap_slots_bytes",
                       &FDMTMemoryEstimate::beam_swap_slots_bytes)
+        .def_readonly("stepper_state", &FDMTMemoryEstimate::stepper_state)
         .def("__repr__", [](const FDMTMemoryEstimate& e) {
             return fmt::format(
                 "FDMTMemoryEstimate(total={}, chunk_nsamps={}, "
@@ -1287,7 +1301,13 @@ void bind_fdmt(py::module_& mod) {
             The stream's last, short block (mode ``"valid"``): a whole block
             (as :meth:`execute`; packed with ``nbits=``) whose first
             ``n_tail`` samples per channel are data and the rest padding
-            (e.g. zeros).
+            (e.g. zeros). Only outputs ``0 .. n_tail - 1`` are valid; the
+            stream then ends and :meth:`execute`, :meth:`execute_tail`,
+            :meth:`reset` and :meth:`save_history` raise ``RuntimeError``
+            until :meth:`reset_history` or :meth:`load_history`. NumPy or
+            device arrays (GPU backends; then asynchronous on keyword-only
+            ``stream``). Pass keyword-only ``state`` to end an external
+            :class:`BeamState`.
             )doc")
         .def(
             "execute_tail",
@@ -1424,6 +1444,7 @@ void bind_fdmt(py::module_& mod) {
                     const py::gil_scoped_release release;
                     fdmt.finalize(s);
                 }
+                release_stepper_input(self, s);
                 const py::object buffer = self.attr("_dmt_buffer");
                 if (!py::isinstance<py::array>(buffer)) {
                     return fdmt_device_result(fdmt, buffer);
@@ -2208,7 +2229,21 @@ void bind_fdmt(py::module_& mod) {
             py::arg("waterfall").noconvert(), py::arg("n_tail"), py::kw_only(),
             py::arg("nbits") = py::none(), py::arg("out") = py::none(),
             py::arg("state") = py::none(),
-            "The stream's last, short block (mode ``\"valid\"``).")
+            R"doc(
+            The stream's last, short block (mode ``"valid"``): a whole block
+            (as :meth:`execute`; packed with ``nbits=``) whose first
+            ``n_tail`` samples per channel are data and the rest padding.
+            Valid outputs are ``o < n_tail + output_latency``; if
+            ``n_tail + output_latency > nsamps``, follow with a second
+            ``execute_tail`` of a zero block and
+            ``n_tail = n_tail + output_latency - nsamps``. The stream then
+            ends: :meth:`execute`, :meth:`execute_time_major`,
+            :meth:`execute_tail`, :meth:`reset` and :meth:`save_history`
+            raise ``RuntimeError`` until :meth:`reset_history` or
+            :meth:`load_history`. NumPy or device arrays (GPU backends; then
+            asynchronous on keyword-only ``stream``). Pass keyword-only
+            ``state`` to end an external :class:`BeamState`.
+            )doc")
         .def(
             "execute_tail",
             [](FDMTFFT& fdmt, const DeviceArray& waterfall, SizeType n_tail,
@@ -2315,6 +2350,7 @@ void bind_fdmt(py::module_& mod) {
                     const py::gil_scoped_release release;
                     fdmt.finalize(s);
                 }
+                release_stepper_input(self, s);
                 const py::object buffer = self.attr("_dmt_buffer");
                 if (!py::isinstance<py::array>(buffer)) {
                     return fdmt_device_result(fdmt, buffer);
@@ -2377,6 +2413,8 @@ void bind_fdmt(py::module_& mod) {
            std::string_view backend, int device, bool fractional_delays) {
             const auto waterfall = require_contiguous_array<float>(
                 waterfall_obj, "compute_fdmt_fft", "float32");
+            check_input_shape("compute_fdmt_fft", "waterfall", waterfall,
+                              nbeams, nchans, nsamps, "nchans, nsamps");
             const auto exec = make_exec(backend, nthreads, device);
             const std::span<const float> in_span(waterfall.data(),
                                                  waterfall.size());
@@ -2400,8 +2438,10 @@ void bind_fdmt(py::module_& mod) {
         R"doc(
         One-shot FFT-domain FDMT.
 
-        Runs the FFT-domain FDMT on an input waterfall array of shape (nchans, nsamps),
-        returning a tuple (dmt_matrix, plan). ``fractional_delays`` is True by
+        Runs the FFT-domain FDMT on an input waterfall array of shape
+        ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, returning a tuple
+        ``(dmt, plan)`` where ``dmt`` is a flat float32 vector of
+        ``nbeams * plan.dmt_size`` elements. ``fractional_delays`` is True by
         default (see :class:`FDMTFFT`); False only for FDMT-equivalence tests.
         )doc");
 
@@ -2416,6 +2456,8 @@ void bind_fdmt(py::module_& mod) {
            bool fractional_delays) {
             const auto waterfall = require_contiguous_array<float>(
                 waterfall_obj, "compute_fdmt_fft", "float32");
+            check_input_shape("compute_fdmt_fft", "waterfall", waterfall,
+                              nbeams, nchans, nsamps, "nchans, nsamps");
             const auto exec = make_exec(backend, nthreads, device);
             const std::span<const float> in_span(waterfall.data(),
                                                  waterfall.size());
@@ -2454,6 +2496,8 @@ void bind_fdmt(py::module_& mod) {
            std::string_view backend, int device) {
             const auto waterfall = require_contiguous_array<float>(
                 waterfall_obj, "compute_fdmt", "float32");
+            check_input_shape("compute_fdmt", "waterfall", waterfall, nbeams,
+                              nchans, nsamps, "nchans, nsamps");
             const auto exec = make_exec(backend, nthreads, device);
             const std::span<const float> in_span(waterfall.data(),
                                                  waterfall.size());
@@ -2475,8 +2519,10 @@ void bind_fdmt(py::module_& mod) {
         R"doc(
         One-shot incoherent FDMT.
 
-        Runs the time-domain FDMT on an input waterfall array of shape (nchans, nsamps),
-        returning a tuple (dmt_matrix, plan).
+        Runs the time-domain FDMT on an input waterfall array of shape
+        ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, returning a tuple
+        ``(dmt, plan)`` where ``dmt`` is a flat float32 vector of
+        ``nbeams * plan.dmt_size`` elements.
         )doc");
 
     mod.def(
@@ -2489,6 +2535,8 @@ void bind_fdmt(py::module_& mod) {
            SizeType nbeams, std::string_view backend, int device) {
             const auto waterfall = require_contiguous_array<float>(
                 waterfall_obj, "compute_fdmt", "float32");
+            check_input_shape("compute_fdmt", "waterfall", waterfall, nbeams,
+                              nchans, nsamps, "nchans, nsamps");
             const auto exec = make_exec(backend, nthreads, device);
             const std::span<const float> in_span(waterfall.data(),
                                                  waterfall.size());
@@ -2525,6 +2573,9 @@ void bind_fdmt(py::module_& mod) {
                 throw py::value_error(
                     "add_frb_track: waterfall must be writeable");
             }
+            check_input_shape("add_frb_track", "waterfall", wf, 1,
+                              plan.get_nchans(), plan.get_nsamps(),
+                              "nchans, nsamps");
             algorithms::add_frb_track(
                 std::span<float>(wf.mutable_data(),
                                  static_cast<SizeType>(wf.size())),

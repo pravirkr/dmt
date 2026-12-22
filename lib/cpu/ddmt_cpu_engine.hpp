@@ -579,7 +579,7 @@ public:
             m_nbeams,
             std::max<SizeType>(1, (SizeType{64} << 20U) /
                                       std::max<SizeType>(beam_bytes, 1)));
-        m_tm_scratch.resize(b_slab * beam_bytes);
+        std::vector<uint8_t> tm_scratch(b_slab * beam_bytes);
         const SizeType start_len = m_history_len;
         dispatch_nbits(nbits, [&]<unsigned NBITS>() {
             if constexpr (NBITS != 32) {
@@ -587,9 +587,9 @@ public:
                     const SizeType nb = std::min(b_slab, m_nbeams - b0);
                     bit_pack_utils::transpose_time_major_packed<NBITS>(
                         filterbank_packed.data() + (b0 * nsamps * samp_bytes),
-                        nb, nchans, nsamps, samp_bytes, m_tm_scratch.data(),
+                        nb, nchans, nsamps, samp_bytes, tm_scratch.data(),
                         row_bytes, m_nthreads);
-                    core_beams<NBITS>(b0, nb, m_tm_scratch.data(), row_bytes,
+                    core_beams<NBITS>(b0, nb, tm_scratch.data(), row_bytes,
                                       nsamps, start_len,
                                       dmt.data() + (b0 * m_ndm * n_out));
                 }
@@ -609,6 +609,14 @@ public:
     }
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
         return m_hist_hash;
+    }
+    void validate_beam_scalars(
+        const algorithms::detail::BeamScalars& sc) const override {
+        if (sc.words[0] > static_cast<uint64_t>(m_max_delay)) {
+            throw std::invalid_argument(fmt::format(
+                "{}::load_beam_state: invalid history length {} (max {})",
+                Algo::kName, sc.words[0], m_max_delay));
+        }
     }
     void import_beam_state(const void* src,
                            const algorithms::detail::BeamScalars& sc,
@@ -650,7 +658,6 @@ private:
     // Retained history (m_history_len samples/row, row stride
     // m_hist_row_bytes; floats stored as bytes), updated in-place.
     std::vector<uint8_t> m_hist;
-    std::vector<uint8_t> m_tm_scratch;
     // History sizes recorded, not allocated, in estimate-only engines.
     planned::HostPlan m_deferred;
     SizeType m_hist_row_bytes{0};

@@ -95,49 +95,84 @@ public:
               m_plan, m_cfg.mode, fractional_delays, use_box_smearing)),
           m_engine(make_fdmt_fft_engine(m_plan, m_cfg)),
           m_max_memory(max_memory) {
-        // Budget: first shrink DM batch Q (keeping FFT length N' and output
-        // bits unchanged), plus GPU bin slab B / FFT strip width, then shorten
-        // overlap-save segments N' if still over budget.
-        if (max_memory > 0 && m_engine->memory_usage().total() > max_memory) {
+        const auto rebuild = [&] {
+            m_engine.reset();
+            m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+        };
+        const auto bytes = [&] { return m_engine->memory_usage().total(); };
+        const auto hop   = [&] { return m_engine->segment_nsamps(); };
+        const auto fit   = [&] {
+            fdmt_fft::fit_segments(m_geom, m_cfg.mode, max_memory, "FDMTFFT",
+                                   m_cfg.max_segment, rebuild, bytes, hop);
+        };
+        const auto run_ladder = [&] {
             const SizeType ndms = m_plan.get_dmt_ndms();
             SizeType q          = ndms;
-            while (m_engine->memory_usage().total() > max_memory && q > 128) {
+            while (bytes() > max_memory && q > 128) {
                 q                  = std::max<SizeType>(128, q / 2);
                 m_cfg.max_dm_batch = q;
-                m_engine.reset();
-                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+                rebuild();
             }
-            if (m_engine->memory_usage().total() > max_memory) {
+            if (bytes() > max_memory) {
                 m_cfg.max_slab_bins = 32;
-                m_engine.reset();
-                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+                rebuild();
             }
-            if (m_cfg.exec.backend == Backend::kCPU &&
-                m_engine->memory_usage().total() > max_memory) {
+            if (m_cfg.exec.backend == Backend::kCPU && bytes() > max_memory) {
                 m_cfg.max_slab_bins = 16;
-                m_engine.reset();
-                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+                rebuild();
             }
             if (m_cfg.exec.backend != Backend::kCPU) {
                 for (const SizeType se : {SizeType{16} << 20, SizeType{8} << 20,
                                           SizeType{4} << 20}) {
-                    if (m_engine->memory_usage().total() <= max_memory) {
+                    if (bytes() <= max_memory) {
                         break;
                     }
                     m_cfg.max_strip_elems = se;
-                    m_engine.reset();
-                    m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
+                    rebuild();
                 }
             }
+        };
+        if (max_memory > 0 && bytes() > max_memory) {
+            if (m_cfg.exec.backend == Backend::kCPU &&
+                m_cfg.mode != FDMTMode::kRoll) {
+                // On CPU, DM batching repeats the full tree per batch and
+                // tiny slabs cap tree threads: shorten segments at full width
+                // first, falling back to the cap ladder only if needed.
+                try {
+                    fit();
+                } catch (const MemoryBudgetError&) {
+                    m_cfg.max_segment = 0;
+                    rebuild();
+                    run_ladder();
+                    fit();
+                }
+            } else {
+                run_ladder();
+                if (bytes() > max_memory && m_cfg.mode != FDMTMode::kRoll) {
+                    const auto q          = m_cfg.max_dm_batch;
+                    const auto b          = m_cfg.max_slab_bins;
+                    const auto e          = m_cfg.max_strip_elems;
+                    m_cfg.max_dm_batch    = 0;
+                    m_cfg.max_slab_bins   = 0;
+                    m_cfg.max_strip_elems = 0;
+                    rebuild();
+                    try {
+                        fit();
+                    } catch (const MemoryBudgetError&) {
+                        m_cfg.max_dm_batch    = q;
+                        m_cfg.max_slab_bins   = b;
+                        m_cfg.max_strip_elems = e;
+                        m_cfg.max_segment     = 0;
+                        rebuild();
+                        fit();
+                    }
+                } else {
+                    fit();
+                }
+            }
+        } else {
+            fit();
         }
-        fdmt_fft::fit_segments(
-            m_geom, m_cfg.mode, max_memory, "FDMTFFT", m_cfg.max_segment,
-            [&] {
-                m_engine.reset();
-                m_engine = make_fdmt_fft_engine(m_plan, m_cfg);
-            },
-            [&] { return m_engine->memory_usage().total(); },
-            [&] { return m_engine->segment_nsamps(); });
         if (!estimate_only) {
             m_engine->allocate();
             if (m_cfg.exec.backend != Backend::kCPU) {
@@ -200,8 +235,7 @@ public:
                         bool mark_ended,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        m_beam_latch.enter_external(fmt::format("FDMTFFT::{}", where),
-                                    m_cfg.nbeams);
+        require_single_beam(where);
         const bool is_gpu = !on_cpu();
         detail::BeamBatchGuard guard(states, beam_layout_id(),
                                      is_gpu ? m_cfg.exec.device : -1, is_gpu,
@@ -214,6 +248,8 @@ public:
                     where, i));
             }
         }
+        m_beam_latch.enter_external(fmt::format("FDMTFFT::{}", where),
+                                    m_cfg.nbeams);
         if (states.empty()) {
             return;
         }
@@ -982,14 +1018,17 @@ SizeType FDMTFFT::history_state_size() const noexcept {
 }
 void FDMTFFT::save_history(std::span<float> out) const {
     m_impl->check_open("save_history");
+    m_impl->m_beam_latch.check_not_external("FDMTFFT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void FDMTFFT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
     m_impl->m_ended = false;
+    m_impl->m_beam_latch.on_load_history();
 }
 void FDMTFFT::save_history(DeviceSpan<float> d_out, Stream stream) const {
     m_impl->check_open("save_history");
+    m_impl->m_beam_latch.check_not_external("FDMTFFT::save_history");
     m_impl->check_device(d_out, "FDMTFFT::save_history");
     m_impl->m_engine->save_history(d_out, stream);
 }
@@ -997,6 +1036,7 @@ void FDMTFFT::load_history(DeviceSpan<const float> d_in, Stream stream) {
     m_impl->check_device(d_in, "FDMTFFT::load_history");
     m_impl->m_engine->load_history(d_in, stream);
     m_impl->m_ended = false;
+    m_impl->m_beam_latch.on_load_history();
 }
 
 SizeType FDMTFFT::beam_state_bytes() const noexcept {
@@ -1034,9 +1074,12 @@ BeamState FDMTFFT::load_beam_state(std::span<const std::byte> data,
                                    std::optional<BeamStorage> storage) const {
     m_impl->require_single_beam("load_beam_state");
     const auto st = detail::resolve_beam_storage(storage, backend(), "FDMTFFT");
-    return detail::load_beam_state_impl(
+    auto state    = detail::load_beam_state_impl(
         data, detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
         m_impl->m_engine->beam_state_bytes(), st, device(), "FDMTFFT");
+    m_impl->m_engine->validate_beam_scalars(
+        detail::BeamStateAccess::get(state)->scalars);
+    return state;
 }
 
 void FDMTFFT::reset_history(BeamState& state) {

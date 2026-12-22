@@ -82,6 +82,9 @@ public:
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
         return m_fdmt->beam_state_layout_hash();
     }
+    void validate_beam_scalars(const BeamScalars& sc) const override {
+        m_fdmt->validate_beam_scalars(sc);
+    }
     void import_beam_state(const void* src,
                            const BeamScalars& sc,
                            Stream s) override {
@@ -165,6 +168,9 @@ public:
     }
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
         return m_fft->beam_state_layout_hash();
+    }
+    void validate_beam_scalars(const BeamScalars& sc) const override {
+        m_fft->validate_beam_scalars(sc);
     }
     void import_beam_state(const void* src,
                            const BeamScalars& sc,

@@ -33,7 +33,6 @@ struct FDMTShape {
     /// the farthest level-0 read (max lag + s, point)
     SizeType dt_max;
 
-    static constexpr std::string_view header_fmt();
     std::string to_string() const;
 };
 

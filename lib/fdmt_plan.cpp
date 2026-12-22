@@ -26,10 +26,10 @@
 
 namespace dmt::plans {
 
-constexpr std::string_view FDMTShape::header_fmt() {
-    return "{ncoords} ({nchans}x[{ndt_min}..{ndt_max}]) x "
-           "{nsamps}, {nelements}";
-}
+namespace {
+constexpr std::string_view kFDMTShapeHeaderFmt =
+    "{ncoords} ({nchans}x[{ndt_min}..{ndt_max}]) x {nsamps}, {nelements}";
+} // namespace
 
 std::string FDMTShape::to_string() const {
     return fmt::format("{:5d} ({:5d}x[{:5d}..{:5d}]) x {:6d}, {:10d}", ncoords,
@@ -443,7 +443,7 @@ std::string FDMTPlan::Impl::summary(std::string_view prefix) const {
                     "({}; {:.1f} MB ), tree ({}; {:.1f} MB )",
                     buffer_size, buffer_size_mb, history_size, history_size_mb,
                     tree_size, tree_size_mb),
-        fmt::format("Plan Details: {}", FDMTShape::header_fmt()),
+        fmt::format("Plan Details: {}", kFDMTShapeHeaderFmt),
     };
     std::string out;
     for (const auto& line : lines) {

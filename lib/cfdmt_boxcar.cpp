@@ -909,7 +909,7 @@ CohFDMTBoxcar::estimate_memory(const CohFDMTBoxcarConfig& config,
     const Impl impl(config, exec, kill_mask, true);
     return impl.m_search->memory_usage();
 }
-CohFDMTBoxcarPlan
+CohFDMTBoxcarPlanEstimate
 CohFDMTBoxcar::estimate_plan(const CohFDMTBoxcarConfig& config,
                              Exec exec,
                              std::span<const uint8_t> kill_mask) {

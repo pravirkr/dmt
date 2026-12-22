@@ -79,10 +79,18 @@ if(DMT_ENABLE_COVERAGE)
   message(STATUS "Code coverage enabled.")
 endif()
 
+# Public version macros (DMT_VERSION_MAJOR/MINOR/PATCH)
+configure_file(
+  ${PROJECT_SOURCE_DIR}/cmake/dmt_version.hpp.in
+  ${PROJECT_BINARY_DIR}/generated/include/dmt/common/version.hpp
+  @ONLY
+)
+
 # Set include directories
 target_include_directories(
   ${DMT_LIBRARY_NAME}
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/>
+         $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated/include/>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )

@@ -12,6 +12,8 @@
 
 #include "dmt/dmt.hpp"
 
+#include "test_helpers.hpp"
+
 namespace {
 
 using dmt::Backend;
@@ -601,6 +603,505 @@ TEST_CASE("Multibeam and boxcar scorer regressions (M1, M2, B48, B52)",
                 solos[b].execute(slice_beam(wf, b, 128 * 1024), ref);
                 REQUIRE(slice_beam(got, b, dmt_sz) == ref);
             }
+        }
+    }
+}
+
+TEST_CASE("Pre-merge review regressions (CPU: P0-1..3, P1-2/7/9/10, "
+          "P2-1/3/8/12/13, P3-1)",
+          "[beam_state][regression][cpu]") {
+    namespace test = dmt::test;
+
+    SECTION("Version macros match build_info()") {
+        STATIC_REQUIRE(DMT_VERSION_MAJOR >= 0);
+        STATIC_REQUIRE(DMT_VERSION_MINOR >= 0);
+        STATIC_REQUIRE(DMT_VERSION_PATCH >= 0);
+        REQUIRE(dmt::build_info().version == DMT_VERSION_STRING);
+    }
+
+    SECTION("P0-1 & P0-2: CPU FDMTBoxcar packed 4/8-bit BeamState "
+            "unmasked->masked and reload") {
+        const FDMTPlan plan(1200.0F, 1500.0F, 32, 512, 1e-3F, 64, 0, 1,
+                            "valid");
+        constexpr SizeType kNchans = 32;
+        constexpr SizeType kNsamps = 512;
+        constexpr SizeType kBeams  = 3;
+
+        for (const SizeType nbits : {SizeType{4}, SizeType{8}}) {
+            const float mean  = (nbits == 4) ? 7.0F : 100.0F;
+            const float sigma = (nbits == 4) ? 2.0F : 8.0F;
+            const auto top = static_cast<float>(test::max_sample_value(nbits));
+
+            BoxcarConfig cfg{};
+            cfg.max_boxcar     = 16;
+            cfg.wtsp           = 1.5F;
+            cfg.detect_thresh  = 5.0F;
+            cfg.input_nbits    = nbits;
+            cfg.input_mean     = mean;
+            cfg.noise_sigma    = sigma;
+            cfg.per_call_masks = false;
+
+            std::vector<std::vector<uint8_t>> b0_beams(kBeams),
+                b1_beams(kBeams);
+            std::vector<uint8_t> b0_all, b1_all;
+            for (SizeType b = 0; b < kBeams; ++b) {
+                auto n0 = make_noise(kNchans * kNsamps, 6000 + b);
+                auto n1 = make_noise(kNchans * kNsamps, 6100 + b);
+                for (float& v : n0) {
+                    v *= sigma;
+                }
+                for (float& v : n1) {
+                    v *= sigma;
+                }
+                for (SizeType c = 0; c < kNchans; ++c) {
+                    for (SizeType t = 508; t < kNsamps; ++t) {
+                        n0[(c * kNsamps) + t] += 2.5F * sigma;
+                    }
+                    for (SizeType t = 0; t < 2; ++t) {
+                        n1[(c * kNsamps) + t] += 1.5F * sigma;
+                    }
+                }
+                auto quant = [&](const std::vector<float>& f) {
+                    std::vector<uint32_t> codes(f.size());
+                    for (SizeType i = 0; i < f.size(); ++i) {
+                        codes[i] = static_cast<uint32_t>(
+                            std::clamp(std::round(mean + f[i]), 0.0F, top));
+                    }
+                    return test::pack_rows(codes, kNchans, kNsamps, nbits);
+                };
+                b0_beams[b] = quant(n0);
+                b1_beams[b] = quant(n1);
+                b0_all.insert(b0_all.end(), b0_beams[b].begin(),
+                              b0_beams[b].end());
+                b1_all.insert(b1_all.end(), b1_beams[b].begin(),
+                              b1_beams[b].end());
+            }
+            std::vector<uint8_t> masks(kBeams * kNchans, 1);
+            for (SizeType b = 0; b < kBeams; ++b) {
+                masks[(b * kNchans) + b] = 0;
+            }
+
+            std::vector<std::vector<RawCandidate>> ref_all(kBeams);
+            for (SizeType b = 0; b < kBeams; ++b) {
+                FDMTBoxcar solo(plan, cfg, true, Exec::cpu(1), 1);
+                auto r0 = solo.execute(std::span<const uint8_t>(b0_beams[b]));
+                auto r1 =
+                    solo.execute(std::span<const uint8_t>(b1_beams[b]),
+                                 std::span<const uint8_t>(
+                                     masks.data() + (b * kNchans), kNchans));
+                auto rd = solo.drain();
+                ref_all[b].insert(ref_all[b].end(), r0.candidates.begin(),
+                                  r0.candidates.end());
+                ref_all[b].insert(ref_all[b].end(), r1.candidates.begin(),
+                                  r1.candidates.end());
+                ref_all[b].insert(ref_all[b].end(), rd.candidates.begin(),
+                                  rd.candidates.end());
+            }
+
+            FDMTBoxcar shared(plan, cfg, true, Exec::cpu(1), 1);
+            auto states = shared.create_beam_states(kBeams, BeamStorage::kHost);
+            std::vector<BeamState*> ptrs;
+            for (auto& s : states) {
+                ptrs.push_back(&s);
+            }
+            std::vector<std::vector<RawCandidate>> got_all(kBeams);
+            shared.execute_batch(std::span<const uint8_t>(b0_all), ptrs);
+            for (SizeType b = 0; b < kBeams; ++b) {
+                const auto& c = states[b].result()->candidates;
+                got_all[b].insert(got_all[b].end(), c.begin(), c.end());
+            }
+            shared.execute_batch(std::span<const uint8_t>(b1_all), ptrs, masks);
+            for (SizeType b = 0; b < kBeams; ++b) {
+                const auto& c = states[b].result()->candidates;
+                got_all[b].insert(got_all[b].end(), c.begin(), c.end());
+                auto rd = shared.drain(states[b]);
+                got_all[b].insert(got_all[b].end(), rd.candidates.begin(),
+                                  rd.candidates.end());
+                REQUIRE(same_candidates(got_all[b], ref_all[b]));
+            }
+
+            // P0-2: save masked packed state mid-pulse, load into fresh engine
+            if (nbits == 8) {
+                std::vector<uint8_t> half_mask(kNchans, 1);
+                for (SizeType c = kNchans / 2; c < kNchans; ++c) {
+                    half_mask[c] = 0;
+                }
+                FDMTBoxcar eng_ref(plan, cfg, true, Exec::cpu(1), 1);
+                auto st_ref = eng_ref.create_beam_state(BeamStorage::kHost);
+                std::vector<RawCandidate> ref_r;
+                auto app = [](std::vector<RawCandidate>& dst,
+                              dmt::CandidateResultView v) {
+                    dst.insert(dst.end(), v.candidates.begin(),
+                               v.candidates.end());
+                };
+                app(ref_r,
+                    eng_ref.execute(std::span<const uint8_t>(b0_beams[0]),
+                                    st_ref, half_mask));
+                app(ref_r,
+                    eng_ref.execute(std::span<const uint8_t>(b1_beams[0]),
+                                    st_ref, half_mask));
+                app(ref_r, eng_ref.drain(st_ref));
+
+                FDMTBoxcar eng_a(plan, cfg, true, Exec::cpu(1), 1);
+                auto st_a = eng_a.create_beam_state(BeamStorage::kHost);
+                std::vector<RawCandidate> got_r;
+                app(got_r, eng_a.execute(std::span<const uint8_t>(b0_beams[0]),
+                                         st_a, half_mask));
+                const auto blob = st_a.save();
+
+                FDMTBoxcar eng_b(plan, cfg, true, Exec::cpu(1), 1);
+                auto st_b = eng_b.load_beam_state(blob, BeamStorage::kHost);
+                app(got_r, eng_b.execute(std::span<const uint8_t>(b1_beams[0]),
+                                         st_b, half_mask));
+                app(got_r, eng_b.drain(st_b));
+                REQUIRE(same_candidates(got_r, ref_r));
+            }
+        }
+    }
+
+    SECTION("P0-3: CPU FDMT int_tree narrowing float->8bit and 8bit->1bit") {
+        const FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 1e-3F, 64, 0, 1,
+                            "valid");
+        const SizeType dsz = plan.get_dmt_size();
+        for (const SizeType fuse :
+             {SizeType{0}, dmt::algorithms::kFDMTAutoFuse}) {
+            FDMT eng_int(plan, true, Exec::cpu(1), 1, fuse, true);
+            FDMT eng_flt(plan, true, Exec::cpu(1), 1, fuse, false);
+            std::vector<float> o_int(dsz), o_flt(dsz);
+
+            std::vector<float> wf_f(32 * 256, 1000.0F);
+            std::vector<uint8_t> wf_u8(32 * 256, 0);
+            eng_int.execute(wf_f, o_int);
+            eng_flt.execute(wf_f, o_flt);
+            eng_int.execute(std::span<const uint8_t>(wf_u8), 8, o_int);
+            eng_flt.execute(std::span<const uint8_t>(wf_u8), 8, o_flt);
+            for (SizeType i = 0; i < dsz; ++i) {
+                REQUIRE(std::abs(o_int[i] - o_flt[i]) <= 16.0F);
+            }
+
+            eng_int.reset_history();
+            eng_flt.reset_history();
+            std::vector<uint8_t> wf_u8_hi(32 * 256, 200);
+            std::vector<uint8_t> wf_u1(32 * test::packed_row_bytes(256, 1), 0);
+            eng_int.execute(std::span<const uint8_t>(wf_u8_hi), 8, o_int);
+            eng_flt.execute(std::span<const uint8_t>(wf_u8_hi), 8, o_flt);
+            eng_int.execute(std::span<const uint8_t>(wf_u1), 1, o_int);
+            eng_flt.execute(std::span<const uint8_t>(wf_u1), 1, o_flt);
+            for (SizeType i = 0; i < dsz; ++i) {
+                REQUIRE(std::abs(o_int[i] - o_flt[i]) <= 16.0F);
+            }
+        }
+    }
+
+    SECTION("P1-2 & P2-1: layout_id config discrimination and scalar bounds") {
+        const FDMTPlan plan(1200.0F, 1500.0F, 32, 256, 1e-3F, 32, 0, 1,
+                            "valid");
+        BoxcarConfig base_cfg{};
+        base_cfg.max_boxcar    = 16;
+        base_cfg.detect_thresh = 6.0F;
+        FDMTBoxcar base_box(plan, base_cfg, true, Exec::cpu(1), 1);
+        const auto base_blob = base_box.create_beam_state().save();
+
+        // Differing detect_thresh / use_trapezoid / ctor mask / nsamps must
+        // reject.
+        {
+            auto c          = base_cfg;
+            c.detect_thresh = 7.0F;
+            FDMTBoxcar other(plan, c, true, Exec::cpu(1), 1);
+            REQUIRE_THROWS_AS(other.load_beam_state(base_blob),
+                              std::invalid_argument);
+        }
+        {
+            auto c          = base_cfg;
+            c.use_trapezoid = !base_cfg.use_trapezoid;
+            FDMTBoxcar other(plan, c, true, Exec::cpu(1), 1);
+            REQUIRE_THROWS_AS(other.load_beam_state(base_blob),
+                              std::invalid_argument);
+        }
+        {
+            std::vector<uint8_t> kill(32, 1);
+            kill[5] = 0;
+            FDMTBoxcar other(plan, base_cfg, true, Exec::cpu(1), 1,
+                             dmt::algorithms::kFDMTAutoFuse, 0,
+                             dmt::algorithms::kFDMTDefaultMaxMemory, kill);
+            REQUIRE_THROWS_AS(other.load_beam_state(base_blob),
+                              std::invalid_argument);
+        }
+        {
+            const FDMTPlan plan_long(1200.0F, 1500.0F, 32, 512, 1e-3F, 32, 0, 1,
+                                     "valid");
+            FDMTBoxcar other(plan_long, base_cfg, true, Exec::cpu(1), 1);
+            REQUIRE_THROWS_AS(other.load_beam_state(base_blob),
+                              std::invalid_argument);
+        }
+
+        // FDMTFFTBoxcar ctor mask & detect_thresh
+        {
+            FDMTFFTBoxcar base_fft(plan, base_cfg, true, Exec::cpu(1), 1);
+            const auto fft_blob = base_fft.create_beam_state().save();
+            auto c              = base_cfg;
+            c.detect_thresh     = 7.5F;
+            FDMTFFTBoxcar other(plan, c, true, Exec::cpu(1), 1);
+            REQUIRE_THROWS_AS(other.load_beam_state(fft_blob),
+                              std::invalid_argument);
+        }
+
+        // P2-1: Corrupted scalar words (2^40) rejected on load_beam_state().
+        constexpr uint64_t kHuge = uint64_t{1} << 40;
+        const DDMTPlan dplan(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 2.0F);
+        {
+            DDMT eng(dplan, Exec::cpu(1), 1);
+            auto blob = eng.create_beam_state().save();
+            std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
+        }
+        {
+            DDMTFFT eng(dplan, Exec::cpu(1), 1);
+            auto blob = eng.create_beam_state().save();
+            std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
+            auto blob2 = eng.create_beam_state().save();
+            std::memcpy(blob2.data() + 72, &kHuge, sizeof(kHuge)); // words[1]
+            REQUIRE_THROWS_AS(eng.load_beam_state(blob2),
+                              std::invalid_argument);
+        }
+        {
+            FDMTFFT eng(plan, true, Exec::cpu(1), 1);
+            auto blob = eng.create_beam_state().save();
+            std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
+        }
+        {
+            // Skewed CPU FDMT words[3] (saved_elem)
+            const FDMTPlan splan(700.0F, 1500.0F, 64, 512, 1e-4F, 256, 0, 1,
+                                 "valid");
+            const auto min_e =
+                FDMT::estimate_minimum_memory(splan, true, Exec::cpu(1), 1);
+            FDMT eng(splan, true, Exec::cpu(1), 1,
+                     dmt::algorithms::kFDMTAutoFuse, false, 0,
+                     min_e.max_memory_bytes);
+            if (eng.selected_path().find("skewed") != std::string::npos) {
+                auto blob = eng.create_beam_state().save();
+                std::memcpy(blob.data() + 64 + (3 * 8), &kHuge, sizeof(kHuge));
+                REQUIRE_THROWS_AS(eng.load_beam_state(blob),
+                                  std::invalid_argument);
+            }
+        }
+    }
+
+    SECTION("P2-3: Mode latch validation order, save_history(), and "
+            "load_history()") {
+        const DDMTPlan dplan(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 4.0F);
+        const DDMTPlan dplan2(1200.0F, 1500.0F, 16, 1e-3F, 24.0F, 4.0F);
+        const FDMTPlan fplan(1200.0F, 1500.0F, 16, 128, 1e-3F, 16, 0, 1,
+                             "valid");
+        const FDMTPlan fplan2(1200.0F, 1500.0F, 16, 128, 1e-3F, 20, 0, 1,
+                              "valid");
+
+        // DDMT
+        {
+            DDMT eng(dplan, Exec::cpu(1), 1);
+            DDMT other(dplan2, Exec::cpu(1), 1);
+            auto foreign = other.create_beam_state();
+            auto wf      = make_noise(16 * 128, 2301);
+            std::vector<float> out(dplan.get_dm_arr().size() *
+                                   eng.get_output_nsamps(128));
+            REQUIRE_THROWS_AS(eng.execute(wf, out, foreign),
+                              std::invalid_argument);
+            // Rejected BeamState call did NOT latch the engine: plain execute
+            // works!
+            REQUIRE_NOTHROW(eng.execute(wf, out));
+            std::vector<float> hist(eng.history_state_size());
+            eng.save_history(hist);
+
+            eng.reset_history();
+            auto st = eng.create_beam_state();
+            std::vector<float> out_st(dplan.get_dm_arr().size() *
+                                      eng.get_output_nsamps(st, 128));
+            eng.execute(wf, out_st, st);
+            REQUIRE_THROWS_AS(eng.save_history(hist), std::logic_error);
+
+            // load_history after BeamState resets external latch and enables
+            // legacy
+            eng.load_history(hist);
+            std::vector<float> out_l(dplan.get_dm_arr().size() *
+                                     eng.get_output_nsamps(128));
+            REQUIRE_NOTHROW(eng.execute(wf, out_l));
+            REQUIRE_THROWS_AS(eng.execute(wf, out_st, st), std::logic_error);
+        }
+
+        // FDMT
+        {
+            FDMT eng(fplan, true, Exec::cpu(1), 1);
+            FDMT other(fplan2, true, Exec::cpu(1), 1);
+            auto foreign = other.create_beam_state();
+            auto wf      = make_noise(16 * 128, 2302);
+            std::vector<float> out(fplan.get_dmt_size());
+            REQUIRE_THROWS_AS(eng.execute(wf, out, foreign),
+                              std::invalid_argument);
+            REQUIRE_NOTHROW(eng.execute(wf, out));
+            std::vector<float> hist(eng.history_state_size());
+            eng.save_history(hist);
+
+            eng.reset_history();
+            auto st = eng.create_beam_state();
+            eng.execute(wf, out, st);
+            REQUIRE_THROWS_AS(eng.save_history(hist), std::logic_error);
+            eng.load_history(hist);
+            REQUIRE_NOTHROW(eng.execute(wf, out));
+            REQUIRE_THROWS_AS(eng.execute(wf, out, st), std::logic_error);
+        }
+
+        // FDMTFFT + P2-8 reserved header words[6..9]
+        {
+            FDMTFFT eng(fplan, true, Exec::cpu(1), 1);
+            FDMTFFT other(fplan2, true, Exec::cpu(1), 1);
+            auto foreign = other.create_beam_state();
+            auto wf      = make_noise(16 * 128, 2303);
+            std::vector<float> out(fplan.get_dmt_size());
+            REQUIRE_THROWS_AS(eng.execute(wf, out, foreign),
+                              std::invalid_argument);
+            REQUIRE_NOTHROW(eng.execute(wf, out));
+            std::vector<float> hist(eng.history_state_size());
+            eng.save_history(hist);
+            for (SizeType k = 6; k <= 9; ++k) {
+                REQUIRE(hist[k] == 0.0F);
+            }
+            auto bad_hist = hist;
+            bad_hist[6]   = 1.0F;
+            REQUIRE_THROWS_AS(eng.load_history(bad_hist),
+                              std::invalid_argument);
+
+            eng.reset_history();
+            auto st = eng.create_beam_state();
+            eng.execute(wf, out, st);
+            REQUIRE_THROWS_AS(eng.save_history(hist), std::logic_error);
+            eng.load_history(hist);
+            REQUIRE_NOTHROW(eng.execute(wf, out));
+            REQUIRE_THROWS_AS(eng.execute(wf, out, st), std::logic_error);
+        }
+
+        // P3-1: null BeamState* throws invalid_argument without dereferencing
+        {
+            DDMT eng(dplan, Exec::cpu(1), 1);
+            DDMTFFT f_eng(dplan, Exec::cpu(1), 1);
+            auto wf = make_noise(16 * 128, 2304);
+            std::vector<float> out(16 * 128, 0.0F);
+            BeamState* null_p = nullptr;
+            std::span<BeamState* const> bad(&null_p, 1);
+            REQUIRE_THROWS_AS(eng.execute_batch(wf, out, bad),
+                              std::invalid_argument);
+            REQUIRE_THROWS_AS(f_eng.execute_batch(wf, out, bad),
+                              std::invalid_argument);
+        }
+    }
+
+    SECTION("P1-7, P1-9, P1-10, P2-12, P2-13: minimum memory and selected_path "
+            "contracts") {
+        // P1-7: CPU FDMT multi-beam stepper at estimate_memory().usage.total()
+        {
+            const FDMTPlan plan(1000.0F, 1500.0F, 64, 1024, 1e-3F, 64, 0, 1,
+                                "valid");
+            const auto est = FDMT::estimate_memory(
+                plan, true, Exec::cpu(1), 4, dmt::algorithms::kFDMTAutoFuse,
+                true, 1024);
+            const SizeType budget = est.usage.total();
+            FDMT eng(plan, true, Exec::cpu(1), 4,
+                     dmt::algorithms::kFDMTAutoFuse, true, 1024, budget);
+            auto wf = make_noise(4 * 64 * 1024, 1701);
+            std::vector<float> dmt(4 * plan.get_dmt_size(), 0.0F);
+            bool threw = false;
+            try {
+                eng.reset(wf, dmt);
+                eng.finalize();
+            } catch (const dmt::MemoryBudgetError&) {
+                threw = true;
+            }
+            REQUIRE((threw || eng.get_memory_usage().total() <= budget));
+        }
+
+        // P1-9: CPU DDMTFFT 8-bit at estimate_minimum_memory()
+        {
+            const DDMTPlan plan(1000.0F, 1500.0F, 64, 1e-3F, 60.0F, 4.0F, 0.0F,
+                                8);
+            const SizeType nsamps = 2048;
+            const auto min_e =
+                DDMTFFT::estimate_minimum_memory(plan, nsamps, Exec::cpu(1));
+            dmt::algorithms::DDMTFFTOptions opts{};
+            opts.max_memory_bytes = min_e.usage.total();
+            DDMTFFT eng(plan, Exec::cpu(1), 1, opts);
+            auto pw = test::random_packed(64, nsamps, 8, 1901).packed;
+            const SizeType ndm = plan.get_dm_arr().size();
+            std::vector<float> o(ndm * eng.get_output_nsamps(nsamps));
+            REQUIRE_NOTHROW(
+                eng.execute(std::span<const uint8_t>(pw), nsamps, o));
+            o.resize(ndm * eng.get_output_nsamps(nsamps));
+            REQUIRE_NOTHROW(eng.execute_time_major(std::span<const uint8_t>(pw),
+                                                   nsamps, o));
+            o.resize(ndm * eng.get_output_nsamps(nsamps));
+            REQUIRE_NOTHROW(
+                eng.execute(std::span<const uint8_t>(pw), nsamps, o));
+        }
+
+        // P1-10: CPU CohFDMT & CohFDMTBoxcar explicit block_nsamps + auto nbin
+        {
+            dmt::CohFDMTConfig cfg{};
+            cfg.f_center     = 1350.0F;
+            cfg.bw_sub       = 2.9296875F;
+            cfg.nsub         = 16;
+            cfg.t_p          = 4.0F / (2.9296875e6F);
+            cfg.dm_min       = 500.0F;
+            cfg.dm_max       = 510.0F;
+            cfg.block_nsamps = SizeType{1} << 20;
+            cfg.nbin         = 0;
+            const auto min_c =
+                dmt::algorithms::CohFDMT::estimate_minimum_memory(cfg,
+                                                                  Exec::cpu(1));
+            auto c2             = cfg;
+            c2.max_memory_bytes = min_c.total();
+            REQUIRE_NOTHROW(dmt::algorithms::CohFDMT(c2, Exec::cpu(1)));
+
+            dmt::CohFDMTBoxcarConfig bcfg{};
+            bcfg.cfdmt                = cfg;
+            bcfg.boxcar.max_boxcar    = 32;
+            bcfg.boxcar.detect_thresh = 6.0F;
+            const auto min_b =
+                dmt::algorithms::CohFDMTBoxcar::estimate_minimum_memory(
+                    bcfg, Exec::cpu(1));
+            auto b2                   = bcfg;
+            b2.cfdmt.max_memory_bytes = min_b.budgeted();
+            REQUIRE_NOTHROW(dmt::algorithms::CohFDMTBoxcar(b2, Exec::cpu(1)));
+        }
+
+        // P2-12 & P2-13: DDMT/SDMT estimate_minimum_memory + selected_path
+        {
+            const DDMTPlan plan(1200.0F, 1500.0F, 32, 1e-3F, 30.0F, 3.0F);
+            const auto dmin =
+                DDMT::estimate_minimum_memory(plan, 512, Exec::cpu(1));
+            const auto smin =
+                SDMT::estimate_minimum_memory(plan, 512, Exec::cpu(1));
+            REQUIRE(!dmin.selected_path.empty());
+            REQUIRE(!smin.selected_path.empty());
+            DDMT d_eng(plan, Exec::cpu(1), 1, dmin.usage.total());
+            SDMT s_eng(plan, Exec::cpu(1), 1, smin.usage.total());
+            REQUIRE(d_eng.selected_path() == dmin.selected_path);
+            REQUIRE(s_eng.selected_path() == smin.selected_path);
+            REQUIRE_THROWS_AS(
+                DDMT(plan, Exec::cpu(1), 1, dmin.usage.total() - 1),
+                dmt::MemoryBudgetError);
+            REQUIRE_THROWS_AS(
+                SDMT(plan, Exec::cpu(1), 1, smin.usage.total() - 1),
+                dmt::MemoryBudgetError);
+
+            const FDMTPlan fplan(1200.0F, 1500.0F, 32, 256, 1e-3F, 32, 0, 1,
+                                 "valid");
+            BoxcarConfig bcfg{};
+            bcfg.max_boxcar = 16;
+            const auto b_est =
+                FDMTBoxcar::estimate_memory(fplan, bcfg, true, Exec::cpu(1));
+            FDMTBoxcar b_eng(fplan, bcfg, true, Exec::cpu(1));
+            REQUIRE(!b_est.selected_path.empty());
+            REQUIRE(b_est.selected_path == b_eng.selected_path());
         }
     }
 }

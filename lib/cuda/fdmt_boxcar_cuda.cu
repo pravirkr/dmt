@@ -1574,11 +1574,16 @@ uint64_t FDMTBoxcarCudaEngine::beam_state_layout_hash() const noexcept {
     return h.h;
 }
 
+void FDMTBoxcarCudaEngine::validate_beam_scalars(const BeamScalars& sc) const {
+    m_driver->validate_beam_scalars(sc);
+}
+
 void FDMTBoxcarCudaEngine::import_beam_state(const void* src,
                                              const BeamScalars& sc,
                                              Stream queue) {
     const gpu_utils::ScopedDevice dev(m_device);
-    const auto stream        = static_cast<cudaStream_t>(queue.native);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
     const auto* p            = static_cast<const uint8_t*>(src);
     const SizeType drv_bytes = m_driver->beam_state_bytes();
     m_driver->import_beam_state(p, sc, queue);
@@ -1601,6 +1606,7 @@ void FDMTBoxcarCudaEngine::import_beam_state(const void* src,
     copy_in(m_kadane_ic_d);
     copy_in(m_lag_f32_d);
     copy_in(m_lag_i32_d);
+    work.mark();
     m_position    = sc.words[16];
     m_search_stop = sc.words[17];
     if (m_oldest_h.data() != nullptr) {
@@ -1613,7 +1619,8 @@ void FDMTBoxcarCudaEngine::export_beam_state(void* dst,
                                              BeamScalars& sc,
                                              Stream queue) const {
     const gpu_utils::ScopedDevice dev(m_device);
-    const auto stream        = static_cast<cudaStream_t>(queue.native);
+    const auto stream = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, stream);
     sc                       = {};
     auto* p                  = static_cast<uint8_t*>(dst);
     const SizeType drv_bytes = m_driver->beam_state_bytes();
@@ -1637,6 +1644,7 @@ void FDMTBoxcarCudaEngine::export_beam_state(void* dst,
     copy_out(m_kadane_ic_d);
     copy_out(m_lag_f32_d);
     copy_out(m_lag_i32_d);
+    work.mark();
     sc.words[16] = m_position;
     sc.words[17] = m_search_stop;
     sc.words[18] =
@@ -1754,21 +1762,23 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
                  (m_slots.size() * 2 * slot_floats() * sizeof(float)) +
                  (m_level_offset_d.size() * sizeof(uint32_t)) + kadane_plan_d,
         .state = fdmt.state,
-        .history = fdmt.history + (m_carry_d.size() * sizeof(float)) +
-                   (m_integer_carry.size() * sizeof(uint64_t)) +
-                   (m_integer_carry32.size() * sizeof(uint32_t)) +
-                   kadane_hist_d,
-        .peaks   = (m_peaks_d.size() * sizeof(BoxcarPeak)) + m_open_d.size(),
-        .workspace =
-            (fdmt.workspace - drv_staging) +
-            (m_per_dm_d.size() * sizeof(uint64_t)) +
-            (m_per_dm_wide_d.size() * sizeof(uint64_t)) +
-            (m_ring_d.size() * sizeof(uint64_t)) + sizeof(CandidateCounts) +
-            (m_row_detected_d.size() * sizeof(uint64_t)) +
-            (m_plane_counts_d.size() * sizeof(CandidateCounts)) +
-            (m_plane_slots_d.size() * sizeof(uint64_t)) + sizeof(uint64_t) +
-            (2 * sizeof(uint64_t)) +
-            (m_batch_hdr_d.size() * sizeof(TrialBatchHeader)), // frontier+batch
+        .history    = fdmt.history + (m_carry_d.size() * sizeof(float)) +
+                      (m_integer_carry.size() * sizeof(uint64_t)) +
+                      (m_integer_carry32.size() * sizeof(uint32_t)) +
+                      kadane_hist_d,
+        .peaks      = (m_peaks_d.size() * sizeof(BoxcarPeak)) + m_open_d.size(),
+        .workspace  = (fdmt.workspace - drv_staging) +
+                      (m_per_dm_d.size() * sizeof(uint64_t)) +
+                      (m_per_dm_wide_d.size() * sizeof(uint64_t)) +
+                      (m_ring_d.size() * sizeof(uint64_t)) +
+                      sizeof(CandidateCounts) +
+                      (m_row_detected_d.size() * sizeof(uint64_t)) +
+                      (m_plane_counts_d.size() * sizeof(CandidateCounts)) +
+                      (m_plane_slots_d.size() * sizeof(uint64_t)) +
+                      sizeof(uint64_t) + (2 * sizeof(uint64_t)) +
+                      ((m_batch_hdr_d.size() +
+                        (m_stateless_scorer ? SizeType{1} : SizeType{0})) *
+                       sizeof(TrialBatchHeader)), // frontier+batch
         .candidates = ((m_candidates_d.size() + m_candidates_h.size() +
                         m_plane_scratch_d.size() + m_batch_cands_d.size()) *
                        sizeof(RawCandidate)) +
@@ -2058,6 +2068,25 @@ cudaStream_t FDMTBoxcarCudaEngine::util_stream() {
             "FDMTBoxcar: utility stream creation failed");
     }
     return m_util_stream;
+}
+
+void FDMTBoxcarCudaEngine::rescore_open_peaks(Stream queue) {
+    if (m_config.input_nbits == 32 ||
+        m_config.peak_mode != PeakFindingMode::kContiguousPeakPerWidth) {
+        return;
+    }
+    const SizeType count = m_peaks_d.size();
+    if (count == 0) {
+        return;
+    }
+    const gpu_utils::ScopedDevice dev(m_device);
+    const auto s = static_cast<cudaStream_t>(queue.native);
+    gpu_utils::ScopedDeviceWork work(m_work, s);
+    kernel_sync_peak_snr<<<(count + 255) / 256, 256, 0, s>>>(
+        raw(m_peaks_d), count, m_peak_count, m_rows.size(), m_filters,
+        raw(m_integer_means), raw(m_scales_d), m_integer_unit);
+    gpu_utils::check_last_gpu_error("FDMTBoxcar: peak S/N sync failed");
+    work.mark();
 }
 
 void FDMTBoxcarCudaEngine::sync_peak_snr() {

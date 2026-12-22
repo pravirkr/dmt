@@ -454,13 +454,15 @@ double r2c_cost_per_nlogn(SizeType n) {
         // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cppcoreguidelines-no-malloc,hicpp-no-malloc)
         return std::unique_ptr<void, decltype(&std::free)>(p, &std::free);
     };
-    const auto in  = scratch(n * sizeof(float));
-    const auto out = scratch(((n / 2) + 1) * sizeof(ComplexType));
+    // Query an in-place 1D R2C plan (same pointer for in/out): engine plans
+    // are always out-of-place, so imported out-of-place wisdom never changes
+    // this deterministic cost model.
+    const auto buf = scratch(((n / 2) + 1) * sizeof(ComplexType));
     fftwf_plan raw = nullptr;
     {
         const std::scoped_lock lock(fftw_planner_mutex());
-        raw = fftwf_plan_dft_r2c_1d(ni, static_cast<float*>(in.get()),
-                                    static_cast<fftwf_complex*>(out.get()),
+        raw = fftwf_plan_dft_r2c_1d(ni, static_cast<float*>(buf.get()),
+                                    static_cast<fftwf_complex*>(buf.get()),
                                     FFTW_ESTIMATE);
     }
     if (raw == nullptr) {

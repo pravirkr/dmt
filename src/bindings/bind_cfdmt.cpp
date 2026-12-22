@@ -348,8 +348,11 @@ std::pair<py::object, SizeType> coh_execute_any(const CohFDMT& coh,
         }
     }
     const auto arrays = host_groups(items, stream, c.name);
+    const std::string_view full_name(c.name);
+    const std::string_view method =
+        full_name.starts_with("CohFDMT.") ? full_name.substr(8) : full_name;
     auto buf = float_output_buffer(coh.get_dmt_size(), "CohFDMT", "dmt_size",
-                                   host_out_array(out, c.name));
+                                   host_out_array(out, c.name), method);
     const std::span<float> dmt(buf.mutable_data(), buf.size());
     for (const auto& a : arrays) {
         check_disjoint_bytes(a.data(), static_cast<SizeType>(a.nbytes()),
@@ -913,6 +916,9 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("device", &CohFDMT::device)
         .def_property_readonly("plan", &CohFDMT::get_plan,
                                py::return_value_policy::reference_internal)
+        .def_property_readonly(
+            "config",
+            [](const CohFDMT& coh) { return coh.get_plan().get_config(); })
         .def_property_readonly("block_nsamps", &CohFDMT::get_block_nsamps)
         .def_property_readonly("stride_nsamps", &CohFDMT::get_stride_nsamps)
         .def_property_readonly("output_nsamps", &CohFDMT::get_output_nsamps)
@@ -1132,20 +1138,21 @@ void bind_cfdmt(py::module_& mod) {
                 m.tables, m.candidates, m.host);
         });
 
-    py::class_<CohFDMTBoxcarPlan>(mod, "CohFDMTBoxcarPlan", R"doc(
+    py::class_<CohFDMTBoxcarPlanEstimate>(mod, "CohFDMTBoxcarPlanEstimate",
+                                          R"doc(
         Plan and memory estimate returned by
         :meth:`CohFDMTBoxcar.estimate_plan` without allocating any engine
         buffers.
         )doc")
-        .def_readonly("plan", &CohFDMTBoxcarPlan::plan,
+        .def_readonly("plan", &CohFDMTBoxcarPlanEstimate::plan,
                       "Resolved :class:`CohFDMTPlan` (including the search "
                       "lead-in and budget-fitted block length).")
         .def_readonly(
-            "memory", &CohFDMTBoxcarPlan::memory,
+            "memory", &CohFDMTBoxcarPlanEstimate::memory,
             "Exact construction-time :class:`CohFDMTBoxcarMemoryUsage`.")
-        .def("__repr__", [](const CohFDMTBoxcarPlan& p) {
+        .def("__repr__", [](const CohFDMTBoxcarPlanEstimate& p) {
             return fmt::format(
-                "CohFDMTBoxcarPlan(block_nsamps={}, stride_nsamps={}, "
+                "CohFDMTBoxcarPlanEstimate(block_nsamps={}, stride_nsamps={}, "
                 "budgeted={})",
                 p.plan.get_block_nsamps(), p.plan.get_stride_nsamps(),
                 p.memory.budgeted());
@@ -1276,7 +1283,7 @@ void bind_cfdmt(py::module_& mod) {
             "device"_a = 0, "kill_mask"_a = py::none(),
             R"doc(
             Plan and memory estimate a ``CohFDMTBoxcar`` built with the same
-            arguments would choose (:class:`CohFDMTBoxcarPlan`), computed
+            arguments would choose (:class:`CohFDMTBoxcarPlanEstimate`), computed
             without allocating any engine buffers. Raises
             :class:`MemoryBudgetError` (a ``ValueError`` subclass) when the
             budget cannot be met, or ``ValueError`` for an invalid config.

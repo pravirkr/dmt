@@ -1325,6 +1325,7 @@ void FDMTCpuEngine::execute(std::span<const float> waterfall,
         return;
     }
     run_block(float_input(waterfall), m_float_levels, dmt);
+    note_input_width(32, static_cast<uint64_t>(m_stream_pos));
 }
 
 void FDMTCpuEngine::execute(std::span<const uint8_t> waterfall_packed,
@@ -1334,8 +1335,10 @@ void FDMTCpuEngine::execute(std::span<const uint8_t> waterfall_packed,
         m_skew->execute(waterfall_packed, nbits, dmt);
         return;
     }
-    const auto input = packed_input(waterfall_packed, nbits);
-    run_block(input, packed_levels(nbits), dmt);
+    const auto input  = packed_input(waterfall_packed, nbits);
+    const auto& types = packed_levels(nbits);
+    run_block(input, types, dmt);
+    note_input_width(nbits, static_cast<uint64_t>(m_stream_pos));
 }
 
 void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
@@ -1362,8 +1365,9 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
                     std::min(m_chunk, m_plan.get_nsamps() - t0));
         const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
                                   int inner_threads) {
-            const int s_slot = coarse ? static_cast<int>(tid) : -1;
-            SizeType level   = m_fuse_levels;
+            const int s_slot =
+                (coarse && inner_threads == 1) ? static_cast<int>(tid) : -1;
+            SizeType level = m_fuse_levels;
             if (level > 0) {
                 initialise_fused_beam(level, b, slot, tid, inner_threads);
             } else {
@@ -1426,19 +1430,22 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
             consume(root, root - 1);
             advance_op_history(root, 0);
         };
-        if (coarse) {
+        const SizeType nt  = static_cast<SizeType>(m_nthreads);
+        const SizeType rem = m_nbeams % nt;
+        const SizeType nc =
+            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
-                for (SizeType b = 0; b < m_nbeams; ++b) {
+                for (SizeType b = 0; b < nc; ++b) {
                     run_beam(b, tid, tid, 1);
                 }
             }
-        } else {
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                run_beam(b, 0, 0, m_nthreads);
-            }
+        }
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
         }
         end_chunk();
     }
@@ -1515,7 +1522,8 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
         };
         const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
                                   int inner_threads) {
-            const int s_slot = coarse ? static_cast<int>(tid) : -1;
+            const int s_slot =
+                (coarse && inner_threads == 1) ? static_cast<int>(tid) : -1;
             if (fuse > 0) {
                 initialise_fused_search_beam<TInt>(fuse, history, b, slot, tid,
                                                    inner_threads);
@@ -1653,19 +1661,22 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                 }
             }
         };
-        if (coarse) {
+        const SizeType nt  = static_cast<SizeType>(m_nthreads);
+        const SizeType rem = m_nbeams % nt;
+        const SizeType nc =
+            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
-                for (SizeType b = 0; b < m_nbeams; ++b) {
+                for (SizeType b = 0; b < nc; ++b) {
                     run_beam(b, tid, tid, 1);
                 }
             }
-        } else {
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                run_beam(b, 0, 0, m_nthreads);
-            }
+        }
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
         }
         m_stream_pos += m_active;
     }
@@ -1791,19 +1802,22 @@ void FDMTCpuEngine::run_block(const FDMTInput& input,
                                   inner_threads);
             }
         };
-        if (coarse) {
+        const SizeType nt  = static_cast<SizeType>(m_nthreads);
+        const SizeType rem = m_nbeams % nt;
+        const SizeType nc =
+            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
-                for (SizeType b = 0; b < m_nbeams; ++b) {
+                for (SizeType b = 0; b < nc; ++b) {
                     run_beam(b, tid, tid, 1);
                 }
             }
-        } else {
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                run_beam(b, 0, 0, m_nthreads);
-            }
+        }
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
         }
         end_chunk();
     }

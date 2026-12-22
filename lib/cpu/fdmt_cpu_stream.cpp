@@ -22,13 +22,18 @@ namespace dmt::algorithms::detail::fdmt_cpu {
 void FDMTCpuEngine::reset(std::span<const float> waterfall,
                           std::span<float> dmt) {
     start_stepper(float_input(waterfall), m_float_levels, dmt);
+    note_input_width(32, static_cast<uint64_t>(m_stream_pos) +
+                             static_cast<uint64_t>(m_plan.get_nsamps()));
 }
 
 void FDMTCpuEngine::reset(std::span<const uint8_t> waterfall_packed,
                           SizeType nbits,
                           std::span<float> dmt) {
-    const auto input = packed_input(waterfall_packed, nbits);
-    start_stepper(input, packed_levels(nbits), dmt);
+    const auto input  = packed_input(waterfall_packed, nbits);
+    const auto& types = packed_levels(nbits);
+    start_stepper(input, types, dmt);
+    note_input_width(nbits, static_cast<uint64_t>(m_stream_pos) +
+                                static_cast<uint64_t>(m_plan.get_nsamps()));
 }
 
 void FDMTCpuEngine::advance(SizeType levels, Stream /*stream*/) {
@@ -114,6 +119,7 @@ void FDMTCpuEngine::reset_history() noexcept {
     std::ranges::fill(m_integer32_history, uint32_t{0});
     m_stream_pos    = 0;
     m_hist_pos_base = 0;
+    m_width_until.fill(0);
     // Abandons any unfinished stepper block along with its stream.
     m_is_initialized = false;
 }
@@ -166,8 +172,12 @@ void FDMTCpuEngine::load_history(std::span<const float> in) {
                         static_cast<std::ptrdiff_t>(m_history.size()),
                     m_tree_history.size(), m_tree_history.begin());
     }
-    m_stream_pos     = 0;
-    m_hist_pos_base  = pos_base;
+    m_stream_pos    = 0;
+    m_hist_pos_base = pos_base;
+    m_width_until.fill(0);
+    if (!in.empty()) {
+        m_width_until[5] = wide_reach();
+    }
     m_is_initialized = false;
 }
 
@@ -200,6 +210,12 @@ uint64_t FDMTCpuEngine::beam_state_layout_hash() const noexcept {
     h.mix_u64(m_use_box_smearing ? 1ULL : 0ULL);
     h.mix_u64(static_cast<uint64_t>(m_mode));
     return h.h;
+}
+
+void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
+    if (m_skew) {
+        m_skew->validate_beam_scalars(sc.words[3]);
+    }
 }
 
 void FDMTCpuEngine::import_beam_state(const void* src,
@@ -237,8 +253,9 @@ void FDMTCpuEngine::import_beam_state(const void* src,
             std::memcpy(m_integer_history.data(), p, tb);
         }
     }
-    m_stream_pos     = static_cast<SizeType>(sc.words[0]);
-    m_hist_pos_base  = sc.words[1];
+    m_stream_pos    = static_cast<SizeType>(sc.words[0]);
+    m_hist_pos_base = sc.words[1];
+    m_width_until.fill(0);
     m_is_initialized = false;
 }
 
@@ -296,7 +313,21 @@ void FDMTCpuEngine::start_stepper(const FDMTInput& input,
     if (m_nbeams > m_state_slots) {
         const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
         if (m_state_internal.size() < need) {
-            m_state_internal.assign(need, m_nthreads);
+            const SizeType extra =
+                need > m_planned.state ? need - m_planned.state : SizeType{0};
+            const SizeType projected = get_memory_usage().total() + extra;
+            if (!detail::fits_memory_budget(projected, m_max_memory)) {
+                detail::throw_memory_budget_error(
+                    fmt::format("FDMT: multi-beam stepper requires {:.2f} GiB, "
+                                "over max_memory_bytes ({:.2f} GiB)",
+                                detail::bytes_to_gib(projected),
+                                detail::bytes_to_gib(m_max_memory)),
+                    projected, m_max_memory);
+            }
+            FDMTLargeArray<std::byte> grown;
+            grown.assign(need, m_nthreads);
+            m_state_internal.swap(grown);
+            m_planned.state = need;
         }
     }
     start_chunk(input, types, dmt, 0, m_plan.get_nsamps(), m_nbeams);

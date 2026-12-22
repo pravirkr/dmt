@@ -49,8 +49,11 @@ struct FDMTBoxcarMemoryEstimate {
     /// Its get_chunk_nsamps().
     SizeType chunk_nsamps{0};
     /// The transform's path, as summary() shows it ("Transform: ..."; empty
-    /// for the tree path of FDMTBoxcar).
+    /// for the tree path of FDMTBoxcar). Kept for compatibility; prefer
+    /// selected_path.
     std::string search_path;
+    /// Resolved transform path (never empty, same string as selected_path()).
+    std::string selected_path;
     /// Its get_search_latency() (FDMTFFTBoxcar: get_output_latency()):
     /// samples a stream sample waits for before every row has searched it,
     /// and what drain() pads (in whole blocks).

@@ -1383,7 +1383,7 @@ public:
         }
         detail::write_fourier_history_header(
             out.first(detail::kFourierHistHeaderFloats),
-            detail::kFDMTFFTHistMagic, m_hist_hash, m_search_pos);
+            detail::kFDMTFFTHistMagic, m_hist_hash, 0);
         auto payload = out.subspan(detail::kFourierHistHeaderFloats);
         if (m_hist_zero) {
             std::ranges::fill(payload, 0.0F);
@@ -1417,9 +1417,9 @@ public:
             m_view_h_valid = false;
             return;
         }
-        const uint64_t pos = detail::check_fourier_history_header(
+        static_cast<void>(detail::check_fourier_history_header(
             in.first(detail::kFourierHistHeaderFloats),
-            detail::kFDMTFFTHistMagic, m_hist_hash, 0, false, "FDMTFFT");
+            detail::kFDMTFFTHistMagic, m_hist_hash, 0, true, "FDMTFFT"));
         const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
         const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
@@ -1427,7 +1427,7 @@ public:
                                              payload.size_bytes(),
                                              cudaMemcpyHostToDevice),
                                   "FDMTFFT::load_history");
-        m_search_pos   = pos;
+        m_search_pos   = 0;
         m_hist_head    = 0;
         m_hist_zero    = false;
         m_host_dmt     = {};
@@ -1444,7 +1444,7 @@ public:
         }
         std::array<float, detail::kFourierHistHeaderFloats> hdr{};
         detail::write_fourier_history_header(hdr, detail::kFDMTFFTHistMagic,
-                                             m_hist_hash, m_search_pos);
+                                             m_hist_hash, 0);
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_device_work, s);
@@ -1496,8 +1496,8 @@ public:
                                   "FDMTFFT::load_history (device header)");
         gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
                                   "FDMTFFT::load_history sync");
-        const uint64_t pos = detail::check_fourier_history_header(
-            hdr, detail::kFDMTFFTHistMagic, m_hist_hash, 0, false, "FDMTFFT");
+        static_cast<void>(detail::check_fourier_history_header(
+            hdr, detail::kFDMTFFTHistMagic, m_hist_hash, 0, true, "FDMTFFT"));
         const SizeType payload = in.size() - detail::kFourierHistHeaderFloats;
         gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (payload > 0) {
@@ -1508,7 +1508,7 @@ public:
                 "FDMTFFT::load_history");
         }
         work.mark();
-        m_search_pos   = pos;
+        m_search_pos   = 0;
         m_hist_head    = 0;
         m_hist_zero    = false;
         m_host_dmt     = {};
@@ -1539,6 +1539,16 @@ public:
     [[nodiscard]] Stream beam_host_stream() noexcept override {
         return Stream{m_host.stream()};
     }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override {
+        const uint64_t head_bound =
+            static_cast<uint64_t>(std::max<SizeType>(m_hist_len, 1));
+        if (sc.words[0] >= head_bound) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTFFT::load_beam_state: invalid history head {} (overlap "
+                "{})",
+                sc.words[0], m_hist_len));
+        }
+    }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream s_in) override {
@@ -1546,13 +1556,15 @@ public:
         if (bytes > 0) {
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto s = to_cuda(s_in);
-            void* dst_h  = m_hist_u8.bytes() > 0
-                               ? static_cast<void*>(m_hist_u8.data())
-                               : (m_hist_u16.bytes() > 0
-                                      ? static_cast<void*>(m_hist_u16.data())
-                                      : static_cast<void*>(m_hist.data()));
+            gpu_utils::ScopedDeviceWork work(m_device_work, s);
+            void* dst_h = m_hist_u8.bytes() > 0
+                              ? static_cast<void*>(m_hist_u8.data())
+                              : (m_hist_u16.bytes() > 0
+                                     ? static_cast<void*>(m_hist_u16.data())
+                                     : static_cast<void*>(m_hist.data()));
             gpu_utils::check_gpu_call(cudaMemcpyAsync(
                 dst_h, src, bytes, cudaMemcpyDeviceToDevice, s));
+            work.mark();
         }
         m_hist_head    = static_cast<SizeType>(sc.words[0]);
         m_search_pos   = sc.words[1];
@@ -1570,6 +1582,7 @@ public:
         if (bytes > 0) {
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto s = to_cuda(s_in);
+            gpu_utils::ScopedDeviceWork work(m_device_work, s);
             if (m_hist_zero) {
                 gpu_utils::check_gpu_call(cudaMemsetAsync(dst, 0, bytes, s));
             } else {
@@ -1582,6 +1595,7 @@ public:
                 gpu_utils::check_gpu_call(cudaMemcpyAsync(
                     dst, src_h, bytes, cudaMemcpyDeviceToDevice, s));
             }
+            work.mark();
         }
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_hist_head);
@@ -1845,13 +1859,11 @@ private:
         build_dm_batches(stages);
 
         m_geo = make_geo(m_seg.n_fft);
-        // L2-resident bin slab for inner stage boundaries `m_mid`: queried from
-        // the device's L2 cache size (portable across GPU generations).
+        // Fixed 48 MiB bin-slab target for inner stage boundaries `m_mid`
+        // (independent of device L2 size).
         if (stages.size() > 1 && m_mid_rows > 0) {
-            const SizeType l2_bytes   = gpu_utils::l2_cache_bytes(m_device_id);
-            const SizeType n_mid_bufs = stages.size() > 2 ? 2 : 1;
-            const SizeType target_bytes =
-                std::max<SizeType>(l2_bytes / 2U, SizeType{4} << 20);
+            const SizeType n_mid_bufs       = stages.size() > 2 ? 2 : 1;
+            constexpr SizeType target_bytes = SizeType{48} << 20;
             if (m_use_pair) {
                 SizeType slab_p =
                     target_bytes / (n_mid_bufs * m_mid_rows * sizeof(float4));
@@ -2859,33 +2871,33 @@ private:
         if (m_step_geo != nullptr) {
             return;
         }
+        std::unique_ptr<Geo> owned_geo;
+        Geo* geo = nullptr;
         if (m_geo->n_fft == m_geom.n_fft && m_dm_batch == m_ndms && !m_search) {
-            m_step_geo = m_geo.get();
+            geo = m_geo.get();
         } else {
-            m_step_geo_own =
-                make_geo(m_geom.n_fft, false, /*for_stepper=*/true);
-            m_step_geo = m_step_geo_own.get();
+            owned_geo = make_geo(m_geom.n_fft, false, /*for_stepper=*/true);
+            geo       = owned_geo.get();
         }
-        if (!m_step_geo->r2c || !m_step_geo->c2r) {
-            if (!m_step_geo->r2c) {
-                m_step_geo->r2c =
-                    make_r2c(m_step_geo->n_fft, m_step_geo->nb, m_nchans);
-            }
-            if (!m_step_geo->c2r) {
-                const SizeType batch = utils::strip_batch_rows(
-                    m_ndms, m_step_geo->n_fft, m_strip_elems);
-                m_step_geo->c2r = utils::BatchedCUFFT(
-                    utils::FFTKind::kC2R, m_step_geo->n_fft, m_ndms, batch,
-                    m_device_id, m_step_geo->n_fft, m_step_geo->nb);
-            }
-            const SizeType need_work = m_step_geo->max_plan_work();
-            if (need_work > m_step_geo->work.bytes()) {
-                m_device_work.wait();
-                m_step_geo->work.reserve(need_work);
-            }
-            m_step_geo->bind_work();
+        if (!geo->r2c) {
+            geo->r2c = make_r2c(geo->n_fft, geo->nb, m_nchans);
         }
-        const auto& g          = *m_step_geo;
+        if (!geo->c2r) {
+            const SizeType batch =
+                utils::strip_batch_rows(m_ndms, geo->n_fft, m_strip_elems);
+            geo->c2r =
+                utils::BatchedCUFFT(utils::FFTKind::kC2R, geo->n_fft, m_ndms,
+                                    batch, m_device_id, geo->n_fft, geo->nb);
+        }
+        const SizeType need_work = geo->max_plan_work();
+        if (need_work > geo->work.bytes()) {
+            m_device_work.wait();
+            DevBuf<uint8_t> grown;
+            grown.reserve(need_work);
+            geo->work = std::move(grown);
+        }
+        geo->bind_work();
+        const auto& g          = *geo;
         const auto step_stages = fdmt_fft::level_tree_stages(m_dag, kMaxOut);
         SizeType step_smem     = 0;
         for (const auto& st : step_stages) {
@@ -2902,6 +2914,10 @@ private:
             st.reserve(m_nbeams * m_max_coords * g.nb);
         }
         m_step_time_d.reserve(g.c2r.batch_rows * g.n_fft);
+        if (owned_geo) {
+            m_step_geo_own = std::move(owned_geo);
+        }
+        m_step_geo = geo;
     }
 
     cudaStream_t util_stream() {

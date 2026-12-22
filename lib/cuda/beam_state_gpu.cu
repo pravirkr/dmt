@@ -15,10 +15,10 @@ void* beam_alloc_pinned(SizeType bytes, int device_id) {
     if (device_id >= 0) {
         dev.emplace(device_id);
     }
-    void* ptr = nullptr;
-    gpu_utils::check_gpu_call(
-        cudaHostAlloc(&ptr, bytes > 0 ? bytes : SizeType{1},
-                      cudaHostAllocDefault),
+    const SizeType alloc_bytes = bytes > 0 ? bytes : SizeType{1};
+    void* ptr                  = nullptr;
+    gpu_utils::check_allocation(
+        cudaHostAlloc(&ptr, alloc_bytes, cudaHostAllocDefault), alloc_bytes,
         "BeamState (" DMT_GPU_NAME "): allocate pinned host state");
     return ptr;
 }
@@ -36,9 +36,9 @@ void* beam_alloc_device(SizeType bytes, int device_id) {
     gpu_utils::check_free_memory("BeamState (" DMT_GPU_NAME "): device state",
                                  alloc_bytes, before, gpu_utils::kAdviceBudget);
     void* ptr = nullptr;
-    gpu_utils::check_gpu_call(cudaMalloc(&ptr, alloc_bytes),
-                              "BeamState (" DMT_GPU_NAME
-                              "): allocate device state");
+    gpu_utils::check_allocation(cudaMalloc(&ptr, alloc_bytes), alloc_bytes,
+                                "BeamState (" DMT_GPU_NAME
+                                "): allocate device state");
     return ptr;
 }
 
@@ -55,9 +55,15 @@ void beam_zero_device(void* ptr, SizeType bytes, int device_id) {
         return;
     }
     const gpu_utils::ScopedDevice dev(device_id);
+    gpu_utils::check_gpu_call(cudaDeviceSynchronize(),
+                              "BeamState (" DMT_GPU_NAME
+                              "): sync before zero device state");
     gpu_utils::check_gpu_call(cudaMemset(ptr, 0, bytes),
                               "BeamState (" DMT_GPU_NAME
                               "): zero device state");
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                              "BeamState (" DMT_GPU_NAME
+                              "): sync after zero device state");
 }
 
 void beam_copy_h2d_sync(void* dst,
@@ -71,6 +77,9 @@ void beam_copy_h2d_sync(void* dst,
     gpu_utils::check_gpu_call(
         cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice),
         "BeamState (" DMT_GPU_NAME "): upload state");
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                              "BeamState (" DMT_GPU_NAME
+                              "): sync after upload state");
 }
 
 void beam_copy_d2h_sync(void* dst,
@@ -81,6 +90,9 @@ void beam_copy_d2h_sync(void* dst,
         return;
     }
     const gpu_utils::ScopedDevice dev(device_id);
+    gpu_utils::check_gpu_call(cudaDeviceSynchronize(),
+                              "BeamState (" DMT_GPU_NAME
+                              "): sync before download state");
     gpu_utils::check_gpu_call(
         cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost),
         "BeamState (" DMT_GPU_NAME "): download state");
@@ -153,8 +165,8 @@ struct GpuBeamSwapper::Impl {
         }
         for (int s = 0; s < 2; ++s) {
             if (dev_slot[s] == nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaMalloc(&dev_slot[s], payload_bytes),
+                gpu_utils::check_allocation(
+                    cudaMalloc(&dev_slot[s], payload_bytes), payload_bytes,
                     "BeamState (" DMT_GPU_NAME "): allocate swap slot");
             }
             if (h2d_done[s] == nullptr) {
@@ -186,11 +198,12 @@ struct GpuBeamSwapper::Impl {
         const gpu_utils::ScopedDevice dev(device_id);
         for (int s = 0; s < 2; ++s) {
             if (pin_slot[s] == nullptr) {
-                gpu_utils::check_gpu_call(cudaHostAlloc(&pin_slot[s],
-                                                        payload_bytes,
-                                                        cudaHostAllocDefault),
-                                          "BeamState (" DMT_GPU_NAME
-                                          "): allocate pinned bounce slot");
+                gpu_utils::check_allocation(cudaHostAlloc(&pin_slot[s],
+                                                          payload_bytes,
+                                                          cudaHostAllocDefault),
+                                            payload_bytes,
+                                            "BeamState (" DMT_GPU_NAME
+                                            "): allocate pinned bounce slot");
             }
         }
         pinned_initialized = true;

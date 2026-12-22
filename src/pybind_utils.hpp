@@ -103,7 +103,11 @@ inline std::vector<IndexType> extract_dt_grid(const py::object& obj) {
         auto seq = py::reinterpret_borrow<py::sequence>(obj);
         result.reserve(seq.size());
         for (const auto& item : seq) {
-            result.push_back(item.cast<IndexType>());
+            try {
+                result.push_back(item.cast<IndexType>());
+            } catch (const py::cast_error&) {
+                throw py::value_error("dt_grid must hold integers");
+            }
         }
     } else {
         throw py::value_error("dt_grid must be a list, tuple, or 1D array");
@@ -128,7 +132,11 @@ inline std::vector<float> extract_dm_grid(const py::object& obj) {
         auto seq = py::reinterpret_borrow<py::sequence>(obj);
         result.reserve(seq.size());
         for (const auto& item : seq) {
-            result.push_back(item.cast<float>());
+            try {
+                result.push_back(item.cast<float>());
+            } catch (const py::cast_error&) {
+                throw py::value_error("dm_grid must hold numbers");
+            }
         }
     } else {
         throw py::value_error("dm_grid must be a list, tuple, or 1D array");

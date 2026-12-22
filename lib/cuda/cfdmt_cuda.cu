@@ -65,18 +65,9 @@ unsigned grid_for(uint64_t n) {
         std::clamp<uint64_t>((n + kBlock - 1) / kBlock, 1, uint64_t{1} << 20));
 }
 
-// Front-end chunk target: 1/4 of queried device L2 cache, clamped to [8, 32]
-// MiB (24 MiB fallback if unknown).
-SizeType front_end_chunk_bytes(int device_id) noexcept {
-    constexpr SizeType kFallback = SizeType{24} << 20;
-    constexpr SizeType kMin      = SizeType{8} << 20;
-    constexpr SizeType kMax      = SizeType{32} << 20;
-    const SizeType l2            = gpu_utils::l2_cache_bytes(device_id);
-    if (l2 == 0) {
-        return kFallback;
-    }
-    return std::clamp<SizeType>(l2 / 4, kMin, kMax);
-}
+// Fixed front-end chunk target: memory and block choices depend on arguments
+// alone, never on queried device L2 size.
+constexpr SizeType kFrontEndChunkBytes = SizeType{24} << 20;
 // Default cuFFT-path work buffer (a fixed size: memory depends on the
 // arguments only, never on the device's free memory).
 constexpr SizeType kWorkBytes = SizeType{1} << 30;
@@ -841,8 +832,8 @@ private:
         // Front-end chunks of equal size (plus a remainder).
         const SizeType sub_bytes =
             SizeType{2} * nfft * nbin * sizeof(ComplexTypeGPU);
-        const SizeType per = std::clamp<SizeType>(
-            front_end_chunk_bytes(m_device_id) / sub_bytes, 1, nsub);
+        const SizeType per =
+            std::clamp<SizeType>(kFrontEndChunkBytes / sub_bytes, 1, nsub);
         SizeType max_fft_ws = 0;
         for (SizeType s0 = 0; s0 < nsub; s0 += per) {
             const SizeType n = std::min(per, nsub - s0);
@@ -1186,10 +1177,9 @@ private:
         if (nb == m_nblocks_h) {
             return;
         }
-        m_nblocks_h = std::move(nb);
-        m_nblocks_stage.upload(m_nblocks.data(), m_nblocks_h.data(),
-                               m_nblocks_h.size(), stream,
+        m_nblocks_stage.upload(m_nblocks.data(), nb.data(), nb.size(), stream,
                                "CohFDMT: valid-sample upload failed");
+        m_nblocks_h = std::move(nb);
     }
 
     // Device bytes of a host call's input and result copies (stepwise: the
@@ -1245,31 +1235,33 @@ private:
     // staged before they return). Validation has already run in prepare_mask().
     void upload_mask(PreparedMask pm, cudaStream_t stream) {
         if (pm.keep != m_keep_h) {
-            m_keep_h = std::move(pm.keep);
-            m_keep_stage.upload(m_keep.data(), m_keep_h.data(), m_keep_h.size(),
+            m_keep_stage.upload(m_keep.data(), pm.keep.data(), pm.keep.size(),
                                 stream, "CohFDMT: mask upload failed");
+            m_keep_h = std::move(pm.keep);
         }
         if (pm.notch == m_notch_h) {
             return;
         }
-        m_notch_h = std::move(pm.notch);
-        if (!m_notch_h.empty()) {
-            m_notch_stage.upload(m_notch.data(), m_notch_h.data(),
-                                 m_notch_h.size(), stream,
+        if (!pm.notch.empty()) {
+            m_notch_stage.upload(m_notch.data(), pm.notch.data(),
+                                 pm.notch.size(), stream,
                                  "CohFDMT: notch upload failed");
         }
-        m_chunk_notch.assign(m_chunks.size(), {0, 0});
+        std::vector<std::pair<SizeType, SizeType>> next_chunks(m_chunks.size(),
+                                                               {0, 0});
         for (SizeType ic = 0; ic < m_chunks.size(); ++ic) {
             const auto by_sub = [](const cfdmt::NotchInterval& iv, SizeType s) {
                 return iv.isub < s;
             };
-            const auto lo = std::lower_bound(m_notch_h.begin(), m_notch_h.end(),
-                                             m_chunks[ic].sub_begin, by_sub);
-            const auto hi = std::lower_bound(m_notch_h.begin(), m_notch_h.end(),
-                                             m_chunks[ic].sub_end, by_sub);
-            m_chunk_notch[ic] = {static_cast<SizeType>(lo - m_notch_h.begin()),
-                                 static_cast<SizeType>(hi - m_notch_h.begin())};
+            const auto lo   = std::lower_bound(pm.notch.begin(), pm.notch.end(),
+                                               m_chunks[ic].sub_begin, by_sub);
+            const auto hi   = std::lower_bound(pm.notch.begin(), pm.notch.end(),
+                                               m_chunks[ic].sub_end, by_sub);
+            next_chunks[ic] = {static_cast<SizeType>(lo - pm.notch.begin()),
+                               static_cast<SizeType>(hi - pm.notch.begin())};
         }
+        m_notch_h     = std::move(pm.notch);
+        m_chunk_notch = std::move(next_chunks);
     }
 
     // Unpack -> forward FFT -> notch -> channel powers of chunk ic.

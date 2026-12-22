@@ -78,6 +78,7 @@ public:
     [[nodiscard]] SizeType block_noise_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
+    void rescore_open_peaks(Stream stream) override;
     void push_block_noise(BlockNoise entry) override;
     void drop_block_noise() noexcept override;
     [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
@@ -95,6 +96,7 @@ public:
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
     [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void validate_beam_scalars(const BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const BeamScalars& sc,
                            Stream s) override;
@@ -386,6 +388,8 @@ private:
     std::vector<double> m_row_int_m1;
     std::vector<float> m_tile_f32;
     std::vector<uint32_t> m_tile_u32;
+    SizeType m_hit_stride = 0;
+    std::vector<uint32_t> m_hit_masks;
     std::vector<float> m_thread_cuts;
     /// Packed per-call masks: per-thread int32 gate cuts and the float
     /// gate's centred cutoffs of a row.

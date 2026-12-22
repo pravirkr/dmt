@@ -80,6 +80,7 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
+    m_width_until.fill(0);
     if (m_top) {
         zero_vec(m_top->ring);
         // The windowed top's carried spreads start the next chunk's merges.
@@ -336,8 +337,36 @@ uint64_t FDMTCudaEngine::beam_state_layout_hash() const noexcept {
     h.mix_u64(m_top ? static_cast<uint64_t>(m_top->level) : 0ULL);
     h.mix_u64(m_top && m_top->windowed ? 1ULL : 0ULL);
     h.mix_u64(skew_history() ? 1ULL : 0ULL);
+    h.mix_u64(m_fifo_levels);
+    if (m_direct && m_direct->skewed) {
+        h.mix_u64(skew_layout_hash());
+    }
+    if (m_top) {
+        h.mix_u64(m_top->target);
+        h.mix_u64(m_top->ring_len_hash);
+        h.mix_u64(m_top->target_ring ? 1ULL : 0ULL);
+    }
     h.mix_u64(beam_state_bytes());
     return h.h;
+}
+
+void FDMTCudaEngine::validate_beam_scalars(
+    const detail::BeamScalars& sc) const {
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    const uint64_t max_direct =
+        m_direct ? static_cast<uint64_t>(m_direct->window) : 0ULL;
+    const uint64_t max_top =
+        m_top ? static_cast<uint64_t>(m_top->max_ring) : 0ULL;
+    if (sc.words[0] > 1ULL || sc.words[4] > max_direct ||
+        sc.words[9] > max_top || sc.words[10] > 2ULL) {
+        throw std::invalid_argument(fmt::format(
+            "FDMT::load_beam_state: invalid engine scalars (parity={}, "
+            "direct_filled={}/{}, top_filled={}/{}, top_elem={})",
+            sc.words[0], sc.words[4], max_direct, sc.words[9], max_top,
+            sc.words[10]));
+    }
 }
 
 void FDMTCudaEngine::import_beam_state(const void* src,
@@ -348,7 +377,8 @@ void FDMTCudaEngine::import_beam_state(const void* src,
         return;
     }
     const gpu_utils::ScopedDevice dev(m_device_id);
-    const auto stream  = to_cuda(s_in);
+    const auto stream = to_cuda(s_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     const auto* p      = static_cast<const uint8_t*>(src);
     m_parity           = (sc.words[0] != 0ULL);
     const int in_half  = m_parity ? 1 : 0;
@@ -378,6 +408,7 @@ void FDMTCudaEngine::import_beam_state(const void* src,
         copy_in(m_top->ring);
         copy_in(m_top->win_top);
     }
+    work.mark();
     m_chunk_pos                = static_cast<SizeType>(sc.words[1]);
     m_next_pos                 = static_cast<SizeType>(sc.words[2]);
     m_hist_pos_base            = sc.words[3];
@@ -390,7 +421,8 @@ void FDMTCudaEngine::import_beam_state(const void* src,
     m_top_ring_elem            = static_cast<Elem>(sc.words[10]);
     m_top_ring_empty           = (sc.words[11] != 0ULL);
     m_top_stale                = (sc.words[12] != 0ULL);
-    m_is_initialized           = false;
+    m_width_until.fill(0);
+    m_is_initialized = false;
 }
 
 void FDMTCudaEngine::export_beam_state(void* dst,
@@ -401,7 +433,8 @@ void FDMTCudaEngine::export_beam_state(void* dst,
         return;
     }
     const gpu_utils::ScopedDevice dev(m_device_id);
-    const auto stream   = to_cuda(s_in);
+    const auto stream = to_cuda(s_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
     auto* p             = static_cast<uint8_t*>(dst);
     const int in_half   = m_parity ? 1 : 0;
     const auto copy_out = [&](const auto& v) {
@@ -430,6 +463,7 @@ void FDMTCudaEngine::export_beam_state(void* dst,
         copy_out(m_top->ring);
         copy_out(m_top->win_top);
     }
+    work.mark();
     sc.words[0]  = m_parity ? 1ULL : 0ULL;
     sc.words[1]  = static_cast<uint64_t>(m_chunk_pos);
     sc.words[2]  = static_cast<uint64_t>(m_next_pos);
@@ -651,7 +685,11 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
         detail::check_fdmt_tree_history_header(in, m_hist_hash);
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    m_hist_pos_base  = pos_base;
+    m_hist_pos_base = pos_base;
+    m_width_until.fill(0);
+    if (!in.empty()) {
+        m_width_until[5] = wide_reach();
+    }
     const float* src = in.data() + detail::kFDMTHistHeader;
     auto& level0     = next_level0_history();
     if (!level0.empty()) {

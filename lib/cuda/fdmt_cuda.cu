@@ -468,17 +468,11 @@ SizeType FDMTCudaEngine::max_optin_smem_bytes() const {
 }
 
 SizeType FDMTCudaEngine::auto_smem_bytes() const {
-    constexpr SizeType kReserved = 1024;
-    const SizeType cap = std::min(kDefaultSmemBytes, fused_smem_limit());
-    int per_sm         = 0;
-    if (cudaDeviceGetAttribute(&per_sm,
-                               cudaDevAttrMaxSharedMemoryPerMultiprocessor,
-                               m_device_id) != cudaSuccess ||
-        per_sm <= 0) {
-        return cap;
-    }
-    const auto share = static_cast<SizeType>(per_sm) / kAutoBlocksPerSM;
-    return std::min(cap, share > kReserved ? share - kReserved : share);
+    // Fixed per-block scratch budget (24 KiB) so automatic fuse depth and
+    // BeamState layouts depend on arguments alone; lowered only when the
+    // kernel cannot launch on the device.
+    constexpr SizeType kAutoSmemBudget = SizeType{24} << 10;
+    return std::min({kAutoSmemBudget, kDefaultSmemBytes, fused_smem_limit()});
 }
 
 void FDMTCudaEngine::configure_fusion(const plans::FDMTPlanContainer& pc,
@@ -1248,7 +1242,7 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
             }
         }
     }
-    if (target == root) {
+    if (target == root && m_search_only) {
         t->trials.resize(plan.out_row.size() * m_chunk * top_words());
     }
     logging::debug("FDMT (" DMT_GPU_NAME
@@ -1322,13 +1316,10 @@ SizeType detail::fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
                                                  cfg.search_nbits);
     const SizeType elem =
         (cfg.search_nbits == 32 || u32) ? sizeof(uint32_t) : sizeof(uint64_t);
-    // Query the device's actual L2 cache size (portable across GPU families;
-    // returns 0 when unavailable, falling back to the budget rule).
-    const SizeType cache_bytes = gpu_utils::l2_cache_bytes(cfg.exec.device);
-    if (cache_bytes == 0) {
-        return 0;
-    }
-    return detail::fdmt_cache_chunk(plan, 1, elem, cache_bytes,
+    // Fixed 96 MiB target: chunk and path depend on arguments alone, never on
+    // queried device L2 size.
+    constexpr SizeType kGpuCacheBytes = SizeType{96} << 20;
+    return detail::fdmt_cache_chunk(plan, 1, elem, kGpuCacheBytes,
                                     cfg.search_upper_levels);
 }
 

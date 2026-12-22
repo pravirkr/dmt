@@ -71,6 +71,8 @@ struct DDMTMemoryEstimate {
     /// GPU: device bytes lazily allocated on first host/pinned BeamState swap
     /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
     SizeType beam_swap_slots_bytes{0};
+    /// Selected compute path (same string as DDMT::selected_path()).
+    std::string selected_path{};
 };
 
 /**
@@ -228,6 +230,17 @@ public:
                     SizeType nbeams           = 1,
                     SizeType gulp_size        = 0,
                     SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
+
+    /**
+     * @brief Memory of the smallest DDMT configuration that builds for these
+     * arguments (`usage.total()` is the minimum `max_memory_bytes` that
+     * succeeds; one byte less throws MemoryBudgetError).
+     */
+    [[nodiscard]] static DDMTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec       = {},
+                            SizeType nbeams = 1);
 
     virtual ~DDMT();
     DDMT(DDMT&&) noexcept;

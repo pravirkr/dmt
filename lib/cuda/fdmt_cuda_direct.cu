@@ -518,10 +518,16 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                     level_beam_stride(d.levels), elems_ds_b, m_chunk_pos,
                     active);
                 if constexpr (detail::kFDMTPackedInput<Input>) {
-                    const bool use_ds =
-                        (m_direct_f32_has_nonpacked &&
-                         m_chunk_pos < m_direct_f32_until) ||
-                        !m_direct_packed[static_cast<SizeType>(input.nbits)];
+                    const SizeType eff = effective_nbits_at(
+                        m_chunk_pos, static_cast<SizeType>(input.nbits));
+                    // When m_direct_f32_has_nonpacked is false, any float
+                    // history in reach holds exact integers in [0, 65535]
+                    // (matching CPU skew's m_nonpacked_until), so check
+                    // uint32 overflow at <=16 bits.
+                    const SizeType sum_nbits = std::min<SizeType>(eff, 16);
+                    const bool use_ds = (m_direct_f32_has_nonpacked &&
+                                         m_chunk_pos < m_direct_f32_until) ||
+                                        !m_direct_packed[sum_nbits];
                     if (use_ds) {
                         // Float history (possibly negative/fractional/>65535)
                         // is still within reach, or packed leaf sum > uint32:
@@ -590,7 +596,10 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
     const dim3 pgrid(nchans, 1, m_exec_beams);
     gpu_utils::check_kernel_launch_params(pgrid, dim3(detail::kPrefixThreads));
     if constexpr (detail::kFDMTPackedInput<Input>) {
-        if (m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until) {
+        const SizeType eff =
+            effective_nbits_at(m_chunk_pos, static_cast<SizeType>(input.nbits));
+        if ((m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until) ||
+            eff >= 32 || !m_direct_packed[eff]) {
             auto* prefix = thrust::raw_pointer_cast(d.prefix_ds.data());
             detail::kernel_direct_prefix<Input, detail::DirectFloat2>
                 <<<pgrid, detail::kPrefixThreads, 0, stream>>>(
@@ -923,19 +932,26 @@ void FDMTCudaEngine::promote_top_ring_to_f32(cudaStream_t stream) {
     const auto n    = static_cast<int64_t>(m_nbeams) * t.ring_size;
     float* ring_f32 = thrust::raw_pointer_cast(t.ring.data());
     if (n > 0) {
+        // Widen in place from the top down without any temporary allocation or
+        // mid-stream synchronization. In each pass [lo, hi), source bytes
+        // [lo*S, hi*S) lie strictly below destination bytes [lo*4, hi*4)
+        // whenever lo >= ceil(hi * S / 4); element 0 runs last on 1 thread.
         auto run = [&]<typename TRing>() {
-            thrust::device_vector<TRing> tmp(static_cast<SizeType>(n));
-            gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(thrust::raw_pointer_cast(tmp.data()), ring_f32,
-                                static_cast<SizeType>(n) * sizeof(TRing),
-                                cudaMemcpyDeviceToDevice, stream),
-                "FDMT (" DMT_GPU_NAME "): top ring promote copy");
-            const dim3 grid(static_cast<unsigned>((n + 255) / 256));
-            detail::kernel_promote_top_ring<TRing><<<grid, 256, 0, stream>>>(
-                thrust::raw_pointer_cast(tmp.data()), ring_f32, n, m_int_unit);
-            gpu_utils::check_gpu_call(cudaStreamSynchronize(stream),
-                                      "FDMT (" DMT_GPU_NAME
-                                      "): top ring promote sync");
+            const auto* src         = reinterpret_cast<const TRing*>(ring_f32);
+            constexpr int64_t kElem = static_cast<int64_t>(sizeof(TRing));
+            constexpr int64_t kDst  = static_cast<int64_t>(sizeof(float));
+            int64_t hi              = n;
+            while (hi > 1) {
+                const int64_t lo    = ((hi * kElem) + (kDst - 1)) / kDst;
+                const int64_t count = hi - lo;
+                const dim3 grid(static_cast<unsigned>((count + 255) / 256));
+                detail::kernel_promote_top_ring<TRing>
+                    <<<grid, 256, 0, stream>>>(src, ring_f32, lo, count,
+                                               m_int_unit);
+                hi = lo;
+            }
+            detail::kernel_promote_top_ring<TRing>
+                <<<1, 1, 0, stream>>>(src, ring_f32, 0, 1, m_int_unit);
         };
         if (m_top_ring_elem == Elem::kU8) {
             run.template operator()<uint8_t>();

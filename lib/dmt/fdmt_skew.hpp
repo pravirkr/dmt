@@ -394,6 +394,19 @@ public:
         return layout_hash();
     }
 
+    void validate_beam_scalars(uint64_t saved_elem) const {
+        const SizeType ring_cap_elem =
+            m_nbits == 32 ? sizeof(float) : m_ring_elem;
+        const bool ok_val = (saved_elem == 0 || saved_elem == 1 ||
+                             saved_elem == 2 || saved_elem == 4);
+        if (!ok_val || saved_elem > static_cast<uint64_t>(ring_cap_elem)) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid skewed ring element size {} "
+                "(max {})",
+                saved_elem, ring_cap_elem));
+        }
+    }
+
     void import_beam_state(const void* src,
                            uint64_t stream_pos,
                            uint64_t nonint_until,
@@ -1619,16 +1632,20 @@ private:
                 pos += n;
             }
         };
-        if (m_coarse_beams) {
+        const SizeType nt  = static_cast<SizeType>(m_nthreads);
+        const SizeType rem = m_nbeams % nt;
+        const SizeType nc =
+            m_coarse_beams ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem))
+                           : 0;
+        if (nc > 0) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
-            for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+            for (SizeType beam = 0; beam < nc; ++beam) {
                 const int tid = omp_get_thread_num();
                 run_beam(beam, static_cast<SizeType>(tid), 1, tid);
             }
-        } else {
-            for (SizeType beam = 0; beam < m_nbeams; ++beam) {
-                run_beam(beam, 0, m_nthreads, -1);
-            }
+        }
+        for (SizeType beam = nc; beam < m_nbeams; ++beam) {
+            run_beam(beam, 0, m_nthreads, -1);
         }
         m_stream_pos = pos0 + m_nsamps;
         end_block(in, kind);
@@ -1765,16 +1782,20 @@ private:
                 pos += n;
             }
         };
-        if (m_coarse_beams) {
+        const SizeType nt  = static_cast<SizeType>(m_nthreads);
+        const SizeType rem = m_nbeams % nt;
+        const SizeType nc =
+            m_coarse_beams ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem))
+                           : 0;
+        if (nc > 0) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
-            for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+            for (SizeType beam = 0; beam < nc; ++beam) {
                 const int tid = omp_get_thread_num();
                 run_beam(beam, static_cast<SizeType>(tid), 1, tid);
             }
-        } else {
-            for (SizeType beam = 0; beam < m_nbeams; ++beam) {
-                run_beam(beam, 0, m_nthreads, -1);
-            }
+        }
+        for (SizeType beam = nc; beam < m_nbeams; ++beam) {
+            run_beam(beam, 0, m_nthreads, -1);
         }
         m_stream_pos = pos0 + m_nsamps;
         end_block(in, kind);

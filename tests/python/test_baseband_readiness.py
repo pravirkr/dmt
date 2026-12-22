@@ -32,83 +32,88 @@ from dmtlib import (
 )
 
 
-def test_bindings_minimum_memory_eq_and_repr(gpu_backend: str) -> None:
+def _check_minimum_memory(backend: str) -> None:
     """estimate_minimum_memory(), MemoryUsage.__eq__, buffer_size, and __repr__."""
-    for backend in ("cpu", gpu_backend):
-        coh_cfg = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
-        assert "CohFDMTConfig" in repr(coh_cfg)
-        min_coh = CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
-        assert min_coh == CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
-        assert min_coh.total > 0
+    coh_cfg = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
+    assert "CohFDMTConfig" in repr(coh_cfg)
+    min_coh = CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
+    assert min_coh == CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
+    assert min_coh.total > 0
 
-        # Budget at exact minimum succeeds; 1 byte less raises MemoryBudgetError.
-        cfg_ok = CohFDMTConfig(
-            400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_coh.total
-        )
-        eng = CohFDMT(cfg_ok, backend=backend)
-        assert eng.memory_usage == CohFDMT.estimate_memory(cfg_ok, backend=backend)
-        assert eng.buffer_size == eng.dmt_size
-        assert "CohFDMT" in repr(eng)
+    # Budget at exact minimum succeeds; 1 byte less raises MemoryBudgetError.
+    cfg_ok = CohFDMTConfig(
+        400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_coh.total
+    )
+    eng = CohFDMT(cfg_ok, backend=backend)
+    assert eng.memory_usage == CohFDMT.estimate_memory(cfg_ok, backend=backend)
+    assert eng.buffer_size == eng.dmt_size
+    assert "CohFDMT" in repr(eng)
 
-        cfg_fail = CohFDMTConfig(
-            400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_coh.total - 1
-        )
-        with pytest.raises(MemoryBudgetError) as exc:
-            CohFDMT.estimate_plan(cfg_fail, backend=backend)
-        assert exc.value.required_bytes == min_coh.total
-        assert exc.value.budget_bytes == min_coh.total - 1
+    cfg_fail = CohFDMTConfig(
+        400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_coh.total - 1
+    )
+    with pytest.raises(MemoryBudgetError) as exc:
+        CohFDMT.estimate_plan(cfg_fail, backend=backend)
+    assert exc.value.required_bytes == min_coh.total
+    assert exc.value.budget_bytes == min_coh.total - 1
 
-        # Hole-free sweep across several budgets >= min_coh.total.
-        for mult in (1.0, 1.05, 1.25, 2.0, 4.0):
-            b = int(min_coh.total * mult)
-            c = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=b)
-            est = CohFDMT.estimate_plan(c, backend=backend)
-            assert est.memory.total <= b
+    # Hole-free sweep across several budgets >= min_coh.total.
+    for mult in (1.0, 1.05, 1.25, 2.0, 4.0):
+        b = int(min_coh.total * mult)
+        c = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=b)
+        est = CohFDMT.estimate_plan(c, backend=backend)
+        assert est.memory.total <= b
 
-        # CohFDMTBoxcar estimate_minimum_memory & MemoryUsage.__eq__.
-        box_cfg = CohFDMTBoxcarConfig(coh_cfg, BoxcarConfig(16, detect_thresh=6.0))
-        assert "CohFDMTBoxcarConfig" in repr(box_cfg)
-        min_box = CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
-        assert min_box == CohFDMTBoxcar.estimate_minimum_memory(
-            box_cfg, backend=backend
-        )
-        assert min_box.search == min_box.search
-        assert min_box.transform == min_box.transform
-        assert min_box.budgeted > 0
+    # CohFDMTBoxcar estimate_minimum_memory & MemoryUsage.__eq__.
+    box_cfg = CohFDMTBoxcarConfig(coh_cfg, BoxcarConfig(16, detect_thresh=6.0))
+    assert "CohFDMTBoxcarConfig" in repr(box_cfg)
+    min_box = CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
+    assert min_box == CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
+    assert min_box.search == min_box.search
+    assert min_box.transform == min_box.transform
+    assert min_box.budgeted > 0
 
-        box_ok = CohFDMTBoxcarConfig(
-            CohFDMTConfig(
-                400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_box.budgeted
-            ),
-            BoxcarConfig(16, detect_thresh=6.0),
-        )
-        s = CohFDMTBoxcar(box_ok, backend=backend)
-        assert s.memory_usage == CohFDMTBoxcar.estimate_memory(box_ok, backend=backend)
-        box_fail = CohFDMTBoxcarConfig(
-            CohFDMTConfig(
-                400.0,
-                1.0,
-                16,
-                4.0e-6,
-                10.0,
-                11.0,
-                max_memory_bytes=min_box.budgeted - 1,
-            ),
-            BoxcarConfig(16, detect_thresh=6.0),
-        )
-        with pytest.raises(MemoryBudgetError) as exc_b:
-            CohFDMTBoxcar.estimate_plan(box_fail, backend=backend)
-        assert exc_b.value.required_bytes == min_box.budgeted
+    box_ok = CohFDMTBoxcarConfig(
+        CohFDMTConfig(
+            400.0, 1.0, 16, 4.0e-6, 10.0, 11.0, max_memory_bytes=min_box.budgeted
+        ),
+        BoxcarConfig(16, detect_thresh=6.0),
+    )
+    s = CohFDMTBoxcar(box_ok, backend=backend)
+    assert s.memory_usage == CohFDMTBoxcar.estimate_memory(box_ok, backend=backend)
+    box_fail = CohFDMTBoxcarConfig(
+        CohFDMTConfig(
+            400.0,
+            1.0,
+            16,
+            4.0e-6,
+            10.0,
+            11.0,
+            max_memory_bytes=min_box.budgeted - 1,
+        ),
+        BoxcarConfig(16, detect_thresh=6.0),
+    )
+    with pytest.raises(MemoryBudgetError) as exc_b:
+        CohFDMTBoxcar.estimate_plan(box_fail, backend=backend)
+    assert exc_b.value.required_bytes == min_box.budgeted
 
-        # BasebandDechirp & BasebandFilterbank estimate_minimum_memory & __eq__.
-        dc_cfg = BasebandDechirpConfig(400.0, 1.0, 16, 10.0, block_nsamps=4096)
-        assert BasebandDechirp.estimate_minimum_memory(
-            dc_cfg, backend=backend
-        ) == BasebandDechirp.estimate_memory(dc_cfg, backend=backend)
-        fb_cfg = BasebandFilterbankConfig(400.0, 1.0, 16, 4096, n_v=32, tscrunch=8)
-        assert BasebandFilterbank.estimate_minimum_memory(
-            fb_cfg, backend=backend
-        ) == BasebandFilterbank.estimate_memory(fb_cfg, backend=backend)
+    # BasebandDechirp & BasebandFilterbank estimate_minimum_memory & __eq__.
+    dc_cfg = BasebandDechirpConfig(400.0, 1.0, 16, 10.0, block_nsamps=4096)
+    assert BasebandDechirp.estimate_minimum_memory(
+        dc_cfg, backend=backend
+    ) == BasebandDechirp.estimate_memory(dc_cfg, backend=backend)
+    fb_cfg = BasebandFilterbankConfig(400.0, 1.0, 16, 4096, n_v=32, tscrunch=8)
+    assert BasebandFilterbank.estimate_minimum_memory(
+        fb_cfg, backend=backend
+    ) == BasebandFilterbank.estimate_memory(fb_cfg, backend=backend)
+
+
+def test_bindings_minimum_memory_eq_and_repr_cpu() -> None:
+    _check_minimum_memory("cpu")
+
+
+def test_bindings_minimum_memory_eq_and_repr_gpu(gpu_backend: str) -> None:
+    _check_minimum_memory(gpu_backend)
 
 
 def test_notch_validation_errors_and_empty() -> None:
@@ -412,6 +417,26 @@ def test_cfdmt_boxcar_batch_overflow_replay_parity(
             rtol=1e-3,
             atol=1e-2,
         )
+
+
+def test_nbits32_nan_inf_sanitization_cpu() -> None:
+    """nbits=32 NaN/Inf samples are zeroed and counted on CPU."""
+    fmt = BasebandFormat("FTPRI", nbits=32)
+    cfg = CohFDMTConfig(400.0, 1.0, 4, 4.0e-6, 5.0, 5.5, format=fmt)
+    cpu = CohFDMT(cfg, backend="cpu")
+
+    rng = np.random.default_rng(505)
+    c64 = rng.standard_normal((4, cpu.block_nsamps, 2)).astype(
+        np.float32
+    ) + 1j * rng.standard_normal((4, cpu.block_nsamps, 2)).astype(np.float32)
+    c64[1, 10, 0] = np.complex64(complex(float("nan"), 1.0))
+    c64[2, 20, 1] = np.complex64(complex(float("inf"), float("-inf")))
+
+    oc = cpu.execute(c64)
+    assert np.all(np.isfinite(oc))
+    sc = cpu.block_stats()
+    assert int(sc["clip_count"][1, 0]) == 1
+    assert int(sc["clip_count"][2, 1]) == 2
 
 
 def test_nbits32_nan_inf_sanitization_parity(gpu_backend: str) -> None:

@@ -901,10 +901,12 @@ __global__ void ddmt_shift_append_history_kernel(uint8_t* __restrict__ hist,
                 uint16_t val = 0U;
                 if (u < nunits) {
                     const int g = start + static_cast<int>(u);
-                    val = (g < a_len)
-                              ? reinterpret_cast<const uint16_t*>(drow)[g]
-                              : reinterpret_cast<const uint16_t*>(
-                                    brow)[g - a_len];
+                    val =
+                        (g < a_len)
+                            ? reinterpret_cast<const uint16_t*>(drow)[g]
+                            : static_cast<uint16_t>(
+                                  bit_pack_utils::read_packed_sample<16>(
+                                      brow, static_cast<SizeType>(g - a_len)));
                 }
                 __syncthreads();
                 if (u < row_units) {

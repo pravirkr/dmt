@@ -523,6 +523,14 @@ public:
         m_defer        = true;
     }
 
+    /// Retargets a previously deferred release to `stream` (e.g. stepper
+    /// finalize() running on a different stream than reset()).
+    void retarget_defer_stream(Stream stream) noexcept {
+        if (m_defer && stream.native != nullptr) {
+            m_defer_stream = stream;
+        }
+    }
+
 private:
     static void mark_used(PyObject* capsule, const char* used_name) {
         if (PyCapsule_SetName(capsule, used_name) != 0) {
@@ -566,11 +574,23 @@ private:
 /// the call returns (the stepper's reset()).
 inline py::capsule keep_alive(DeviceTensor&& tensor) {
     auto owned = std::make_unique<DeviceTensor>(std::move(tensor));
-    py::capsule capsule(owned.get(), [](void* p) {
+    py::capsule capsule(owned.get(), "dmt.DeviceTensor", [](void* p) {
         delete static_cast<DeviceTensor*>(p); // NOLINT
     });
     owned.release(); // NOLINT(bugprone-unused-return-value): capsule owns it
     return capsule;
+}
+
+inline void retarget_keep_alive(py::handle obj, Stream stream) noexcept {
+    if (stream.native == nullptr || !py::isinstance<py::capsule>(obj)) {
+        return;
+    }
+    void* ptr = PyCapsule_GetPointer(obj.ptr(), "dmt.DeviceTensor");
+    if (ptr == nullptr) {
+        PyErr_Clear();
+        return;
+    }
+    static_cast<DeviceTensor*>(ptr)->retarget_defer_stream(stream);
 }
 
 template <typename T> constexpr DLDataType dl_dtype() noexcept {
@@ -658,9 +678,18 @@ inline std::uintptr_t resolve_stream(const py::object& stream,
             "stream must be an int, a stream object, or None, not bool");
     }
     if (py::isinstance<py::int_>(stream)) {
-        return stream.cast<std::uintptr_t>();
+        try {
+            return stream.cast<std::uintptr_t>();
+        } catch (const py::cast_error&) {
+            throw py::value_error("stream must be a non-negative handle");
+        }
     }
-    return device_helper("stream_handle")(stream, like).cast<std::uintptr_t>();
+    try {
+        return device_helper("stream_handle")(stream, like)
+            .cast<std::uintptr_t>();
+    } catch (const py::cast_error&) {
+        throw py::value_error("stream must be a non-negative handle");
+    }
 }
 
 /// A stepper call's stream: None keeps the one given to reset().

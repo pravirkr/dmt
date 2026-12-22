@@ -104,8 +104,8 @@ struct DDMTFFTMemoryEstimate {
     /// Staging such a stream of execute_time_major() calls adds (packed
     /// plans; 0 for float plans).
     SizeType time_major_staging{0};
-    /// Staging such a stream of device-memory execute() calls on packed
-    /// input adds (GPU packed plans; 0 otherwise).
+    /// Staging such a stream of device-memory execute_time_major() calls on
+    /// packed input adds (GPU packed plans; 0 otherwise).
     SizeType device_staging{0};
     /// Budget in bytes used to produce this estimate (0 = unlimited).
     SizeType max_memory_bytes{0};

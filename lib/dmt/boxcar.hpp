@@ -32,7 +32,8 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                   const BoxcarConfig& config,
                   bool smear,
                   std::span<const uint8_t> kill_mask = {},
-                  uint64_t extra_warmup              = 0);
+                  uint64_t extra_warmup              = 0,
+                  int nthreads                       = 1);
 
 /// Channels whose input FDMTBoxcar zeroes (kill_mask[c] == 0), as runs
 /// [begin, end) of consecutive channels; none for an empty mask.
@@ -640,6 +641,7 @@ public:
     [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
         return 0;
     }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}
@@ -822,6 +824,7 @@ public:
         return 0;
     }
     [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}
@@ -830,11 +833,61 @@ public:
     [[nodiscard]] virtual const BlockNoiseRing* noise_ring() const noexcept {
         return nullptr;
     }
+    /// Packed per-width peaks loaded from a state saved before any per-call
+    /// mask: fill S/N from the constructor tables on `stream`.
+    virtual void rescore_open_peaks(Stream /*stream*/) {}
     virtual void
     restore_noise_ring(std::vector<BlockNoise> /*entries*/,
                        bool /*has_catch_all*/,
                        std::shared_ptr<const NoiseTables> /*catch_all*/) {}
 };
+
+/// Hashes the boxcar configuration inputs that determine carries, thresholds,
+/// peak indices, and mask rings (computed tables are omitted so fast-math
+/// rounding differences never invalidate checkpoints).
+inline void mix_boxcar_config(BeamLayoutHasher& h,
+                              const plans::FDMTPlan& plan,
+                              const BoxcarConfig& c,
+                              std::span<const plans::BoxcarPlanePlan> planes,
+                              std::span<const uint8_t> mask01) {
+    h.mix_u64(std::bit_cast<uint32_t>(c.detect_thresh));
+    h.mix_u64(std::bit_cast<uint32_t>(c.noise_sigma));
+    h.mix_u64(std::bit_cast<uint32_t>(c.input_mean));
+    h.mix_u64(c.input_nbits);
+    h.mix_u64(static_cast<uint64_t>(c.peak_mode));
+    h.mix_u64(c.use_trapezoid ? 1ULL : 0ULL);
+    h.mix_u64(c.skip_cold_prefix ? 1ULL : 0ULL);
+    h.mix_u64(plan.get_nchans());
+    h.mix_u64(plan.get_nsamps());
+    h.mix_u64(plan.get_subband_depth());
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_f_min()));
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_f_max()));
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_tsamp()));
+    if (!planes.empty()) {
+        h.mix_u64(planes.front().widths.size());
+        for (const SizeType w : planes.front().widths) {
+            h.mix_u64(static_cast<uint32_t>(w));
+        }
+    } else {
+        h.mix_u64(0ULL);
+    }
+    const auto grid = plan.get_dt_grid_final();
+    h.mix_u64(grid.size());
+    for (const IndexType dt : grid) {
+        h.mix_u64(static_cast<uint64_t>(static_cast<int64_t>(dt)));
+    }
+    const SizeType nchans = plan.get_nchans();
+    h.mix_u64(nchans);
+    if (mask01.empty()) {
+        for (SizeType i = 0; i < nchans; ++i) {
+            h.mix_u64(1ULL);
+        }
+    } else {
+        for (const uint8_t m : mask01) {
+            h.mix_u64(m != 0 ? 1ULL : 0ULL);
+        }
+    }
+}
 
 /// BoxcarScreenMode::kAuto resolved for a backend: kKadane on the CPU (its
 /// gate beats the prefix screen there), kPrefix on a GPU (where the gate's

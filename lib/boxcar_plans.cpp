@@ -161,7 +161,8 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                   const BoxcarConfig& config,
                   bool smear,
                   std::span<const uint8_t> kill_mask,
-                  uint64_t extra_warmup) {
+                  uint64_t extra_warmup,
+                  int nthreads) {
     if (plan.get_mode() != "valid" ||
         !utils::is_finite_bits(config.detect_thresh) ||
         config.detect_thresh <= 0 ||
@@ -297,10 +298,12 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
             const double f1 = out.f_high_mhz;
             const double delay_per_dm =
                 kDispConst * (1.0 / (f0 * f0) - 1.0 / (f1 * f1));
-            const auto box_bits = plan.get_box_fraction_bits();
-            bool err_float      = false;
-            bool err_int        = false;
-#pragma omp parallel for schedule(static) if (nsel >= 512)                     \
+            const auto box_bits   = plan.get_box_fraction_bits();
+            bool err_float        = false;
+            bool err_int          = false;
+            const int omp_threads = std::max(1, nthreads);
+#pragma omp parallel for num_threads(omp_threads)                              \
+    schedule(static) if (omp_threads > 1 && nsel >= 512)                       \
     reduction(| : err_float, err_int)
             for (SizeType k = 0; k < nsel; ++k) {
                 const SizeType d = out.coord_indices[k];

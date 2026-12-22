@@ -354,6 +354,8 @@ void reset_beam_state_impl(BeamState& state,
     impl->ended              = false;
     impl->candidate_frontier = 0ULL;
     impl->aux_data.assign(init_aux.begin(), init_aux.end());
+    impl->aux_owner.reset();
+    impl->aux_tables.clear();
     impl->clear_result();
 }
 

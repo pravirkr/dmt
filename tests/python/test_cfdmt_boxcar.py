@@ -235,7 +235,7 @@ def _memory(backend: str) -> None:
     assert planned.plan.lead_in_nsamps == search.plan.lead_in_nsamps
     assert planned.plan.useful_fraction == pytest.approx(search.plan.useful_fraction)
     assert planned.memory.budgeted == est.budgeted == got.budgeted
-    assert "CohFDMTBoxcarPlan" in repr(planned)
+    assert "CohFDMTBoxcarPlanEstimate" in repr(planned)
     assert est.total == got.total > 0
     assert est.budgeted == got.budgeted == est.total - est.host
     assert est.transform == got.transform

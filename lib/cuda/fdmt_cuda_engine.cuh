@@ -381,12 +381,22 @@ public:
     void load_history(std::span<const float> in) override;
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] SizeType stepper_state_bytes() const noexcept override {
+        if ((m_direct && m_direct->skewed) || m_chunk < m_plan.get_nsamps()) {
+            return 0;
+        }
+        const SizeType need = ((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
+                              m_nbeams * m_half_elems * sizeof(float);
+        const SizeType cur  = m_state_internal_d.size() * sizeof(float);
+        return need > cur ? need - cur : SizeType{0};
+    }
     [[nodiscard]] detail::BeamScalars
     default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
     [[nodiscard]] Stream beam_host_stream() noexcept override {
         return Stream{m_host.stream()};
     }
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream s) override;
@@ -603,6 +613,9 @@ private:
     uint64_t m_direct_f32_until{0};
     bool m_direct_f32_dirty{false};
     bool m_direct_f32_has_nonpacked{false};
+    /// Stream position until which earlier input of each width {1,2,4,8,16,32}
+    /// may still be read from valid-mode tree or direct history.
+    std::array<uint64_t, 6> m_width_until{};
     const float* m_direct_win_in{nullptr};
     float* m_direct_win_out{nullptr};
     // Real input samples in the window (a load_history() empties it).
@@ -697,6 +710,7 @@ private:
         uint64_t direct_f32_until{0};
         bool direct_f32_dirty{false};
         bool direct_f32_has_nonpacked{false};
+        std::array<uint64_t, 6> width_until{};
         SizeType direct_filled{0};
         bool direct_stale{false};
         SizeType top_filled{0};
@@ -711,6 +725,7 @@ private:
             .direct_f32_until         = m_direct_f32_until,
             .direct_f32_dirty         = m_direct_f32_dirty,
             .direct_f32_has_nonpacked = m_direct_f32_has_nonpacked,
+            .width_until              = m_width_until,
             .direct_filled            = m_direct_filled,
             .direct_stale             = m_direct_stale,
             .top_filled               = m_top_filled,
@@ -725,10 +740,67 @@ private:
         m_direct_f32_until         = c.direct_f32_until;
         m_direct_f32_dirty         = c.direct_f32_dirty;
         m_direct_f32_has_nonpacked = c.direct_f32_has_nonpacked;
+        m_width_until              = c.width_until;
         m_direct_filled            = c.direct_filled;
         m_direct_stale             = c.direct_stale;
         m_top_filled               = c.top_filled;
         m_top_stale                = c.top_stale;
+    }
+
+    static constexpr SizeType width_slot(SizeType nbits) noexcept {
+        switch (nbits) {
+        case 1:
+            return 0;
+        case 2:
+            return 1;
+        case 4:
+            return 2;
+        case 8:
+            return 3;
+        case 16:
+            return 4;
+        default:
+            return 5;
+        }
+    }
+
+    static constexpr SizeType slot_nbits(SizeType slot) noexcept {
+        constexpr SizeType kWidths[6] = {1, 2, 4, 8, 16, 32};
+        return kWidths[slot];
+    }
+
+    [[nodiscard]] uint64_t wide_reach() const noexcept {
+        const auto dmax = static_cast<uint64_t>(std::max<int64_t>(
+            std::abs(static_cast<int64_t>(m_plan.get_dt_max())),
+            std::abs(static_cast<int64_t>(m_plan.get_dt_min()))));
+        const uint64_t sm =
+            m_plan.get_nchans() > 0
+                ? static_cast<uint64_t>(m_plan.get_history_size() /
+                                        m_plan.get_nchans())
+                : 0ULL;
+        const uint64_t win =
+            m_direct ? static_cast<uint64_t>(m_direct->window) : 0ULL;
+        return std::max(dmax + sm, win) + 1ULL;
+    }
+
+    [[nodiscard]] SizeType effective_nbits_at(uint64_t pos,
+                                              SizeType nbits) const noexcept {
+        SizeType eff = nbits;
+        if (m_mode == FDMTMode::kValid) {
+            for (SizeType s = 0; s < m_width_until.size(); ++s) {
+                if (pos < m_width_until[s]) {
+                    eff = std::max(eff, slot_nbits(s));
+                }
+            }
+        }
+        return eff;
+    }
+
+    void note_input_width(SizeType nbits, uint64_t block_end) noexcept {
+        if (m_mode == FDMTMode::kValid) {
+            auto& u = m_width_until[width_slot(nbits)];
+            u       = std::max(u, block_end + wide_reach());
+        }
     }
 
     [[nodiscard]] const uint8_t* active_search_keep() const noexcept {
@@ -769,7 +841,33 @@ private:
         const SizeType need = ((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
                               m_nbeams * m_half_elems;
         if (m_state_internal_d.size() < need) {
-            m_state_internal_d.resize(need, 0.0F);
+            const SizeType extra =
+                (need - m_state_internal_d.size()) * sizeof(float);
+            const SizeType staging = (m_stage_wf_f32_d.size() * sizeof(float)) +
+                                     m_stage_wf_packed_d.size() +
+                                     (m_stage_dmt_d.size() * sizeof(float));
+            const SizeType projected =
+                get_memory_usage().total() - staging + extra;
+            if (!detail::fits_memory_budget(projected, m_max_memory)) {
+                detail::throw_memory_budget_error(
+                    fmt::format("FDMT (" DMT_GPU_NAME
+                                "): multi-beam stepper requires {:.2f} GiB, "
+                                "over max_memory_bytes ({:.2f} GiB)",
+                                detail::bytes_to_gib(projected),
+                                detail::bytes_to_gib(m_max_memory)),
+                    projected, m_max_memory);
+            }
+            const auto before = gpu_utils::device_memory_info();
+            gpu_utils::check_free_memory(
+                "FDMT (" DMT_GPU_NAME "): multi-beam stepper state", extra,
+                before, gpu_utils::kAdviceBudget);
+            try {
+                m_state_internal_d.resize(need, 0.0F);
+            } catch (const std::exception& e) {
+                throw gpu_utils::allocation_failure(
+                    "FDMT (" DMT_GPU_NAME "): multi-beam stepper state", extra,
+                    before, e, gpu_utils::kAdviceBudget);
+            }
         }
     }
 
@@ -1100,7 +1198,10 @@ private:
             return false;
         }
         if constexpr (detail::kFDMTPackedInput<Input>) {
-            return m_direct_packed[static_cast<SizeType>(input.nbits)];
+            const SizeType eff = effective_nbits_at(
+                m_chunk_pos, static_cast<SizeType>(input.nbits));
+            return eff >= 32 ? (types[m_direct->levels] == Elem::kF32)
+                             : m_direct_packed[eff];
         } else {
             return types[m_direct->levels] == Elem::kF32;
         }

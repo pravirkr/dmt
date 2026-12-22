@@ -115,6 +115,11 @@ struct BeamStateImpl {
 
     // Auxiliary host metadata (e.g. boxcar BlockNoiseRing serialized masks).
     std::vector<std::byte> aux_data;
+    // Runtime-only cached noise tables for FDMTBoxcar BeamStates (never
+    // serialized). Reused only when aux_owner matches the engine's noise
+    // model token.
+    std::shared_ptr<const void> aux_owner;
+    std::vector<std::shared_ptr<const void>> aux_tables;
 
     // Owned boxcar result snapshot for BeamState::result().
     std::vector<RawCandidate> last_candidates;
@@ -284,6 +289,19 @@ struct BeamModeLatch {
                 "on the same engine; call reset_history() first");
         }
         external_used = true;
+    }
+    void check_not_external(std::string_view where) const {
+        if (external_used) {
+            throw std::logic_error(
+                std::string(where) +
+                ": cannot call save_history() after external BeamState calls "
+                "on the same engine; save the BeamState instead or call "
+                "reset_history() first");
+        }
+    }
+    void on_load_history() noexcept {
+        external_used = false;
+        legacy_used   = true;
     }
     void reset() noexcept {
         legacy_used   = false;

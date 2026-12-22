@@ -26,8 +26,8 @@ namespace dmt::algorithms::detail {
  *  - [0]      magic ("FF" = 0x4646 for FDMTFFT, "DF" = 0x4446 for DDMTFFT)
  *  - [1]      version (1)
  *  - [2..5]   64-bit layout hash (band, geometry, overlap/context, mode/flags)
- *  - [6..9]   64-bit valid_len (DDMTFFT: 0 <= hist_len <= ctx; FDMTFFT: stream
- *             position / 0 on cold start)
+ *  - [6..9]   64-bit valid_len (DDMTFFT: 0 <= hist_len <= ctx; FDMTFFT:
+ *             reserved, 0)
  *  - [10]     flags (0 = float32 chronological payload)
  *  - [11..15] reserved (0)
  */

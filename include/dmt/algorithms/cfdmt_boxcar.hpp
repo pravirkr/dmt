@@ -73,7 +73,7 @@ struct CohFDMTBoxcarMemoryUsage {
  * @brief Plan and memory estimate chosen by CohFDMTBoxcar::estimate_plan()
  * without allocating any engine buffers.
  */
-struct CohFDMTBoxcarPlan {
+struct CohFDMTBoxcarPlanEstimate {
     /// The resolved plan (including the search lead-in and budget-fitted block
     /// length), identical to CohFDMTBoxcar::get_plan().
     plans::CohFDMTPlan plan;
@@ -350,7 +350,7 @@ public:
      * @throws std::invalid_argument or MemoryBudgetError as the constructor
      * would.
      */
-    [[nodiscard]] static CohFDMTBoxcarPlan
+    [[nodiscard]] static CohFDMTBoxcarPlanEstimate
     estimate_plan(const CohFDMTBoxcarConfig& config,
                   Exec exec                          = {},
                   std::span<const uint8_t> kill_mask = {});

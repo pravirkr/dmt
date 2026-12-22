@@ -219,6 +219,9 @@ void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
             excursion.
             )doc")
         .def_property_readonly(
+            "candidate_frontier", &Search::get_candidate_frontier,
+            "Read-only property alias for :meth:`get_candidate_frontier`.")
+        .def_property_readonly(
             "searched_nsamps", &Search::get_searched_nsamps,
             "FDMT output samples [0, n) searched by every row so far (after "
             ":meth:`drain`, the whole stream; for ``chan_dm != 0`` this is the "
@@ -474,6 +477,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def_readonly("usage", &FDMTBoxcarMemoryEstimate::usage)
         .def_readonly("chunk_nsamps", &FDMTBoxcarMemoryEstimate::chunk_nsamps)
         .def_readonly("search_path", &FDMTBoxcarMemoryEstimate::search_path)
+        .def_readonly("selected_path", &FDMTBoxcarMemoryEstimate::selected_path)
         .def_readonly("search_latency",
                       &FDMTBoxcarMemoryEstimate::search_latency)
         .def_readonly("max_memory_bytes",
@@ -485,9 +489,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def("__repr__", [](const FDMTBoxcarMemoryEstimate& e) {
             return fmt::format(
                 "FDMTBoxcarMemoryEstimate(total={}, chunk_nsamps={}, "
-                "search_latency={}, search_path='{}', max_memory_bytes={})",
+                "search_latency={}, selected_path='{}', max_memory_bytes={})",
                 e.usage.total(), e.chunk_nsamps, e.search_latency,
-                e.search_path, e.max_memory_bytes);
+                e.selected_path, e.max_memory_bytes);
         });
     mod.def("generate_box_width_trials", &plans::generate_box_width_trials,
             "max_width"_a, "wtsp"_a = 2.0F, R"doc(
@@ -655,7 +659,18 @@ void bind_fdmt_boxcar(py::module_& mod) {
             "waterfall"_a.noconvert(), "kill_mask"_a = py::none(),
             py::kw_only(), "state"_a                 = py::none(),
             R"doc(
-            Search one block and return its candidates.
+            Search one block and return its candidates (:class:`BoxcarResult`).
+
+            ``waterfall`` is a C-contiguous NumPy or device array (GPU
+            backends, read on keyword-only ``stream``): float32
+            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, or packed
+            uint8 ``(nchans, ceil(nsamps * nbits / 8))`` when
+            ``config.input_nbits != 32``. Optional ``kill_mask`` (host 1-D
+            bool/integer of ``nchans``, 0 = killed) is ANDed with the
+            constructor mask for this block. On GPU backends this blocks
+            until candidates are copied to the host. Pass keyword-only
+            ``state`` (:class:`BeamState`, requires ``nbeams=1``) to run
+            against external per-beam state.
             )doc")
         .def(
             "drain",
@@ -677,7 +692,14 @@ void bind_fdmt_boxcar(py::module_& mod) {
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
             "kill_mask"_a = py::none(), "state"_a = py::none(),
             R"doc(
-            End of stream with a short last block.
+            End of stream with a short last block: ``tail`` is a whole block
+            (as :meth:`execute`, NumPy or device array) whose first
+            ``n_tail`` samples per channel are data; the rest is padding,
+            read as zero signal and never searched. Searches them and drains
+            as :meth:`drain`: :attr:`searched_nsamps` ends at the tail's
+            ``n_tail``-th sample and no candidate reaches past it. Optional
+            ``kill_mask`` applies to this block; keyword-only ``state``
+            drains an external :class:`BeamState`.
             )doc")
         .def(
             "drain",
@@ -922,7 +944,16 @@ void bind_fdmt_boxcar(py::module_& mod) {
             },
             "waterfall"_a.noconvert(), py::kw_only(), "state"_a = py::none(),
             R"doc(
-            Search one block and return its candidates.
+            Search one block and return its candidates (:class:`BoxcarResult`).
+
+            ``waterfall`` is a C-contiguous NumPy or device array (GPU
+            backends, read on keyword-only ``stream``): float32
+            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, or packed
+            uint8 ``(nchans, ceil(nsamps * nbits / 8))`` when
+            ``config.input_nbits != 32``. On GPU backends this blocks until
+            candidates are copied to the host. Pass keyword-only ``state``
+            (:class:`BeamState`, requires ``nbeams=1``) to run against
+            external per-beam state.
             )doc")
         .def(
             "execute",
@@ -957,7 +988,18 @@ void bind_fdmt_boxcar(py::module_& mod) {
                 });
             },
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
-            "state"_a = py::none(), "End of stream with a short last block.")
+            "state"_a = py::none(),
+            R"doc(
+            End of stream with a short last block: ``tail`` is a whole block
+            (as :meth:`execute`, NumPy or device array) whose first
+            ``n_tail`` samples per channel are data; the rest is padding,
+            read as zero signal and never searched. Searches them, then
+            drains as :meth:`drain`: :attr:`searched_nsamps` ends at the
+            tail's ``n_tail``-th sample and no candidate reaches past it.
+            Device tails are read on keyword-only ``stream``; the result is
+            on the host. Pass keyword-only ``state`` to drain an external
+            :class:`BeamState`.
+            )doc")
         .def(
             "drain",
             [](FDMTFFTBoxcar& search, const DeviceArray& tail, SizeType n_tail,

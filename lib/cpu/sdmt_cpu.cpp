@@ -110,8 +110,6 @@ public:
         const auto ntd      = (m_t.ndm + tdm - 1) / tdm;
         const auto nunits   = nb * ntt * ntd;
         const auto ndm      = m_t.ndm;
-        const bool coarse_beams =
-            m_nthreads > 1 && nb >= static_cast<SizeType>(m_nthreads);
 
 #pragma omp parallel num_threads(m_nthreads)
         {
@@ -226,18 +224,22 @@ public:
                     }
                 }
             };
-            if (coarse_beams) {
-                const SizeType per_beam = ntt * ntd;
-#pragma omp for schedule(static)
-                for (SizeType beam = 0; beam < nb; ++beam) {
+            const SizeType per_beam = ntt * ntd;
+            const SizeType nc =
+                m_nthreads > 1 ? nb - (nb % static_cast<SizeType>(m_nthreads))
+                               : 0;
+            if (nc > 0) {
+#pragma omp for schedule(static) nowait
+                for (SizeType beam = 0; beam < nc; ++beam) {
                     const SizeType u0 = beam * per_beam;
                     for (SizeType u = u0; u < u0 + per_beam; ++u) {
                         run_unit(u);
                     }
                 }
-            } else {
+            }
+            if (nc < nb) {
 #pragma omp for schedule(dynamic, 1)
-                for (SizeType u = 0; u < nunits; ++u) {
+                for (SizeType u = nc * per_beam; u < nunits; ++u) {
                     run_unit(u);
                 }
             }
@@ -736,6 +738,11 @@ private:
 std::unique_ptr<detail::DDMTEngine>
 detail::make_sdmt_cpu(const plans::DDMTPlan& plan,
                       const detail::DDMTEngineConfig& cfg) {
+    if (!cfg.defer_allocation && cfg.max_memory_bytes > 0) {
+        auto probe             = cfg;
+        probe.defer_allocation = true;
+        static_cast<void>(ddmt_cpu::CpuEngine<SharedSumAlgo>(plan, probe));
+    }
     return std::make_unique<ddmt_cpu::CpuEngine<SharedSumAlgo>>(plan, cfg);
 }
 

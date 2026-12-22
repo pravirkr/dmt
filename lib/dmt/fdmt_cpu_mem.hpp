@@ -47,7 +47,7 @@ public:
     void assign(SizeType n, int nthreads) {
         std::free(m_data); // NOLINT
         m_data = nullptr;
-        m_size = n;
+        m_size = 0;
         if (n == 0) {
             return;
         }
@@ -58,6 +58,7 @@ public:
         if (m_data == nullptr) {
             throw std::bad_alloc();
         }
+        m_size = n;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         ::madvise(m_data, bytes, MADV_HUGEPAGE); // a hint; failure is harmless
 #endif

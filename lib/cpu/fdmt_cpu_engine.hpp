@@ -359,9 +359,17 @@ public:
     void load_history(std::span<const float> in) override;
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] SizeType stepper_state_bytes() const noexcept override {
+        if (m_skew || m_chunk < m_plan.get_nsamps()) {
+            return 0;
+        }
+        const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
+        return need > m_planned.state ? need - m_planned.state : SizeType{0};
+    }
     [[nodiscard]] detail::BeamScalars
     default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream s) override;
@@ -431,6 +439,9 @@ private:
     /// Stream position of the last loaded history (0 after reset_history());
     /// the saved position is this plus m_stream_pos.
     uint64_t m_hist_pos_base{0};
+    /// Stream position until which earlier input of each width {1,2,4,8,16,32}
+    /// may still be read from valid-mode tree history (P0-3).
+    std::array<uint64_t, 6> m_width_until{};
     FDMTLargeArray<uint64_t> m_integer_history;
     FDMTLargeArray<uint32_t> m_integer32_history;
 
@@ -472,6 +483,7 @@ private:
         SizeType workspace{0};    ///< m_workspace bytes
     } m_planned;
     bool m_allocated{false};
+    SizeType m_max_memory{0};
 
     // Current block / chunk.
     std::vector<LevelBuf> m_levels;
@@ -523,9 +535,67 @@ private:
     [[nodiscard]] FDMTInput packed_input(std::span<const uint8_t> packed,
                                          SizeType nbits);
 
+    static constexpr SizeType width_slot(SizeType nbits) noexcept {
+        switch (nbits) {
+        case 1:
+            return 0;
+        case 2:
+            return 1;
+        case 4:
+            return 2;
+        case 8:
+            return 3;
+        case 16:
+            return 4;
+        default:
+            return 5;
+        }
+    }
+
+    static constexpr SizeType slot_nbits(SizeType slot) noexcept {
+        constexpr SizeType kWidths[6] = {1, 2, 4, 8, 16, 32};
+        return kWidths[slot];
+    }
+
+    [[nodiscard]] uint64_t wide_reach() const noexcept {
+        const auto dmax = static_cast<uint64_t>(std::max<int64_t>(
+            std::abs(static_cast<int64_t>(m_plan.get_dt_max())),
+            std::abs(static_cast<int64_t>(m_plan.get_dt_min()))));
+        const uint64_t sm =
+            m_plan.get_nchans() > 0
+                ? static_cast<uint64_t>(m_plan.get_history_size() /
+                                        m_plan.get_nchans())
+                : 0ULL;
+        return dmax + sm + 1ULL;
+    }
+
+    [[nodiscard]] SizeType effective_nbits(SizeType nbits) const noexcept {
+        SizeType eff = nbits;
+        if (m_mode == FDMTMode::kValid) {
+            const auto pos = static_cast<uint64_t>(m_stream_pos);
+            for (SizeType s = 0; s < m_width_until.size(); ++s) {
+                if (pos < m_width_until[s]) {
+                    eff = std::max(eff, slot_nbits(s));
+                }
+            }
+        }
+        return eff;
+    }
+
+    void note_input_width(SizeType nbits, uint64_t block_end) noexcept {
+        if (m_mode == FDMTMode::kValid) {
+            auto& u = m_width_until[width_slot(nbits)];
+            u       = std::max(u, block_end + wide_reach());
+        }
+    }
+
     [[nodiscard]] const std::vector<Elem>&
     packed_levels(SizeType nbits) const noexcept {
-        return m_int_tree ? m_int_levels[nbits] : m_float_levels;
+        if (!m_int_tree) {
+            return m_float_levels;
+        }
+        const SizeType eff = effective_nbits(nbits);
+        return eff >= 32 ? m_float_levels : m_int_levels[eff];
     }
 
     void check_dmt_size(std::span<float> dmt) const;

@@ -235,11 +235,14 @@ private:
     }
 
     void pin_buffers() {
-        if (m_done[0] != nullptr) {
+        if (m_done[kBuffers - 1] != nullptr) {
             return;
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
         for (int b = 0; b < kBuffers; ++b) {
+            if (m_done[b] != nullptr) {
+                continue;
+            }
             m_pin[b].reserve(kChunkBytes);
             gpu_utils::check_gpu_call(
                 cudaEventCreateWithFlags(&m_done[b], cudaEventDisableTiming),

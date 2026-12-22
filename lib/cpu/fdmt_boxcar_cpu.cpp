@@ -517,18 +517,23 @@ void FDMTBoxcarCpuEngine::enable_block_noise(
     m_noise_ring.enable(ring_needed, ring_size, m_kill_runs);
     // Packed per-width peaks rank by S/N from now on: give the open ones
     // theirs (the constructor's tables so far).
-    if (packed &&
-        m_config.peak_mode == PeakFindingMode::kContiguousPeakPerWidth) {
-        const SizeType nrows = m_rows.size();
-        for (SizeType idx = 0; idx < m_peaks.size(); ++idx) {
-            auto& peak = m_peaks[idx];
-            if (peak.open) {
-                const SizeType i =
-                    (((idx / m_peak_count) % nrows) * m_filters) + peak.filter;
-                peak.snr = static_cast<float>(
-                    (static_cast<double>(peak.raw_sum) - m_integer_means[i]) *
-                    m_integer_scales[i]);
-            }
+    rescore_open_peaks({});
+}
+
+void FDMTBoxcarCpuEngine::rescore_open_peaks(Stream /*stream*/) {
+    if (m_config.input_nbits == 32 ||
+        m_config.peak_mode != PeakFindingMode::kContiguousPeakPerWidth) {
+        return;
+    }
+    const SizeType nrows = m_rows.size();
+    for (SizeType idx = 0; idx < m_peaks.size(); ++idx) {
+        auto& peak = m_peaks[idx];
+        if (peak.open) {
+            const SizeType i =
+                (((idx / m_peak_count) % nrows) * m_filters) + peak.filter;
+            peak.snr = static_cast<float>(
+                (static_cast<double>(peak.raw_sum) - m_integer_means[i]) *
+                m_integer_scales[i]);
         }
     }
 }
@@ -610,6 +615,10 @@ uint64_t FDMTBoxcarCpuEngine::beam_state_layout_hash() const noexcept {
     h.mix_u64(m_any_edge_lag ? 1ULL : 0ULL);
     h.mix_u64(beam_state_bytes());
     return h.h;
+}
+
+void FDMTBoxcarCpuEngine::validate_beam_scalars(const BeamScalars& sc) const {
+    m_driver->validate_beam_scalars(sc);
 }
 
 void FDMTBoxcarCpuEngine::import_beam_state(const void* src,
@@ -784,7 +793,8 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCpuEngine::memory_usage() const noexcept {
     const SizeType kadane_work =
         ((m_deferred.size(m_tile_f32) + m_deferred.size(m_thread_cuts)) *
          sizeof(float)) +
-        (m_deferred.size(m_tile_u32) * sizeof(uint32_t));
+        ((m_deferred.size(m_tile_u32) + m_deferred.size(m_hit_masks)) *
+         sizeof(uint32_t));
     return {
         .plan      = fdmt.plan + plan_bytes,
         .state     = fdmt.state,

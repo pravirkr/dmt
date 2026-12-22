@@ -131,8 +131,7 @@ public:
                         bool mark_ended,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        m_beam_latch.enter_external(fmt::format("FDMT::{}", where),
-                                    m_cfg.nbeams);
+        require_single_beam(where);
         const bool is_gpu = !on_cpu();
         detail::BeamBatchGuard guard(states, beam_layout_id(),
                                      is_gpu ? m_cfg.exec.device : -1, is_gpu,
@@ -145,6 +144,8 @@ public:
                     where, i));
             }
         }
+        m_beam_latch.enter_external(fmt::format("FDMT::{}", where),
+                                    m_cfg.nbeams);
         if (states.empty()) {
             return;
         }
@@ -377,7 +378,8 @@ FDMTMemoryEstimate make_fdmt_estimate(const plans::FDMTPlan& plan,
                          .chunk_nsamps     = engine.get_chunk_nsamps(),
                          .selected_path    = engine.selected_path(),
                          .max_memory_bytes = max_memory_bytes,
-                         .beam_state_bytes = engine.beam_state_bytes()};
+                         .beam_state_bytes = engine.beam_state_bytes(),
+                         .stepper_state    = engine.stepper_state_bytes()};
     if (exec.backend != Backend::kCPU) {
         const SizeType beam_dmt = plan.get_dmt_size() * sizeof(float);
         e.host_staging =
@@ -466,6 +468,12 @@ FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
     }
     SizeType lo = failed + 1;
     SizeType hi = budget;
+    // On CPU, candidate sizes do not depend on the budget, so the first
+    // probe's returned `needed` is already the exact minimum across all
+    // candidates; skip the ~30-step bisection.
+    if (exec.backend == Backend::kCPU) {
+        lo = hi;
+    }
     while (lo < hi) {
         const SizeType mid   = lo + ((hi - lo) / 2);
         cfg.max_memory_bytes = mid;
@@ -864,14 +872,17 @@ SizeType FDMT::history_state_size() const noexcept {
 }
 void FDMT::save_history(std::span<float> out) const {
     m_impl->check_open("save_history");
+    m_impl->m_beam_latch.check_not_external("FDMT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void FDMT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
     m_impl->m_ended = false;
+    m_impl->m_beam_latch.on_load_history();
 }
 void FDMT::save_history(DeviceSpan<float> out, Stream stream) const {
     m_impl->check_open("save_history");
+    m_impl->m_beam_latch.check_not_external("FDMT::save_history");
     m_impl->check_device(out, "FDMT::save_history");
     m_impl->m_engine->save_history(out, stream);
 }
@@ -879,6 +890,7 @@ void FDMT::load_history(DeviceSpan<const float> in, Stream stream) {
     m_impl->check_device(in, "FDMT::load_history");
     m_impl->m_engine->load_history(in, stream);
     m_impl->m_ended = false;
+    m_impl->m_beam_latch.on_load_history();
 }
 
 SizeType FDMT::beam_state_bytes() const noexcept {
@@ -915,9 +927,12 @@ BeamState FDMT::load_beam_state(std::span<const std::byte> data,
                                 std::optional<BeamStorage> storage) const {
     m_impl->require_single_beam("load_beam_state");
     const auto st = detail::resolve_beam_storage(storage, backend(), "FDMT");
-    return detail::load_beam_state_impl(
+    auto state    = detail::load_beam_state_impl(
         data, detail::BeamEngineKind::kFDMT, m_impl->beam_layout_id(),
         m_impl->m_engine->beam_state_bytes(), st, device(), "FDMT");
+    m_impl->m_engine->validate_beam_scalars(
+        detail::BeamStateAccess::get(state)->scalars);
+    return state;
 }
 
 void FDMT::reset_history(BeamState& state) {

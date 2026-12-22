@@ -299,6 +299,10 @@ public:
     [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
         return 0;
     }
+    /// Extra state bytes the first multi-beam stepper reset() would add.
+    [[nodiscard]] virtual SizeType stepper_state_bytes() const noexcept {
+        return 0;
+    }
     [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
         return {};
     }
@@ -306,6 +310,7 @@ public:
         return 0;
     }
     [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}
@@ -422,6 +427,7 @@ public:
         return 0;
     }
     [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}
@@ -521,6 +527,7 @@ public:
         return 0;
     }
     [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}
@@ -720,6 +727,7 @@ public:
         return 0;
     }
     [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
     virtual void import_beam_state(const void* /*src*/,
                                    const BeamScalars& /*sc*/,
                                    Stream /*s*/) {}

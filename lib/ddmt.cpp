@@ -127,12 +127,13 @@ public:
                         SizeType nsamps,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        m_beam_latch.enter_external(fmt::format("{}::{}", engine_name(), where),
-                                    m_cfg.nbeams);
+        require_single_beam(where);
         const bool is_gpu = (m_cfg.exec.backend != Backend::kCPU);
         detail::BeamBatchGuard guard(
             states, beam_layout_id(), is_gpu ? m_cfg.exec.device : -1, is_gpu,
             fmt::format("{}::{}", engine_name(), where));
+        m_beam_latch.enter_external(fmt::format("{}::{}", engine_name(), where),
+                                    m_cfg.nbeams);
         if (states.empty()) {
             return;
         }
@@ -175,7 +176,13 @@ public:
         if (states.empty()) {
             return;
         }
-        const auto tag       = fmt::format("{}::{}", engine_name(), method);
+        const auto tag = fmt::format("{}::{}", engine_name(), method);
+        for (SizeType i = 0; i < states.size(); ++i) {
+            if (states[i] == nullptr) {
+                throw std::invalid_argument(
+                    fmt::format("{}: beam state {} is null or empty", tag, i));
+            }
+        }
         const SizeType n_out = owner.get_output_nsamps(*states[0], nsamps);
         for (SizeType i = 1; i < states.size(); ++i) {
             const SizeType cur = owner.get_output_nsamps(*states[i], nsamps);
@@ -302,7 +309,20 @@ DDMTMemoryEstimate DDMT::estimate_memory(const plans::DDMTPlan& plan,
     e.beam_state_bytes = impl.m_engine->beam_state_bytes();
     e.beam_swap_slots_bytes =
         (exec.backend != Backend::kCPU) ? (2 * e.beam_state_bytes) : 0;
+    e.selected_path = impl.m_engine->selected_path();
     return e;
+}
+
+DDMTMemoryEstimate DDMT::estimate_minimum_memory(const plans::DDMTPlan& plan,
+                                                 SizeType nsamps,
+                                                 Exec exec,
+                                                 SizeType nbeams) {
+    const auto e0 =
+        estimate_memory(plan, nsamps, exec, nbeams, 0, EngineKind::kDirect, 0);
+    const SizeType min_bytes = e0.usage.total();
+    return min_bytes > 0 ? estimate_memory(plan, nsamps, exec, nbeams, 0,
+                                           EngineKind::kDirect, min_bytes)
+                         : e0;
 }
 
 DDMT::~DDMT()                                = default;
@@ -433,26 +453,34 @@ SizeType DDMT::history_state_size() const noexcept {
 }
 
 void DDMT::save_history(std::span<float> out) const {
+    m_impl->m_beam_latch.check_not_external(
+        fmt::format("{}::save_history", m_impl->engine_name()));
     m_impl->m_engine->save_history(out);
 }
 void DDMT::save_history(std::span<uint8_t> out) const {
+    m_impl->m_beam_latch.check_not_external(
+        fmt::format("{}::save_history", m_impl->engine_name()));
     m_impl->m_engine->save_history(out);
 }
 void DDMT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
+    m_impl->m_beam_latch.on_load_history();
 }
 void DDMT::load_history(std::span<const uint8_t> in) {
     m_impl->m_engine->load_history(in);
+    m_impl->m_beam_latch.on_load_history();
 }
 void DDMT::save_history(DeviceSpan<float> d_out, Stream stream) const {
     const auto* tag =
         m_impl->m_shared_sums ? "SDMT::save_history" : "DDMT::save_history";
+    m_impl->m_beam_latch.check_not_external(tag);
     m_impl->check_device(d_out, tag);
     m_impl->m_engine->save_history(d_out, stream);
 }
 void DDMT::save_history(DeviceSpan<uint8_t> d_out, Stream stream) const {
     const auto* tag =
         m_impl->m_shared_sums ? "SDMT::save_history" : "DDMT::save_history";
+    m_impl->m_beam_latch.check_not_external(tag);
     m_impl->check_device(d_out, tag);
     m_impl->m_engine->save_history(d_out, stream);
 }
@@ -461,12 +489,14 @@ void DDMT::load_history(DeviceSpan<const float> d_in, Stream stream) {
         m_impl->m_shared_sums ? "SDMT::load_history" : "DDMT::load_history";
     m_impl->check_device(d_in, tag);
     m_impl->m_engine->load_history(d_in, stream);
+    m_impl->m_beam_latch.on_load_history();
 }
 void DDMT::load_history(DeviceSpan<const uint8_t> d_in, Stream stream) {
     const auto* tag =
         m_impl->m_shared_sums ? "SDMT::load_history" : "DDMT::load_history";
     m_impl->check_device(d_in, tag);
     m_impl->m_engine->load_history(d_in, stream);
+    m_impl->m_beam_latch.on_load_history();
 }
 
 SizeType DDMT::beam_state_bytes() const noexcept {
@@ -507,10 +537,13 @@ BeamState DDMT::load_beam_state(std::span<const std::byte> data,
     m_impl->require_single_beam("load_beam_state");
     const auto st =
         detail::resolve_beam_storage(storage, backend(), m_impl->engine_name());
-    return detail::load_beam_state_impl(data, m_impl->beam_kind(),
-                                        m_impl->beam_layout_id(),
-                                        m_impl->m_engine->beam_state_bytes(),
-                                        st, device(), m_impl->engine_name());
+    auto state = detail::load_beam_state_impl(
+        data, m_impl->beam_kind(), m_impl->beam_layout_id(),
+        m_impl->m_engine->beam_state_bytes(), st, device(),
+        m_impl->engine_name());
+    m_impl->m_engine->validate_beam_scalars(
+        detail::BeamStateAccess::get(state)->scalars);
+    return state;
 }
 
 void DDMT::reset_history(BeamState& state) {

@@ -1052,10 +1052,11 @@ void FDMTCudaEngine::execute(std::span<const uint8_t> waterfall_h,
     ensure_host_staging(wf_beam, dmt_beam, /*packed=*/true);
     const bool float_hist_in_reach =
         resolve_direct_nonpacked_f32(m_host.stream());
-    const auto& types =
-        (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
-            ? m_int_levels[nbits]
-            : m_float_levels;
+    const SizeType eff_nbits = effective_nbits_at(m_next_pos, nbits);
+    const auto& types        = (m_int_tree && !(m_direct && m_direct->skewed) &&
+                                !float_hist_in_reach && eff_nbits < 32)
+                                   ? m_int_levels[eff_nbits]
+                                   : m_float_levels;
     const FDMTInputPacked probe{
         .data = nullptr, .row_bytes = 0, .nbits = static_cast<int>(nbits)};
     if (!use_direct(probe, types)) {
@@ -1118,10 +1119,11 @@ void FDMTCudaEngine::execute_d(cuda::std::span<const uint8_t> waterfall_d,
     const SizeType wf_beam         = m_plan.get_nchans() * row_bytes;
     const SizeType dmt_beam        = m_plan.get_dmt_size();
     const bool float_hist_in_reach = resolve_direct_nonpacked_f32(stream);
-    const auto& types =
-        (m_int_tree && !(m_direct && m_direct->skewed) && !float_hist_in_reach)
-            ? m_int_levels[nbits]
-            : m_float_levels;
+    const SizeType eff_nbits       = effective_nbits_at(m_next_pos, nbits);
+    const auto& types = (m_int_tree && !(m_direct && m_direct->skewed) &&
+                         !float_hist_in_reach && eff_nbits < 32)
+                            ? m_int_levels[eff_nbits]
+                            : m_float_levels;
     const FDMTInputPacked probe{
         .data = nullptr, .row_bytes = 0, .nbits = static_cast<int>(nbits)};
     if (!use_direct(probe, types)) {
@@ -1197,9 +1199,10 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
     check_root_output();
     check_stepper_block();
     check_inputs(waterfall_h.size(), dmt_h.size());
+    const auto out_h = dmt_h.first(m_nbeams * m_plan.get_dmt_size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    ensure_host_staging(waterfall_h.size_bytes(), dmt_h.size(),
+    ensure_host_staging(waterfall_h.size_bytes(), out_h.size(),
                         /*packed=*/false);
     stage_to_device(m_stage_wf_f32_d, waterfall_h);
     reset_impl(cuda::std::span<const float>(
@@ -1208,7 +1211,7 @@ void FDMTCudaEngine::reset(std::span<const float> waterfall_h,
                stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
                               "FDMT (" DMT_GPU_NAME "): reset");
-    m_host_dmt = dmt_h;
+    m_host_dmt = out_h;
 }
 
 void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
@@ -1217,9 +1220,10 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
     check_root_output();
     check_stepper_block();
     check_packed_inputs(waterfall_h.size(), nbits, dmt_h.size());
+    const auto out_h = dmt_h.first(m_nbeams * m_plan.get_dmt_size());
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    ensure_host_staging(waterfall_h.size_bytes(), dmt_h.size(),
+    ensure_host_staging(waterfall_h.size_bytes(), out_h.size(),
                         /*packed=*/true);
     stage_to_device(m_stage_wf_packed_d, waterfall_h);
     reset_impl(cuda::std::span<const uint8_t>(
@@ -1228,7 +1232,7 @@ void FDMTCudaEngine::reset(std::span<const uint8_t> waterfall_h,
                nbits, stage_dmt_span(), m_host.stream());
     gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
                               "FDMT (" DMT_GPU_NAME "): reset");
-    m_host_dmt = dmt_h;
+    m_host_dmt = out_h;
 }
 
 void FDMTCudaEngine::check_stepper_block() const {
@@ -1264,8 +1268,11 @@ void FDMTCudaEngine::reset_impl(cuda::std::span<const uint8_t> d_waterfall,
     const FDMTInputPacked input{.data      = d_waterfall.data(),
                                 .row_bytes = static_cast<int>(row_bytes),
                                 .nbits     = static_cast<int>(nbits)};
-    start(input, m_int_tree ? m_int_levels[nbits] : m_float_levels,
-          d_dmt.data(), m_plan.get_nsamps(), stream, /*fuse=*/false);
+    const SizeType eff_nbits = effective_nbits_at(m_next_pos, nbits);
+    const auto& types = (m_int_tree && eff_nbits < 32) ? m_int_levels[eff_nbits]
+                                                       : m_float_levels;
+    start(input, types, d_dmt.data(), m_plan.get_nsamps(), stream,
+          /*fuse=*/false);
 }
 
 void FDMTCudaEngine::reset_impl(cuda::std::span<const float> d_waterfall,
@@ -1666,6 +1673,13 @@ void FDMTCudaEngine::start(const Input& input,
             initialise_device<Input, T0>(
                 input, reinterpret_cast<T0*>(m_levels_d[0].base), stream);
         });
+    }
+    if (m_mode == FDMTMode::kValid) {
+        if constexpr (detail::kFDMTPackedInput<Input>) {
+            note_input_width(static_cast<SizeType>(input.nbits), m_next_pos);
+        } else {
+            note_input_width(32, m_next_pos);
+        }
     }
     if (m_mode == FDMTMode::kValid && m_direct) {
         if constexpr (!detail::kFDMTPackedInput<Input>) {

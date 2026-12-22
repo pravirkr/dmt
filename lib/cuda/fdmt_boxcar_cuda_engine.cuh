@@ -1339,6 +1339,7 @@ public:
     [[nodiscard]] SizeType block_noise_host_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
+    void rescore_open_peaks(Stream queue) override;
     void push_block_noise(BlockNoise entry) override;
     void drop_block_noise() noexcept override;
     [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
@@ -1358,6 +1359,7 @@ public:
     [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
     [[nodiscard]] Stream beam_host_stream() noexcept override { return {}; }
+    void validate_beam_scalars(const BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const BeamScalars& sc,
                            Stream s) override;
@@ -1769,7 +1771,7 @@ private:
     }
     cudaStream_t util_stream();
 
-    gpu_utils::DeviceWorkFence m_work;
+    mutable gpu_utils::DeviceWorkFence m_work;
     cudaStream_t m_util_stream = nullptr;
     uint64_t m_position        = 0;
     uint64_t m_search_stop     = UINT64_MAX; // drain(): end of stream

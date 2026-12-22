@@ -572,9 +572,11 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
     if (sb_nrows == 0 || t0 >= n_total) {
         return;
     }
-    const int n           = min(kDirectTile, n_total - t0);
-    const int width       = sb_span + n + 1;
-    const int cpass       = min(sb_nc, max(1, smem_elems / width));
+    const int n     = min(kDirectTile, n_total - t0);
+    const int width = sb_span + n + 1;
+    // The leaf loop always reads a full kDirectTile window regardless of n.
+    const int cpass =
+        min(sb_nc, max(1, (smem_elems - (kDirectTile - n)) / width));
     const int lane        = static_cast<int>(threadIdx.x) % kWarp;
     const int warp        = static_cast<int>(threadIdx.x) / kWarp;
     const int64_t pos_end = static_cast<int64_t>(pos) + active;
@@ -979,14 +981,14 @@ __global__ __launch_bounds__(256) void kernel_direct_top_target(
  * kernel_direct_rebuild_history does for the low levels).
  */
 template <typename TRing>
-__global__ void kernel_promote_top_ring(const TRing* __restrict__ src,
-                                        float* __restrict__ dst,
-                                        int64_t n,
-                                        float unit) {
-    const int64_t i =
+__global__ void kernel_promote_top_ring(
+    const TRing* src, float* dst, int64_t start, int64_t count, float unit) {
+    const int64_t tid =
         (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    if (i < n) {
-        dst[i] = static_cast<float>(src[i]) * unit;
+    if (tid < count) {
+        const int64_t i = start + tid;
+        const TRing v   = src[i];
+        dst[i]          = static_cast<float>(v) * unit;
     }
 }
 
