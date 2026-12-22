@@ -17,10 +17,11 @@ input (see below), and it supports the subband search
 The streaming tree ([streaming and history](streaming_and_history.md))
 keeps, at every merge, the last `delay` samples of its head input, so the
 tree history is the sum of all merge delays (`plan.tree_history_size`). On a
-dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on the
-Levin grids as trials $\times \Delta t_{\max}$: 9.4 GiB for the
-`parkes_uwl` preset ($\Delta t_{\max} = 253\,891$, 4749 trials), doubled on
-a GPU. The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
+dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on
+piecewise grids as trials $\times \Delta t_{\max}$ (e.g. 9.4 GiB on an
+earlier Levin `parkes_uwl` grid with $\Delta t_{\max} = 253\,891$, 4749
+trials, and even larger on the current 12 002-trial `parkes_uwl` preset with
+$\Delta t_{\max} = 253\,706$, doubled on a GPU). The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
 chunk 1024 and 8.0 GiB at 4096 (CPU, 8 threads; `FDMT.estimate_memory`).
 The standard streaming tree therefore does not fit a 10 GiB budget on
 `parkes_uwl` at any chunk length.
@@ -112,8 +113,8 @@ rounding (measured: within $1.5 \times 10^{-7}$ of the output scale on the
 
 ## Window spreads
 
-Largest and mean spread per level, in samples, for the benchmark presets
-(DM 0–2000 on the piecewise Levin grid):
+Largest and mean spread per level, in samples, for an earlier Levin grid
+(DM 0–2000):
 
 | level | `cryopaf_lband` (Δt 8877) | `meerkat_lband` (Δt 13 876) | `parkes_uwl` (Δt 253 891) |
 | ---: | ---: | ---: | ---: |
@@ -227,7 +228,7 @@ float and packed, CPU and GPU.
   one engine rejects a run whose shortest chunk does not fit, else a
   bisection finds its longest fitting chunk (one to about five engines in
   all). Full-band searches and plain `FDMT` keep the automatic chunk
-  (queried device L2 cache target, else 1024) and halve it while over budget.
+  (fixed 96 MiB cache-target chunk, else 1024) and halve it while over budget.
 - **FDMTBoxcar** gives the FDMT the budget minus its own carry, peak,
   candidate and threshold buffers, and halves an automatic chunk again if
   the measured total is still over.
@@ -236,7 +237,7 @@ float and packed, CPU and GPU.
   FDMT / FDMTBoxcar (mode="valid", max_memory_bytes)
      │
      ├── Tree path (default when state + tree history fit budget)
-     │     ├── GPU: L2-sized chunk -> narrow u8/u16 tree intermediates
+     │     ├── GPU: cache-target chunk -> narrow u8/u16 tree intermediates
      │     │        + direct low levels (DirectFloat2 / u32) + direct top
      │     └── CPU: fused time-tiled tree + SIMD/SWAR sub-byte unpack
      │
@@ -248,59 +249,25 @@ float and packed, CPU and GPU.
            └── Zero-copy kill mask via set_search_keep (nbeams * nchans B)
 ```
 
-## Memory
+## Memory and throughput
 
-`parkes_uwl` (32768-sample blocks, DM 0–2000, 12 002 trials, `max_snr_loss = 0.10`),
-FDMTBoxcar with boxcars to 100 ms at wtsp 1.5, default budget (10 GiB);
-working memory is `get_memory_usage().total()` plus the input block
-(GiB = $2^{30}$ bytes, so it includes host tables and the input block outside
-the 10 GiB device budget), from the boxcar suite (`parkes_uwl/plots/summary.md`):
-
-| search | backend | chunk | path | working memory | peak |
-| :--- | :--- | ---: | :--- | ---: | ---: |
-| depth 4, uint8 | CPU, 8 threads | 4096 | skewed | 9.6 GiB | 9.7 GiB |
-| depth 4, float32 | CPU, 8 threads | 256 | skewed | 10.8 GiB | 11.0 GiB |
-| full band, uint8 | GPU | 2048 | skewed, direct top | 4.6 GiB | 4.2 GiB |
-| full band, float32 | GPU | 2048 | skewed, direct top | 5.3 GiB | 4.9 GiB |
-| depth 4, uint8 | GPU | 2048 | skewed, windowed top | 9.5 GiB | 8.9 GiB |
-| depth 4, float32 | GPU | 512 | skewed, windowed top | 10.7 GiB | 10.2 GiB |
-
-Both the GPU direct path and the CPU tree path for the depth-4 searches
-exceed the 10 GiB default budget here, so both backends automatically
-select the skewed-window path; raising `max_memory_bytes` switches back
-to the zero-latency direct / tree paths when enough memory is available.
-`estimate_memory()` reports the breakdown, with streaming history
-(`usage.history`) dominating the footprint.
-
-## Throughput
-
-`parkes_uwl`, FDMTBoxcar, steady-state streaming after warm-up (AMD EPYC
-9654 with 8 threads one per CCD; NVIDIA RTX 6000 Ada, device-resident), from
-the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
-
-| search | GPU | CPU, 8 threads |
-| :--- | ---: | ---: |
-| full band, uint8 | 0.54 s per block (3.89× real time) | – |
-| full band, float32 | 0.59 s (3.58×) | – |
-| depth 4, uint8 | 1.22 s (1.72×) | 4.70 s (0.45×) |
-| depth 4, float32 | 3.84 s (0.55×) | 20.87 s (0.10×) |
-
-(The suite does not time the CPU full-band search.)
-
-The GPU searches depth 4 at the native 64 µs faster than real time within
-10 GiB on 8-bit input (1.72×); float32 input needs 512-sample chunks and runs
-at 0.55× real time. The CPU
-does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
-[Benchmarks](../benchmarks.md#parkes-uwl-search) page).
+When the GPU direct path or CPU tree path exceeds the default 10 GiB budget
+(for example on the `parkes_uwl` depth-4 search), both backends automatically
+select the skewed-window path; raising `max_memory_bytes` switches back to the
+zero-latency direct / tree paths when enough memory is available.
+`estimate_memory()` reports the full breakdown, with streaming history
+(`usage.history`) dominating the footprint. See
+[Benchmarks](../benchmarks.md#parkes-uwl-search) for measured `parkes_uwl`
+memory and throughput across backends and time resolutions.
 
 ## Scope and current limits
 
-- **Automatic selection:** valid mode, one beam, automatic fusion (CPU:
+- **Automatic selection:** valid mode, automatic fusion (CPU:
   `fuse_levels != 0`), and for a subband search a depth that leaves the
   leaf and fused levels below the searched ones (CPU: `niters >= depth +
   5`; GPU: `niters >= depth + 5` with the direct levels at 3). Otherwise
   the tree path is taken, and construction throws if it does not fit the
-  budget (for example `nbeams > 1` on `parkes_uwl`).
+  budget.
 - **Stepper:** `reset()` / `advance()` need whole-block chunks, so they are
   not available on the skewed path.
 - **History serialization:** `save_history()` / `load_history()` work on both

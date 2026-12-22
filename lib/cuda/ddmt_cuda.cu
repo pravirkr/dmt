@@ -280,8 +280,9 @@ public:
         gpu_utils::check_gpu_call(
             cudaStreamWaitEvent(m_dtoh_stream, m_hist_ready, 0));
         gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(out.data() + kHdr, hist_cur(), payload * sizeof(T),
-                            cudaMemcpyDeviceToHost, m_dtoh_stream),
+            cudaMemcpyAsync(out.data() + kHdr, m_hist.data(),
+                            payload * sizeof(T), cudaMemcpyDeviceToHost,
+                            m_dtoh_stream),
             fmt::format("{}::save_history D2H copy failed", name()));
         gpu_utils::check_gpu_call(cudaStreamSynchronize(m_dtoh_stream));
     }
@@ -317,7 +318,7 @@ public:
         const SizeType payload = d_out.size() - kHdr;
         if (payload > 0) {
             gpu_utils::check_gpu_call(
-                cudaMemcpyAsync(d_out.data() + kHdr, hist_cur(),
+                cudaMemcpyAsync(d_out.data() + kHdr, m_hist.data(),
                                 payload * sizeof(T), cudaMemcpyDeviceToDevice,
                                 s),
                 fmt::format("{}::save_history D2D copy failed", name()));
@@ -896,10 +897,6 @@ private:
             }
         }
         return with_slab(host_caps_for<NBITS>(nsamps, lo * 8, 1, samp_bytes));
-    }
-
-    [[nodiscard]] const uint8_t* hist_cur() const noexcept {
-        return m_hist.data();
     }
 
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
@@ -1769,7 +1766,6 @@ private:
                   SizeType n_new,
                   DDMTAcc<NBITS>* d_out,
                   cudaStream_t stream) {
-        check_int32_extents(n_new, "execute");
         gpu_utils::check_gpu_call(cudaStreamWaitEvent(stream, m_hist_ready, 0));
         if (n_new == 0) {
             gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, stream));

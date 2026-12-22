@@ -118,7 +118,7 @@ auto-killed by a notch, and not dead in the data
 A block whose live channels differ from the constructor's gets its own noise
 tables. They are computed the first time that set of channels is seen, and
 the last three sets are kept. A new set refills the fine FDMT tree once across
-all widths (typically under a millisecond on large plans). Set
+all widths (a few milliseconds on large plans). Set
 `BoxcarConfig.per_call_masks` to reserve the memory for per-block tables at
 construction.
 
@@ -155,7 +155,7 @@ and the candidates are in host memory.
 
 At high DM and very fine time resolution (`n_p <= 4`, sub-2 µs on GBT 820 MHz),
 each subband's intra-channel dispersion at `dm_min` makes `CohFDMT`'s channel
-FFT length `mbin` exceed the 4096-bin fused GPU kernel limit, falling back to
+FFT length `mbin` exceed the 8192-bin fused GPU kernel limit, falling back to
 cuFFT with multi-GiB spectrum buffers.
 
 `BasebandDechirp` splits the work into two stages:
@@ -191,24 +191,11 @@ per-block `mask=` / `notch=` RFI masks on host or device arrays without leaving
 the GPU; power-of-two `n_v` up to 4096 and `n_v == 1` run in zero-scratch fused
 kernels on the GPU.
 
-## Measured GUPPI 820 MHz runtime matrix
-
-Measured via `bench/scripts/run_suite.py --suite cfdmt_boxcar` on synthetic
-noise in the stitched GBT 820 MHz GUPPI configuration (96 × 2.93 MHz,
-660.84–942.09 MHz, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`, 10 GiB
-budget):
-
-:::{dropdown} Full runtime and memory tables
-:icon: table
-
-```{include} ../../bench/results/cfdmt_boxcar/plots/cfdmt_boxcar_summary.md
-```
-:::
-
 ```{seealso}
 - [Coherent hybrid search](coherent_hybrid.md) for the transform, the DM grid
   and the input formats.
 - [Boxcar search](fdmt_boxcar.md) for the scorer and its settings.
 - [Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt) for
-  benchmark reproduction and machine details.
+  the measured GUPPI 820 MHz runtime matrix, reproduction commands, and machine
+  details.
 ```

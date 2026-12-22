@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -243,8 +242,7 @@ BeamState create_beam_state_impl(BeamEngineKind kind,
                                  const BeamScalars& init_scalars,
                                  std::span<const std::byte> init_aux,
                                  BeamStorage storage,
-                                 int device_id,
-                                 std::string_view /*engine_name*/) {
+                                 int device_id) {
     auto impl           = std::make_unique<BeamStateImpl>();
     impl->engine_kind   = kind;
     impl->layout_id     = layout_id;
@@ -255,6 +253,25 @@ BeamState create_beam_state_impl(BeamEngineKind kind,
     impl->aux_data.assign(init_aux.begin(), init_aux.end());
     impl->allocate_payload(device_id);
     return BeamStateAccess::make(std::move(impl));
+}
+
+std::vector<BeamState>
+create_beam_states_impl(SizeType n,
+                        BeamEngineKind kind,
+                        std::uint64_t layout_id,
+                        SizeType payload_bytes,
+                        const BeamScalars& init_scalars,
+                        std::span<const std::byte> init_aux,
+                        BeamStorage storage,
+                        int device_id) {
+    std::vector<BeamState> out;
+    out.reserve(n);
+    for (SizeType i = 0; i < n; ++i) {
+        out.push_back(create_beam_state_impl(kind, layout_id, payload_bytes,
+                                             init_scalars, init_aux, storage,
+                                             device_id));
+    }
+    return out;
 }
 
 BeamState load_beam_state_impl(std::span<const std::byte> serialized,
@@ -299,8 +316,7 @@ BeamState load_beam_state_impl(std::span<const std::byte> serialized,
             fmt::format("{}::load_beam_state: unknown checkpoint flags 0x{:x}",
                         engine_name, hdr.flags));
     }
-    if (serialized.size() < min_bytes ||
-        serialized.size() - min_bytes < expected_payload_bytes ||
+    if (serialized.size() - min_bytes < expected_payload_bytes ||
         hdr.aux_bytes !=
             (serialized.size() - min_bytes - expected_payload_bytes)) {
         throw std::invalid_argument(fmt::format(

@@ -15,7 +15,6 @@
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_utils.cuh"
 #include "dmt/logging.hpp"
-#include "dmt/planned_vector.hpp"
 
 namespace dmt::utils {
 
@@ -40,10 +39,7 @@ void check_extent(SizeType count, SizeType stride, const char* what) {
 
 } // namespace
 
-// The plan is made at construction (it gives the exact work-area size);
-// inside a planned::DeferScope the work area itself is allocated only when
-// the scope's list is materialised.
-class CUFFTManager::Impl : public planned::PlannedBase {
+class CUFFTManager::Impl {
 public:
     Impl(FFTKind kind,
          SizeType length,
@@ -95,11 +91,7 @@ public:
                        m_workspace_size);
     }
 
-    ~Impl() override {
-        if (m_list != nullptr) {
-            m_list->replace(this, nullptr);
-            m_list = nullptr;
-        }
+    ~Impl() {
         const gpu_utils::ScopedDevice dev(m_device_id,
                                           gpu_utils::ScopedDevice::kNoThrow);
         if (m_has_plan) {
@@ -218,12 +210,7 @@ private:
                                 ostr, odist, type, howmany, &m_workspace_size),
             "CUFFTManager: cufftMakePlanMany64");
         if (m_workspace_size > 0 && !m_external_workspace) {
-            if (auto* list = planned::active_pending(); list != nullptr) {
-                m_list = list;
-                list->add(this);
-            } else {
-                allocate_workspace();
-            }
+            allocate_workspace();
         }
     }
 
@@ -250,12 +237,6 @@ public:
         gpu_utils::check_gpu_call(cufftSetWorkArea(m_plan, ptr),
                                   "CUFFTManager: cufftSetWorkArea");
     }
-
-    void materialize() override {
-        m_list = nullptr;
-        allocate_workspace();
-    }
-    void detach() noexcept override { m_list = nullptr; }
 
 private:
     static cufftType real_type(FFTKind kind) {
@@ -291,7 +272,6 @@ private:
     bool m_has_plan{false};
     void* m_workspace{nullptr};
     size_t m_workspace_size{0};
-    planned::PendingList* m_list{nullptr};
 };
 
 CUFFTManager::CUFFTManager(FFTKind kind,

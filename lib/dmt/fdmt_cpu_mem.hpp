@@ -227,4 +227,26 @@ inline void fdmt_stream_fence() noexcept {
 #endif
 }
 
+/// Number of concurrent beam state slots: one per thread when there are
+/// enough beams to split coarsely across threads, else one shared slot.
+[[nodiscard]] inline SizeType fdmt_beam_slots(SizeType nbeams,
+                                              int nthreads) noexcept {
+    return (nthreads > 1 && nbeams >= static_cast<SizeType>(nthreads))
+               ? static_cast<SizeType>(nthreads)
+               : SizeType{1};
+}
+
+/// Number of beams dispatched on the coarse beam-parallel path (keeping
+/// at least half a thread round for coarse balance, else running leftovers
+/// with inner threads).
+[[nodiscard]] inline SizeType fdmt_coarse_beams(SizeType nbeams,
+                                                int nthreads) noexcept {
+    if (fdmt_beam_slots(nbeams, nthreads) <= 1) {
+        return 0;
+    }
+    const auto nt      = static_cast<SizeType>(nthreads);
+    const SizeType rem = nbeams % nt;
+    return (2 * rem >= nt) ? nbeams : (nbeams - rem);
+}
+
 } // namespace dmt::algorithms::detail

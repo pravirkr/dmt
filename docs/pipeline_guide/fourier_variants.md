@@ -187,6 +187,7 @@ memory stays bounded and the result is the same linear convolution.
 
 ## Performance
 
-On the CPU, `DDMTFFT` with the NUFFT is the fastest engine at high DM, and
-`FDMTFFT` costs up to about twice FDMT. On the GPU both stay within a small
-factor of FDMT. See the [benchmarks](../benchmarks.md).
+On the CPU, `DDMTFFT` with the NUFFT is the fastest engine at high DM on
+bands of about 1000 channels or fewer (with 4096 channels and more, `FDMT`
+leads), and `FDMTFFT` costs up to about twice FDMT. On the GPU both stay
+within a small factor of FDMT. See the [benchmarks](../benchmarks.md).

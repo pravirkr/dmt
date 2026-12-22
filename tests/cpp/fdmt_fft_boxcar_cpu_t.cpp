@@ -461,7 +461,7 @@ TEST_CASE("FDMTFFTBoxcar estimate_memory equals the constructed instance (cpu)",
     CHECK(e.chunk_nsamps < full.chunk_nsamps);
 }
 
-TEST_CASE("FDMTFFTBoxcar drain() allocates no extra memory (cpu, B37)",
+TEST_CASE("FDMTFFTBoxcar drain() allocates no extra memory (cpu)",
           "[boxcar][cpu][budget]") {
     const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 512, 0.001F, 64);
     BoxcarConfig cfg;

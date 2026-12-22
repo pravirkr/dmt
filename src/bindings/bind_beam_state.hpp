@@ -72,54 +72,39 @@ inline std::vector<uint8_t> extract_batch_kill_masks(const py::object& obj,
                                                      SizeType nbeams_batch,
                                                      SizeType nchans,
                                                      std::string_view where) {
-    if (obj.is_none()) {
+    const auto arr = ensure_host_mask_array(
+        obj,
+        fmt::format("{}: kill_masks must be a host array, got a device array",
+                    where),
+        fmt::format("{}: kill_masks must be a 1-D or 2-D bool/integer array",
+                    where),
+        fmt::format("{}: kill_masks must have bool or integer dtype, got ",
+                    where),
+        /*empty_is_ok_any_ndim=*/true);
+    if (!arr.has_value()) {
         return {};
     }
-    if (py::hasattr(obj, "__cuda_array_interface__") ||
-        has_non_host_dlpack_device(obj)) {
-        throw py::type_error(fmt::format(
-            "{}: kill_masks must be a host array, got a device array", where));
-    }
-    const auto arr = py::array::ensure(obj);
-    if (!arr) {
-        throw py::type_error(fmt::format(
-            "{}: kill_masks must be a 1-D or 2-D bool/integer array", where));
-    }
-    if (arr.size() == 0) {
-        return {};
-    }
-    const char kind = arr.dtype().kind();
-    if (kind != 'b' && kind != 'i' && kind != 'u') {
-        throw py::type_error(fmt::format(
-            "{}: kill_masks must have bool or integer dtype, got {}", where,
-            std::string(py::str(arr.dtype()))));
-    }
-    if (arr.ndim() == 1) {
-        if (std::cmp_not_equal(arr.shape(0), nchans)) {
+    if (arr->ndim() == 1) {
+        if (std::cmp_not_equal(arr->shape(0), nchans)) {
             throw std::invalid_argument(fmt::format(
                 "{}: 1-D kill_masks must have length nchans ({}), got {}",
-                where, nchans, arr.shape(0)));
+                where, nchans, arr->shape(0)));
         }
-    } else if (arr.ndim() == 2) {
-        if (std::cmp_not_equal(arr.shape(0), nbeams_batch) ||
-            std::cmp_not_equal(arr.shape(1), nchans)) {
+    } else if (arr->ndim() == 2) {
+        if (std::cmp_not_equal(arr->shape(0), nbeams_batch) ||
+            std::cmp_not_equal(arr->shape(1), nchans)) {
             throw std::invalid_argument(fmt::format(
                 "{}: 2-D kill_masks must have shape ({}, {}), got ({}, {})",
-                where, nbeams_batch, nchans, arr.shape(0), arr.shape(1)));
+                where, nbeams_batch, nchans, arr->shape(0), arr->shape(1)));
         }
     } else {
         throw py::value_error(
             fmt::format("{}: kill_masks must be 1-D or 2-D, got {} dimensions",
-                        where, arr.ndim()));
+                        where, arr->ndim()));
     }
-    const auto keep =
-        py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(
-            arr.attr("astype")(py::dtype::of<bool>()));
-    if (!keep) {
-        throw py::type_error(fmt::format(
-            "{}: kill_masks could not be converted to uint8", where));
-    }
-    return std::vector<uint8_t>(keep.data(), keep.data() + keep.size());
+    return mask_array_to_u8(
+        *arr,
+        fmt::format("{}: kill_masks could not be converted to uint8", where));
 }
 
 /// Bind the common BeamState factory & reset_history(state) methods on any
@@ -192,6 +177,38 @@ void bind_beam_state_factory(Cls& cls) {
             "state"_a, "Reset a single BeamState back to cold start.");
 }
 
+/// Device-memory packed execute() / execute_time_major() for DDMT-family
+/// engines: `Out` is int32_t for DDMT/SDMT and float for DDMTFFT.
+template <typename Out, typename Engine, typename Run>
+py::object ddmt_packed_device(Engine& eng,
+                              std::string_view what,
+                              const DeviceArray& packed,
+                              SizeType nsamps,
+                              const py::object& out,
+                              const py::object& stream,
+                              BeamState* state,
+                              bool time_major,
+                              Run&& run) {
+    const char* name = time_major ? "filterbank_packed" : "waterfall_packed";
+    const DeviceCall call =
+        device_call(what, eng.backend(), eng.device(), packed, stream);
+    const auto input = call.consume<uint8_t>(packed.obj, name, false);
+    const auto& dl   = input.tensor();
+    check_ddmt_packed_shape(
+        eng, what, name,
+        std::span<const int64_t>(dl.shape, static_cast<SizeType>(dl.ndim)),
+        nsamps, time_major);
+    const SizeType nsamps_out = state != nullptr
+                                    ? eng.get_output_nsamps(*state, nsamps)
+                                    : eng.get_output_nsamps(nsamps);
+    const SizeType lead       = dl.ndim == 3 ? eng.get_nbeams() : 0;
+    return ddmt_execute_device<uint8_t, Out>(
+        eng, call, packed.obj, input, nsamps_out, lead, out,
+        [&](DeviceSpan<const uint8_t> in, DeviceSpan<Out> dmt, Stream s) {
+            run(in, nsamps, dmt, s);
+        });
+}
+
 /// Host-memory execute_batch / execute_batch_time_major for the DDMT family.
 template <typename In, typename Out, typename Engine, typename Run>
 py::array_t<Out, py::array::c_style>
@@ -202,7 +219,6 @@ ddmt_execute_batch_host(Engine& eng,
                         const std::optional<py::array>& out,
                         std::optional<SizeType> packed_nsamps,
                         bool time_major,
-                        bool empty_span_when_zero,
                         std::string_view float_shape_msg,
                         Run&& run) {
     constexpr const char* kDtype =
@@ -250,10 +266,7 @@ ddmt_execute_batch_host(Engine& eng,
                                    static_cast<py::ssize_t>(nsamps_out)},
                                   what, out);
     const std::span<const In> in_span(arr.data(), arr.size());
-    const std::span<Out> out_span =
-        (empty_span_when_zero && (n == 0 || nsamps_out == 0))
-            ? std::span<Out>{}
-            : std::span<Out>(dmt.mutable_data(), dmt.size());
+    const std::span<Out> out_span(dmt.mutable_data(), dmt.size());
     check_disjoint_bytes(in_span.data(), in_span.size_bytes(), out_span.data(),
                          out_span.size_bytes(), what);
     {

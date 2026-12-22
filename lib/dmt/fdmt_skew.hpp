@@ -29,6 +29,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
 #include "dmt/fdmt_cpu_mem.hpp"
@@ -38,7 +39,7 @@
 #include "dmt/fdmt_skew_windows.hpp"
 #include "dmt/fdmt_tree.hpp"
 
-// Skewed-window streaming FDMT (CPU prototype, mode "valid").
+// Skewed-window streaming FDMT (CPU, mode "valid").
 //
 // The tree engine streams by keeping, at every merge, the last `delay`
 // samples of its head input (plan tree_history_size = sum of delays). Here
@@ -156,10 +157,9 @@ inline SizeType skew_leaf_level(const plans::FDMTPlan& plan,
     return auto_skew_leaf_level(plan, w, level, fuse_ring, chunk);
 }
 
-/// 2 MiB-aligned hugepage-backed array zero-filled in parallel across threads.
 /**
  * @brief Streaming FDMT on skewed windows (see the file comment). Valid
- * mode only; float or packed (1, 2, 4, 8, 16 bit) input, one beam.
+ * mode only; float or packed (1, 2, 4, 8, 16 bit) input, one or more beams.
  */
 class FDMTSkewCpu {
 public:
@@ -185,10 +185,8 @@ public:
           m_smear(use_box_smearing),
           m_nthreads(std::max(1, nthreads)),
           m_nbeams(std::max<SizeType>(1, nbeams)),
-          m_coarse_beams(m_nthreads > 1 &&
-                         m_nbeams >= static_cast<SizeType>(m_nthreads)),
-          m_state_slots(m_coarse_beams ? static_cast<SizeType>(m_nthreads)
-                                       : SizeType{1}),
+          m_coarse_beams(fdmt_beam_slots(m_nbeams, m_nthreads) > 1),
+          m_state_slots(fdmt_beam_slots(m_nbeams, m_nthreads)),
           m_fuse(level),
           m_level(level),
           m_root(plan.get_niters()),
@@ -207,8 +205,7 @@ public:
             throw std::invalid_argument("FDMT skew: chunk must be > 0");
         }
         if (nbits != 32) {
-            if (!bit_pack_utils::detail::is_packed_nbits(
-                    static_cast<unsigned>(nbits))) {
+            if (!bit_pack_utils::is_packed_width(nbits)) {
                 throw std::invalid_argument(
                     "FDMT skew: nbits must be 1, 2, 4, 8, 16 or 32");
             }
@@ -290,8 +287,7 @@ public:
             throw std::invalid_argument(fmt::format(
                 "FDMT skew: built for {}-bit input, got {}", m_nbits, nbits));
         }
-        if (!bit_pack_utils::detail::is_packed_nbits(
-                static_cast<unsigned>(nbits))) {
+        if (!bit_pack_utils::is_packed_width(nbits)) {
             throw std::invalid_argument(
                 fmt::format("FDMT skew: unsupported nbits={}", nbits));
         }
@@ -830,9 +826,8 @@ private:
         const auto direct =
             build_fdmt_direct_plan(m_plan, m_level, m_smear, m_box_w);
 
-        const SizeType k      = m_level;
-        const SizeType f      = m_fuse;
-        const SizeType f_ring = m_fuse;
+        const SizeType k = m_level;
+        const SizeType f = m_fuse;
         m_row_off.assign(m_root + 1, {});
         m_level_len.assign(m_root + 1, 0);
         for (SizeType l = k; l < m_root; ++l) {
@@ -875,17 +870,17 @@ private:
             }
         }
 
-        // Overlap ring at level f_ring only (zero rings at all other levels).
+        // Overlap ring at level f only (zero rings at all other levels).
         {
-            const auto n = pc.state_shape[f_ring].ncoords;
+            const auto n = pc.state_shape[f].ncoords;
             m_ring_f_off.assign(n, SIZE_MAX);
             SizeType off = 0;
             for (SizeType r = 0; r < n; ++r) {
-                if (!m_win.used(f_ring, r)) {
+                if (!m_win.used(f, r)) {
                     continue;
                 }
                 m_ring_f_off[r] = off;
-                off += m_win.spread(f_ring, r);
+                off += m_win.spread(f, r);
             }
             m_ring_f_floats = off * (m_state_elem / sizeof(float));
         }
@@ -919,7 +914,7 @@ private:
                     m_chan_reach[c]  = std::max(m_chan_reach[c], s_hi + le);
                 }
                 sub_need_back           = std::max(sub_need_back, s_hi + ext);
-                const bool at_f         = (f_ring == k);
+                const bool at_f         = (f == k);
                 const SizeType carry_sp = at_f ? m_win.spread(k, row) : 0;
                 const SizeType loc_sp   = at_f ? 0 : m_loc_win.spread(k, row);
                 all_rows.push_back(
@@ -1041,10 +1036,10 @@ private:
         const SizeType stripe_elem = m_ring_elem == sizeof(float) ? 8 : 4;
         const SizeType one_sub_stripe_bytes = m_sub_stripe_elems * stripe_elem;
         SizeType max_loc_sp                 = 0;
-        for (SizeType l = k; l < f_ring; ++l) {
+        for (SizeType l = k; l < f; ++l) {
             max_loc_sp = std::max(max_loc_sp, m_loc_win.stats(l).max_spread);
         }
-        if (f > k && f_ring == f && m_chunk > 512 && max_loc_sp <= 128 &&
+        if (f > k && m_chunk > 512 && max_loc_sp <= 128 &&
             one_sub_stripe_bytes <= (SizeType{512} << 10)) {
             m_tile        = 512;
             m_stripe_subs = SizeType{1} << (f - k);
@@ -1095,13 +1090,8 @@ private:
                     const auto [cb, ce] = fdmt_group_coords(pc, f, g, l);
                     SizeType off        = 0;
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used = (l < f_ring) ? m_loc_win.used(l, r)
-                                                       : m_win.used(l, r);
-                        if (used) {
-                            const SizeType sp = (l < f_ring)
-                                                    ? m_loc_win.spread(l, r)
-                                                    : m_win.spread(l, r);
-                            off += sp + m_tile;
+                        if (m_loc_win.used(l, r)) {
+                            off += m_loc_win.spread(l, r) + m_tile;
                         }
                     }
                     if ((l - k) % 2 == 0) {
@@ -1209,16 +1199,11 @@ private:
                     const auto [cb, ce] = fdmt_group_coords(pc, f, g, l);
                     SizeType off = ((l - k) % 2 == 0) ? base_a[g] : base_b[g];
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used = (l < f_ring) ? m_loc_win.used(l, r)
-                                                       : m_win.used(l, r);
-                        if (!used) {
+                        if (!m_loc_win.used(l, r)) {
                             continue;
                         }
-                        m_row_off[l][r]   = off;
-                        const SizeType sp = (l < f_ring)
-                                                ? m_loc_win.spread(l, r)
-                                                : m_win.spread(l, r);
-                        off += sp + m_tile;
+                        m_row_off[l][r] = off;
+                        off += m_loc_win.spread(l, r) + m_tile;
                     }
                 }
             }
@@ -1265,27 +1250,20 @@ private:
                     fg.op_lo[l]          = m_ops[l].size();
                     const auto stride_in = pc.state_shape[l - 1].nsamps;
                     const auto [cb, ce]  = fdmt_group_coords(pc, f, g, l);
-                    const bool at_ring   = (l == f_ring);
-                    const bool post_ring = (l > f_ring);
+                    const bool at_ring   = (l == f);
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used =
-                            post_ring ? m_win.used(l, r) : m_loc_win.used(l, r);
-                        if (!used) {
+                        if (!m_loc_win.used(l, r)) {
                             continue;
                         }
-                        const auto& c = pc.coordinates[l][r];
-                        const auto s_ref =
-                            post_ring ? m_win.s_hi[l][r] : m_loc_win.s_hi[l][r];
-                        const auto& prev_shi = post_ring
-                                                   ? m_win.s_hi[l - 1]
-                                                   : m_loc_win.s_hi[l - 1];
+                        const auto& c        = pc.coordinates[l][r];
+                        const auto s_ref     = m_loc_win.s_hi[l][r];
+                        const auto& prev_shi = m_loc_win.s_hi[l - 1];
                         const auto t         = c.tail_buf_offset / stride_in;
                         Op op{};
                         op.spread = static_cast<uint32_t>(
                             at_ring ? m_win.spread(l, r) : 0);
                         op.local_spread = static_cast<uint32_t>(
-                            post_ring ? m_win.spread(l, r)
-                                      : (at_ring ? 0 : m_loc_win.spread(l, r)));
+                            at_ring ? 0 : m_loc_win.spread(l, r));
                         op.out =
                             static_cast<uint32_t>(m_row_off[l][r] + op.spread);
                         op.ring_off =
@@ -1517,34 +1495,30 @@ private:
     /// Identifies the saved-history layout: everything that sizes or
     /// places the causal rings and the level-F carry ring.
     [[nodiscard]] uint64_t layout_hash() const noexcept {
-        uint64_t h     = 1469598103934665603ULL;
-        const auto mix = [&](uint64_t v) {
-            for (int i = 0; i < 8; ++i) {
-                h = (h ^ ((v >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-            }
-        };
-        mix(m_nchans);
-        mix(m_level);
-        mix(m_fuse);
-        mix(m_fuse); // historical ring-level slot (keeps saved hashes stable)
-        mix(m_chunk);
-        mix(m_search_from);
-        mix(m_smear ? 1 : 0);
+        BeamLayoutHasher h{1469598103934665603ULL};
+        h.mix_u64(m_nchans);
+        h.mix_u64(m_level);
+        h.mix_u64(m_fuse);
+        h.mix_u64(
+            m_fuse); // historical ring-level slot (keeps saved hashes stable)
+        h.mix_u64(m_chunk);
+        h.mix_u64(m_search_from);
+        h.mix_u64(m_smear ? 1 : 0);
         if (const double cd = m_plan.get_chan_dm(); cd != 0.0) {
-            mix(std::bit_cast<uint64_t>(cd)); // other level-0 boxes
+            h.mix_u64(std::bit_cast<uint64_t>(cd)); // other level-0 boxes
         }
-        mix(m_state_elem);
-        mix(m_ring_f_floats);
+        h.mix_u64(m_state_elem);
+        h.mix_u64(m_ring_f_floats);
         if (m_nbeams > 1) {
-            mix(m_nbeams);
+            h.mix_u64(m_nbeams);
         }
         for (SizeType c = 0; c < m_nchans; ++c) {
-            mix(m_chan_ring_len[c]);
+            h.mix_u64(m_chan_ring_len[c]);
         }
         for (const auto off : m_ring_f_off) {
-            mix(off);
+            h.mix_u64(off);
         }
-        return h;
+        return h.h;
     }
 
     /// Samples back from the current position that any channel reads.
@@ -1632,11 +1606,7 @@ private:
                 pos += n;
             }
         };
-        const SizeType nt  = static_cast<SizeType>(m_nthreads);
-        const SizeType rem = m_nbeams % nt;
-        const SizeType nc =
-            m_coarse_beams ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem))
-                           : 0;
+        const SizeType nc = fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (SizeType beam = 0; beam < nc; ++beam) {
@@ -1714,79 +1684,50 @@ private:
             for (SizeType t0 = 0; t0 < m_nsamps; t0 += m_chunk) {
                 const SizeType n = std::min(m_chunk, m_nsamps - t0);
                 write_ring(beam, bin, t0, n, pos, inner_threads, scratch_slot);
-                if (!m_search_int) {
-                    level_k_for<float>(beam, slot, bin, kind, n, pos,
-                                       inner_threads, scratch_slot);
+                const auto step = [&]<typename StateT>() {
+                    auto make_input = [](const StateT* ptr) noexcept {
+                        FDMTSearchInput out{};
+                        if constexpr (std::is_same_v<StateT, float>) {
+                            out.state = ptr;
+                        } else if constexpr (std::is_same_v<StateT, uint32_t>) {
+                            out.integer32_state = ptr;
+                        } else {
+                            out.integer_state = ptr;
+                        }
+                        return out;
+                    };
+                    level_k_for<StateT>(beam, slot, bin, kind, n, pos,
+                                        inner_threads, scratch_slot);
                     for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                        merge_level<float>(slot, l, n, nullptr, 0,
-                                           inner_threads);
+                        merge_level<StateT>(slot, l, n, nullptr, 0,
+                                            inner_threads);
                         if (l >= m_search_from && l < m_root) {
                             consume_level(sink, l, n, pos, beam, scratch_slot,
-                                          {.state = half<float>(l, slot)});
+                                          make_input(half<StateT>(l, slot)));
                         }
                     }
-                    sink.consume(m_root, {.state = half<float>(m_root, slot),
-                                          .row_stride        = m_chunk,
-                                          .beam_stride       = 0,
-                                          .nsamps            = n,
-                                          .sample_begin      = pos,
-                                          .materialized_root = true,
-                                          .beam_begin        = beam,
-                                          .beam_count        = 1,
-                                          .scratch_slot      = scratch_slot});
+                    auto root_in       = make_input(half<StateT>(m_root, slot));
+                    root_in.row_stride = m_chunk;
+                    root_in.beam_stride       = 0;
+                    root_in.nsamps            = n;
+                    root_in.sample_begin      = pos;
+                    root_in.materialized_root = true;
+                    root_in.beam_begin        = beam;
+                    root_in.beam_count        = 1;
+                    root_in.scratch_slot      = scratch_slot;
+                    sink.consume(m_root, root_in);
+                };
+                if (!m_search_int) {
+                    step.template operator()<float>();
                 } else if (m_search_u32) {
-                    level_k_for<uint32_t>(beam, slot, bin, kind, n, pos,
-                                          inner_threads, scratch_slot);
-                    for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                        merge_level<uint32_t>(slot, l, n, nullptr, 0,
-                                              inner_threads);
-                        if (l >= m_search_from && l < m_root) {
-                            consume_level(
-                                sink, l, n, pos, beam, scratch_slot,
-                                {.integer32_state = half<uint32_t>(l, slot)});
-                        }
-                    }
-                    sink.consume(m_root, {.row_stride        = m_chunk,
-                                          .beam_stride       = 0,
-                                          .nsamps            = n,
-                                          .sample_begin      = pos,
-                                          .materialized_root = true,
-                                          .beam_begin        = beam,
-                                          .beam_count        = 1,
-                                          .integer32_state =
-                                              half<uint32_t>(m_root, slot),
-                                          .scratch_slot = scratch_slot});
+                    step.template operator()<uint32_t>();
                 } else {
-                    level_k_for<uint64_t>(beam, slot, bin, kind, n, pos,
-                                          inner_threads, scratch_slot);
-                    for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                        merge_level<uint64_t>(slot, l, n, nullptr, 0,
-                                              inner_threads);
-                        if (l >= m_search_from && l < m_root) {
-                            consume_level(
-                                sink, l, n, pos, beam, scratch_slot,
-                                {.integer_state = half<uint64_t>(l, slot)});
-                        }
-                    }
-                    sink.consume(m_root,
-                                 {.row_stride        = m_chunk,
-                                  .beam_stride       = 0,
-                                  .nsamps            = n,
-                                  .sample_begin      = pos,
-                                  .materialized_root = true,
-                                  .beam_begin        = beam,
-                                  .beam_count        = 1,
-                                  .integer_state = half<uint64_t>(m_root, slot),
-                                  .scratch_slot  = scratch_slot});
+                    step.template operator()<uint64_t>();
                 }
                 pos += n;
             }
         };
-        const SizeType nt  = static_cast<SizeType>(m_nthreads);
-        const SizeType rem = m_nbeams % nt;
-        const SizeType nc =
-            m_coarse_beams ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem))
-                           : 0;
+        const SizeType nc = fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (SizeType beam = 0; beam < nc; ++beam) {

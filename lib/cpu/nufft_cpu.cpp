@@ -161,10 +161,10 @@ public:
             throw std::invalid_argument(
                 fmt::format("NUFFT: tolerance {} outside [1e-7, 1e-2]", tol));
         }
-        m_w    = Type1Plan::width_for(tol);
-        m_beta = 2.30 * m_w;
-        m_nf   = Type1Plan::fine_grid_for(modes, tol);
-        m_half = modes / 2;
+        m_w               = Type1Plan::width_for(tol);
+        const double beta = 2.30 * m_w;
+        m_nf              = Type1Plan::fine_grid_for(modes, tol);
+        m_half            = modes / 2;
         if (with_cpu_fft) {
             m_fft = std::make_unique<utils::FFTWRowPlan>(
                 utils::FFTKind::kC2CBackward, m_nf);
@@ -185,7 +185,7 @@ public:
                 const double t = hw * gx[q];
                 const double z = gx[q];
                 acc += gw[q] * hw *
-                       std::exp(m_beta * (std::sqrt(1.0 - (z * z)) - 1.0)) *
+                       std::exp(beta * (std::sqrt(1.0 - (z * z)) - 1.0)) *
                        std::cos(2.0 * std::numbers::pi * m * t /
                                 static_cast<double>(m_nf));
             }
@@ -199,10 +199,6 @@ public:
         // on each cell, so the float Horner stays accurate, as in FINUFFT).
         m_deg        = m_w + 2;
         const int np = m_deg + 1;
-        if (np < 6 || np > 11) {
-            throw std::logic_error(fmt::format(
-                "NUFFT: unsupported kernel polynomial size {}", np));
-        }
         m_cheb.assign(static_cast<SizeType>(m_w * np), 0.0F);
         for (int k = 0; k < m_w; ++k) {
             std::vector<double> val(static_cast<SizeType>(np));
@@ -213,7 +209,7 @@ public:
                 val[static_cast<SizeType>(j)] =
                     std::abs(z) >= 1.0
                         ? 0.0
-                        : std::exp(m_beta * (std::sqrt(1.0 - (z * z)) - 1.0));
+                        : std::exp(beta * (std::sqrt(1.0 - (z * z)) - 1.0));
             }
             std::vector<double> cheb_d(static_cast<SizeType>(np));
             for (int n = 0; n < np; ++n) {
@@ -295,8 +291,7 @@ public:
     void execute(std::span<const double> x,
                  std::span<const ComplexType> a,
                  std::span<ComplexType> f,
-                 utils::FFTVector<ComplexType>& scratch,
-                 bool centred) const {
+                 utils::FFTVector<ComplexType>& scratch) const {
         const auto np = x.size();
         const Type1Plan::Locator loc{static_cast<double>(m_nf), 0.5 * m_w};
         const auto halfd = static_cast<double>(m_half);
@@ -306,16 +301,13 @@ public:
         std::vector<float> ai(np);
         for (SizeType j = 0; j < np; ++j) {
             locate(x[j], loc, l0[j], u[j]);
-            ComplexType aj = a[j];
-            if (!centred) { // shift to centred modes: exp(2 pi i half x_j)
-                float sn = 0.0F;
-                float cs = 0.0F;
-                simd::sincos_turns(
-                    static_cast<float>(simd::wrap_turns(halfd * x[j])), sn, cs);
-                aj *= ComplexType(cs, sn);
-            }
-            ar[j] = aj.real();
-            ai[j] = aj.imag();
+            float sn = 0.0F;
+            float cs = 0.0F;
+            simd::sincos_turns(
+                static_cast<float>(simd::wrap_turns(halfd * x[j])), sn, cs);
+            const ComplexType aj = a[j] * ComplexType(cs, sn);
+            ar[j]                = aj.real();
+            ai[j]                = aj.imag();
         }
         execute_points(l0.data(), u.data(), ar.data(), ai.data(), np, f,
                        scratch);
@@ -323,9 +315,7 @@ public:
 
     // Located points: per point, the kernel on its KP cells by one Horner
     // pass over a KP-lane vector (coefficients transposed, zero past w), then
-    // one vector multiply-add into the grid. Consecutive points alternate
-    // between two grid copies, so the read-modify-write of overlapping cells
-    // (sorted channels land on neighbouring cells) does not serialise.
+    // one vector multiply-add into the grid.
     template <int KP, int NC>
     void spread_located(const std::int32_t* l0,
                         const float* u,
@@ -651,7 +641,6 @@ public:
         m_coef_t; // [deg + 1][kMaxWidth], zero past w (64 B aligned)
     utils::FFTVector<float> m_even_t; // [(deg + 2) / 2][4] symmetric even terms
     utils::FFTVector<float> m_odd_t;  // [(deg + 1) / 2][4] symmetric odd terms
-    double m_beta{};
     SizeType m_nf{};
     SizeType m_half{};
     std::vector<float> m_inv_psi;
@@ -673,7 +662,6 @@ SizeType Type1Plan::memory_bytes() const noexcept {
             m_impl->m_inv_psi.size()) *
            sizeof(float);
 }
-SizeType Type1Plan::modes() const noexcept { return m_impl->m_modes; }
 SizeType Type1Plan::fine_grid() const noexcept { return m_impl->m_nf; }
 
 // Width and shape for upsampling 2 (Barnett et al. 2019).
@@ -739,8 +727,7 @@ int Type1Plan::width() const noexcept { return m_impl->m_w; }
 void Type1Plan::execute(std::span<const double> x,
                         std::span<const ComplexType> a,
                         std::span<ComplexType> f,
-                        utils::FFTVector<ComplexType>& scratch,
-                        bool centred) const {
+                        utils::FFTVector<ComplexType>& scratch) const {
     if (x.size() != a.size() || f.size() != m_impl->m_modes) {
         throw std::invalid_argument("NUFFT: size mismatch in execute()");
     }
@@ -748,7 +735,7 @@ void Type1Plan::execute(std::span<const double> x,
         std::fill(f.begin(), f.end(), ComplexType{});
         return;
     }
-    m_impl->execute(x, a, f, scratch, centred);
+    m_impl->execute(x, a, f, scratch);
 }
 SizeType Type1Plan::half() const noexcept { return m_impl->m_half; }
 Type1Plan::Locator Type1Plan::locator() const noexcept {

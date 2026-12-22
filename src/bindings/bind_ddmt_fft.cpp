@@ -491,9 +491,7 @@ void bind_ddmt_fft(py::module_& mod) {
                                           ? e.get_output_nsamps(*state, nsamps)
                                           : e.get_output_nsamps(nsamps);
                 const SizeType lead =
-                    input.tensor().ndim == 3
-                        ? (state != nullptr ? SizeType{1} : e.get_nbeams())
-                        : 0;
+                    input.tensor().ndim == 3 ? e.get_nbeams() : 0;
                 return ddmt_execute_device<float, float>(
                     e, call, waterfall.obj, input, nout, lead, out,
                     [&](DeviceSpan<const float> in, DeviceSpan<float> dmt,
@@ -515,31 +513,15 @@ void bind_ddmt_fft(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state =
                     extract_optional_beam_state(state_obj, "DDMTFFT.execute");
-                const DeviceCall call = device_call(
-                    "DDMTFFT.execute", e.backend(), e.device(), packed, stream);
-                const auto input = call.consume<uint8_t>(
-                    packed.obj, "waterfall_packed", false);
-                const auto& dl = input.tensor();
-                check_ddmt_packed_shape(
-                    e, "DDMTFFT.execute", "waterfall_packed",
-                    std::span<const int64_t>(dl.shape,
-                                             static_cast<SizeType>(dl.ndim)),
-                    nsamps, false);
-                const SizeType nout = state != nullptr
-                                          ? e.get_output_nsamps(*state, nsamps)
-                                          : e.get_output_nsamps(nsamps);
-                const SizeType lead =
-                    dl.ndim == 3
-                        ? (state != nullptr ? SizeType{1} : e.get_nbeams())
-                        : 0;
-                return ddmt_execute_device<uint8_t, float>(
-                    e, call, packed.obj, input, nout, lead, out,
-                    [&](DeviceSpan<const uint8_t> in, DeviceSpan<float> dmt,
-                        Stream s) {
+                return ddmt_packed_device<float>(
+                    e, "DDMTFFT.execute", packed, nsamps, out, stream, state,
+                    false,
+                    [&](DeviceSpan<const uint8_t> in, SizeType n,
+                        DeviceSpan<float> dmt, Stream s) {
                         if (state != nullptr) {
-                            e.execute(in, nsamps, dmt, *state, s);
+                            e.execute(in, n, dmt, *state, s);
                         } else {
-                            e.execute(in, nsamps, dmt, s);
+                            e.execute(in, n, dmt, s);
                         }
                     });
             },
@@ -555,32 +537,15 @@ void bind_ddmt_fft(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state = extract_optional_beam_state(
                     state_obj, "DDMTFFT.execute_time_major");
-                const DeviceCall call =
-                    device_call("DDMTFFT.execute_time_major", e.backend(),
-                                e.device(), packed, stream);
-                const auto input = call.consume<uint8_t>(
-                    packed.obj, "filterbank_packed", false);
-                const auto& dl = input.tensor();
-                check_ddmt_packed_shape(
-                    e, "DDMTFFT.execute_time_major", "filterbank_packed",
-                    std::span<const int64_t>(dl.shape,
-                                             static_cast<SizeType>(dl.ndim)),
-                    nsamps, true);
-                const SizeType nout = state != nullptr
-                                          ? e.get_output_nsamps(*state, nsamps)
-                                          : e.get_output_nsamps(nsamps);
-                const SizeType lead =
-                    dl.ndim == 3
-                        ? (state != nullptr ? SizeType{1} : e.get_nbeams())
-                        : 0;
-                return ddmt_execute_device<uint8_t, float>(
-                    e, call, packed.obj, input, nout, lead, out,
-                    [&](DeviceSpan<const uint8_t> in, DeviceSpan<float> dmt,
-                        Stream s) {
+                return ddmt_packed_device<float>(
+                    e, "DDMTFFT.execute_time_major", packed, nsamps, out,
+                    stream, state, true,
+                    [&](DeviceSpan<const uint8_t> in, SizeType n,
+                        DeviceSpan<float> dmt, Stream s) {
                         if (state != nullptr) {
-                            e.execute_time_major(in, nsamps, dmt, *state, s);
+                            e.execute_time_major(in, n, dmt, *state, s);
                         } else {
-                            e.execute_time_major(in, nsamps, dmt, s);
+                            e.execute_time_major(in, n, dmt, s);
                         }
                     });
             },
@@ -596,7 +561,7 @@ void bind_ddmt_fft(py::module_& mod) {
                const std::optional<py::array>& out_arr) {
                 return ddmt_execute_batch_host<float, float>(
                     e, "DDMTFFT.execute_batch", waterfalls_obj, states_seq,
-                    out_arr, std::nullopt, false, false, "({}, {}, nsamps)",
+                    out_arr, std::nullopt, false, "({}, {}, nsamps)",
                     [&](std::span<const float> in, SizeType /*ns*/,
                         std::span<float> dmt,
                         std::span<BeamState* const> ptrs) {
@@ -613,7 +578,7 @@ void bind_ddmt_fft(py::module_& mod) {
                const std::optional<py::array>& out_arr) {
                 return ddmt_execute_batch_host<uint8_t, float>(
                     e, "DDMTFFT.execute_batch", packed_obj, states_seq, out_arr,
-                    nsamps, false, false, "",
+                    nsamps, false, "",
                     [&](std::span<const uint8_t> in, SizeType ns,
                         std::span<float> dmt,
                         std::span<BeamState* const> ptrs) {
@@ -630,7 +595,7 @@ void bind_ddmt_fft(py::module_& mod) {
                const std::optional<py::array>& out_arr) {
                 return ddmt_execute_batch_host<uint8_t, float>(
                     e, "DDMTFFT.execute_batch_time_major", packed_obj,
-                    states_seq, out_arr, nsamps, true, false, "",
+                    states_seq, out_arr, nsamps, true, "",
                     [&](std::span<const uint8_t> in, SizeType ns,
                         std::span<float> dmt,
                         std::span<BeamState* const> ptrs) {

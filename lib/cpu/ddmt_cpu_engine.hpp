@@ -56,6 +56,10 @@ template <typename F> void dispatch_nbits(SizeType nbits, F&& f) {
     bit_pack_utils::dispatch_nbits(nbits, std::forward<F>(f), "DDMT");
 }
 
+constexpr SizeType align64(SizeType n) noexcept {
+    return (n + 63U) & ~SizeType{63};
+}
+
 template <unsigned NBITS>
 using Acc = std::conditional_t<NBITS == 32, float, int32_t>;
 /// Staged window lane type: <=4-bit unpack directly to uint8 (64-wide AVX-512
@@ -68,6 +72,11 @@ using Win = std::conditional_t<
     std::conditional_t<NBITS == 16,
                        uint32_t,
                        std::conditional_t<NBITS == 8, uint16_t, uint8_t>>>;
+
+/// Partial-accumulator lane type for CPU DDMT and SDMT: uint16_t for <=8-bit,
+/// else Win<NBITS>.
+template <unsigned NBITS>
+using Part = std::conditional_t<NBITS <= 8, uint16_t, Win<NBITS>>;
 
 /**
  * @brief Two-segment view of a beam-major input (see the GPU engine's
@@ -373,14 +382,67 @@ inline void flush(P* part, A* acc, SizeType nd, int cnt, SizeType stride) {
     }
 }
 
+/// Writes one DM tile's completed rows into @p ob (beam output buffer).
+template <typename A, typename P>
+inline void store_rows(A* ob,
+                       const SizeType* order,
+                       SizeType nd,
+                       SizeType n_out,
+                       SizeType t0,
+                       int cnt,
+                       SizeType time_tile,
+                       bool need_acc,
+                       const A* acc,
+                       const P* part) noexcept {
+    for (SizeType d = 0; d < nd; ++d) {
+        auto* o = ob + (order[d] * n_out) + t0;
+        if (need_acc) {
+            std::copy_n(acc + (d * time_tile), cnt, o);
+        } else {
+            const P* p = part + (d * time_tile);
+            for (int s = 0; s < cnt; ++s) {
+                o[s] = static_cast<A>(p[s]);
+            }
+        }
+    }
+}
+
+/// Runs work units [0, nb * per_beam) inside an active OpenMP parallel region:
+/// full thread-rounds of whole beams statically, then leftover beams
+/// dynamically per unit.
+template <class Fn>
+inline void for_each_unit(SizeType nb,
+                          SizeType per_beam,
+                          int nthreads,
+                          const Fn& run_unit) {
+    const SizeType nunits = nb * per_beam;
+    const SizeType nc =
+        nthreads > 1 ? nb - (nb % static_cast<SizeType>(nthreads)) : 0;
+    if (nc > 0) {
+#pragma omp for schedule(static) nowait
+        for (SizeType beam = 0; beam < nc; ++beam) {
+            const SizeType u0 = beam * per_beam;
+            for (SizeType u = u0; u < u0 + per_beam; ++u) {
+                run_unit(u);
+            }
+        }
+    }
+    if (nc < nb) {
+#pragma omp for schedule(dynamic, 1)
+        for (SizeType u = nc * per_beam; u < nunits; ++u) {
+            run_unit(u);
+        }
+    }
+}
+
 /**
  * @brief Streaming CPU engine around an algorithm.
  * @details
  * Holds the stream history and implements every entry point; each call
  * dedisperses the retained history followed by the new samples through
- * `Algo::dedisperse<NBITS>(Segments, n_out, out)`. `Algo` provides
+ * `Algo::dedisperse<NBITS>(Segments, n_out, out, nbeams_run)`. `Algo` provides
  * `kName`, `kTimeTile` and a constructor from (plan, tiling, nthreads,
- * nbeams).
+ * defer_allocation).
  */
 template <class Algo>
 class CpuEngine final : public algorithms::detail::DDMTEngine {
@@ -394,7 +456,7 @@ public:
           m_tiling(plan,
                    Algo::kTimeTile,
                    cfg.defer_allocation && Algo::kDeferTiling),
-          m_algo(plan, m_tiling, m_nthreads, m_nbeams, cfg.defer_allocation) {
+          m_algo(plan, m_tiling, m_nthreads, cfg.defer_allocation) {
         m_deferred.defer(cfg.defer_allocation);
         const auto& pc = m_plan.get_container();
         m_ndm          = pc.dm_arr.size();

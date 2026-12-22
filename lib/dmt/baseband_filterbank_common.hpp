@@ -201,26 +201,9 @@ make_channel_window(SizeType n_v) {
     return out;
 }
 
-inline void
-validate_filterbank_groups(const BasebandFilterbankGeometry& geom,
-                           std::span<const std::span<const uint8_t>> groups) {
-    if (groups.size() != geom.groups.size()) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: expected {} input group(s), got {}",
-            geom.groups.size(), groups.size()));
-    }
-    for (SizeType g = 0; g < groups.size(); ++g) {
-        if (groups[g].size() != geom.input_bytes[g]) {
-            throw std::invalid_argument(fmt::format(
-                "BasebandFilterbank: input group {} has {} bytes, expected {}",
-                g, groups[g].size(), geom.input_bytes[g]));
-        }
-    }
-}
-
-inline void
-validate_filterbank_groups(const BasebandFilterbankGeometry& geom,
-                           std::span<const DeviceSpan<const uint8_t>> groups) {
+template <typename SpanT>
+inline void validate_filterbank_groups(const BasebandFilterbankGeometry& geom,
+                                       std::span<const SpanT> groups) {
     if (groups.size() != geom.groups.size()) {
         throw std::invalid_argument(fmt::format(
             "BasebandFilterbank: expected {} input group(s), got {}",

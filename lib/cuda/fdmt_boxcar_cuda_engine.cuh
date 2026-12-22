@@ -196,6 +196,25 @@ DMT_D inline bool keep_brighter(const BoxcarKeepEntry& a,
     return a.filter < b.filter;
 }
 
+DMT_D inline void keep_sift_down(BoxcarKeepEntry* store, uint64_t n) {
+    uint64_t i = 0;
+    for (;;) {
+        const uint64_t l = (2 * i) + 1;
+        if (l >= n) {
+            break;
+        }
+        const uint64_t r = l + 1;
+        const uint64_t c = (r < n && keep_brighter(store[l], store[r])) ? r : l;
+        if (!keep_brighter(store[i], store[c])) {
+            break;
+        }
+        const BoxcarKeepEntry t = store[c];
+        store[c]                = store[i];
+        store[i]                = t;
+        i                       = c;
+    }
+}
+
 // A row's store: a heap of at most q entries, dimmest at the top, with
 // `*count` entries. One thread inserts at a time.
 DMT_D inline void keep_insert(BoxcarKeepEntry* store,
@@ -224,24 +243,8 @@ DMT_D inline void keep_insert(BoxcarKeepEntry* store,
     if (!keep_brighter(entry, store[0])) {
         return;
     }
-    store[0]   = entry;
-    uint64_t i = 0;
-    for (;;) {
-        const uint64_t l = (2 * i) + 1;
-        if (l >= q) {
-            break;
-        }
-        const uint64_t r = l + 1;
-        const uint64_t c =
-            (r < q && keep_brighter(store[l], store[r])) ? r : l; // dimmer
-        if (!keep_brighter(store[i], store[c])) {
-            break;
-        }
-        const BoxcarKeepEntry t = store[c];
-        store[c]                = store[i];
-        store[i]                = t;
-        i                       = c;
-    }
+    store[0] = entry;
+    keep_sift_down(store, q);
 }
 
 // Pop the dimmest entry (root) from a row's min-heap of size *n >= 1.
@@ -250,23 +253,8 @@ DMT_D inline void keep_pop_dimmest(BoxcarKeepEntry* store, uint64_t& n) {
     if (n == 0) {
         return;
     }
-    store[0]   = store[n];
-    uint64_t i = 0;
-    for (;;) {
-        const uint64_t l = (2 * i) + 1;
-        if (l >= n) {
-            break;
-        }
-        const uint64_t r = l + 1;
-        const uint64_t c = (r < n && keep_brighter(store[l], store[r])) ? r : l;
-        if (!keep_brighter(store[i], store[c])) {
-            break;
-        }
-        const BoxcarKeepEntry t = store[c];
-        store[c]                = store[i];
-        store[i]                = t;
-        i                       = c;
-    }
+    store[0] = store[n];
+    keep_sift_down(store, n);
 }
 
 // Per-kernel parameters for kKeepBrightest / kKeepBrightestByWidth stores.
@@ -748,14 +736,6 @@ template <typename T, bool kBlockNoise> struct RowNoise {
             return row_support;
         } else {
             return 0;
-        }
-    }
-
-    DMT_D __forceinline__ const T* thr_row() const {
-        if constexpr (std::is_integral_v<T>) {
-            return thr_int;
-        } else {
-            return thr_float;
         }
     }
 
@@ -1330,8 +1310,6 @@ public:
 
     void set_search_stop(uint64_t stop) noexcept override;
     void set_valid_nsamps(SizeType n_valid) noexcept override;
-    [[nodiscard]] bool has_float_staging() const noexcept override;
-    [[nodiscard]] float* float_staging() noexcept override;
     [[nodiscard]] uint64_t stream_position() const noexcept override;
     [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
@@ -1388,11 +1366,9 @@ private:
     struct TableSlot {
         thrust::device_vector<float> device; ///< thresholds, then inv sigma
         gpu_host::PinnedBuffer<float> host;
-        uint64_t id          = 0; ///< NoiseTables::id held (0: none)
-        cudaEvent_t copied   = nullptr;
-        cudaEvent_t released = nullptr;
-        bool copy_pending    = false;
-        bool release_pending = false;
+        uint64_t id        = 0; ///< NoiseTables::id held (0: none)
+        cudaEvent_t copied = nullptr;
+        bool copy_pending  = false;
     };
 
     // Checks that `kernel` can take `smem` bytes of dynamic shared memory
@@ -1585,7 +1561,7 @@ private:
                            cudaStream_t stream,
                            SizeType task_base = 0);
 
-    // Kadane Design C gate path (fdmt_boxcar_cuda_kadane.cu).
+    // Kadane gate path (fdmt_boxcar_cuda_kadane.cu).
     void populate_row_int_m1(std::span<const double> means);
     void init_kadane(bool use_box_smearing,
                      std::span<const double> means,
@@ -1621,14 +1597,23 @@ private:
                                          bool flush_end     = false,
                                          uint64_t emit_from = 0);
     void launch_flush_open_peaks(cudaStream_t stream, uint64_t emit_from);
+    void configure_prefix(bool use_box_smearing);
+    [[nodiscard]] std::string with_boxcar_suffix(std::string path) const;
+    template <typename Self, typename Fn>
+    static void for_each_beam_vector(Self& self, Fn&& fn) {
+        fn(self.m_carry_d);
+        fn(self.m_integer_carry);
+        fn(self.m_integer_carry32);
+        fn(self.m_peaks_d);
+        fn(self.m_open_d);
+        fn(self.m_kadane_fc_d);
+        fn(self.m_kadane_ic_d);
+        fn(self.m_lag_f32_d);
+        fn(self.m_lag_i32_d);
+    }
     /// Killed rows read as zero by the transform itself (FDMT drivers, or
-    /// a zero block): flags set for this block, true. False: the driver
-    /// reads a staging copy with the rows zeroed (masked()).
+    /// a zero block): flags set for this block, true.
     bool keep_rows(Stream queue);
-    template <typename T>
-    DeviceSpan<const T> masked(DeviceSpan<const T> block,
-                               thrust::device_vector<T>& buffer,
-                               Stream queue);
     /// `call_fill`: packed input under per-call masks; rows the runs kill
     /// but the constructor keeps read input_mean (flag 2).
     void set_keep(const std::vector<std::pair<SizeType, SizeType>>& runs,
@@ -1662,7 +1647,6 @@ private:
     const float* slot_of(const NoiseTables* tables, cudaStream_t stream);
     void commit_block_noise(cudaStream_t stream);
     void undo_commit() noexcept;
-    void release_slots(cudaStream_t stream);
     void validate_packed(SizeType size) const;
     void validate_input(SizeType size) const;
     void begin_result(SizeType samples, Stream queue);
@@ -1681,8 +1665,7 @@ private:
     bool m_prefix32         = false;
     bool m_stateless_scorer = false;
     std::unique_ptr<BoxcarDriver> m_driver;
-    /// Killed channel runs: read as zero by the transform (m_keep_d) or
-    /// zeroed in m_input_d.
+    /// Killed channel runs: read as zero by the transform (m_keep_d).
     std::vector<std::pair<SizeType, SizeType>> m_kill_runs;
     bool m_keep_in_transform = false;
     /// kKeepBrightest / kKeepBrightestByWidth: max_cands_per_dm entries per
@@ -1718,8 +1701,7 @@ private:
     std::vector<LevelGroup> m_level_groups;
     gpu_utils::PlannedVector<BoxcarRow> m_rows_d;
     gpu_utils::PlannedVector<uint32_t> m_widths_d;
-    gpu_utils::PlannedVector<float> m_thresholds_d, m_scales_d, m_carry_d,
-        m_input_d;
+    gpu_utils::PlannedVector<float> m_thresholds_d, m_scales_d, m_carry_d;
     gpu_utils::PlannedVector<uint64_t> m_integer_carry, m_integer_thresholds;
     gpu_utils::PlannedVector<uint32_t> m_integer_carry32;
     gpu_utils::PlannedVector<double> m_integer_means;

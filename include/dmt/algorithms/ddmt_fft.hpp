@@ -54,7 +54,8 @@ struct DDMTFFTOptions {
     /// noise at the edges and much less inside. 0 is allowed.
     SizeType guard{64};
     /// Memory budget in bytes (0 = unlimited; default 10 GiB). Bounds
-    /// get_memory_usage().total() (device memory on GPU, host RAM on CPU).
+    /// get_memory_usage().total() minus staging (device memory on GPU, host
+    /// RAM on CPU).
     SizeType max_memory_bytes{kDDMTFFTDefaultMaxMemory};
 };
 
@@ -68,7 +69,7 @@ struct DDMTFFTOptions {
  */
 struct DDMTFFTMemoryUsage {
     SizeType plan{0};      ///< Delay and method tables (NUFFT plans)
-    SizeType history{0};   ///< Streaming history (two copies)
+    SizeType history{0};   ///< Streaming history ring
     SizeType transform{0}; ///< Per transform length: channel and DM spectra
                            ///< (GPU: also rows, NUFFT grids, phase tables and
                            ///< cuFFT work areas)

@@ -427,15 +427,14 @@ void FDMTBoxcarCpuEngine::enable_block_noise(
     const bool packed = m_config.input_nbits != 32;
     // Sized, not allocated, while the construction is deferred
     // (BoxcarConfig::per_call_masks): allocate() makes them.
+    if (m_rows_kept && m_deferred.size(m_keep_flags) == 0) {
+        m_deferred.resize(m_keep_flags, m_beams * m_plan.get_nchans());
+    }
     if (packed) {
         const SizeType row = bit_pack_utils::packed_row_bytes(
             m_plan.get_nsamps(), m_config.input_nbits);
         const SizeType full = m_beams * m_plan.get_nchans() * row;
-        if (m_rows_kept) {
-            if (m_deferred.size(m_keep_flags) == 0) {
-                m_deferred.resize(m_keep_flags, m_beams * m_plan.get_nchans());
-            }
-        } else {
+        if (!m_rows_kept) {
             if (m_deferred.size(m_masked_packed) < full) {
                 m_deferred.resize(m_masked_packed, full);
             }
@@ -480,14 +479,10 @@ void FDMTBoxcarCpuEngine::enable_block_noise(
                                   static_cast<SizeType>(m_threads) * m_filters);
             }
         }
-    } else {
+    } else if (!m_rows_kept) {
         const SizeType full =
             m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
-        if (m_rows_kept) {
-            if (m_deferred.size(m_keep_flags) == 0) {
-                m_deferred.resize(m_keep_flags, m_beams * m_plan.get_nchans());
-            }
-        } else if (m_deferred.size(m_masked) < full) {
+        if (m_deferred.size(m_masked) < full) {
             m_deferred.resize(m_masked, full);
         }
     }
@@ -683,12 +678,8 @@ void FDMTBoxcarCpuEngine::export_beam_state(void* dst,
 
 void FDMTBoxcarCpuEngine::consume(SizeType level,
                                   const FDMTSearchInput& input) {
-    // Every row of every plane of the level in one loop. A level of many
-    // small planes (subband search) is scheduled dynamically: rows differ
-    // in cost (lags, cold prefixes, threshold hits) and static blocks
-    // leave threads idle (parkes_uwl depth 4: 11 s against 15 s per
-    // block). A single plane keeps static blocks, a few per cent faster
-    // on its uniform rows (meerkat_lband: 516 against 539 ms).
+    // Many small planes: rows differ in cost, so schedule dynamically; a
+    // single plane keeps static blocks.
     if (input.nsamps == 0 || level >= m_level_rows.size() ||
         m_level_rows[level].first == m_level_rows[level].second) {
         return;

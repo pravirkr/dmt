@@ -71,17 +71,17 @@ public:
     /// Stream samples processed on this beam since creation or reset_history().
     [[nodiscard]] std::uint64_t stream_position() const noexcept;
 
-    /// True after `drain()` (boxcar engines) or `execute_tail()` (`FDMT`) has
-    /// ended this beam's stream.
+    /// True after `drain()` (boxcar engines) or `execute_tail()` (`FDMT`,
+    /// `FDMTFFT`) has ended this beam's stream.
     [[nodiscard]] bool ended() const noexcept;
 
     /// Total byte size of the binary checkpoint written by `save()`.
     [[nodiscard]] SizeType serialized_bytes() const noexcept;
 
     /// Serialize this beam's complete streaming state into a caller buffer.
-    /// Checkpoints require the same `dmt` version and matching engine
-    /// configuration (`layout_id`). Returns the number of bytes written;
-    /// throws `std::invalid_argument` if empty or `out.size() <
+    /// Checkpoints require the same checkpoint format version and matching
+    /// engine configuration (`layout_id`). Returns the number of bytes
+    /// written; throws `std::invalid_argument` if empty or `out.size() <
     /// serialized_bytes()`, and `std::runtime_error` if currently in use.
     SizeType save(std::span<std::byte> out) const;
 

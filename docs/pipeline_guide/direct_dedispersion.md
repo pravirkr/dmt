@@ -40,13 +40,16 @@ grow with $N_{\text{DM}}$.
 Inspect the chosen path on any engine instance with `engine.selected_path`
 (C++ `selected_path()`):
 
-| Width | GPU DDMT | GPU SDMT | CPU DDMT | CPU SDMT |
-| :--- | :--- | :--- | :--- | :--- |
-| **1-bit** | `tiled_bitslice` (`W=4`, 32 samples/word, `>=128` active ch) | `tiled_bitslice` unless op-ratio `>= 8.5×`, else `shared_sums` | AVX-512 bit-sliced CSA (512 samples/vec, `>=64` ch); `uint8` fallback | `shared_sums` (64-wide `uint8` Stage B) |
-| **2-bit** | `tiled_bitslice` (`W=2`, de-interleaved `b0`/`b1` planes, `>=128` ch) | `shared_sums` (`uint8` arena, 1365-subband `u16` flush) | AVX-512 weighted bit-sliced CSA (`>=1024` ch); `uint8` fallback | `shared_sums` (single-pass `<=5` byte / widen) |
-| **4-bit** | `tiled_wide`/`tiled_narrow` (1-op `uint8` SWAR, 4 samples/word) | `shared_sums` (`BT=256, TDM=128`, 1-byte arena, 256-subband flush) | Fused `uint8 -> uint16` (`vpaddb`, 64-wide AVX-512BW / 32-wide AVX2) | `shared_sums` (`uint8` leaves -> `uint16`) |
-| **8-bit** | `tiled_wide`/`tiled_narrow` (2-way `uint16` SWAR) | `shared_sums` (`uint32` arena, conflict-free) | `uint16` SIMD (`vpaddw`) | `shared_sums` (`uint16` leaves) |
-| **16/32-bit** | `tiled_wide`/`tiled_narrow` (`uint64`/`float2` `LDS.64`) | `shared_sums` (`uint32`/`float`) | `uint32`/`float` SIMD (`kChanGroup=10`) | `shared_sums` (`uint32`/`float`) |
+- **GPU `DDMT`**: `tiled_bitslice` for 1-bit and 2-bit inputs with at least 128
+  active channels; otherwise `tiled_wide` or `tiled_narrow` depending on the
+  per-tile delay spread and device shared-memory budget.
+- **GPU `SDMT`**: `shared_sums` when two-level subband sharing beats direct
+  summation, falling back to `DDMT`'s `tiled_bitslice` / `tiled_wide` /
+  `tiled_narrow` when the channel-sharing ratio does not pay.
+- **CPU `DDMT`**: `direct` (bit-sliced on AVX-512 for large 1-bit/2-bit bands,
+  SIMD packed/float delay-and-sum otherwise).
+- **CPU `SDMT`**: `shared_sums` when subband sharing pays, or `direct` when it
+  falls back.
 
 Notes:
 - **Exactness.** All packed widths (`1..16`-bit) accumulate without overflow

@@ -136,8 +136,8 @@ the tables of new masks (below) costs time per call.
 The first per-call mask checks that its noise tables fit in
 `max_memory_bytes` and raises (`ValueError`; C++ `std::invalid_argument`)
 without changing the stream if not: on the CPU the noise model, a few table
-sets of `rows x widths x 8` bytes (16 for packed input) and the staging
-block if the constructor had no mask; on GPUs the device copies of the tables (the host-side model
+sets of `rows x widths x 8` bytes (16 for packed input) and the
+one-byte-per-beam-and-channel keep-flag table if the constructor had no mask; on GPUs the device copies of the tables (the host-side model
 and tables are reported in `memory_usage.host`).
 
 The tables of a new mask are computed on the host when it first appears,
@@ -518,7 +518,7 @@ What survives an overflow depends on `BoxcarConfig.overflow_policy`:
   the memory budget, so the cap must be in 1..1024 and is best small (e.g. 16,
   the Python `BoxcarConfig` default when a keep-brightest policy is selected
   without an explicit `max_cands_per_dm`): the `DROP_NEW` default of 4096 per
-  row would be about 27 GiB on the `parkes_uwl` depth-4 search (217 941 rows ×
+  row would be about 47 GiB on the `parkes_uwl` depth-4 search (384 839 rows ×
   4096 × 32 bytes; on GPUs an entry takes 32 bytes, on the CPU a full
   candidate). On GPUs the brightest are kept per row inside the scoring kernel;
   when the stores can exceed `max_candidates`, a radix select on the device
@@ -548,11 +548,12 @@ Three constructor arguments touch memory, each with one job:
   an `FDMTBoxcar` search: the FDMT's memory does not depend on it (the
   Parkes UWL depth-4 example below needs the same minimum, 3.35 GiB, at
   65536 and at 262144 samples), and
-  any length works, since histories carry across calls. Two exceptions
-  scale with the block: a kill mask on the CPU copies the block into a
-  budgeted staging buffer, and the FDMT-FFT engines transform whole
-  blocks (`FDMTFFTBoxcar` also reserves a device copy of one; with packed
-  input, a float32 copy on the CPU or a packed device copy on a GPU).
+  any length works, since histories carry across calls. The exception is the
+  FDMT-FFT engines, which transform whole blocks (`FDMTFFTBoxcar` also
+  reserves a device copy of one on a GPU; packed input is decoded to float
+  `code - input_mean` inside each overlap-save segment, so no float32 copy of
+  the block is made). Kill masks on both backends use a one-byte-per-beam-and-channel
+  keep-flag table without copying the block.
 - **`max_memory_bytes`** is the only memory setting. The default is a
   fixed 10 GiB; set it to what you give dmt on your machine or card. A
   larger budget can buy a faster configuration.
@@ -785,33 +786,8 @@ threshold 4 with over $10^6$ detections per block), while
 `working_bytes` in the results is the allocation plus the input block, not
 process RSS.
 
-The `parkes_uwl` search (6656 channels at 64 µs, DM 0–2000, 12 002 trials at
-`max_snr_loss = 0.10`, 2.1 s blocks, subband depth 4: 385k searched rows,
-wtsp 1.5) runs within the 10 GiB budget on the skewed-window path:
-
-| backend | input | chunk | time per block | real-time factor | working memory | peak |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| GPU | uint8 | 2048 | 1.22 s | 1.72× | 9.5 GiB | 8.9 GiB |
-| GPU | float32 | 512 | 3.84 s | 0.55× | 10.7 GiB | 10.2 GiB |
-| CPU, 8 threads | uint8 | 4096 | 4.70 s | 0.45× | 9.6 GiB | 9.7 GiB |
-| CPU, 8 threads | float32 | 256 | 20.87 s | 0.10× | 10.8 GiB | 11.0 GiB |
-
-*working memory* is the library's accounting plus the input block; *peak* is
-the measured device memory (GPU) or process resident set (CPU) in the same
-run. The 10 GiB budget bounds the engine's budgeted allocation; working
-memory and measured peak on float32 (10.2 GiB GPU, 11.0 GiB CPU) also
-include the caller's 0.87 GiB input block, host-side tables and candidate
-buffer, while the GPU peak excludes host-side tables.
-Float32 input on the GPU fits the 10 GiB budget only at 512-sample chunks
-(0.55× real time); the 8-bit tree is narrower, fits 2048-sample chunks, and
-runs at 1.72× real time.
-
-The full band alone takes 0.54–0.59 s on the GPU (3.6–3.9× real time,
-4.6–5.3 GiB allocated). Searching at a coarser resolution is much cheaper: at
-256 µs the GPU runs depth 4 at 35–36× real time and 8 CPU threads keep up
-(4.2–5.1×), and at 512 µs the CPU is 17–18× faster than real time (the
-real-time sweep on the
-[Benchmarks](../benchmarks.md#parkes-uwl-search) page).
+The `parkes_uwl` depth-4 search runs within 10 GiB on the skewed-window path;
+see [Benchmarks](../benchmarks.md#parkes-uwl-search).
 
 ## FDMTFFTBoxcar
 

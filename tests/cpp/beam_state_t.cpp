@@ -12,6 +12,7 @@
 
 #include "dmt/dmt.hpp"
 
+#include "beam_state_cases.hpp"
 #include "test_helpers.hpp"
 
 namespace {
@@ -35,41 +36,9 @@ using dmt::algorithms::SDMT;
 using dmt::plans::DDMTPlan;
 using dmt::plans::FDMTPlan;
 
-std::vector<float> make_noise(SizeType n, uint32_t seed) {
-    std::mt19937 rng(seed);
-    std::normal_distribution<float> dist(0.0F, 1.0F);
-    std::vector<float> out(n);
-    for (float& v : out) {
-        v = dist(rng);
-    }
-    return out;
-}
-
-bool same_candidates(std::span<const RawCandidate> a,
-                     std::span<const RawCandidate> b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (SizeType i = 0; i < a.size(); ++i) {
-        if (a[i].peak_sample != b[i].peak_sample ||
-            a[i].begin_sample != b[i].begin_sample ||
-            a[i].end_sample != b[i].end_sample || a[i].dm_idx != b[i].dm_idx ||
-            a[i].filter_idx != b[i].filter_idx || a[i].width != b[i].width ||
-            a[i].beam_idx != b[i].beam_idx ||
-            a[i].subband_level != b[i].subband_level ||
-            a[i].subband_idx != b[i].subband_idx || a[i].flags != b[i].flags ||
-            std::memcmp(&a[i].snr, &b[i].snr, sizeof(float)) != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-std::vector<float>
-slice_beam(const std::vector<float>& all, SizeType beam, SizeType beam_elems) {
-    return {all.begin() + static_cast<std::ptrdiff_t>(beam * beam_elems),
-            all.begin() + static_cast<std::ptrdiff_t>((beam + 1) * beam_elems)};
-}
+using dmt::test::beam_state_cases::make_noise;
+using dmt::test::beam_state_cases::same_candidates;
+using dmt::test::beam_state_cases::slice_beam;
 
 } // namespace
 
@@ -485,14 +454,14 @@ TEST_CASE("BeamState validation guards, mode latch and error rejection",
     }
 }
 
-TEST_CASE("Multibeam and boxcar scorer regressions (M1, M2, B48, B52)",
+TEST_CASE("Multibeam and boxcar scorer regressions",
           "[beam_state][fdmt_boxcar][regression]") {
     constexpr SizeType kNchans = 32;
     constexpr SizeType kNsamps = 512;
     const FDMTPlan plan(1200.0F, 1500.0F, kNchans, kNsamps, 1e-3F, 64, 0, 1,
                         "valid");
 
-    SECTION("M2: NaN/Inf with use_trapezoid=true produces identical zero false "
+    SECTION("NaN/Inf with use_trapezoid=true produces identical zero false "
             "alarms across kKadane, kPrefix, kNone") {
         auto wf                = make_noise(kNchans * kNsamps, 1001);
         wf[3 * kNsamps + 120]  = std::numeric_limits<float>::quiet_NaN();
@@ -521,7 +490,7 @@ TEST_CASE("Multibeam and boxcar scorer regressions (M1, M2, B48, B52)",
         REQUIRE(same_candidates(c_kadane, c_none));
     }
 
-    SECTION("B48 cold-prefix skip_cold_prefix=false kKadane == kPrefix == "
+    SECTION("Cold-prefix skip_cold_prefix=false kKadane == kPrefix == "
             "kNone") {
         auto wf = make_noise(kNchans * kNsamps, 1002);
         dmt::algorithms::add_frb_track(wf, plan, 10, 3.0F, 15, 4);
@@ -573,7 +542,7 @@ TEST_CASE("Multibeam and boxcar scorer regressions (M1, M2, B48, B52)",
         }
     }
 
-    SECTION("B52: CPU skewed-window FDMT multibeam nbeams=3 parity vs solo") {
+    SECTION("CPU skewed-window FDMT multibeam nbeams=3 parity vs solo") {
         // Construct a plan whose tree history exceeds a tight budget so CPU
         // selects the skewed-window path, and verify nbeams=3 matches 3 solos.
         const FDMTPlan big_plan(700.0F, 1500.0F, 128, 1024, 1e-4F, 512, 0, 1,

@@ -921,13 +921,7 @@ public:
         };
         append_bytes(&hdr, sizeof(hdr));
         pack_mask(prev_mask, st.aux_data);
-        const auto until = live.until();
-        if (until.size() == nchans) {
-            append_bytes(until.data(), nchans * sizeof(uint64_t));
-        } else {
-            const std::vector<uint64_t> zeros(nchans, 0);
-            append_bytes(zeros.data(), nchans * sizeof(uint64_t));
-        }
+        append_bytes(live.until().data(), nchans * sizeof(uint64_t));
         for (const auto* m : unique_masks) {
             pack_mask(*m, st.aux_data);
         }
@@ -1253,17 +1247,8 @@ public:
                 drain_state.reset();
             }
         };
-        if (swapper) {
-            swapper->run_batch(states, compute_stream, import_fn, exec_fn,
-                               export_fn);
-        } else {
-            for (SizeType i = 0; i < states.size(); ++i) {
-                auto* st = detail::BeamStateAccess::get(*states[i]);
-                import_fn(st->data_ptr(), *st, compute_stream);
-                exec_fn(i, compute_stream);
-                export_fn(st->data_ptr(), *st, compute_stream);
-            }
-        }
+        detail::run_beam_states(swapper.get(), states, compute_stream,
+                                import_fn, exec_fn, export_fn);
     }
 };
 
@@ -1499,12 +1484,8 @@ uint64_t FDMTBoxcar::get_searched_nsamps() const noexcept {
                                    m_impl->engine->search_latency());
 }
 uint64_t FDMTBoxcar::get_candidate_frontier() const noexcept {
-    // New excursions begin at endpoints not yet searched by every row;
-    // candidates report them less the plan's level-0 causal delay.
-    const uint64_t raw =
-        std::min(get_searched_nsamps(), m_impl->engine->open_begin_min());
-    const uint64_t lag = get_plan().get_level0_causal_delay();
-    return raw > lag ? raw - lag : 0;
+    return m_impl->compute_frontier(m_impl->drain_state.drained,
+                                    m_impl->drain_state.end);
 }
 uint64_t FDMTBoxcar::get_search_latency() const noexcept {
     return m_impl->engine->search_latency();
@@ -1569,7 +1550,7 @@ FDMTBoxcar::create_beam_state(std::optional<BeamStorage> storage) const {
     return detail::create_beam_state_impl(
         detail::BeamEngineKind::kFDMTBoxcar, m_impl->beam_layout_id(),
         m_impl->engine->beam_state_bytes(),
-        m_impl->engine->default_beam_scalars(), {}, st, device(), "FDMTBoxcar");
+        m_impl->engine->default_beam_scalars(), {}, st, device());
 }
 
 std::vector<BeamState>
@@ -1578,17 +1559,10 @@ FDMTBoxcar::create_beam_states(SizeType n,
     m_impl->require_single_beam("create_beam_states");
     const auto st =
         detail::resolve_beam_storage(storage, backend(), "FDMTBoxcar");
-    std::vector<BeamState> out;
-    out.reserve(n);
-    const auto lid   = m_impl->beam_layout_id();
-    const auto bytes = m_impl->engine->beam_state_bytes();
-    const auto sc    = m_impl->engine->default_beam_scalars();
-    for (SizeType i = 0; i < n; ++i) {
-        out.push_back(detail::create_beam_state_impl(
-            detail::BeamEngineKind::kFDMTBoxcar, lid, bytes, sc, {}, st,
-            device(), "FDMTBoxcar"));
-    }
-    return out;
+    return detail::create_beam_states_impl(
+        n, detail::BeamEngineKind::kFDMTBoxcar, m_impl->beam_layout_id(),
+        m_impl->engine->beam_state_bytes(),
+        m_impl->engine->default_beam_scalars(), {}, st, device());
 }
 
 BeamState

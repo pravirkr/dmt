@@ -192,11 +192,8 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
     m_fuse_elem               = state_elem;
-    m_state_slots =
-        (m_nthreads > 1 && m_nbeams >= static_cast<SizeType>(m_nthreads))
-            ? static_cast<SizeType>(m_nthreads)
-            : SizeType{1};
-    m_planned.state = 2 * m_state_slots * m_half_elems * state_elem;
+    m_state_slots             = detail::fdmt_beam_slots(m_nbeams, m_nthreads);
+    m_planned.state           = 2 * m_state_slots * m_half_elems * state_elem;
     if (m_mode == FDMTMode::kValid) {
         m_planned.history      = m_nbeams * m_plan.get_history_size();
         m_planned.tree_history = m_nbeams * m_plan.get_tree_history_size();
@@ -257,7 +254,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
         round_up_64(m_row_len[0] *
                     (m_search_nbits == 32 ? sizeof(float) : sizeof(uint64_t)));
     m_fuse_tile = (m_mode == FDMTMode::kValid && m_fuse_levels > 0)
-                      ? fuse_tile_for(m_fuse_levels)
+                      ? std::min(kFuseTile, m_chunk)
                       : 0;
     if (m_fuse_tile > 0 && m_search_nbits != 32) {
         // Leading levels below the lowest level the boxcar search reads (the
@@ -282,7 +279,6 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
             ? round_up_64(fused_scratch_bytes(m_fuse_levels, m_fuse_tile))
             : 0;
     m_ws.stride         = (3 * m_ws.row_bytes) + (2 * m_ws.fused_bytes);
-    m_ws.nthreads       = m_nthreads;
     m_planned.workspace = m_nthreads * m_ws.stride;
 }
 
@@ -378,10 +374,6 @@ double FDMTCpuEngine::fused_tile_working_set(SizeType fuse,
     return total / static_cast<double>(ngroups);
 }
 
-SizeType FDMTCpuEngine::fuse_tile_for(SizeType /*fuse*/) const noexcept {
-    return std::min(kFuseTile, m_chunk);
-}
-
 SizeType FDMTCpuEngine::auto_fuse_levels() const noexcept {
     if (m_mode == FDMTMode::kValid) {
         const auto& pc   = m_plan.get_container();
@@ -429,10 +421,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
     const SizeType state_slots =
-        (cfg.exec.nthreads > 1 &&
-         cfg.nbeams >= static_cast<SizeType>(cfg.exec.nthreads))
-            ? static_cast<SizeType>(cfg.exec.nthreads)
-            : SizeType{1};
+        detail::fdmt_beam_slots(cfg.nbeams, cfg.exec.nthreads);
     const SizeType auto_chunk =
         detail::fdmt_chunk_nsamps(plan, cfg.mode, state_slots, cfg.chunk_nsamps,
                                   cfg.search_upper_levels, state_elem);
@@ -521,7 +510,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
                 }
             }
         } else if (cfg.mode == FDMTMode::kValid) {
-            // Tree-only plans (too few levels, multi-beam, or unfused):
+            // Tree-only plans (too few levels or unfused):
             // halve the automatic chunk down to 256, matching the GPU path.
             for (SizeType c = auto_chunk / 2; c >= 256; c /= 2) {
                 candidates.push_back({false, c, 0});

@@ -45,20 +45,6 @@
 
 namespace dmt::algorithms::bitslice {
 
-/// Maximum plane count handled directly by the 16x16 delta-swap transpose.
-/// Covers up to 65,535 active channels for 1-bit and 21,845 for 2-bit.
-inline constexpr int kMaxPlanes = 16;
-
-/// Exact bit-plane count needed for sums in [0, max_sample * nactive].
-constexpr int plane_count(std::uint64_t max_sum) noexcept {
-    int p = 0;
-    while (max_sum > 0) {
-        max_sum >>= 1U;
-        ++p;
-    }
-    return p;
-}
-
 /// UB-free 32-bit funnel right shift: bits [r, r + 32) of (hi:lo), 0 <= r < 32.
 DMT_HD inline std::uint32_t
 funnel_r32(std::uint32_t lo, std::uint32_t hi, unsigned r) noexcept {
@@ -67,12 +53,6 @@ funnel_r32(std::uint32_t lo, std::uint32_t hi, unsigned r) noexcept {
 #else
     return (lo >> r) | ((hi << 1U) << (31U - r));
 #endif
-}
-
-/// UB-free 64-bit funnel right shift: bits [r, r + 64) of (hi:lo), 0 <= r < 64.
-DMT_HD inline std::uint64_t
-funnel_r64(std::uint64_t lo, std::uint64_t hi, unsigned r) noexcept {
-    return (lo >> r) | ((hi << 1ULL) << (63U - r));
 }
 
 /// Compacts the 32 even-indexed bits of a 64-bit word into a uint32_t.
@@ -261,22 +241,6 @@ reduce8_fn(Word& p1, Word& p2, Word& p3, const LoadFn& load) noexcept {
     return out;
 }
 
-/// Reduces 16 1-bit input words x[0..15] into 4-bit counter (p0..p3) using
-/// exactly 15 CSAs, returning the mandatory weight-16 carry word.
-template <typename Word, typename Ops = WordOps<Word>>
-DMT_HD inline Word
-reduce16(Word& p0, Word& p1, Word& p2, Word& p3, const Word* x) noexcept {
-    return reduce16_fn<Word, Ops>(p0, p1, p2, p3, [x](int i) { return x[i]; });
-}
-
-/// Reduces 8 weight-2 input words y[0..7] into (p1..p3) using 7 CSAs,
-/// returning the mandatory weight-16 carry word.
-template <typename Word, typename Ops = WordOps<Word>>
-DMT_HD inline Word
-reduce8(Word& p1, Word& p2, Word& p3, const Word* y) noexcept {
-    return reduce8_fn<Word, Ops>(p1, p2, p3, [y](int i) { return y[i]; });
-}
-
 /// Ripples a single bit-plane carry into planes [Start, P).
 template <int Start, int P, typename Word, typename Ops = WordOps<Word>>
 DMT_HD inline void ripple_add(Word* p, Word carry) noexcept {
@@ -321,42 +285,6 @@ DMT_HD inline void add_2bit_group16_fn(Word* p,
     const Word q1 = reduce8_fn<Word, Ops>(p[1], p[2], p[3], load1);
     const Word q2 = reduce8_fn<Word, Ops>(
         p[1], p[2], p[3], [&load1](int i) { return load1(i + 8); });
-    Word s4, c5;
-    Ops::csa(q0, q1, q2, s4, c5);
-    ripple_add<4, P, Word, Ops>(p, s4);
-    ripple_add<5, P, Word, Ops>(p, c5);
-}
-
-/// Adds 16 1-bit input words into planes p[0..P-1].
-template <int P, typename Word, typename Ops = WordOps<Word>>
-DMT_HD inline void add_1bit_group16(Word* p, const Word* x) noexcept {
-    static_assert(P >= 4);
-    const Word q = reduce16<Word, Ops>(p[0], p[1], p[2], p[3], x);
-    ripple_add<4, P, Word, Ops>(p, q);
-}
-
-/// Adds 32 1-bit input words into planes p[0..P-1], pairing the two weight-16
-/// carries via one CSA before rippling into p[5..P-1].
-template <int P, typename Word, typename Ops = WordOps<Word>>
-DMT_HD inline void add_1bit_group32(Word* p, const Word* x) noexcept {
-    static_assert(P >= 5);
-    const Word q0 = reduce16<Word, Ops>(p[0], p[1], p[2], p[3], x);
-    const Word q1 = reduce16<Word, Ops>(p[0], p[1], p[2], p[3], x + 16);
-    Word c5;
-    Ops::csa(p[4], q0, q1, p[4], c5);
-    ripple_add<5, P, Word, Ops>(p, c5);
-}
-
-/// Adds 16 2-bit channels (de-interleaved into b0[0..15] weight 1 and
-/// b1[0..15] weight 2) into planes p[0..P-1]. Exact for all combinations of the
-/// 3 weight-16 carries (q0, q1, q2).
-template <int P, typename Word, typename Ops = WordOps<Word>>
-DMT_HD inline void
-add_2bit_group16(Word* p, const Word* b0, const Word* b1) noexcept {
-    static_assert(P >= 6);
-    const Word q0 = reduce16<Word, Ops>(p[0], p[1], p[2], p[3], b0);
-    const Word q1 = reduce8<Word, Ops>(p[1], p[2], p[3], b1);
-    const Word q2 = reduce8<Word, Ops>(p[1], p[2], p[3], b1 + 8);
     Word s4, c5;
     Ops::csa(q0, q1, q2, s4, c5);
     ripple_add<4, P, Word, Ops>(p, s4);

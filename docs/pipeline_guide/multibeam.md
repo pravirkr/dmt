@@ -89,7 +89,7 @@ each beam's streaming history in an external `BeamState`.
   with `nbeams=1`, `FDMTBoxcar` and `FDMTFFTBoxcar` automatically enforce
   `max_candidates` and `max_cands_per_dm` independently per beam, attaching
   each beam's owned `BoxcarResult` to `state.result`. Binary checkpoints from
-  `state.save()` are version-locked to the same `dmt` version and matching
+  `state.save()` require the same checkpoint format version and matching
   engine configuration (`layout_id`).
 - **Mode discipline:** External `BeamState` requires an `nbeams == 1` engine
   and cannot be mixed with implicit-state calls on the same engine instance

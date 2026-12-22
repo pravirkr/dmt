@@ -372,13 +372,6 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level(
                                                     p[(kWarp * j) + 1],
                                                     p[(kWarp * j) - lf.s]);
                         }
-                    } else if constexpr (std::is_same_v<TOut, float>) {
-#pragma unroll
-                        for (int j = 0; j < kPer; ++j) {
-                            acc[q][j] += lf.w * static_cast<float>(
-                                                    p[(kWarp * j) + 1] -
-                                                    p[(kWarp * j) - lf.s]);
-                        }
                     } else {
                         const auto w = static_cast<TOut>(lf.w);
 #pragma unroll
@@ -693,13 +686,6 @@ __global__ __launch_bounds__(kDirectWarps * 32) void kernel_direct_level_skewed(
                     for (int j = 0; j < kPer; ++j) {
                         acc[q][j] +=
                             lf.w * direct_ds_diff_f32(p[(kWarp * j) + 1],
-                                                      p[(kWarp * j) - lf.s]);
-                    }
-                } else if constexpr (std::is_same_v<TOut, float>) {
-#pragma unroll
-                    for (int j = 0; j < kPer; ++j) {
-                        acc[q][j] +=
-                            lf.w * static_cast<float>(p[(kWarp * j) + 1] -
                                                       p[(kWarp * j) - lf.s]);
                     }
                 } else {

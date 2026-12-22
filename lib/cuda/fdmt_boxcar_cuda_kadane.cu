@@ -558,7 +558,7 @@ void FDMTBoxcarCudaEngine::configure_kadane_variants() {
 template <typename T, typename SegT, int kBlockThreads>
 void FDMTBoxcarCudaEngine::configure_shared_kadane_block(SizeType limit) {
     constexpr bool kUseIntGate = std::is_same_v<SegT, kadane::KadaneSegI64>;
-    // Design C SMEM halving: no s_screen range-minimum buffer allocated.
+    // No s_screen range-minimum buffer allocated.
     configure_shared_layout<T, kBlockThreads>(
         sizeof(KadaneBlockShared<T, SegT, kBlockThreads>), limit, false,
         "FDMTBoxcar (kKadane)");
@@ -659,14 +659,7 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
     // Wide boxcars (> 4096) use the device-memory prefix-ring path directly.
     if (m_width > kFastMaxWidth) {
         m_kadane_fallback = true;
-        if (m_config.input_nbits == 32) {
-            configure_shared<float>();
-        } else if (m_prefix32) {
-            configure_shared<uint32_t>();
-            update_level_wrap_flags(use_box_smearing);
-        } else {
-            configure_shared<uint64_t>();
-        }
+        configure_prefix(use_box_smearing);
         return;
     }
 
@@ -726,14 +719,7 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
         m_block_shrunk    = false;
         m_kadane_plan     = {};
         m_kadane_int32    = false;
-        if (m_config.input_nbits == 32) {
-            configure_shared<float>();
-        } else if (m_prefix32) {
-            configure_shared<uint32_t>();
-            update_level_wrap_flags(use_box_smearing);
-        } else {
-            configure_shared<uint64_t>();
-        }
+        configure_prefix(use_box_smearing);
         return;
     }
 
@@ -796,7 +782,6 @@ kadane::KadaneGateDeviceView FDMTBoxcarCudaEngine::make_kadane_view() noexcept {
     view.num_buckets  = m_kadane_plan.num_buckets;
     view.row_stride   = m_kadane_plan.row_stride;
     view.int_shift    = m_kadane_plan.int_shift;
-    view.has_int32    = m_kadane_int32;
     view.any_edge_lag = m_any_edge_lag;
     for (SizeType k = 0; k < m_kadane_plan.num_buckets; ++k) {
         view.buckets[k]      = m_kadane_plan.buckets[k];

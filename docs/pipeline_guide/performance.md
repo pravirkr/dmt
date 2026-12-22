@@ -111,7 +111,7 @@ input) computes the ends of the tree directly instead:
   staggered subbands.
 - **Skewed windows and subband batching (ultra-wide plans).** When the tree
   history does not fit the memory budget (`max_memory_bytes`, 10 GiB by
-  default; `parkes_uwl`: 6656 channels, $\Delta t_{\max} = 253\,891$),
+  default; `parkes_uwl`: 6656 channels, $\Delta t_{\max} = 253\,706$),
   full-delay rings at level 4 or full tree histories at intermediate levels
   would not fit it. Instead, every row $r$ at levels
   $K \dots k_{\text{top}}$ is evaluated on its skewed window
@@ -245,20 +245,20 @@ float), with at least two groups per thread; tiles are 512 samples.
 **Valid mode on ultra-wide plans: skewed windows.** When the tree path does
 not fit the memory budget (`max_memory_bytes`, 10 GiB by default; for
 example `parkes_uwl`), the CPU engine (`FDMT` and
-`FDMTBoxcar`, valid mode, `nbeams=1`, automatic fusion, any subband depth
+`FDMTBoxcar`, valid mode, automatic fusion, any subband depth
 that leaves the fused levels below it, 8-bit through float32 input)
 automatically switches to the [skewed-window engine](skewed_window_fdmt.md).
-An `FDMTBoxcar` on packed input takes it first even when the tree fits,
-when its chunk (2048 or 4096 samples, shorter than the block) is no shorter
-than the tree's automatic chunk with 4-byte state; on the presets the
-tree's chunk is longer and the fused tree is faster. It replaces the tree history with
+An `FDMTBoxcar` on packed input tries skewed chunks 4096 and 2048 first even
+when the tree fits, whenever that chunk is at least the 4-byte-state tree's
+automatic chunk (shorter blocks can favour the fused tree, e.g. `cryopaf_low`
+float vs 8-bit; pass `chunk_nsamps` or float input if desired). It replaces the tree history with
 per-channel raw input rings and compact
 per-row causal rings, evaluates level 4 from per-subband running-sum
 stripes, and fuses levels 4–8 inside each 256-channel group before merging
 the upper levels. It takes the longest chunk (4096 to 256) whose estimate
 fits the budget: for the `parkes_uwl` depth-4 subband search, 4096 on 8-bit
 input (9.57 GiB allocated) and 256 on float32 (10.78 GiB allocated,
-11.04 GiB peak RSS — both include the 0.87 GiB input block and host tables
+11.04 GiB peak RSS — both include the 0.81 GiB input block and host tables
 outside the 10 GiB engine budget; boxcar suite).
 
 **Why the FDMT is memory-bound, and why the regime matters.**
@@ -472,8 +472,8 @@ estimate's `usage` (for `CohFDMT`, `estimate_memory()` returns a
 `CohFDMTMemoryUsage` equal to `coh.memory_usage`). Memory follows the
 arguments alone; no engine sizes itself to the free memory of the device.
 
-Across all eight budgeted engines (`FDMT`, `FDMTBoxcar`, `FDMTFFT`,
-`FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`, `DDMT`, `SDMT`),
+Across all nine budgeted engines (`FDMT`, `FDMTBoxcar`, `FDMTFFT`,
+`FDMTFFTBoxcar`, `CohFDMT`, `CohFDMTBoxcar`, `DDMT`, `SDMT`, `DDMTFFT`),
 `max_memory_bytes = 0` means unlimited (default 10 GiB), and exceeding a
 positive budget raises `MemoryBudgetError` (a `std::invalid_argument` /
 `ValueError` subclass with `required_bytes` and `budget_bytes`). An estimate
@@ -554,24 +554,12 @@ history traffic.
   construct a stepping engine with `chunk_nsamps=nsamps`. See
   {ref}`stepper rules <stepper-rules>`.
 
-Engine memory for the `cryopaf_low` preset (512 channels, 704–1216 MHz, 512 µs,
-DM 0–2000 in 1545 trials) with 32 768-sample blocks (16.8 s), CPU with 8
-threads (`FDMT.estimate_memory`, equal to `fdmt.memory_usage`);
-`bench/scripts/bench_chunking.py` adds the timings and peak RSS on your
-machine:
-
-| execution | chunk | tree state | tree history | engine total |
-| :--- | ---: | ---: | ---: | ---: |
-| whole block | 32 768 | 5.46 GiB | 0.11 GiB | 5.63 GiB |
-| chunked | 16 384 | 2.73 GiB | 0.11 GiB | 2.90 GiB |
-| chunked, automatic | 8192 | 1.36 GiB | 0.11 GiB | 1.54 GiB |
-| chunked | 4096 | 0.68 GiB | 0.11 GiB | 0.85 GiB |
-| chunked | 2048 | 0.34 GiB | 0.11 GiB | 0.51 GiB |
-
-The output is identical in every row, and the time per block changes little
-(the fusion depth adapts to the chunk). The state of a whole block grows with
-the block length (and with the DM range, through the rows of the first
-levels); the chunked state does not.
+On the `cryopaf_low` preset (512 channels, 704–1216 MHz, 512 µs, DM 0–3000 in
+2803 trials, 32 768-sample blocks, 8 CPU threads), `FDMT.estimate_memory`
+reports 8.10 GiB of tree state (8.46 GiB engine total) for whole-block
+execution versus 1.01 GiB of tree state (1.36 GiB engine total) at the
+automatic 4096-sample chunk, with identical output; `bench/scripts/bench_chunking.py`
+adds the timings and peak RSS on your machine.
 
 ## Summary of the performance parameters
 
@@ -592,9 +580,8 @@ the repository root:
 ```bash
 # CPU fusion sweep, CPU packed input, CUDA packed input and fusion, placement
 python bench/scripts/run_studies.py --only cpu_fused,cpu_packed,gpu_packed,cpu_place_888,cpu_place_88
-# Plan traffic model and fusion sweep from Python
+# Plan traffic model from Python
 python bench/scripts/fdmt_cache_benchmark.py --section reuse --nchans 4096 --dt-max 2048
-python bench/scripts/fdmt_cache_benchmark.py --section fusion --nchans 4096 --dt-max 2048
 ```
 
 `run_studies.py` writes one JSON per study and a `summary.md` table to

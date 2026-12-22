@@ -10,12 +10,11 @@
 
 namespace dmt::kadane {
 
-/// Compact device descriptor for `BoxcarScreenMode::kKadane` (Design C).
+/// Compact device descriptor for `BoxcarScreenMode::kKadane`.
 struct KadaneGateDeviceView {
     SizeType num_buckets = 0;
     SizeType row_stride  = 0;
     uint8_t int_shift    = 0;
-    bool has_int32       = false;
     bool any_edge_lag    = false;
 
     KadaneGateBucket buckets[kMaxGateBuckets]{};
@@ -98,21 +97,6 @@ template <typename SegT, int BlockWarps>
         }
     }
     return w;
-}
-
-/// Convergent 32-lane logical-warp minimum broadcast to lane 0 (and all lanes).
-[[nodiscard]] DMT_D inline float warp_min_f32(float val, int lane) {
-    float acc = val;
-#pragma unroll
-    for (unsigned offset = 1;
-         offset < static_cast<unsigned>(gpu_compat::kLogicalWarp);
-         offset *= 2U) {
-        const float left = gpu_compat::shfl_up(acc, offset);
-        if (lane >= static_cast<int>(offset) && left < acc) {
-            acc = left;
-        }
-    }
-    return gpu_compat::shfl(acc, gpu_compat::kLogicalWarp - 1);
 }
 
 #endif // __CUDACC__ || __HIPCC__ || __HIP__

@@ -24,6 +24,7 @@
 #include "dmt/dm_utils.hpp"
 
 #include "ddmt_estimate_cases.hpp"
+#include "delay_table_helper.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
 
@@ -1498,9 +1499,8 @@ TEST_CASE("DDMTPlan lazy delays match generate_delay_table bit-exact",
         CAPTURE(f_ref);
         const DDMTPlan plan(f_min, f_max, nchans, tsamp, dms, /*nbits=*/32,
                             /*kill_mask=*/{}, f_ref);
-        const auto ref = utils::generate_delay_table(
-            dms, nchans, static_cast<double>(f_min), df,
-            static_cast<double>(tsamp), static_cast<double>(f_ref));
+        const auto ref = test::generate_delay_table(
+            dms, nchans, f_min, df, tsamp, static_cast<double>(f_ref));
         const auto computed = plan.compute_delay_table();
         REQUIRE(computed == ref);
 
@@ -1618,15 +1618,12 @@ TEST_CASE("DDMT and SDMT cold and partial-warmup history snapshots (cpu)",
         bad_len[6]   = static_cast<float>(max_delay + 1);
         CHECK_THROWS_AS(c.load_history(bad_len), std::invalid_argument);
 
-        const DDMTPlan other_plan(1000.0F, 1500.0F, nchans, 0.001F, dms,
-                                  /*nbits=*/32, /*kill_mask=*/{}, 1500.0F);
+        // Perturb f_max slightly so max_delay and snapshot size stay identical
+        // while the layout hash changes.
+        const DDMTPlan other_plan(1000.0F, 1500.001F, nchans, 0.001F, dms);
         DDMT other_eng(other_plan, Exec::cpu());
-        if (other_eng.history_state_size() == snap.size()) {
-            // Different f_ref changes layout hash even if sizes happen to
-            // match.
-            CHECK_THROWS_AS(other_eng.load_history(snap),
-                            std::invalid_argument);
-        }
+        REQUIRE(other_eng.history_state_size() == snap.size());
+        CHECK_THROWS_AS(other_eng.load_history(snap), std::invalid_argument);
     }
 
     SECTION("packed partial warmup across 1, 4, 8 bits") {
@@ -1780,7 +1777,7 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
           "[ddmt][bitslice][cpu]") {
     namespace bs = algorithms::bitslice;
 
-    SECTION("funnel_r32 and funnel_r64 are exact for every shift residue") {
+    SECTION("funnel_r32 is exact for every shift residue") {
         const uint32_t lo32 = 0xA5C3F019U;
         const uint32_t hi32 = 0x5E2B8D47U;
         const uint64_t comb32 =
@@ -1788,14 +1785,6 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
         for (unsigned r = 0; r < 32U; ++r) {
             const uint32_t want = static_cast<uint32_t>(comb32 >> r);
             CHECK(bs::funnel_r32(lo32, hi32, r) == want);
-        }
-
-        const uint64_t lo64 = 0xA5C3F0195E2B8D47ULL;
-        const uint64_t hi64 = 0x13579BDF2468ACE0ULL;
-        for (unsigned r = 0; r < 64U; ++r) {
-            const uint64_t want =
-                r == 0 ? lo64 : ((lo64 >> r) | (hi64 << (64U - r)));
-            CHECK(bs::funnel_r64(lo64, hi64, r) == want);
         }
     }
 
@@ -1851,12 +1840,20 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
             uint64_t p64[16]{};
             int c = 0;
             for (; c + 32 <= nact; c += 32) {
-                bs::add_1bit_group32<16>(p32, x32.data() + c);
-                bs::add_1bit_group32<16>(p64, x64.data() + c);
+                bs::add_1bit_group32_fn<16>(p32, [&](int i) {
+                    return x32[static_cast<SizeType>(c + i)];
+                });
+                bs::add_1bit_group32_fn<16>(p64, [&](int i) {
+                    return x64[static_cast<SizeType>(c + i)];
+                });
             }
             for (; c + 16 <= nact; c += 16) {
-                bs::add_1bit_group16<16>(p32, x32.data() + c);
-                bs::add_1bit_group16<16>(p64, x64.data() + c);
+                bs::add_1bit_group16_fn<16>(p32, [&](int i) {
+                    return x32[static_cast<SizeType>(c + i)];
+                });
+                bs::add_1bit_group16_fn<16>(p64, [&](int i) {
+                    return x64[static_cast<SizeType>(c + i)];
+                });
             }
             for (; c < nact; ++c) {
                 bs::ripple_add<0, 16>(p32, x32[static_cast<SizeType>(c)]);
@@ -1906,10 +1903,18 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
             uint64_t q64[16]{};
             int ch = 0;
             for (; ch + 16 <= nact; ch += 16) {
-                bs::add_2bit_group16<16>(q32, b0_32.data() + ch,
-                                         b1_32.data() + ch);
-                bs::add_2bit_group16<16>(q64, b0_64.data() + ch,
-                                         b1_64.data() + ch);
+                bs::add_2bit_group16_fn<16>(
+                    q32,
+                    [&](int i) { return b0_32[static_cast<SizeType>(ch + i)]; },
+                    [&](int i) {
+                        return b1_32[static_cast<SizeType>(ch + i)];
+                    });
+                bs::add_2bit_group16_fn<16>(
+                    q64,
+                    [&](int i) { return b0_64[static_cast<SizeType>(ch + i)]; },
+                    [&](int i) {
+                        return b1_64[static_cast<SizeType>(ch + i)];
+                    });
             }
             for (; ch < nact; ++ch) {
                 bs::ripple_add<0, 16>(q32, b0_32[static_cast<SizeType>(ch)]);
@@ -1949,10 +1954,14 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
         }
         int ch = 0;
         for (; ch + 32 <= nact; ch += 32) {
-            bs::add_1bit_group32<16>(p512, x512.data() + ch);
+            bs::add_1bit_group32_fn<16>(p512, [&](int i) {
+                return x512[static_cast<SizeType>(ch + i)];
+            });
         }
         for (; ch + 16 <= nact; ch += 16) {
-            bs::add_1bit_group16<16>(p512, x512.data() + ch);
+            bs::add_1bit_group16_fn<16>(p512, [&](int i) {
+                return x512[static_cast<SizeType>(ch + i)];
+            });
         }
         for (; ch < nact; ++ch) {
             bs::ripple_add<0, 16>(p512, x512[static_cast<SizeType>(ch)]);

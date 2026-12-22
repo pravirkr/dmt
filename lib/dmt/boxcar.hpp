@@ -552,7 +552,7 @@ template <typename It, typename Proj = std::identity>
 
 /// The transform feeding a boxcar engine: FDMT (merged root rows) or
 /// FDMT-FFT (materialized root rows per overlap-save segment).
-class BoxcarDriver {
+class BoxcarDriver : public BeamStateEngine {
 public:
     BoxcarDriver()                               = default;
     virtual ~BoxcarDriver()                      = default;
@@ -632,21 +632,6 @@ public:
     [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Input samples a searched sample waits for (FDMTEngine::search_latency).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 };
 
 [[nodiscard]] std::unique_ptr<BoxcarDriver>
@@ -665,7 +650,7 @@ inline BoxcarDriverWrap g_boxcar_driver_wrap = nullptr; // NOLINT
 
 // Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
 
-class FDMTBoxcarEngine : public FDMTSearchSink {
+class FDMTBoxcarEngine : public FDMTSearchSink, public BeamStateEngine {
 public:
     virtual CandidateResultView execute(std::span<const float>)   = 0;
     virtual CandidateDeviceResultView execute(DeviceSpan<const float>,
@@ -695,7 +680,7 @@ public:
     virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept = 0;
     /// Allocates what a construction with
     /// FDMTEngineConfig::defer_allocation planned (the transform's too);
-    /// `extra_budgeted` adds companion budgeted bytes (e.g. a packed stager)
+    /// `extra_budgeted` adds companion budgeted bytes
     /// to the pre-allocation device-memory check. memory_usage() is
     /// unchanged. A no-op once allocated.
     void allocate() { allocate(0); }
@@ -735,35 +720,18 @@ public:
                                                      uint64_t emit_from,
                                                      Stream)       = 0;
 
-    virtual SizeType chunk_nsamps() const noexcept       = 0;
-    virtual SizeType fuse_levels() const noexcept        = 0;
-    [[nodiscard]] virtual FDMTPath path() const noexcept = 0;
-    virtual std::string search_path() const              = 0;
-    [[nodiscard]] virtual std::string selected_path() const {
-        auto p = search_path();
-        if (!p.empty()) {
-            return p;
-        }
-        const SizeType f = fuse_levels();
-        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
-    }
-    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
+    virtual SizeType chunk_nsamps() const noexcept                = 0;
+    virtual SizeType fuse_levels() const noexcept                 = 0;
+    [[nodiscard]] virtual FDMTPath path() const noexcept          = 0;
+    virtual std::string search_path() const                       = 0;
+    [[nodiscard]] virtual std::string selected_path() const       = 0;
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept = 0;
     /// drain(): endpoints at or after `stop` are not searched (UINT64_MAX:
     /// none); reset_history() clears it.
     virtual void set_search_stop(uint64_t stop) noexcept = 0;
     /// drain(tail, n_tail): valid samples per channel row of `tail`
     /// (SIZE_MAX: all nsamps).
     virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
-    /// The engine's own float (nbeams, nchans, nsamps) device block (GPU
-    /// FDMT-FFT search: host input is copied there, killed rows zeroed
-    /// there), planned at construction: test has_float_staging() before
-    /// allocate(), read float_staging() after it. A caller may write a block
-    /// there, after the search that last read it, and execute() it: killed
-    /// rows are then zeroed in place. None on the CPU.
-    [[nodiscard]] virtual bool has_float_staging() const noexcept {
-        return false;
-    }
-    [[nodiscard]] virtual float* float_staging() noexcept { return nullptr; }
     /// Stream samples consumed so far (the next block's first sample).
     [[nodiscard]] virtual uint64_t stream_position() const noexcept = 0;
     /// Input samples a sample waits for before every row has searched it.
@@ -813,23 +781,6 @@ public:
     [[nodiscard]] virtual uint64_t noise_catch_all_begin() const noexcept {
         return UINT64_MAX;
     }
-    // Swappable per-beam streaming state seam (nbeams == 1).
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
     [[nodiscard]] virtual const BlockNoiseRing* noise_ring() const noexcept {
         return nullptr;
     }

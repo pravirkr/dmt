@@ -18,6 +18,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/bit_pack_utils.hpp"
 #include "dmt/dm_utils.hpp"
 
 namespace dmt::algorithms::ddmt_fft {
@@ -192,9 +193,7 @@ private:
                     }
                     ++j;
                 }
-                // Backward scan from j: endpoint-line tolerance fits(i, mid)
-                // can be non-monotonic under float rounding jitter, so binary
-                // search can discard the longest valid prefix.
+                // Backward scan from j because fits() is not monotone.
                 while (j > i + 1 && !fits(i, j)) {
                     --j;
                 }
@@ -277,6 +276,32 @@ plan_segments(SizeType n_out, SizeType context, SizeType max_len) {
             return s;
         }
         ++s.nseg;
+    }
+}
+
+inline void check_float(SizeType nbits, std::string_view what) {
+    if (nbits != 32) {
+        throw std::invalid_argument(fmt::format(
+            "DDMTFFT::{}: plan nbits={} != 32; use the packed overload", what,
+            nbits));
+    }
+}
+
+inline void check_packed(SizeType nbits, std::string_view what) {
+    if (!bit_pack_utils::is_packed_width(nbits)) {
+        throw std::invalid_argument(
+            fmt::format("DDMTFFT::{}: plan nbits={} is not a packed width "
+                        "(1,2,4,8,16); use the float overload",
+                        what, nbits));
+    }
+}
+
+inline void check_size(SizeType got, SizeType expected, std::string_view what) {
+    if (got != expected) {
+        throw std::invalid_argument(
+            fmt::format("DDMTFFT: {} buffer size mismatch: expected {}, "
+                        "got {}",
+                        what, expected, got));
     }
 }
 

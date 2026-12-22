@@ -287,7 +287,7 @@ TEST_CASE("FDMTFFTBoxcar GPU device packed blocks and tails match host ones",
     compare_exact(fb, fa);
 }
 
-TEST_CASE("FDMTFFTBoxcar GPU drain() allocates no extra memory (B37)",
+TEST_CASE("FDMTFFTBoxcar GPU drain() allocates no extra memory",
           "[boxcar][gpu][budget]") {
     const auto gpu = test::gpu_exec();
     const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 512, 0.001F, 64);

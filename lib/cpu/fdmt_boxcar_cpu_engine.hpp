@@ -272,6 +272,20 @@ private:
                                             SizeType t0,
                                             SizeType n,
                                             float* dst) const noexcept;
+    template <typename T, typename C> C* carry_of(SizeType index) noexcept {
+        if constexpr (std::is_same_v<C, uint32_t>) {
+            return m_integer_carry32.empty()
+                       ? nullptr
+                       : m_integer_carry32.data() + (index * m_width);
+        } else if constexpr (std::is_integral_v<T>) {
+            return m_integer_carry.empty()
+                       ? nullptr
+                       : m_integer_carry.data() + (index * m_width);
+        } else {
+            return m_carry.empty() ? nullptr
+                                   : m_carry.data() + (index * m_width);
+        }
+    }
     template <typename T, typename C>
     void save_row_carry(SizeType row_idx,
                         SizeType beam,

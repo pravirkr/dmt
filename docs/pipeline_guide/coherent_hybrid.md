@@ -262,16 +262,15 @@ box length, about `nchans` (no longer the number of channel samples summed).
 ## Performance notes
 
 - **FFTW planning** matters for the non-power-of-two forward transforms.
-  Use `dmtlib.set_fft_planner("measure")` together with a wisdom file (see
-  [Fourier-domain variants](fourier_variants.md)).
+  Use `dmtlib.set_fft_planner(dmtlib.FFTPlanner.MEASURE)` together with a
+  wisdom file (see [Fourier-domain variants](fourier_variants.md)).
 - **CPU.** On the CPU, a single-coarse-trial search is bound by the forward FFT. With
   several coarse trials, the per-trial inverse FFTs and the fine FDMT dominate.
   Both run at the speed of FFTW and the FDMT; the chirp, detection and
   alignment are fused into the per-channel inverse-FFT pass.
 - **GPU front end.** On the GPU, the block's front end (unpack, forward cuFFT, channel powers)
-  runs in L2-sized subband chunks (queried from the device, capped cleanly),
-  so each chunk's passes can stay on chip. The chunks also pace the
-  host-array upload.
+  runs in fixed 24 MiB subband chunks, so each chunk's passes can stay on chip.
+  The chunks also pace the host-array upload.
 - **GPU coherent stage.** The GPU coherent stage is one fused kernel per coarse trial: gather times
   chirp, an in-shared-memory inverse FFT, detection, normalisation and the
   delay-aligned write. It reads the spectrum once and writes the waterfall once.

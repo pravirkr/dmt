@@ -240,9 +240,6 @@ void FDMTPlan::Impl::validate_inputs() const {
             "FDMT: delay trial exceeds representable range");
     }
     if (m_is_custom_grid) {
-        if (m_dt_grid_target.empty()) {
-            throw std::invalid_argument("FDMT: dt_grid must not be empty");
-        }
         bool all_zero = true;
         for (const auto dt : m_dt_grid_target) {
             if (dt != 0) {
@@ -609,19 +606,6 @@ void FDMTPlan::Impl::make_level0_boxes() {
     m_container.level0_causal_delay = 0;
     m_container.level0_max_box_s    = m_container.state_shape[0].dt_max;
     if (m_chan_dm == 0.0) {
-        if (m_container.level0_max_box_s >= (SizeType{1} << 29U)) {
-            throw std::invalid_argument(
-                "FDMT: level-0 box width exceeds 2^29 samples");
-        }
-        if (m_mode != FDMTMode::kValid &&
-            (m_container.level0_max_box_s >= m_nsamps ||
-             m_container.level0_causal_delay >= m_nsamps)) {
-            throw std::invalid_argument(fmt::format(
-                "FDMT: level-0 box extent (box_s={}, causal_delay={}) must be "
-                "< nsamps ({}) in mode '{}'",
-                m_container.level0_max_box_s, m_container.level0_causal_delay,
-                m_nsamps, fdmt_mode_to_string(m_mode)));
-        }
         return;
     }
     if (m_mode != FDMTMode::kValid) {
@@ -841,37 +825,10 @@ void FDMTPlan::Impl::make_plan(
                 const auto i_coord_tail = grids_tail.coord_offset + i_dt_tail;
                 const auto i_coord_head = grids_head.coord_offset + i_dt_head;
 
-                // Sign-aware reference/shift assignment. `offset_add`
-                // (the hot loop) only ever computes
-                // out[k] = tail[k] + head[k - delay_shift] with an
-                // unsigned delay_shift; it has no notion of DM sign at
-                // all. Both branches below feed it exactly that shape —
-                // the sign of dt only changes *which* child subband
-                // plays the unshifted "tail" (reference) role in that
-                // formula, decided once here at plan-build time, not
-                // per sample:
-                //
-                //  - dt >= 0 (standard): the low-frequency child is the
-                //    reference (delay_shift = 0 relative to it); the
-                //    high-frequency child is shifted forward in time by
-                //    dt_tail samples, since a positive DM means the
-                //    high-frequency signal arrives *after* the low
-                //    frequency signal by that amount.
-                //  - dt < 0: the roles swap. The high-frequency child
-                //    becomes the reference, and the low-frequency child
-                //    (which now arrives *earlier*) is instead shifted
-                //    forward by |dt_head| samples so that it lines up
-                //    causally with the high-frequency reference.
-                //
-                // This is deliberately different from — but equivalent
-                // in intent to — the shift_input/shift_output axis-offset
-                // sketched (never implemented) in Zackay & Ofek's
-                // reference code: instead of reindexing the whole dt-axis
-                // by a fixed +delta_t offset so every trial has a
-                // non-negative array index, we pick whichever child is
-                // already causally "later" to be the shifted operand, so
-                // delay_shift here is always >= 0 without needing any
-                // axis reindexing or extra buffer space.
+                // out[k] = tail[k] + head[k - delay_shift] with delay_shift >=
+                // 0: dt >= 0 shifts the high-frequency child by dt_tail; dt < 0
+                // swaps the roles and shifts the low-frequency child by
+                // |dt_head|.
                 SizeType delay_shift = 0;
                 SizeType tail_offset = 0;
                 SizeType tail_n      = 0;
@@ -885,27 +842,15 @@ void FDMTPlan::Impl::make_plan(
                     head_offset = coords_prev[i_coord_head].buf_offset;
                     head_n      = coords_prev[i_coord_head].nsamps;
                 } else {
-                    // Negative DM: lower freq (tail) arrived earlier than
-                    // higher freq (head). Reference is head (top edge), so
-                    // tail is shifted by |dt_head| relative to head!
                     delay_shift = static_cast<SizeType>(std::abs(dt_head));
-                    tail_offset =
-                        coords_prev[i_coord_head]
-                            .buf_offset; // reference (head, unshifted)
+                    tail_offset = coords_prev[i_coord_head].buf_offset;
                     tail_n      = coords_prev[i_coord_head].nsamps;
-                    head_offset = coords_prev[i_coord_tail]
-                                      .buf_offset; // shifted by |dt_head|
+                    head_offset = coords_prev[i_coord_tail].buf_offset;
                     head_n      = coords_prev[i_coord_tail].nsamps;
                 }
 
-                // "full"/"roll" have no cross-block history mechanism,
-                // so a delay that doesn't fit within one block can never
-                // be satisfied and must fail fast at plan-build time.
-                // "valid" mode's cross-block history FIFO (see
-                // FDMTCoord::hist_offset, offset_add<kValid> in
-                // fdmt.cpp) is explicitly designed to support
-                // delay_shift >= nsamps_prev by accumulating real
-                // history across multiple blocks.
+                // "full"/"roll" have no history, so the delay must fit in one
+                // block.
                 if (m_mode != FDMTMode::kValid && delay_shift >= nsamps_prev) {
                     throw std::runtime_error(
                         fmt::format("DM delay is greater than input size: "

@@ -115,16 +115,7 @@ public:
     Impl& operator=(Impl&& other) noexcept = default;
     // Copying shares immutable rates and container (copy-on-write in
     // set_kill_mask) and preserves the sealed state.
-    Impl(const Impl& other)
-        : m_f_min(other.m_f_min),
-          m_f_max(other.m_f_max),
-          m_f_ref(other.m_f_ref),
-          m_nchans(other.m_nchans),
-          m_tsamp(other.m_tsamp),
-          m_nbits(other.m_nbits),
-          m_rates(other.m_rates),
-          m_container(other.m_container),
-          m_sealed(other.m_sealed) {}
+    Impl(const Impl& other)            = default;
     Impl& operator=(const Impl& other) = default;
 
     float get_f_min() const noexcept { return m_f_min; }

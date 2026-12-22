@@ -111,7 +111,6 @@ __global__ void kernel_fill(const void* __restrict__ src,
                             const uint8_t* __restrict__ keep,
                             float* __restrict__ win,
                             int64_t nrows,
-                            int64_t row_base,
                             int nchans,
                             int64_t nsamps,
                             int64_t n_fft,
@@ -128,10 +127,9 @@ __global__ void kernel_fill(const void* __restrict__ src,
         return;
     }
     for (int64_t lrow = blockIdx.y; lrow < nrows; lrow += gridDim.y) {
-        const int64_t row = row_base + lrow;
-        const auto chan   = static_cast<int>(row % nchans);
-        const auto q      = p0 + t;
-        float v           = 0.0F;
+        const auto chan = static_cast<int>(lrow % nchans);
+        const auto q    = p0 + t;
+        float v         = 0.0F;
         if (keep == nullptr || keep[chan] != 0) {
             if (q >= z && q < z + lov) {
                 int64_t hi = (q - z) + hist_head;
@@ -139,18 +137,18 @@ __global__ void kernel_fill(const void* __restrict__ src,
                     hi -= lov;
                 }
                 if constexpr (std::is_same_v<HistT, float>) {
-                    v = hist[(row * lov) + hi];
+                    v = hist[(lrow * lov) + hi];
                 } else {
                     const int64_t st = search_pos + (q - z - lov);
                     if (st >= 0 && static_cast<uint64_t>(st) < eof_pos) {
-                        v = static_cast<float>(hist[(row * lov) + hi]) - bias;
+                        v = static_cast<float>(hist[(lrow * lov) + hi]) - bias;
                     }
                 }
             } else if (q >= z + lov && q < z + lov + nsamps && src != nullptr) {
                 const int64_t st = search_pos + (q - z - lov);
                 if (eof_pos == UINT64_MAX ||
                     (st >= 0 && static_cast<uint64_t>(st) < eof_pos)) {
-                    v = read_sample<NB>(src, row, row_len, q - z - lov) - bias;
+                    v = read_sample<NB>(src, lrow, row_len, q - z - lov) - bias;
                 }
             }
         }
@@ -1061,12 +1059,11 @@ public:
                        m_out_spec.bytes() + m_step_spec.bytes() +
                        m_state[0].bytes() + m_state[1].bytes(),
             .history = m_hist.bytes() + m_hist_u8.bytes() + m_hist_u16.bytes(),
-            .workspace = m_win.bytes() + m_c2r_buf.bytes() + m_in_d.bytes() +
-                         m_out_d.bytes() + m_packed_d.bytes() +
-                         m_unpacked_d.bytes() + m_step_win.bytes() +
-                         m_step_time_d.bytes() + m_step_in_d.bytes() +
-                         m_view_spec.bytes() + m_view_time.bytes() +
-                         m_view_d.bytes() + fft_work,
+            .workspace = m_win.bytes() + m_in_d.bytes() + m_out_d.bytes() +
+                         m_packed_d.bytes() + m_unpacked_d.bytes() +
+                         m_step_win.bytes() + m_step_time_d.bytes() +
+                         m_step_in_d.bytes() + m_view_spec.bytes() +
+                         m_view_time.bytes() + m_view_d.bytes() + fft_work,
             .output    = m_nbeams * m_plan->get_dmt_size() * sizeof(float),
             .pinned    = m_host.pinned_bytes(),
         };
@@ -1353,10 +1350,7 @@ public:
         m_search_pos = 0;
         m_eof_pos    = std::numeric_limits<uint64_t>::max();
         // Abandons any unfinished stepper block along with its stream.
-        m_host_dmt     = {};
-        m_initialized  = false;
-        m_view_valid   = false;
-        m_view_h_valid = false;
+        drop_stepper();
         // Zeroing is deferred to the next call's stream (checked, off stream
         // 0).
         m_hist_head = 0;
@@ -1409,12 +1403,9 @@ public:
     void load_history(std::span<const float> in) override {
         check_history(in.size(), "load_history");
         if (in.empty()) {
-            m_hist_head    = 0;
-            m_hist_zero    = false;
-            m_host_dmt     = {};
-            m_initialized  = false;
-            m_view_valid   = false;
-            m_view_h_valid = false;
+            m_hist_head = 0;
+            m_hist_zero = false;
+            drop_stepper();
             return;
         }
         static_cast<void>(detail::check_fourier_history_header(
@@ -1427,13 +1418,10 @@ public:
                                              payload.size_bytes(),
                                              cudaMemcpyHostToDevice),
                                   "FDMTFFT::load_history");
-        m_search_pos   = 0;
-        m_hist_head    = 0;
-        m_hist_zero    = false;
-        m_host_dmt     = {};
-        m_initialized  = false;
-        m_view_valid   = false;
-        m_view_h_valid = false;
+        m_search_pos = 0;
+        m_hist_head  = 0;
+        m_hist_zero  = false;
+        drop_stepper();
     }
 
     void save_history(DeviceSpan<float> out, Stream stream) const override {
@@ -1479,12 +1467,9 @@ public:
     void load_history(DeviceSpan<const float> in, Stream stream) override {
         check_history(in.size(), "load_history");
         if (in.size() == 0) {
-            m_hist_head    = 0;
-            m_hist_zero    = false;
-            m_host_dmt     = {};
-            m_initialized  = false;
-            m_view_valid   = false;
-            m_view_h_valid = false;
+            m_hist_head = 0;
+            m_hist_zero = false;
+            drop_stepper();
             return;
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
@@ -1508,13 +1493,10 @@ public:
                 "FDMTFFT::load_history");
         }
         work.mark();
-        m_search_pos   = 0;
-        m_hist_head    = 0;
-        m_hist_zero    = false;
-        m_host_dmt     = {};
-        m_initialized  = false;
-        m_view_valid   = false;
-        m_view_h_valid = false;
+        m_search_pos = 0;
+        m_hist_head  = 0;
+        m_hist_zero  = false;
+        drop_stepper();
     }
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
@@ -1557,23 +1539,17 @@ public:
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto s = to_cuda(s_in);
             gpu_utils::ScopedDeviceWork work(m_device_work, s);
-            void* dst_h = m_hist_u8.bytes() > 0
-                              ? static_cast<void*>(m_hist_u8.data())
-                              : (m_hist_u16.bytes() > 0
-                                     ? static_cast<void*>(m_hist_u16.data())
-                                     : static_cast<void*>(m_hist.data()));
-            gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                dst_h, src, bytes, cudaMemcpyDeviceToDevice, s));
+            with_hist([&](const auto& buf) {
+                gpu_utils::check_gpu_call(cudaMemcpyAsync(
+                    buf.data(), src, bytes, cudaMemcpyDeviceToDevice, s));
+            });
             work.mark();
         }
-        m_hist_head    = static_cast<SizeType>(sc.words[0]);
-        m_search_pos   = sc.words[1];
-        m_eof_pos      = sc.words[2];
-        m_hist_zero    = false;
-        m_host_dmt     = {};
-        m_initialized  = false;
-        m_view_valid   = false;
-        m_view_h_valid = false;
+        m_hist_head  = static_cast<SizeType>(sc.words[0]);
+        m_search_pos = sc.words[1];
+        m_eof_pos    = sc.words[2];
+        m_hist_zero  = false;
+        drop_stepper();
     }
     void export_beam_state(void* dst,
                            detail::BeamScalars& sc,
@@ -1583,18 +1559,10 @@ public:
             const gpu_utils::ScopedDevice dev(m_device_id);
             const auto s = to_cuda(s_in);
             gpu_utils::ScopedDeviceWork work(m_device_work, s);
-            if (m_hist_zero) {
-                gpu_utils::check_gpu_call(cudaMemsetAsync(dst, 0, bytes, s));
-            } else {
-                const void* src_h =
-                    m_hist_u8.bytes() > 0
-                        ? static_cast<const void*>(m_hist_u8.data())
-                        : (m_hist_u16.bytes() > 0
-                               ? static_cast<const void*>(m_hist_u16.data())
-                               : static_cast<const void*>(m_hist.data()));
+            with_hist([&](const auto& buf) {
                 gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                    dst, src_h, bytes, cudaMemcpyDeviceToDevice, s));
-            }
+                    dst, buf.data(), bytes, cudaMemcpyDeviceToDevice, s));
+            });
             work.mark();
         }
         sc          = {};
@@ -1670,8 +1638,7 @@ private:
     // execute()
     std::unique_ptr<Geo> m_geo;
     StagesD m_stages;
-    DevBuf<float> m_win;       // windows, then C2R output (when unbatched)
-    DevBuf<float> m_c2r_buf;   // C2R scratch when DM-batched (preserves m_win)
+    DevBuf<float> m_win;       // windows, then C2R output
     DevBuf<float2> m_spec;     // [chan][nb] (or [beam][chan][nb] in search)
     DevBuf<float2> m_mid[2];   // L2-resident bin slab [rows][m_slab_bins]
     DevBuf<float2> m_out_spec; // [dm_batch][nb] (or [beam][ndm][nb] in search)
@@ -1792,13 +1759,12 @@ private:
 
         m_seg      = fdmt_fft::choose_segments(m_geom, m_mode, m_nsamps_out,
                                                m_dag.ncoords[0] + m_dag.nops(),
-                                               m_nchans, m_ndms, segment_cap());
+                                               m_nchans, m_ndms, m_max_segment);
         m_use_pair = (m_seg.n_fft % 2 == 0);
 
-        // Stage node budget from the dynamic shared memory the stage kernels
-        // can take. In mirror-pair mode (float4/bin-pair) we target 1 block/SM
-        // so the node budget stays identical across 64 KiB and 100+ KiB GPUs;
-        // in odd-N fallback (float2/bin) we target 2 blocks/SM.
+        // Stage node budget from the dynamic shared memory one block can hold,
+        // capped at kNodeBudget (64 nodes at 64 KiB, 96 from 96 KiB up).
+        // In odd-N fallback (float2/bin) we target 2 blocks/SM.
         const SizeType node_bytes =
             2 * kTileBins * (m_use_pair ? sizeof(float4) : sizeof(float2));
         SizeType smem_limit = 0;
@@ -1909,15 +1875,13 @@ private:
                 }
             } else {
                 const SizeType c2r_b = m_geo->c2r.batch_rows;
+                const auto rows_win  = std::max(m_nchans, c2r_b);
+                m_win.reserve(rows_win * m_seg.n_fft);
                 if (m_dm_batch < m_ndms) {
-                    m_win.reserve(m_nchans * m_seg.n_fft);
-                    m_c2r_buf.reserve(c2r_b * m_seg.n_fft);
                     const SizeType out_rows =
                         ((m_dm_batch + c2r_b - 1) / c2r_b) * c2r_b;
                     m_out_spec.reserve_zeroed(out_rows * m_geo->nb);
                 } else {
-                    const auto rows_win = std::max(m_nchans, c2r_b);
-                    m_win.reserve(rows_win * m_seg.n_fft);
                     m_out_spec.reserve(m_ndms * m_geo->nb);
                 }
                 if (!m_geo->half) {
@@ -2023,11 +1987,21 @@ private:
         m_batch_progs.upload(flat_progs);
     }
 
-    // Segment length cap: the configured cap (set by FDMTFFTBoxcar's memory
-    // budget). Memory follows the arguments alone: a configuration the device
-    // cannot hold fails in allocate().
-    [[nodiscard]] SizeType segment_cap() const noexcept {
-        return m_max_segment;
+    void drop_stepper() noexcept {
+        m_host_dmt     = {};
+        m_initialized  = false;
+        m_view_valid   = false;
+        m_view_h_valid = false;
+    }
+
+    template <class F> void with_hist(F&& f) const {
+        if (m_hist_u8.bytes() > 0) {
+            f(m_hist_u8);
+        } else if (m_hist_u16.bytes() > 0) {
+            f(m_hist_u16);
+        } else {
+            f(m_hist);
+        }
     }
 
     [[nodiscard]] utils::BatchedCUFFT
@@ -2302,19 +2276,13 @@ private:
     // ---- pipeline ----
 
     void zero_hist_async(cudaStream_t s) const {
-        if (m_hist_u8.bytes() > 0) {
-            gpu_utils::check_gpu_call(
-                cudaMemsetAsync(m_hist_u8.data(), 0, m_hist_u8.bytes(), s),
-                "FDMTFFT (" DMT_GPU_NAME "): reset u8 history");
-        } else if (m_hist_u16.bytes() > 0) {
-            gpu_utils::check_gpu_call(
-                cudaMemsetAsync(m_hist_u16.data(), 0, m_hist_u16.bytes(), s),
-                "FDMTFFT (" DMT_GPU_NAME "): reset u16 history");
-        } else if (m_hist.bytes() > 0) {
-            gpu_utils::check_gpu_call(
-                cudaMemsetAsync(m_hist.data(), 0, m_hist.bytes(), s),
-                "FDMTFFT (" DMT_GPU_NAME "): reset history");
-        }
+        with_hist([&](const auto& buf) {
+            if (buf.bytes() > 0) {
+                gpu_utils::check_gpu_call(
+                    cudaMemsetAsync(buf.data(), 0, buf.bytes(), s),
+                    "FDMTFFT (" DMT_GPU_NAME "): reset history");
+            }
+        });
     }
 
     // Window all channel rows of one segment (p0: its first virtual-input
@@ -2335,42 +2303,15 @@ private:
         bit_pack_utils::dispatch_nbits(
             in_b.nbits,
             [&]<unsigned NB>() {
-                if (m_hist_u8.bytes() > 0) {
-                    kernel_fill<static_cast<int>(NB), uint8_t>
-                        <<<grid, kBlock, 0, s>>>(
-                            in_b.data, static_cast<int64_t>(in_b.row_len),
-                            m_hist_u8.data() + h_off,
-                            m_has_kill ? m_keep.data() : nullptr, win,
-                            static_cast<int64_t>(m_nchans), 0,
-                            static_cast<int>(m_nchans), n_val,
-                            static_cast<int64_t>(g.n_fft),
-                            static_cast<int64_t>(p0),
-                            static_cast<int64_t>(zeros),
-                            static_cast<int64_t>(m_hist_len),
-                            static_cast<int64_t>(m_hist_head), in_b.bias, spos,
-                            m_eof_pos);
-                } else if (m_hist_u16.bytes() > 0) {
-                    kernel_fill<static_cast<int>(NB), uint16_t>
-                        <<<grid, kBlock, 0, s>>>(
-                            in_b.data, static_cast<int64_t>(in_b.row_len),
-                            m_hist_u16.data() + h_off,
-                            m_has_kill ? m_keep.data() : nullptr, win,
-                            static_cast<int64_t>(m_nchans), 0,
-                            static_cast<int>(m_nchans), n_val,
-                            static_cast<int64_t>(g.n_fft),
-                            static_cast<int64_t>(p0),
-                            static_cast<int64_t>(zeros),
-                            static_cast<int64_t>(m_hist_len),
-                            static_cast<int64_t>(m_hist_head), in_b.bias, spos,
-                            m_eof_pos);
-                } else {
-                    const float* hist =
-                        m_hist_len > 0 ? m_hist.data() + h_off : nullptr;
-                    kernel_fill<static_cast<int>(NB), float>
+                with_hist([&](const auto& buf) {
+                    using HistT = std::remove_pointer_t<decltype(buf.data())>;
+                    const HistT* hist =
+                        m_hist_len > 0 ? buf.data() + h_off : nullptr;
+                    kernel_fill<static_cast<int>(NB), HistT>
                         <<<grid, kBlock, 0, s>>>(
                             in_b.data, static_cast<int64_t>(in_b.row_len), hist,
                             m_has_kill ? m_keep.data() : nullptr, win,
-                            static_cast<int64_t>(m_nchans), 0,
+                            static_cast<int64_t>(m_nchans),
                             static_cast<int>(m_nchans), n_val,
                             static_cast<int64_t>(g.n_fft),
                             static_cast<int64_t>(p0),
@@ -2378,7 +2319,7 @@ private:
                             static_cast<int64_t>(m_hist_len),
                             static_cast<int64_t>(m_hist_head), in_b.bias, spos,
                             m_eof_pos);
-                }
+                });
             },
             "FDMTFFT (" DMT_GPU_NAME ")");
     }
@@ -2409,40 +2350,19 @@ private:
         bit_pack_utils::dispatch_nbits(
             in_b.nbits,
             [&]<unsigned NB>() {
-                if (m_hist_u8.bytes() > 0) {
-                    kernel_update_history_ring<static_cast<int>(NB), uint8_t>
+                with_hist([&](const auto& buf) {
+                    using HistT = std::remove_pointer_t<decltype(buf.data())>;
+                    kernel_update_history_ring<static_cast<int>(NB), HistT>
                         <<<grid, kBlock, 0, s>>>(
                             in_b.data, static_cast<int64_t>(in_b.row_len),
                             m_has_kill ? m_keep.data() : nullptr,
-                            m_hist_u8.data() + h_off, nrows,
+                            buf.data() + h_off, nrows,
                             static_cast<int64_t>(m_nchans),
                             static_cast<int64_t>(m_hist_len),
                             static_cast<int64_t>(wstart),
                             static_cast<int64_t>(src_off),
                             static_cast<int64_t>(count), n_val, in_b.bias);
-                } else if (m_hist_u16.bytes() > 0) {
-                    kernel_update_history_ring<static_cast<int>(NB), uint16_t>
-                        <<<grid, kBlock, 0, s>>>(
-                            in_b.data, static_cast<int64_t>(in_b.row_len),
-                            m_has_kill ? m_keep.data() : nullptr,
-                            m_hist_u16.data() + h_off, nrows,
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_hist_len),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count), n_val, in_b.bias);
-                } else {
-                    kernel_update_history_ring<static_cast<int>(NB), float>
-                        <<<grid, kBlock, 0, s>>>(
-                            in_b.data, static_cast<int64_t>(in_b.row_len),
-                            m_has_kill ? m_keep.data() : nullptr,
-                            m_hist.data() + h_off, nrows,
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_hist_len),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count), n_val, in_b.bias);
-                }
+                });
             },
             "FDMTFFT (" DMT_GPU_NAME ")");
     }
@@ -2547,22 +2467,17 @@ private:
         }
     }
 
-    // out_spec rows (`total_rows`, dist nb; overwritten) -> dst[row]
-    // samples [o0, o0 + cnt) from transform sample skip, strip-mined through
-    // `time` (at least g.c2r.batch_rows * g.n_fft floats). When `g.half_inv`
-    // is active, `out_spec` holds fused Z_out[row][N/2] and is inverted
-    // in-place directly into interleaved float[N] time rows.
-    void inverse_rows_trimmed(const Geo& g,
-                              float2* out_spec,
-                              float* time,
-                              float* dst,
-                              SizeType total_rows,
-                              SizeType skip,
-                              SizeType o0,
-                              SizeType cnt,
-                              bool padded_c2r,
-                              bool use_half_inv,
-                              cudaStream_t s) const {
+    // Strip-mined inverse transform over `total_rows` of `out_spec`, invoking
+    // `on_strip(rows, r0, strip)` on each transformed strip.
+    template <class F>
+    void inverse_strips(const Geo& g,
+                        float2* out_spec,
+                        float* time,
+                        SizeType total_rows,
+                        bool padded_c2r,
+                        bool use_half_inv,
+                        cudaStream_t s,
+                        const F& on_strip) const {
         if (use_half_inv) {
             const SizeType step   = g.half_inv.batch_rows;
             const SizeType half_m = g.n_fft / 2;
@@ -2575,15 +2490,7 @@ private:
                         reinterpret_cast<ComplexTypeGPU*>(sp),
                         exec_rows * half_m),
                     exec_rows, s);
-                const dim3 grid(blocks_for(static_cast<int64_t>(cnt)),
-                                grid_y(static_cast<int64_t>(strip)));
-                fourier_gpu::kernel_trim<<<grid, kBlock, 0, s>>>(
-                    reinterpret_cast<const float*>(sp),
-                    dst + (r0 * m_nsamps_out), static_cast<int64_t>(strip),
-                    static_cast<int64_t>(g.n_fft),
-                    static_cast<int64_t>(m_nsamps_out),
-                    static_cast<int64_t>(o0), static_cast<int64_t>(cnt),
-                    static_cast<int64_t>(skip));
+                on_strip(reinterpret_cast<const float*>(sp), r0, strip);
             }
             return;
         }
@@ -2599,14 +2506,33 @@ private:
                 cuda::std::span<ComplexTypeGPU>(
                     reinterpret_cast<ComplexTypeGPU*>(sp), exec_rows * g.nb),
                 exec_rows, s);
-            const dim3 grid(blocks_for(static_cast<int64_t>(cnt)),
-                            grid_y(static_cast<int64_t>(strip)));
-            fourier_gpu::kernel_trim<<<grid, kBlock, 0, s>>>(
-                time, dst + (r0 * m_nsamps_out), static_cast<int64_t>(strip),
-                static_cast<int64_t>(g.n_fft),
-                static_cast<int64_t>(m_nsamps_out), static_cast<int64_t>(o0),
-                static_cast<int64_t>(cnt), static_cast<int64_t>(skip));
+            on_strip(time, r0, strip);
         }
+    }
+
+    void inverse_rows_trimmed(const Geo& g,
+                              float2* out_spec,
+                              float* time,
+                              float* dst,
+                              SizeType total_rows,
+                              SizeType skip,
+                              SizeType o0,
+                              SizeType cnt,
+                              bool padded_c2r,
+                              bool use_half_inv,
+                              cudaStream_t s) const {
+        inverse_strips(
+            g, out_spec, time, total_rows, padded_c2r, use_half_inv, s,
+            [&](const float* rows, SizeType r0, SizeType strip) {
+                const dim3 grid(blocks_for(static_cast<int64_t>(cnt)),
+                                grid_y(static_cast<int64_t>(strip)));
+                fourier_gpu::kernel_trim<<<grid, kBlock, 0, s>>>(
+                    rows, dst + (r0 * m_nsamps_out),
+                    static_cast<int64_t>(strip), static_cast<int64_t>(g.n_fft),
+                    static_cast<int64_t>(m_nsamps_out),
+                    static_cast<int64_t>(o0), static_cast<int64_t>(cnt),
+                    static_cast<int64_t>(skip));
+            });
     }
 
     // Run all tree stages across bin slabs [0, g.nb) for a single beam's
@@ -2681,8 +2607,6 @@ private:
         }
     }
 
-    // Strip-mined C2R handing each strip directly to the search sink while
-    // warm in L2 cache (eliminates giant nbeams*ndms*n_fft time buffer).
     void inverse_rows_search(const Geo& g,
                              float2* out_spec,
                              float* time,
@@ -2696,62 +2620,24 @@ private:
                              bool padded_c2r,
                              detail::FDMTSearchSink& sink,
                              cudaStream_t s) const {
-        if (g.half_inv) {
-            const SizeType step   = g.half_inv.batch_rows;
-            const SizeType half_m = g.n_fft / 2;
-            for (SizeType r0 = 0; r0 < total_rows; r0 += step) {
-                const SizeType strip     = std::min(step, total_rows - r0);
-                const SizeType exec_rows = padded_c2r ? step : strip;
-                float2* sp               = out_spec + (r0 * half_m);
-                g.half_inv.execute_strip(
-                    cuda::std::span<ComplexTypeGPU>(
-                        reinterpret_cast<ComplexTypeGPU*>(sp),
-                        exec_rows * half_m),
-                    exec_rows, s);
-                const detail::FDMTSearchInput input{
-                    .state = reinterpret_cast<const float*>(sp) + skip + drop,
-                    .row_stride        = g.n_fft,
-                    .beam_stride       = 0,
-                    .nsamps            = cnt - drop,
-                    .sample_begin      = sample_begin,
-                    .materialized_root = true,
-                    .beam_begin        = beam,
-                    .beam_count        = 1,
-                    .row_begin         = q0 + r0,
-                    .row_count         = strip,
-                    .stream            = Stream{s},
-                };
-                sink.consume(m_plan->get_niters(), input);
-            }
-            return;
-        }
-        const SizeType step = g.c2r.batch_rows;
-        for (SizeType r0 = 0; r0 < total_rows; r0 += step) {
-            const SizeType strip     = std::min(step, total_rows - r0);
-            const SizeType exec_rows = padded_c2r ? step : strip;
-            float2* sp               = out_spec + (r0 * g.nb);
-            fourier_gpu::hermitian_edges(sp, exec_rows, g.nb, g.n_bins, g.n_fft,
-                                         s);
-            g.c2r.execute_strip(
-                cuda::std::span<float>(time, exec_rows * g.n_fft),
-                cuda::std::span<ComplexTypeGPU>(
-                    reinterpret_cast<ComplexTypeGPU*>(sp), exec_rows * g.nb),
-                exec_rows, s);
-            const detail::FDMTSearchInput input{
-                .state             = time + skip + drop,
-                .row_stride        = g.n_fft,
-                .beam_stride       = 0,
-                .nsamps            = cnt - drop,
-                .sample_begin      = sample_begin,
-                .materialized_root = true,
-                .beam_begin        = beam,
-                .beam_count        = 1,
-                .row_begin         = q0 + r0,
-                .row_count         = strip,
-                .stream            = Stream{s},
-            };
-            sink.consume(m_plan->get_niters(), input);
-        }
+        inverse_strips(g, out_spec, time, total_rows, padded_c2r,
+                       static_cast<bool>(g.half_inv), s,
+                       [&](const float* rows, SizeType r0, SizeType strip) {
+                           const detail::FDMTSearchInput input{
+                               .state             = rows + skip + drop,
+                               .row_stride        = g.n_fft,
+                               .beam_stride       = 0,
+                               .nsamps            = cnt - drop,
+                               .sample_begin      = sample_begin,
+                               .materialized_root = true,
+                               .beam_begin        = beam,
+                               .beam_count        = 1,
+                               .row_begin         = q0 + r0,
+                               .row_count         = strip,
+                               .stream            = Stream{s},
+                           };
+                           sink.consume(m_plan->get_niters(), input);
+                       });
     }
 
     void forward_beam(const Input& in_b,
@@ -2814,10 +2700,10 @@ private:
                     for (const auto& batch : m_dm_batches) {
                         run_tree_beam(g, csrc, m_out_spec.data(), &batch, half,
                                       s);
-                        inverse_rows_search(
-                            g, m_out_spec.data(), m_c2r_buf.data(), b, batch.q0,
-                            batch.q1 - batch.q0, m_seg.skip, drop, cnt, sb,
-                            /*padded_c2r=*/true, *sink, s);
+                        inverse_rows_search(g, m_out_spec.data(), m_win.data(),
+                                            b, batch.q0, batch.q1 - batch.q0,
+                                            m_seg.skip, drop, cnt, sb,
+                                            /*padded_c2r=*/true, *sink, s);
                     }
                 }
                 continue;
@@ -2830,7 +2716,7 @@ private:
             } else {
                 for (const auto& batch : m_dm_batches) {
                     run_tree_beam(g, csrc, m_out_spec.data(), &batch, half, s);
-                    inverse_rows_trimmed(g, m_out_spec.data(), m_c2r_buf.data(),
+                    inverse_rows_trimmed(g, m_out_spec.data(), m_win.data(),
                                          beam_dmt + (batch.q0 * m_nsamps_out),
                                          batch.q1 - batch.q0, m_seg.skip, o0,
                                          cnt, /*padded_c2r=*/true, use_h_inv,

@@ -77,8 +77,6 @@ struct Node {
 
 struct Plan {
     int tdm{0};
-    int bt{0};
-    int nsub{0};      // most subband programs of a tile
     int arena{0};     // elements the largest program uses
     int max_nodes{0}; // largest n1 + n2 of a program
     double ops{0};    // shared-memory element loads + stores, all programs
@@ -110,7 +108,7 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
                        int bt,
                        int max_arena,
                        int max_nodes,
-                       int align_w = 1) {
+                       int align_w) {
     auto pad_len = [align_w](int len) {
         if (align_w <= 1) {
             return len;
@@ -119,7 +117,6 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
     };
     Plan p;
     p.tdm          = tdm;
-    p.bt           = bt;
     const auto ndm = dm_order.size();
     const auto na  = static_cast<int>(active.size());
     const int ntile =
@@ -148,18 +145,7 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
     struct FlatKey {
         std::array<int, 8> v{};
         int n{0};
-        [[nodiscard]] bool operator==(const FlatKey& o) const noexcept {
-            if (n != o.n) {
-                return false;
-            }
-            for (int i = 0; i < n; ++i) {
-                if (v[static_cast<SizeType>(i)] !=
-                    o.v[static_cast<SizeType>(i)]) {
-                    return false;
-                }
-            }
-            return true;
-        }
+        [[nodiscard]] bool operator==(const FlatKey&) const noexcept = default;
     };
     struct FlatKeyMap {
         struct Slot {
@@ -488,7 +474,6 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
             k0 += nc;
         }
         p.tile_sub.push_back(static_cast<int>(p.subs.size()));
-        p.nsub = std::max(p.nsub, p.tile_sub[t + 1] - p.tile_sub[t]);
     }
     return p;
 }

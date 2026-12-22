@@ -381,9 +381,6 @@ void FDMTCudaEngine::configure_direct(SizeType requested) {
     m_direct_filled = static_cast<SizeType>(d->window);
     m_direct        = std::move(d);
     m_fused.reset();
-    if (m_allocated) {
-        run_kernel_setup();
-    }
 }
 
 template <typename T, typename PtrFn>
@@ -809,12 +806,6 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
     d->win_ring_size = dplan.win_ring_size;
     d->row_off       = std::move(dplan.row_off);
     d->batch_sub_off = std::move(dplan.batch_sub_off);
-    d->cpass         = static_cast<int>(std::min<SizeType>(
-        static_cast<SizeType>(dplan.max_nc), optin / per_channel));
-    d->smem          = static_cast<SizeType>(d->cpass) * per_channel;
-    d->cpass_u32     = static_cast<int>(std::min<SizeType>(
-        static_cast<SizeType>(dplan.max_nc), optin_u32 / per_channel_u32));
-    d->smem_u32      = static_cast<SizeType>(d->cpass_u32) * per_channel_u32;
     // Per-batch tight SMEM and tile extent: wide fractional-bandwidth plans
     // (e.g. UWL 704-4032 MHz) have 10-100x smaller span/extra at the top of
     // the band than at the bottom, so sizing SMEM and tiles per batch avoids
@@ -860,14 +851,11 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
     d->chan_ring_len = dplan.chan_ring_len;
     d->chan_ring_off = dplan.chan_ring_off;
     {
-        uint64_t h = 1469598103934665603ULL;
+        detail::BeamLayoutHasher h{1469598103934665603ULL};
         for (const int32_t len : dplan.chan_ring_len) {
-            const auto x = static_cast<uint64_t>(len);
-            for (int i = 0; i < 8; ++i) {
-                h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-            }
+            h.mix_u64(static_cast<uint64_t>(len));
         }
-        d->chan_ring_hash = h;
+        d->chan_ring_hash = h.h;
     }
     const auto total_ring = m_nbeams * static_cast<SizeType>(d->win_ring_size);
     if (!packed) {
@@ -919,9 +907,6 @@ void FDMTCudaEngine::build_skewed_direct_from_windows(
     m_direct_filled = static_cast<SizeType>(d->window);
     m_direct        = std::move(d);
     m_fused.reset();
-    if (m_allocated) {
-        run_kernel_setup();
-    }
 }
 
 void FDMTCudaEngine::promote_top_ring_to_f32(cudaStream_t stream) {

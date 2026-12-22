@@ -323,7 +323,6 @@ public:
         }
         const auto planned = memory_usage();
         m_deferred.materialize();
-        parallel_first_touch();
         m_geo->build();
         fill_tables();
         const auto got = memory_usage();
@@ -1004,48 +1003,6 @@ private:
                 m_deferred.assign(ws.s1, m_slice_max * kTileFl, 0.0F);
             }
         }
-        if (!m_deferred.deferring()) {
-            parallel_first_touch();
-        }
-    }
-
-    void parallel_first_touch() {
-        if (m_nthreads <= 1) {
-            return;
-        }
-        if (!m_spectra.empty()) {
-            const auto n = static_cast<std::int64_t>(m_spectra.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < n; i += 1024) {
-                m_spectra[static_cast<SizeType>(i)] = 0.0F;
-            }
-        }
-        if (!m_out_spec.empty()) {
-            const auto n = static_cast<std::int64_t>(m_out_spec.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < n; i += 512) {
-                m_out_spec[static_cast<SizeType>(i)] = ComplexType{};
-            }
-        }
-        if (!m_overlap.empty()) {
-            const auto n = static_cast<std::int64_t>(m_overlap.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < n; i += 1024) {
-                m_overlap[static_cast<SizeType>(i)] = 0.0F;
-            }
-        } else if (!m_overlap_u8.empty()) {
-            const auto n = static_cast<std::int64_t>(m_overlap_u8.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < n; i += 4096) {
-                m_overlap_u8[static_cast<SizeType>(i)] = 0;
-            }
-        } else if (!m_overlap_u16.empty()) {
-            const auto n = static_cast<std::int64_t>(m_overlap_u16.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < n; i += 2048) {
-                m_overlap_u16[static_cast<SizeType>(i)] = 0;
-            }
-        }
     }
 
     SizeType m_seg_len{};
@@ -1570,31 +1527,18 @@ private:
         if constexpr (sizeof(T) == 2) {
             std::memcpy(dst, r + (s0 * 2), keep * sizeof(uint16_t));
         } else {
-            switch (src.nbits) {
-            case 1:
-                for (SizeType i = 0; i < keep; ++i) {
-                    dst[i] = static_cast<uint8_t>(
-                        bit_pack_utils::read_packed_sample<1>(r, s0 + i));
+            bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
+                if constexpr (NB == 8) {
+                    std::memcpy(dst, r + s0, keep);
+                } else if constexpr (NB < 8) {
+                    for (SizeType i = 0; i < keep; ++i) {
+                        dst[i] = static_cast<uint8_t>(
+                            bit_pack_utils::read_packed_sample<NB>(r, s0 + i));
+                    }
+                } else {
+                    std::abort();
                 }
-                break;
-            case 2:
-                for (SizeType i = 0; i < keep; ++i) {
-                    dst[i] = static_cast<uint8_t>(
-                        bit_pack_utils::read_packed_sample<2>(r, s0 + i));
-                }
-                break;
-            case 4:
-                for (SizeType i = 0; i < keep; ++i) {
-                    dst[i] = static_cast<uint8_t>(
-                        bit_pack_utils::read_packed_sample<4>(r, s0 + i));
-                }
-                break;
-            case 8:
-                std::memcpy(dst, r + s0, keep);
-                break;
-            default:
-                std::abort();
-            }
+            });
         }
     }
 

@@ -784,31 +784,26 @@ FDMTCudaEngine::skew_hist_buffers() const {
 }
 
 uint64_t FDMTCudaEngine::skew_layout_hash() const {
-    uint64_t h     = 1469598103934665603ULL;
-    const auto mix = [&](uint64_t x) {
-        for (int i = 0; i < 8; ++i) {
-            h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-        }
-    };
-    mix(m_hist_hash);
-    mix(m_plan.get_nchans());
+    detail::BeamLayoutHasher h{1469598103934665603ULL};
+    h.mix_u64(m_hist_hash);
+    h.mix_u64(m_plan.get_nchans());
     if (const double cd = m_plan.get_chan_dm(); cd != 0.0) {
-        mix(std::bit_cast<uint64_t>(cd));
+        h.mix_u64(std::bit_cast<uint64_t>(cd));
     }
-    mix(m_use_box_smearing ? 1ULL : 0ULL);
-    mix(m_nbeams);
-    mix(m_chunk);
-    mix(m_direct->levels);
-    mix(static_cast<uint64_t>(m_direct->win_ring_size));
-    mix(m_direct->chan_ring_hash);
-    mix(m_top ? m_top->level : 0);
-    mix((m_top && m_top->windowed) ? 1ULL : 0ULL);
-    mix(m_top ? static_cast<uint64_t>(m_top->ring_size) : 0);
-    mix(m_top ? m_top->ring_len_hash : 0);
+    h.mix_u64(m_use_box_smearing ? 1ULL : 0ULL);
+    h.mix_u64(m_nbeams);
+    h.mix_u64(m_chunk);
+    h.mix_u64(m_direct->levels);
+    h.mix_u64(static_cast<uint64_t>(m_direct->win_ring_size));
+    h.mix_u64(m_direct->chan_ring_hash);
+    h.mix_u64(m_top ? m_top->level : 0);
+    h.mix_u64((m_top && m_top->windowed) ? 1ULL : 0ULL);
+    h.mix_u64(m_top ? static_cast<uint64_t>(m_top->ring_size) : 0);
+    h.mix_u64(m_top ? m_top->ring_len_hash : 0);
     for (const auto& b : skew_hist_buffers()) {
-        mix(b.size);
+        h.mix_u64(b.size);
     }
-    return h;
+    return h.h;
 }
 
 void FDMTCudaEngine::save_skew_history_d(float* dst,

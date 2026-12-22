@@ -10,6 +10,7 @@
 
 #include "dmt/dmt.hpp"
 
+#include "beam_state_cases.hpp"
 #include "test_gpu_compat.cuh"
 #include "test_helpers.hpp"
 
@@ -34,52 +35,13 @@ using dmt::algorithms::SDMT;
 using dmt::plans::DDMTPlan;
 using dmt::plans::FDMTPlan;
 
-std::vector<float> make_noise(SizeType n, uint32_t seed) {
-    std::mt19937 rng(seed);
-    std::normal_distribution<float> dist(0.0F, 1.0F);
-    std::vector<float> out(n);
-    for (float& v : out) {
-        v = dist(rng);
-    }
-    return out;
-}
-
-std::vector<float>
-slice_beam(const std::vector<float>& all, SizeType beam, SizeType beam_elems) {
-    return {all.begin() + static_cast<std::ptrdiff_t>(beam * beam_elems),
-            all.begin() + static_cast<std::ptrdiff_t>((beam + 1) * beam_elems)};
-}
+using dmt::test::beam_state_cases::make_noise;
+using dmt::test::beam_state_cases::slice_beam;
 
 bool same_candidates(std::span<const RawCandidate> a_in,
                      std::span<const RawCandidate> b_in) {
-    if (a_in.size() != b_in.size()) {
-        return false;
-    }
-    std::vector<RawCandidate> a(a_in.begin(), a_in.end());
-    std::vector<RawCandidate> b(b_in.begin(), b_in.end());
-    auto cmp = [](const RawCandidate& x, const RawCandidate& y) {
-        return std::tie(x.beam_idx, x.subband_level, x.subband_idx, x.dm_idx,
-                        x.filter_idx, x.peak_sample, x.begin_sample,
-                        x.end_sample, x.flags) <
-               std::tie(y.beam_idx, y.subband_level, y.subband_idx, y.dm_idx,
-                        y.filter_idx, y.peak_sample, y.begin_sample,
-                        y.end_sample, y.flags);
-    };
-    std::sort(a.begin(), a.end(), cmp);
-    std::sort(b.begin(), b.end(), cmp);
-    for (SizeType i = 0; i < a.size(); ++i) {
-        if (a[i].peak_sample != b[i].peak_sample ||
-            a[i].begin_sample != b[i].begin_sample ||
-            a[i].end_sample != b[i].end_sample || a[i].dm_idx != b[i].dm_idx ||
-            a[i].filter_idx != b[i].filter_idx || a[i].width != b[i].width ||
-            a[i].beam_idx != b[i].beam_idx ||
-            a[i].subband_level != b[i].subband_level ||
-            a[i].subband_idx != b[i].subband_idx || a[i].flags != b[i].flags ||
-            std::memcmp(&a[i].snr, &b[i].snr, sizeof(float)) != 0) {
-            return false;
-        }
-    }
-    return true;
+    return dmt::test::beam_state_cases::same_candidates(a_in, b_in,
+                                                        /*sort_first=*/true);
 }
 
 template <typename T> struct DevBuf {
@@ -224,6 +186,24 @@ TEST_CASE("BeamState GPU all 7 intensity engines mixed storage parity",
                 solos[b].execute(slice_beam(wf, b, 16 * kNsamps), ref);
                 REQUIRE(slice_beam(got, b, ndm * nout) == ref);
             }
+        }
+
+        // Cross-backend save/load: GPU BeamState -> CPU DDMTFFT -> block 3.
+        const auto blob = states[0].save();
+        DDMTFFT cpu_eng(plan, Exec::cpu(), 1);
+        auto cpu_state       = cpu_eng.load_beam_state(blob);
+        const auto wf3       = make_noise(16 * kNsamps, 2199);
+        const SizeType nout3 = shared.get_output_nsamps(states[0], kNsamps);
+        std::vector<float> got_gpu(ndm * nout3, 0.0F);
+        std::vector<float> got_cpu(ndm * nout3, 0.0F);
+        BeamState* p_gpu = &states[0];
+        BeamState* p_cpu = &cpu_state;
+        shared.execute_batch(wf3, got_gpu,
+                             std::span<BeamState* const>(&p_gpu, 1));
+        cpu_eng.execute_batch(wf3, got_cpu,
+                              std::span<BeamState* const>(&p_cpu, 1));
+        for (SizeType i = 0; i < got_gpu.size(); ++i) {
+            REQUIRE(std::abs(got_gpu[i] - got_cpu[i]) < 5e-3F);
         }
     }
 

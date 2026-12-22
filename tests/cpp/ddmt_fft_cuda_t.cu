@@ -368,6 +368,7 @@ TEST_CASE("DDMTFFT async DeviceSpan LRU eviction across >4 lengths (gpu)",
     std::vector<std::vector<float>> ref_out(lens.size());
 
     DDMTFFT cpu(plan, Exec::cpu());
+    DDMTFFT gpu(plan, exec);
     for (SizeType i = 0; i < lens.size(); ++i) {
         h_in[i].resize(nchans * lens[i]);
         for (SizeType j = 0; j < h_in[i].size(); ++j) {
@@ -375,15 +376,13 @@ TEST_CASE("DDMTFFT async DeviceSpan LRU eviction across >4 lengths (gpu)",
         }
         d_in[i].assign(h_in[i].begin(), h_in[i].end());
         ref_out[i].resize(ndm * cpu.get_output_nsamps(lens[i]));
+        d_out[i].resize(ref_out[i].size());
         cpu.execute(h_in[i], ref_out[i]);
     }
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
 
-    DDMTFFT gpu(plan, exec);
     // Queue 6 distinct transform lengths asynchronously with no host sync.
     for (SizeType i = 0; i < lens.size(); ++i) {
-        const SizeType out_n = ndm * gpu.get_output_nsamps(lens[i]);
-        d_out[i].resize(out_n);
         gpu.execute(
             DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[i].data()),
                                     d_in[i].size(), dev),
@@ -418,7 +417,7 @@ TEST_CASE("DDMTFFT execute_time_major handles zero samples (gpu)",
                                          std::span<float>{}));
 }
 
-TEST_CASE("DDMTFFT GPU adversarial DC+1e7 tol=1e-7 determinism and parity (D1)",
+TEST_CASE("DDMTFFT GPU adversarial DC+1e7 tol=1e-7 determinism and parity",
           "[ddmt_fft_cuda][gpu]") {
     if (!test::gpu_device_available()) {
         SKIP("no GPU device");

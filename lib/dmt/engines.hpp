@@ -155,7 +155,7 @@ struct FDMTEngineConfig {
     bool stateless_scorer{false};
 };
 
-class FDMTEngine {
+class FDMTEngine : public BeamStateEngine {
 public:
     FDMTEngine()                             = default;
     virtual ~FDMTEngine()                    = default;
@@ -295,27 +295,10 @@ public:
     /// largest row lag of a subband search on the skewed paths; 0 otherwise).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
 
-    // Swappable per-beam streaming state seam (nbeams == 1).
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
     /// Extra state bytes the first multi-beam stepper reset() would add.
     [[nodiscard]] virtual SizeType stepper_state_bytes() const noexcept {
         return 0;
     }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -362,7 +345,7 @@ struct DDMTEngineConfig {
     bool force_shared_sums{false};
 };
 
-class DDMTEngine {
+class DDMTEngine : public BeamStateEngine {
 public:
     DDMTEngine()                             = default;
     virtual ~DDMTEngine()                    = default;
@@ -416,24 +399,6 @@ public:
     [[nodiscard]] virtual DDMTMemoryEstimate estimate(SizeType nsamps) = 0;
     [[nodiscard]] virtual std::string selected_path() const            = 0;
 
-    // Swappable per-beam streaming state seam (nbeams == 1).
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
-
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
 };
@@ -461,7 +426,7 @@ struct DDMTFFTEngineConfig {
     bool defer_allocation{false};
 };
 
-class DDMTFFTEngine {
+class DDMTFFTEngine : public BeamStateEngine {
 public:
     DDMTFFTEngine()                                = default;
     virtual ~DDMTFFTEngine()                       = default;
@@ -515,24 +480,6 @@ public:
     // holds once warm, replaying the calls' buffer requests.
     [[nodiscard]] virtual DDMTFFTMemoryEstimate estimate(SizeType nsamps) = 0;
     [[nodiscard]] virtual std::string selected_path() const               = 0;
-
-    // Swappable per-beam streaming state seam (nbeams == 1).
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -590,7 +537,7 @@ struct FDMTFFTEngineConfig {
     bool defer_allocation{false};
 };
 
-class FDMTFFTEngine {
+class FDMTFFTEngine : public BeamStateEngine {
 public:
     FDMTFFTEngine()                                = default;
     virtual ~FDMTFFTEngine()                       = default;
@@ -715,24 +662,6 @@ public:
     virtual void load_history(std::span<const float> in)               = 0;
     virtual void save_history(DeviceSpan<float> out, Stream stream) const;
     virtual void load_history(DeviceSpan<const float> in, Stream stream);
-
-    // Swappable per-beam streaming state seam (nbeams == 1).
-    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
-        return {};
-    }
-    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
-        return 0;
-    }
-    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
-    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
-    virtual void import_beam_state(const void* /*src*/,
-                                   const BeamScalars& /*sc*/,
-                                   Stream /*s*/) {}
-    virtual void
-    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;

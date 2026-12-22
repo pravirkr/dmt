@@ -1357,8 +1357,7 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
         throw std::logic_error(
             "FDMT search requires valid mode and a separate root");
     }
-    const bool coarse =
-        m_nthreads > 1 && m_nbeams >= static_cast<SizeType>(m_nthreads);
+    const bool coarse = detail::fdmt_beam_slots(m_nbeams, m_nthreads) > 1;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         start_chunk(input, m_float_levels, {}, t0,
@@ -1430,10 +1429,7 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
             consume(root, root - 1);
             advance_op_history(root, 0);
         };
-        const SizeType nt  = static_cast<SizeType>(m_nthreads);
-        const SizeType rem = m_nbeams % nt;
-        const SizeType nc =
-            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
@@ -1496,8 +1492,7 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
     input.fill          = m_search_fill;
     const SizeType root = m_plan.get_niters();
     const SizeType half = m_state_slots * m_half_elems * sizeof(TInt);
-    const bool coarse =
-        m_nthreads > 1 && m_nbeams >= static_cast<SizeType>(m_nthreads);
+    const bool coarse   = detail::fdmt_beam_slots(m_nbeams, m_nthreads) > 1;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         m_input    = input;
@@ -1661,10 +1656,7 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                 }
             }
         };
-        const SizeType nt  = static_cast<SizeType>(m_nthreads);
-        const SizeType rem = m_nbeams % nt;
-        const SizeType nc =
-            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
@@ -1783,8 +1775,6 @@ void FDMTCpuEngine::run_block(const FDMTInput& input,
     m_is_initialized      = false;
     const SizeType nsamps = m_plan.get_nsamps();
     const SizeType niters = m_plan.get_niters();
-    const bool coarse =
-        m_nthreads > 1 && m_nbeams >= static_cast<SizeType>(m_nthreads);
     for (SizeType t0 = 0; t0 < nsamps; t0 += m_chunk) {
         start_chunk(input, types, dmt, t0, std::min(m_chunk, nsamps - t0));
         const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
@@ -1802,10 +1792,7 @@ void FDMTCpuEngine::run_block(const FDMTInput& input,
                                   inner_threads);
             }
         };
-        const SizeType nt  = static_cast<SizeType>(m_nthreads);
-        const SizeType rem = m_nbeams % nt;
-        const SizeType nc =
-            coarse ? ((2 * rem >= nt) ? m_nbeams : (m_nbeams - rem)) : 0;
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
 #pragma omp parallel num_threads(m_nthreads)
             {
@@ -1844,9 +1831,8 @@ void FDMTCpuEngine::initialise_beam(SizeType b,
     const auto nsubs        = grids_init.size();
     const auto len          = m_row_len[0];
     const FDMTInput input_b = beam_input(b);
-    const SizeType out_slot = (m_plan.get_niters() == 0) ? b : slot;
     with_elem(m_levels[0].type, [&]<typename T>() {
-        T* init_buffer_b = level_ptr<T>(0, out_slot);
+        T* init_buffer_b = level_ptr<T>(0, slot);
         if (inner_threads > 1) {
 #pragma omp parallel num_threads(inner_threads)
             {
@@ -1871,7 +1857,7 @@ void FDMTCpuEngine::initialise_beam(SizeType b,
 
 void FDMTCpuEngine::initialise() {
     for (SizeType b = 0; b < m_nbeams; ++b) {
-        initialise_beam(b, b, 0, m_ws.nthreads);
+        initialise_beam(b, b, 0, m_nthreads);
     }
 }
 
@@ -2060,12 +2046,6 @@ void FDMTCpuEngine::initialise_fused_beam(
     }
 }
 
-void FDMTCpuEngine::initialise_fused(SizeType fuse) {
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        initialise_fused_beam(fuse, b, b, 0, m_ws.nthreads);
-    }
-}
-
 template <typename TIn, typename TOut>
 void FDMTCpuEngine::fused_merge_tile(const TIn* __restrict__ in,
                                      SizeType in_base,
@@ -2209,12 +2189,6 @@ void FDMTCpuEngine::initialise_fused_tiled_beam(
             run_group(g, tid);
         }
         fdmt_stream_fence();
-    }
-}
-
-void FDMTCpuEngine::initialise_fused_tiled(SizeType fuse) {
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        initialise_fused_tiled_beam(fuse, b, b, 0, m_ws.nthreads);
     }
 }
 
@@ -2416,9 +2390,9 @@ void FDMTCpuEngine::execute_iter_beam(SizeType i_iter,
     });
 }
 
-void FDMTCpuEngine::execute_iter(SizeType i_iter, bool regular_only) {
+void FDMTCpuEngine::execute_iter(SizeType i_iter) {
     for (SizeType b = 0; b < m_nbeams; ++b) {
-        execute_iter_beam(i_iter, regular_only, b, b, m_nthreads);
+        execute_iter_beam(i_iter, /*regular_only=*/false, b, b, m_nthreads);
     }
     if (i_iter == m_plan.get_niters()) {
         end_chunk();

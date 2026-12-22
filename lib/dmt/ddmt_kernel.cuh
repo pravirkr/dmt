@@ -29,20 +29,16 @@ namespace dmt::algorithms::ddmt_gpu {
 /**
  * @brief Two-segment view of a beam-major (nbeams*nchans rows) input.
  *
- * Stream sample g of row r is A[r][a_off + g] for g < a_len and
- * B[r][b_off + g - a_len] otherwise; samples g >= total read as zero.
- * Rows are addressed in bytes (row r at ptr + r * row_bytes) so float and
- * packed inputs share the view. For packed NBITS < 8, a_off/b_off are sample
- * offsets inside the first byte-aligned row.
+ * Stream sample g of row r is A[r][g] for g < a_len and B[r][g - a_len]
+ * otherwise; samples g >= total read as zero. Rows are addressed in bytes
+ * (row r at ptr + r * row_bytes) so float and packed inputs share the view.
  */
 struct DDMTSegments {
     const uint8_t* a{nullptr};
     SizeType a_row_bytes{0};
     int a_len{0};
-    int a_off{0};
     const uint8_t* b{nullptr};
     SizeType b_row_bytes{0};
-    int b_off{0};
     int total{0};
 };
 
@@ -60,10 +56,10 @@ fetch_sample(const DDMTSegments& seg, SizeType row, int g) {
     int idx             = 0;
     if (g < seg.a_len) {
         base = seg.a + (row * seg.a_row_bytes);
-        idx  = seg.a_off + g;
+        idx  = g;
     } else {
         base = seg.b + (row * seg.b_row_bytes);
-        idx  = seg.b_off + (g - seg.a_len);
+        idx  = g - seg.a_len;
     }
     if constexpr (NBITS == 32) {
         return reinterpret_cast<const float*>(base)[idx];
@@ -567,26 +563,19 @@ __device__ __forceinline__ uint32_t read_seg_bits32(const DDMTSegments& seg,
     const SizeType a_bits = static_cast<SizeType>(seg.a_len) * NBITS;
     if (bit_pos + static_cast<SizeType>(nbits_read) <= a_bits) {
         const uint8_t* ra = seg.a + (row * seg.a_row_bytes);
-        return read_row_bits32(
-            ra, seg.a_row_bytes,
-            (static_cast<SizeType>(seg.a_off) * NBITS) + bit_pos, nbits_read);
+        return read_row_bits32(ra, seg.a_row_bytes, bit_pos, nbits_read);
     }
     if (bit_pos >= a_bits) {
         const uint8_t* rb = seg.b + (row * seg.b_row_bytes);
-        return read_row_bits32(rb, seg.b_row_bytes,
-                               (static_cast<SizeType>(seg.b_off) * NBITS) +
-                                   (bit_pos - a_bits),
+        return read_row_bits32(rb, seg.b_row_bytes, bit_pos - a_bits,
                                nbits_read);
     }
     const int n_a     = static_cast<int>(a_bits - bit_pos);
     const int n_b     = nbits_read - n_a;
     const uint8_t* ra = seg.a + (row * seg.a_row_bytes);
     const uint8_t* rb = seg.b + (row * seg.b_row_bytes);
-    const uint32_t lo = read_row_bits32(
-        ra, seg.a_row_bytes,
-        (static_cast<SizeType>(seg.a_off) * NBITS) + bit_pos, n_a);
-    const uint32_t hi = read_row_bits32(
-        rb, seg.b_row_bytes, static_cast<SizeType>(seg.b_off) * NBITS, n_b);
+    const uint32_t lo = read_row_bits32(ra, seg.a_row_bytes, bit_pos, n_a);
+    const uint32_t hi = read_row_bits32(rb, seg.b_row_bytes, 0, n_b);
     return lo | (hi << static_cast<unsigned>(n_a));
 }
 

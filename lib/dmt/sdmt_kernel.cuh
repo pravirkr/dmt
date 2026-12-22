@@ -213,11 +213,11 @@ __device__ __forceinline__ void window_source(const DDMTSegments& seg,
     if (g0 + len <= seg.a_len) {
         row_bytes = seg.a_row_bytes;
         rb        = seg.a + (row * row_bytes);
-        idx0      = seg.a_off + g0;
+        idx0      = g0;
     } else if (g0 >= seg.a_len && g0 + len <= seg.total) {
         row_bytes = seg.b_row_bytes;
         rb        = seg.b + (row * row_bytes);
-        idx0      = seg.b_off + (g0 - seg.a_len);
+        idx0      = g0 - seg.a_len;
     } else {
         rb        = nullptr;
         row_bytes = 0;

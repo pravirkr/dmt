@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <complex>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -39,21 +37,6 @@ make_cfdmt_engine(const plans::CohFDMTPlan& plan,
     }
 #endif
     detail::throw_unavailable("CohFDMT", cfg.exec.backend);
-}
-
-template <typename DataType>
-std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
-    return utils::as_baseband_bytes(s);
-}
-
-template <typename DataType>
-DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
-    return utils::as_baseband_bytes(s, "CohFDMT");
-}
-
-template <typename DataType>
-void check_input_type(const plans::CohFDMTPlan& plan) {
-    utils::check_baseband_input_type<DataType>(plan.get_format(), "CohFDMT");
 }
 
 std::vector<uint8_t> checked_mask(SizeType nchans,
@@ -244,8 +227,9 @@ template <BasebandDataType DataType>
 void CohFDMT::execute(std::span<const DataType> data_in,
                       std::span<float> dmt,
                       const CohFDMTMask& mask) const {
-    const std::span<const uint8_t> group = as_bytes_view(data_in);
-    check_input_type<DataType>(*m_impl->m_plan);
+    const std::span<const uint8_t> group = utils::as_baseband_bytes(data_in);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), dmt, mask, {});
 }
@@ -261,9 +245,10 @@ void CohFDMT::execute(std::span<const std::span<const DataType>> groups,
     std::vector<std::span<const uint8_t>> bytes;
     bytes.reserve(groups.size());
     for (const auto& g : groups) {
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g));
     }
-    check_input_type<DataType>(*m_impl->m_plan);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, dmt, mask, {});
 }
@@ -282,8 +267,10 @@ void CohFDMT::execute(DeviceSpan<const DataType> d_data_in,
                          "CohFDMT::execute");
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
-    const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
-    check_input_type<DataType>(*m_impl->m_plan);
+    const DeviceSpan<const uint8_t> group =
+        utils::as_baseband_bytes(d_data_in, "CohFDMT");
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_dmt, mask, {}, stream);
 }
@@ -303,11 +290,12 @@ void CohFDMT::execute(std::span<const DeviceSpan<const DataType>> d_groups,
     for (const auto& g : d_groups) {
         detail::check_device(g.device, backend(), m_impl->m_cfg.exec.device,
                              "CohFDMT::execute");
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g, "CohFDMT"));
     }
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute");
-    check_input_type<DataType>(*m_impl->m_plan);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_dmt, mask, {}, stream);
 }
@@ -323,9 +311,10 @@ SizeType CohFDMT::execute_tail(std::span<const DataType> data_in,
                                SizeType n_valid,
                                std::span<float> dmt,
                                const CohFDMTMask& mask) const {
-    const std::span<const uint8_t> group = as_bytes_view(data_in);
+    const std::span<const uint8_t> group = utils::as_baseband_bytes(data_in);
     const auto valid                     = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(*m_impl->m_plan);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), dmt, mask, valid);
     return m_impl->tail_outputs(n_valid);
@@ -346,10 +335,11 @@ CohFDMT::execute_tail(std::span<const std::span<const DataType>> groups,
     std::vector<std::span<const uint8_t>> bytes;
     bytes.reserve(groups.size());
     for (const auto& g : groups) {
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g));
     }
     const auto valid = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(*m_impl->m_plan);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, dmt, mask, valid);
     return m_impl->tail_outputs(n_valid);
@@ -371,9 +361,11 @@ SizeType CohFDMT::execute_tail(DeviceSpan<const DataType> d_data_in,
                          "CohFDMT::execute_tail");
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute_tail");
-    const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
-    const auto valid                      = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(*m_impl->m_plan);
+    const DeviceSpan<const uint8_t> group =
+        utils::as_baseband_bytes(d_data_in, "CohFDMT");
+    const auto valid = m_impl->tail_valid(n_valid);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_dmt, mask, valid, stream);
     return m_impl->tail_outputs(n_valid);
@@ -398,12 +390,13 @@ CohFDMT::execute_tail(std::span<const DeviceSpan<const DataType>> d_groups,
     for (const auto& g : d_groups) {
         detail::check_device(g.device, backend(), m_impl->m_cfg.exec.device,
                              "CohFDMT::execute_tail");
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g, "CohFDMT"));
     }
     detail::check_device(d_dmt.device, backend(), m_impl->m_cfg.exec.device,
                          "CohFDMT::execute_tail");
     const auto valid = m_impl->tail_valid(n_valid);
-    check_input_type<DataType>(*m_impl->m_plan);
+    utils::check_baseband_input_type<DataType>(m_impl->m_plan->get_format(),
+                                               "CohFDMT");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_dmt, mask, valid, stream);
     return m_impl->tail_outputs(n_valid);

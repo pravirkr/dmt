@@ -15,12 +15,20 @@
 // table (the unnormalised backward transform of cuFFT/FFTW). Shared memory
 // only, no warp-size assumptions (HIP-portable).
 
+#include <bit>
 #include <cstdint>
+
+#include "dmt/common/types.hpp"
 
 #include "dmt/fourier_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
 
 namespace dmt::cfdmt_gpu {
+
+/// log2(n) if n is a power of two, else -1.
+inline int exact_log2(SizeType n) noexcept {
+    return std::has_single_bit(n) ? std::countr_zero(n) : -1;
+}
 
 /// Threads per block of the fused kernel (512 for 64 KiB lengths 4096/8192
 /// to improve warp latency hiding at zero extra SMEM).
@@ -48,7 +56,9 @@ __host__ __device__ constexpr bool fused_single_pol(int log2n) noexcept {
 template <int Log2N>
 __host__ __device__ __forceinline__ constexpr uint32_t
 fused_slot(uint32_t p) noexcept {
-    if constexpr (Log2N <= 7) {
+    if constexpr (Log2N <= 4) {
+        return p;
+    } else if constexpr (Log2N <= 7) {
         return p ^ (5U * ((p >> 4U) & 3U));
     } else if constexpr (Log2N == 8) {
         return p ^ (5U * ((p >> 4U) & 3U)) ^ (p >> 7U);

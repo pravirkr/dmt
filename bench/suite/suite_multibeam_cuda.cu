@@ -54,69 +54,10 @@ std::string_view mb_mode_name(MbMode mode) {
     return "unknown";
 }
 
-SizeType multibeam_nbits_gpu() {
-    const char* env = std::getenv("DMT_BENCH_MULTIBEAM_NBITS"); // NOLINT
-    if (env != nullptr && *env != '\0') {
-        return static_cast<SizeType>(std::stoull(env));
-    }
-    return SizeType{4};
-}
-
-BoxcarConfig make_mb_config_gpu(SizeType input_nbits) {
-    float mean  = 0.0F;
-    float sigma = 1.0F;
-    if (input_nbits == 8) {
-        mean  = 127.0F;
-        sigma = 12.0F;
-    } else if (input_nbits == 4) {
-        mean  = 7.0F;
-        sigma = 2.0F;
-    }
-    return BoxcarConfig{.max_boxcar    = max_boxcar_100ms(),
-                        .wtsp          = kRtWtsp,
-                        .detect_thresh = 6.0F,
-                        .noise_sigma   = sigma,
-                        .peak_mode = PeakFindingMode::kContiguousPeakPerWidth,
-                        .max_candidates   = 131072,
-                        .max_cands_per_dm = 0,
-                        .skip_cold_prefix = true,
-                        .input_nbits      = input_nbits,
-                        .input_mean       = mean,
-                        .use_trapezoid    = false,
-                        .overflow_policy  = OverflowPolicy::kDropNew,
-                        .screen_mode      = BoxcarScreenMode::kAuto};
-}
-
 thrust::device_vector<uint8_t> make_gpu_packed_slab(SizeType slab_beams,
                                                     SizeType per_beam_bytes,
                                                     SizeType nbits) {
-    thrust::device_vector<uint8_t> one_beam(per_beam_bytes);
-    if (nbits == 4) {
-        thrust::transform(
-            thrust::counting_iterator<SizeType>(0),
-            thrust::counting_iterator<SizeType>(per_beam_bytes),
-            one_beam.begin(), [] __device__(SizeType i) {
-                thrust::default_random_engine rng(1234);
-                rng.discard(4 * i);
-                thrust::normal_distribution<float> dist;
-                const auto lo = static_cast<uint8_t>(
-                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
-                const auto hi = static_cast<uint8_t>(
-                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
-                return static_cast<uint8_t>(lo | (hi << 4U));
-            });
-    } else {
-        thrust::transform(
-            thrust::counting_iterator<SizeType>(0),
-            thrust::counting_iterator<SizeType>(per_beam_bytes),
-            one_beam.begin(), [] __device__(SizeType i) {
-                thrust::default_random_engine rng(1234);
-                rng.discard(2 * i);
-                thrust::normal_distribution<float> dist;
-                return static_cast<uint8_t>(fminf(
-                    fmaxf(rintf(127.0F + 12.0F * dist(rng)), 0.0F), 255.0F));
-            });
-    }
+    const auto one_beam = make_gpu_packed_noise(per_beam_bytes, nbits);
     thrust::device_vector<uint8_t> slab(slab_beams * per_beam_bytes);
     for (SizeType b = 0; b < slab_beams; ++b) {
         BENCH_GPU_TRY(cudaMemcpy(thrust::raw_pointer_cast(slab.data()) +
@@ -125,16 +66,6 @@ thrust::device_vector<uint8_t> make_gpu_packed_slab(SizeType slab_beams,
                                  per_beam_bytes, cudaMemcpyDeviceToDevice));
     }
     return slab;
-}
-
-uint64_t gpu_warmup_samples(std::span<const plans::BoxcarPlanePlan> planes) {
-    uint64_t warmup = 1;
-    for (const auto& plane : planes) {
-        for (const auto support : plane.warmup_samples) {
-            warmup = std::max(warmup, support + plane.widths.back() - 1);
-        }
-    }
-    return warmup;
 }
 
 void bench_multibeam_gpu(benchmark::State& state,
@@ -148,7 +79,7 @@ void bench_multibeam_gpu(benchmark::State& state,
 
     const Point pt{Sweep::kNdms, kNsampsRef, kDmMaxRef, input_nbits};
     auto plan         = make_plan(pt, subband_depth);
-    const auto config = make_mb_config_gpu(input_nbits);
+    const auto config = make_suite_boxcar_config(kRtWtsp, input_nbits, 0);
 
     const SizeType engine_nbeams =
         mode == MbMode::kInline ? nbeams : SizeType{1};
@@ -250,7 +181,7 @@ void bench_multibeam_gpu(benchmark::State& state,
         BENCH_GPU_TRY(cudaStreamSynchronize(stream));
     };
 
-    const uint64_t warmup = gpu_warmup_samples(search->get_search_plans());
+    const uint64_t warmup = boxcar_warmup_samples(search->get_search_plans());
     for (uint64_t filled = 0; filled < warmup; filled += kNsampsRef) {
         run_once();
     }
@@ -311,7 +242,7 @@ void bench_multibeam_gpu(benchmark::State& state,
         return false;
     }
     const auto cfg       = suite_config().name;
-    const SizeType nbits = multibeam_nbits_gpu();
+    const SizeType nbits = multibeam_nbits();
     std::vector<SizeType> depths{0};
     if (suite_config().subband_depth != 0) {
         depths.push_back(suite_config().subband_depth);

@@ -95,9 +95,7 @@ float FDMTPlan::Impl::get_effective_variance(
         return static_cast<float>(count_active(kill_mask, 0, m_nchans)) * w;
     }
     std::vector<float> row(m_nchans, 0.0F);
-    if (m_niters > 0) {
-        smearing_row(m_niters, dm_idx, row);
-    }
+    smearing_row(m_niters, dm_idx, row);
     return variance_from_smearing_row(row.data(), w, kill_mask);
 }
 
@@ -178,18 +176,6 @@ std::vector<float> FDMTPlan::Impl::get_effective_variance_grid(
     if (!use_box_smearing) {
         std::ranges::fill(
             grid, static_cast<float>(count_active(kill_mask, 0, m_nchans)) * w);
-        return grid;
-    }
-    if (m_niters == 0 || m_nchans == 0) {
-        const auto active = count_active(kill_mask, 0, m_nchans);
-        const auto bits   = get_box_fraction_bits();
-        const double inv  = std::ldexp(1.0, -static_cast<int>(bits));
-        const double weight =
-            static_cast<double>(algorithms::detail::box_weight(1, bits)) * inv;
-        const float val = static_cast<float>(
-            static_cast<double>(active) *
-            algorithms::detail::fdmt_box_variance(1, w, weight));
-        std::ranges::fill(grid, val);
         return grid;
     }
     // Bottom-up double DP across the FDMT tree: O(sum ncoords) instead of

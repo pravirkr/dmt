@@ -94,6 +94,14 @@
 .. autoclass:: dmtlib.DDMTFFTMemoryEstimate
    :members:
    :undoc-members:
+
+.. autoclass:: dmtlib.BeamStorage
+   :members:
+   :undoc-members:
+
+.. autoclass:: dmtlib.BeamState
+   :members:
+   :undoc-members:
 ```
 
 Every engine runs on the backend given by its keyword-only `backend=`
@@ -296,6 +304,10 @@ it with any result you publish.
    :undoc-members:
 
 .. autoclass:: dmtlib.CohFDMTBoxcarPlan
+   :members:
+   :undoc-members:
+
+.. autoclass:: dmtlib.CohFDMTBoxcarPlanEstimate
    :members:
    :undoc-members:
 

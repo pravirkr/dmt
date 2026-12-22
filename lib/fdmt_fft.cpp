@@ -264,17 +264,8 @@ public:
                 st.ended = true;
             }
         };
-        if (m_swapper) {
-            m_swapper->run_batch(states, compute_stream, import_fn, exec_fn,
-                                 export_fn);
-        } else {
-            for (SizeType i = 0; i < states.size(); ++i) {
-                auto* st = detail::BeamStateAccess::get(*states[i]);
-                import_fn(st->data_ptr(), *st, compute_stream);
-                exec_fn(i, compute_stream);
-                export_fn(st->data_ptr(), *st, compute_stream);
-            }
-        }
+        detail::run_beam_states(m_swapper.get(), states, compute_stream,
+                                import_fn, exec_fn, export_fn);
     }
 
     void check_open(std::string_view what) const {
@@ -550,6 +541,20 @@ FDMTMemoryEstimate FDMTFFT::estimate_memory(float f_min,
         max_memory_bytes);
 }
 
+namespace {
+
+void fill_gpu_staging(FDMTMemoryEstimate& e,
+                      const plans::FDMTPlan& plan) noexcept {
+    const SizeType out_bytes = plan.get_dmt_size() * sizeof(float);
+    e.host_staging =
+        (plan.get_nchans() * plan.get_nsamps() * sizeof(float)) + out_bytes;
+    e.host_pinned    = detail::host_staging_pinned_bytes(out_bytes);
+    e.device_staging = plan.get_nchans() * plan.get_nsamps() * sizeof(float);
+    e.beam_swap_slots_bytes = 2 * e.beam_state_bytes;
+}
+
+} // namespace
+
 FDMTMemoryEstimate FDMTFFT::estimate_memory(const plans::FDMTPlan& plan,
                                             bool use_box_smearing,
                                             Exec exec,
@@ -569,13 +574,7 @@ FDMTMemoryEstimate FDMTFFT::estimate_memory(const plans::FDMTPlan& plan,
     };
     if (exec.backend != Backend::kCPU) {
         // Staged one beam at a time on the device.
-        const SizeType out_bytes = plan.get_dmt_size() * sizeof(float);
-        e.host_staging =
-            (plan.get_nchans() * plan.get_nsamps() * sizeof(float)) + out_bytes;
-        e.host_pinned = detail::host_staging_pinned_bytes(out_bytes);
-        e.device_staging =
-            plan.get_nchans() * plan.get_nsamps() * sizeof(float);
-        e.beam_swap_slots_bytes = 2 * e.beam_state_bytes;
+        fill_gpu_staging(e, plan);
     }
     return e;
 }
@@ -718,13 +717,7 @@ FDMTFFT::estimate_minimum_memory(const plans::FDMTPlan& plan,
         .beam_state_bytes = eng->beam_state_bytes(),
     };
     if (exec.backend != Backend::kCPU) {
-        const SizeType out_bytes = plan.get_dmt_size() * sizeof(float);
-        e.host_staging =
-            (plan.get_nchans() * plan.get_nsamps() * sizeof(float)) + out_bytes;
-        e.host_pinned = detail::host_staging_pinned_bytes(out_bytes);
-        e.device_staging =
-            plan.get_nchans() * plan.get_nsamps() * sizeof(float);
-        e.beam_swap_slots_bytes = 2 * e.beam_state_bytes;
+        fill_gpu_staging(e, plan);
     }
     return e;
 }
@@ -1049,7 +1042,7 @@ BeamState FDMTFFT::create_beam_state(std::optional<BeamStorage> storage) const {
     return detail::create_beam_state_impl(
         detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
         m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device(), "FDMTFFT");
+        m_impl->m_engine->default_beam_scalars(), {}, st, device());
 }
 
 std::vector<BeamState>
@@ -1057,17 +1050,10 @@ FDMTFFT::create_beam_states(SizeType n,
                             std::optional<BeamStorage> storage) const {
     m_impl->require_single_beam("create_beam_states");
     const auto st = detail::resolve_beam_storage(storage, backend(), "FDMTFFT");
-    std::vector<BeamState> out;
-    out.reserve(n);
-    const auto lid   = m_impl->beam_layout_id();
-    const auto bytes = m_impl->m_engine->beam_state_bytes();
-    const auto sc    = m_impl->m_engine->default_beam_scalars();
-    for (SizeType i = 0; i < n; ++i) {
-        out.push_back(detail::create_beam_state_impl(
-            detail::BeamEngineKind::kFDMTFFT, lid, bytes, sc, {}, st, device(),
-            "FDMTFFT"));
-    }
-    return out;
+    return detail::create_beam_states_impl(
+        n, detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
+        m_impl->m_engine->beam_state_bytes(),
+        m_impl->m_engine->default_beam_scalars(), {}, st, device());
 }
 
 BeamState FDMTFFT::load_beam_state(std::span<const std::byte> data,

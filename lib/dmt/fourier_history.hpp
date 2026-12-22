@@ -14,6 +14,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/dm_utils.hpp"
+#include "dmt/plan_hasher.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -36,15 +37,6 @@ inline constexpr uint16_t kFDMTFFTHistMagic        = 0x4646U; // "FF"
 inline constexpr uint16_t kDDMTFFTHistMagic        = 0x4446U; // "DF"
 inline constexpr uint16_t kFourierHistVersion      = 1U;
 
-[[nodiscard]] inline uint64_t fourier_hash_mix(uint64_t x) noexcept {
-    x ^= x >> 30U;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27U;
-    x *= 0x94D049BB133111EBULL;
-    x ^= x >> 31U;
-    return x;
-}
-
 [[nodiscard]] inline uint64_t fdmt_fft_history_hash(const plans::FDMTPlan& plan,
                                                     SizeType nbeams,
                                                     bool use_box_smearing,
@@ -52,23 +44,20 @@ inline constexpr uint16_t kFourierHistVersion      = 1U;
                                                     SizeType overlap,
                                                     SizeType guard,
                                                     SizeType latency) noexcept {
-    uint64_t h = 0x9E3779B97F4A7C15ULL;
-    auto add   = [&](uint64_t v) noexcept {
-        h = fourier_hash_mix(h ^ (v + 0x9E3779B97F4A7C15ULL));
-    };
-    add(kFDMTFFTHistMagic);
-    add(nbeams);
-    add(plan.get_nchans());
-    add(overlap);
-    add(guard);
-    add(latency);
-    add(use_box_smearing ? 1ULL : 0ULL);
-    add(fractional_delays ? 1ULL : 0ULL);
-    add(std::bit_cast<uint32_t>(plan.get_f_min()));
-    add(std::bit_cast<uint32_t>(plan.get_f_max()));
-    add(std::bit_cast<uint32_t>(plan.get_tsamp()));
-    add(std::bit_cast<uint64_t>(plan.get_container().chan_dm));
-    return h;
+    PlanHasher h;
+    h.add(kFDMTFFTHistMagic);
+    h.add(nbeams);
+    h.add(plan.get_nchans());
+    h.add(overlap);
+    h.add(guard);
+    h.add(latency);
+    h.add(use_box_smearing ? 1ULL : 0ULL);
+    h.add(fractional_delays ? 1ULL : 0ULL);
+    h.add(std::bit_cast<uint32_t>(plan.get_f_min()));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_max()));
+    h.add(std::bit_cast<uint32_t>(plan.get_tsamp()));
+    h.add(std::bit_cast<uint64_t>(plan.get_container().chan_dm));
+    return h.h;
 }
 
 [[nodiscard]] inline uint64_t ddmt_fft_history_hash(const plans::DDMTPlan& plan,
@@ -77,23 +66,20 @@ inline constexpr uint16_t kFourierHistVersion      = 1U;
                                                     SizeType offset,
                                                     SizeType max_delay,
                                                     SizeType ctx) noexcept {
-    uint64_t h = 0x9E3779B97F4A7C15ULL;
-    auto add   = [&](uint64_t v) noexcept {
-        h = fourier_hash_mix(h ^ (v + 0x9E3779B97F4A7C15ULL));
-    };
-    add(kDDMTFFTHistMagic);
-    add(nbeams);
-    add(plan.get_nchans());
-    add(plan.get_nbits());
-    add(guard);
-    add(offset);
-    add(max_delay);
-    add(ctx);
-    add(std::bit_cast<uint32_t>(plan.get_f_min()));
-    add(std::bit_cast<uint32_t>(plan.get_f_max()));
-    add(std::bit_cast<uint32_t>(plan.get_f_ref()));
-    add(std::bit_cast<uint32_t>(plan.get_tsamp()));
-    return h;
+    PlanHasher h;
+    h.add(kDDMTFFTHistMagic);
+    h.add(nbeams);
+    h.add(plan.get_nchans());
+    h.add(plan.get_nbits());
+    h.add(guard);
+    h.add(offset);
+    h.add(max_delay);
+    h.add(ctx);
+    h.add(std::bit_cast<uint32_t>(plan.get_f_min()));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_max()));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_ref()));
+    h.add(std::bit_cast<uint32_t>(plan.get_tsamp()));
+    return h.h;
 }
 
 inline void write_fourier_history_header(std::span<float> header,

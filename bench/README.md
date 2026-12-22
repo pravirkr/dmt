@@ -8,12 +8,7 @@ Three benchmark executables are built with `-DDMT_BUILD_BENCHMARKS=ON`:
 | `dmt_bench` | `bench/*_b.cpp`, `bench/*_b.cu` | Developer microbenchmarks: FDMT fusion/packed calibration, the skewed-window stage breakdown, CohFDMT GPU stages |
 | `dmt_bench_mem` | `bench/*_mem_b.cpp` | Peak memory of the tree and skewed-window FDMT engines on the presets |
 
-`bench/scripts/` holds the Python drivers: `run_suite.py` (runs one suite on
-one preset), `plot_suite.py`, `plot_uwl.py`, `plot_cfdmt.py` and
-`summarize_cfdmt_boxcar.py` (plots and tables), `run_studies.py` (the
-developer studies behind the guide's tuning tables), and developer analysis
-scripts (`fdmt_cache_benchmark.py`, `bench_chunking.py`, sensitivity and noise
-studies).
+`bench/scripts/` holds the Python drivers (see [Scripts](#scripts)).
 
 ## Presets
 

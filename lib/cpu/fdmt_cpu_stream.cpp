@@ -218,6 +218,32 @@ void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
     }
 }
 
+std::span<std::byte> FDMTCpuEngine::tree_ring_bytes() noexcept {
+    if (m_search_nbits == 32) {
+        return {reinterpret_cast<std::byte*>(m_tree_history.data()),
+                m_tree_history.size() * sizeof(float)};
+    }
+    if (m_search_u32) {
+        return {reinterpret_cast<std::byte*>(m_integer32_history.data()),
+                m_integer32_history.size() * sizeof(uint32_t)};
+    }
+    return {reinterpret_cast<std::byte*>(m_integer_history.data()),
+            m_integer_history.size() * sizeof(uint64_t)};
+}
+
+std::span<const std::byte> FDMTCpuEngine::tree_ring_bytes() const noexcept {
+    if (m_search_nbits == 32) {
+        return {reinterpret_cast<const std::byte*>(m_tree_history.data()),
+                m_tree_history.size() * sizeof(float)};
+    }
+    if (m_search_u32) {
+        return {reinterpret_cast<const std::byte*>(m_integer32_history.data()),
+                m_integer32_history.size() * sizeof(uint32_t)};
+    }
+    return {reinterpret_cast<const std::byte*>(m_integer_history.data()),
+            m_integer_history.size() * sizeof(uint64_t)};
+}
+
 void FDMTCpuEngine::import_beam_state(const void* src,
                                       const detail::BeamScalars& sc,
                                       Stream /*s*/) {
@@ -237,21 +263,9 @@ void FDMTCpuEngine::import_beam_state(const void* src,
         std::memcpy(m_history.data(), p, l0_byt);
         p += l0_byt;
     }
-    if (m_search_nbits == 32) {
-        const SizeType tb = m_tree_history.size() * sizeof(float);
-        if (tb > 0) {
-            std::memcpy(m_tree_history.data(), p, tb);
-        }
-    } else if (m_search_u32) {
-        const SizeType tb = m_integer32_history.size() * sizeof(uint32_t);
-        if (tb > 0) {
-            std::memcpy(m_integer32_history.data(), p, tb);
-        }
-    } else {
-        const SizeType tb = m_integer_history.size() * sizeof(uint64_t);
-        if (tb > 0) {
-            std::memcpy(m_integer_history.data(), p, tb);
-        }
+    const auto tree = tree_ring_bytes();
+    if (!tree.empty()) {
+        std::memcpy(tree.data(), p, tree.size());
     }
     m_stream_pos    = static_cast<SizeType>(sc.words[0]);
     m_hist_pos_base = sc.words[1];
@@ -277,21 +291,9 @@ void FDMTCpuEngine::export_beam_state(void* dst,
         std::memcpy(p, m_history.data(), l0_byt);
         p += l0_byt;
     }
-    if (m_search_nbits == 32) {
-        const SizeType tb = m_tree_history.size() * sizeof(float);
-        if (tb > 0) {
-            std::memcpy(p, m_tree_history.data(), tb);
-        }
-    } else if (m_search_u32) {
-        const SizeType tb = m_integer32_history.size() * sizeof(uint32_t);
-        if (tb > 0) {
-            std::memcpy(p, m_integer32_history.data(), tb);
-        }
-    } else {
-        const SizeType tb = m_integer_history.size() * sizeof(uint64_t);
-        if (tb > 0) {
-            std::memcpy(p, m_integer_history.data(), tb);
-        }
+    const auto tree = tree_ring_bytes();
+    if (!tree.empty()) {
+        std::memcpy(p, tree.data(), tree.size());
     }
     sc.words[0] = static_cast<uint64_t>(m_stream_pos);
     sc.words[1] = m_hist_pos_base;

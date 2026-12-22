@@ -255,7 +255,6 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
             m_ring_low_base       = m_fifo_size;
             m_ring_low_size       = tree - m_fifo_size;
             m_ring_high_orig_base = tree;
-            m_ring_high_size      = 0;
             m_ring_size           = tree - m_fifo_size;
             m_full_tree_ring      = true;
             check_tree_ring_extent(tree);
@@ -273,10 +272,10 @@ void FDMTCudaEngine::init_device_structures(SizeType fuse_levels) {
             m_ring_high_orig_base = (m_top && m_top->target < niters)
                                         ? tree_history_through(m_top->target)
                                         : tree;
-            m_ring_high_size      = tree - m_ring_high_orig_base;
-            m_ring_size           = m_ring_low_size + m_ring_high_size;
-            m_full_tree_ring      = (m_ring_size == tree - m_fifo_size);
-            check_tree_ring_extent(m_ring_high_size > 0 ? tree
+            const SizeType ring_high_size = tree - m_ring_high_orig_base;
+            m_ring_size                   = m_ring_low_size + ring_high_size;
+            m_full_tree_ring              = (m_ring_size == tree - m_fifo_size);
+            check_tree_ring_extent(ring_high_size > 0 ? tree
                                    : m_ring_low_size > 0
                                        ? m_ring_low_base + m_ring_low_size
                                        : m_fifo_size);
@@ -1026,14 +1025,11 @@ bool FDMTCudaEngine::configure_windowed_top(plans::FDMTPlanContainer& relaid,
         }
         t->carry_off = c_off;
         t->carry_len = c_len;
-        uint64_t h   = 1469598103934665603ULL;
+        detail::BeamLayoutHasher h{1469598103934665603ULL};
         for (const int32_t len : c_len) {
-            const auto x = static_cast<uint64_t>(len);
-            for (int i = 0; i < 8; ++i) {
-                h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-            }
+            h.mix_u64(static_cast<uint64_t>(len));
         }
-        t->ring_len_hash = h;
+        t->ring_len_hash = h.h;
     }
     t->emit_off.resize(root);
     t->emit_lag.resize(root);
@@ -1219,14 +1215,11 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
     t->ring_len    = plan.ring_len;
     t->ring_off    = plan.ring_off;
     {
-        uint64_t h = 1469598103934665603ULL;
+        detail::BeamLayoutHasher h{1469598103934665603ULL};
         for (const int32_t len : plan.ring_len) {
-            const auto x = static_cast<uint64_t>(len);
-            for (int i = 0; i < 8; ++i) {
-                h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-            }
+            h.mix_u64(static_cast<uint64_t>(len));
         }
-        t->ring_len_hash = h;
+        t->ring_len_hash = h.h;
     }
     t->hist_leaves = plan.hist_leaves;
     // uint64_t rings (packed search) take two floats' storage each.

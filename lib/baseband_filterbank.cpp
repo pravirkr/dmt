@@ -3,13 +3,11 @@
 #include <algorithm>
 #include <complex>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 #include <fmt/format.h>
@@ -36,21 +34,6 @@ make_filterbank_engine(const detail::BasebandFilterbankGeometry& geom,
     }
 #endif
     detail::throw_unavailable("BasebandFilterbank", cfg.exec.backend);
-}
-
-template <typename DataType>
-std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
-    return utils::as_baseband_bytes(s);
-}
-
-template <typename DataType>
-DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
-    return utils::as_baseband_bytes(s, "BasebandFilterbank");
-}
-
-template <typename DataType>
-void check_input_type(const BasebandFormat& format) {
-    utils::check_baseband_input_type<DataType>(format, "BasebandFilterbank");
 }
 
 } // namespace
@@ -217,8 +200,9 @@ std::string BasebandFilterbank::summary() const {
 template <BasebandDataType DataType>
 void BasebandFilterbank::execute(std::span<const DataType> data_in,
                                  std::span<float> out) const {
-    const std::span<const uint8_t> group = as_bytes_view(data_in);
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    const std::span<const uint8_t> group = utils::as_baseband_bytes(data_in);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandFilterbank");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), out);
 }
@@ -230,9 +214,10 @@ void BasebandFilterbank::execute(
     std::vector<std::span<const uint8_t>> bytes;
     bytes.reserve(groups.size());
     for (const auto& g : groups) {
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g));
     }
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandFilterbank");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, out);
 }
@@ -245,8 +230,10 @@ void BasebandFilterbank::execute(DeviceSpan<const DataType> d_data_in,
                          "BasebandFilterbank::execute");
     detail::check_device(d_out.device, backend(), m_impl->m_cfg.exec.device,
                          "BasebandFilterbank::execute");
-    const DeviceSpan<const uint8_t> group = as_bytes_view(d_data_in);
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    const DeviceSpan<const uint8_t> group =
+        utils::as_baseband_bytes(d_data_in, "BasebandFilterbank");
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandFilterbank");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&group, 1), d_out, stream);
 }
@@ -261,11 +248,12 @@ void BasebandFilterbank::execute(
     for (const auto& g : d_groups) {
         detail::check_device(g.device, backend(), m_impl->m_cfg.exec.device,
                              "BasebandFilterbank::execute");
-        bytes.push_back(as_bytes_view(g));
+        bytes.push_back(utils::as_baseband_bytes(g, "BasebandFilterbank"));
     }
     detail::check_device(d_out.device, backend(), m_impl->m_cfg.exec.device,
                          "BasebandFilterbank::execute");
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandFilterbank");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(bytes, d_out, stream);
 }

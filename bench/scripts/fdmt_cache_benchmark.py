@@ -11,20 +11,16 @@ Analyzes:
    coordinates once. This bounds what any intra-level cache tiling can save;
    it is ~1%, which is why FDMT has no tiled schedule (see the performance
    page of the pipeline guide).
-5. Level-fusion depth sweep (block size x threads x ``fuse_levels``), and
-   packed low-bit input (nbits x ``int_tree``) vs float input.
 
 Usage:
     python bench/scripts/fdmt_cache_benchmark.py                 # everything
-    python bench/scripts/fdmt_cache_benchmark.py --section fusion \
-        --nchans 4096 --dt-max 2048 --nsamps 16384 65536 --threads 1 8
-    python bench/scripts/fdmt_cache_benchmark.py --section packed --nsamps 16384
+    python bench/scripts/fdmt_cache_benchmark.py --section reuse \
+        --nchans 4096 --dt-max 2048
 """
 
 from __future__ import annotations
 
 import argparse
-import statistics
 import sys
 import time
 from collections import Counter
@@ -207,109 +203,6 @@ def analyze_merge_traffic(
     }
 
 
-def _median_time(fn, reps: int) -> float:
-    fn()  # warm-up (first-touch page faults, thread pool start)
-    times = []
-    for _ in range(reps):
-        t0 = time.perf_counter()
-        fn()
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times)
-
-
-def benchmark_fusion(
-    nchans: int,
-    dt_max: int,
-    block_sizes: list[int],
-    threads: list[int],
-    mode: str = "valid",
-    smearing: bool = True,
-    reps: int = 5,
-) -> None:
-    """Median wall time per ``fuse_levels`` depth; output is bit-identical."""
-    depths = [0, 1, 2, 3, 4, 5, 6, None]  # None = automatic (default)
-    print(
-        f"\nFusion sweep (nchans={nchans}, dt_max={dt_max}, mode={mode}, "
-        f"smearing={smearing}, median of {reps}; speedup vs unfused)"
-    )
-    names = [("auto" if d is None else f"F{d}") for d in depths]
-    header = f"{'N_samps':>9} | {'thr':>3} | " + " | ".join(
-        f"{name:>15}" for name in names
-    )
-    print(header)
-    print("-" * len(header))
-    rng = np.random.default_rng(0)
-    for nsamps in block_sizes:
-        wf = rng.random((nchans, nsamps), dtype=np.float32)
-        for nthreads in threads:
-            cells = []
-            base = None
-            for depth in depths:
-                fdmt = FDMT(
-                    1000.0,
-                    1500.0,
-                    nchans,
-                    nsamps,
-                    0.001,
-                    dt_max,
-                    use_box_smearing=smearing,
-                    mode=mode,
-                    nthreads=nthreads,
-                    fuse_levels=depth,
-                )
-                t = _median_time(lambda: fdmt.execute(wf), reps)
-                base = base or t
-                tag = f"({fdmt.fuse_levels})" if depth is None else ""
-                cells.append(f"{t * 1e3:7.1f}ms {base / t:4.2f}x{tag}")
-            print(f"{nsamps:9d} | {nthreads:3d} | " + " | ".join(cells))
-
-
-def benchmark_packed(
-    nchans: int,
-    dt_max: int,
-    nsamps: int,
-    threads: list[int],
-    mode: str = "valid",
-    smearing: bool = True,
-    reps: int = 5,
-) -> None:
-    """Packed low-bit input (``int_tree`` off/on) vs float input."""
-    print(
-        f"\nPacked input (nchans={nchans}, dt_max={dt_max}, nsamps={nsamps}, "
-        f"mode={mode}, smearing={smearing}, median of {reps}; speedup vs float)"
-    )
-    rng = np.random.default_rng(0)
-    for nthreads in threads:
-        engines = {
-            int_tree: FDMT(
-                1000.0,
-                1500.0,
-                nchans,
-                nsamps,
-                0.001,
-                dt_max,
-                use_box_smearing=smearing,
-                mode=mode,
-                nthreads=nthreads,
-                int_tree=int_tree,
-            )
-            for int_tree in (False, True)
-        }
-        fdmt = engines[True]
-        wf = rng.random((nchans, nsamps), dtype=np.float32)
-        t_float = _median_time(lambda: fdmt.execute(wf), reps)
-        row = [f"float {t_float * 1e3:7.1f}ms"]
-        for nbits in (1, 2, 4, 8, 16):
-            packed = rng.integers(
-                0, 256, size=(nchans, (nsamps * nbits + 7) // 8), dtype=np.uint8
-            )
-            for int_tree, engine in engines.items():
-                t = _median_time(lambda: engine.execute(packed, nbits=nbits), reps)
-                tag = f"{nbits}b{'+int' if int_tree else ''}"
-                row.append(f"{tag} {t_float / t:4.2f}x")
-        print(f"threads={nthreads:2d}: " + "  ".join(row))
-
-
 def print_reuse_table(nchans: int, dt_max: int) -> None:
     plan = FDMTPlan(1000.0, 1500.0, nchans, 1024, 0.001, dt_max=dt_max)
 
@@ -354,16 +247,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--section",
-        choices=["all", "reuse", "blocksize", "fusion", "packed"],
+        choices=["all", "reuse", "blocksize"],
         default="all",
     )
     parser.add_argument("--nchans", type=int, default=None)
     parser.add_argument("--dt-max", type=int, default=None)
     parser.add_argument("--nsamps", type=int, nargs="+", default=None)
-    parser.add_argument("--threads", type=int, nargs="+", default=[1, 8])
-    parser.add_argument("--mode", default=None)
-    parser.add_argument("--smearing", type=int, choices=[0, 1], default=None)
-    parser.add_argument("--reps", type=int, default=5)
     args = parser.parse_args()
     run = lambda name: args.section in ("all", name)  # noqa: E731
 
@@ -374,26 +263,6 @@ def main() -> None:
             nchans=args.nchans or 256,
             dt_max=args.dt_max or 256,
             block_sizes=args.nsamps,
-        )
-    if run("fusion"):
-        benchmark_fusion(
-            nchans=args.nchans or 1024,
-            dt_max=args.dt_max or 512,
-            block_sizes=args.nsamps or [4096, 16384, 65536],
-            threads=args.threads,
-            mode=args.mode or "valid",
-            smearing=bool(args.smearing) if args.smearing is not None else True,
-            reps=args.reps,
-        )
-    if run("packed"):
-        benchmark_packed(
-            nchans=args.nchans or 1024,
-            dt_max=args.dt_max or 512,
-            nsamps=(args.nsamps or [16384])[0],
-            threads=args.threads,
-            mode=args.mode or "valid",
-            smearing=bool(args.smearing) if args.smearing is not None else True,
-            reps=args.reps,
         )
 
 

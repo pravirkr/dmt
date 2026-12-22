@@ -38,14 +38,8 @@ constexpr int kPoolSlots     = 128;
 static_assert(kGroupSubbands <= kMaxSources);
 static_assert(kGroupSubbands * kSubband <= kU16FlushChans<8> / 2);
 
-constexpr SizeType align64(SizeType n) noexcept {
-    return (n + 63U) & ~SizeType{63};
-}
-
-/// Partial-accumulator row type for SDMT: uint16_t for <=8-bit (so a group
-/// combine of up to 8 subband leaves never overflows), else Win<NBITS>.
-template <unsigned NBITS>
-using SdmtPart = std::conditional_t<NBITS <= 8, uint16_t, Win<NBITS>>;
+using ddmt_cpu::align64;
+using ddmt_cpu::Part;
 
 class SharedSumAlgo {
 public:
@@ -58,12 +52,10 @@ public:
     SharedSumAlgo(const plans::DDMTPlan& plan,
                   const Tiling& tiling,
                   int nthreads,
-                  SizeType nbeams,
                   bool defer_allocation)
         : m_plan(plan),
           m_t(tiling),
           m_nthreads(nthreads),
-          m_nbeams(nbeams),
           m_deferred(defer_allocation) {
         build_programs();
         compute_scratch_layout();
@@ -87,15 +79,14 @@ public:
     void dedisperse(const Segments& seg,
                     SizeType n_out,
                     Acc<NBITS>* out,
-                    SizeType nbeams_run = 0) {
+                    SizeType nb) {
         using A           = Acc<NBITS>;
         using W           = Win<NBITS>;
-        using P           = SdmtPart<NBITS>;
+        using P           = Part<NBITS>;
         constexpr bool kU = NBITS <= 8;
-        const auto nb     = nbeams_run > 0 ? nbeams_run : m_nbeams;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<SizeType>(m_t.active.size());
-        if (n_out == 0 || m_t.ndm == 0 || nb == 0) {
+        if (nb == 0) {
             return;
         }
         if (nact == 0) {
@@ -108,7 +99,6 @@ public:
         const auto wstride  = m_wstride;
         const auto ntt      = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd      = (m_t.ndm + tdm - 1) / tdm;
-        const auto nunits   = nb * ntt * ntd;
         const auto ndm      = m_t.ndm;
 
 #pragma omp parallel num_threads(m_nthreads)
@@ -211,38 +201,11 @@ public:
                     }
                 }
                 auto* ob = out + (beam * ndm * n_out);
-                for (SizeType d = 0; d < nd; ++d) {
-                    const auto dm = m_t.order[(td * tdm) + d];
-                    auto* o       = ob + (dm * n_out) + t0;
-                    if (need_acc) {
-                        std::copy_n(acc + (d * kTimeTile), cnt, o);
-                    } else {
-                        const P* p = part + (d * kTimeTile);
-                        for (int s = 0; s < cnt; ++s) {
-                            o[s] = static_cast<A>(p[s]);
-                        }
-                    }
-                }
+                ddmt_cpu::store_rows(ob, m_t.order.data() + (td * tdm), nd,
+                                     n_out, t0, cnt, kTimeTile, need_acc, acc,
+                                     part);
             };
-            const SizeType per_beam = ntt * ntd;
-            const SizeType nc =
-                m_nthreads > 1 ? nb - (nb % static_cast<SizeType>(m_nthreads))
-                               : 0;
-            if (nc > 0) {
-#pragma omp for schedule(static) nowait
-                for (SizeType beam = 0; beam < nc; ++beam) {
-                    const SizeType u0 = beam * per_beam;
-                    for (SizeType u = u0; u < u0 + per_beam; ++u) {
-                        run_unit(u);
-                    }
-                }
-            }
-            if (nc < nb) {
-#pragma omp for schedule(dynamic, 1)
-                for (SizeType u = nc * per_beam; u < nunits; ++u) {
-                    run_unit(u);
-                }
-            }
+            ddmt_cpu::for_each_unit(nb, ntt * ntd, m_nthreads, run_unit);
         }
     }
 
@@ -255,7 +218,7 @@ private:
         const auto nslots = static_cast<SizeType>(m_nslots);
         ddmt_cpu::dispatch_nbits(m_plan.get_nbits(), [&]<unsigned NBITS>() {
             using W           = Win<NBITS>;
-            using P           = SdmtPart<NBITS>;
+            using P           = Part<NBITS>;
             using A           = Acc<NBITS>;
             constexpr bool kU = NBITS <= 8;
             const bool need_acc =
@@ -283,7 +246,6 @@ private:
     const plans::DDMTPlan& m_plan;
     const Tiling& m_t;
     int m_nthreads;
-    SizeType m_nbeams;
     bool m_deferred{false};
     SizeType m_wstride{0};
     SizeType m_off_win{0};

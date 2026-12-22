@@ -360,22 +360,66 @@ inline void check_kernel_launch_params(
     check_limit(grid.z, props.maxGridSize[2], "Grid Z");
 }
 
+inline void set_device(int device_id) {
+    int device_count;
+    check_gpu_call(cudaGetDeviceCount(&device_count),
+                   "Failed to get device count");
+    if (device_id < 0 || device_id >= device_count) {
+        throw GPUException(
+            cudaErrorInvalidDevice,
+            fmt::format("Invalid device_id: {}. Must be between 0 and {}",
+                        device_id, device_count - 1));
+    }
+    check_gpu_call(cudaSetDevice(device_id),
+                   fmt::format("Failed to set device {}", device_id));
+}
+
+/// RAII guard that activates @p device_id for the current scope and restores
+/// the calling thread's previous device on destruction.
+class ScopedDevice {
+public:
+    struct NoThrowTag {};
+    static constexpr NoThrowTag kNoThrow{};
+
+    explicit ScopedDevice(int device_id) {
+        check_gpu_call(cudaGetDevice(&m_previous), "Failed to get device");
+        if (device_id != m_previous) {
+            set_device(device_id);
+            m_changed = true;
+        }
+    }
+
+    ScopedDevice(int device_id, NoThrowTag) noexcept {
+        if (device_id >= 0 && cudaGetDevice(&m_previous) == cudaSuccess &&
+            device_id != m_previous &&
+            cudaSetDevice(device_id) == cudaSuccess) {
+            m_changed = true;
+        }
+    }
+
+    ~ScopedDevice() {
+        if (m_changed) {
+            (void)cudaSetDevice(m_previous);
+        }
+    }
+
+    ScopedDevice(const ScopedDevice&)            = delete;
+    ScopedDevice& operator=(const ScopedDevice&) = delete;
+    ScopedDevice(ScopedDevice&&)                 = delete;
+    ScopedDevice& operator=(ScopedDevice&&)      = delete;
+
+private:
+    int m_previous{0};
+    bool m_changed{false};
+};
+
 class DeviceWorkFence {
 public:
     DeviceWorkFence() = default;
     ~DeviceWorkFence() {
         if (m_event != nullptr) {
-            int prev_dev = -1;
-            const bool restore =
-                (m_device_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess &&
-                 prev_dev != m_device_id);
-            if (restore) {
-                (void)cudaSetDevice(m_device_id);
-            }
+            const ScopedDevice dev(m_device_id, ScopedDevice::kNoThrow);
             (void)cudaEventDestroy(m_event);
-            if (restore) {
-                (void)cudaSetDevice(prev_dev);
-            }
         }
     }
     DeviceWorkFence(const DeviceWorkFence&)            = delete;
@@ -416,59 +460,6 @@ private:
     cudaEvent_t m_event{nullptr};
     int m_device_id{-1};
     bool m_pending{false};
-};
-
-inline void set_device(int device_id) {
-    int device_count;
-    check_gpu_call(cudaGetDeviceCount(&device_count),
-                   "Failed to get device count");
-    if (device_id < 0 || device_id >= device_count) {
-        throw GPUException(
-            cudaErrorInvalidDevice,
-            fmt::format("Invalid device_id: {}. Must be between 0 and {}",
-                        device_id, device_count - 1));
-    }
-    check_gpu_call(cudaSetDevice(device_id),
-                   fmt::format("Failed to set device {}", device_id));
-}
-
-/// RAII guard that activates @p device_id for the current scope and restores
-/// the calling thread's previous device on destruction.
-class ScopedDevice {
-public:
-    struct NoThrowTag {};
-    static constexpr NoThrowTag kNoThrow{};
-
-    explicit ScopedDevice(int device_id) {
-        check_gpu_call(cudaGetDevice(&m_previous), "Failed to get device");
-        if (device_id != m_previous) {
-            set_device(device_id);
-            m_changed = true;
-        }
-    }
-
-    ScopedDevice(int device_id, NoThrowTag) noexcept {
-        if (cudaGetDevice(&m_previous) == cudaSuccess &&
-            device_id != m_previous &&
-            cudaSetDevice(device_id) == cudaSuccess) {
-            m_changed = true;
-        }
-    }
-
-    ~ScopedDevice() {
-        if (m_changed) {
-            (void)cudaSetDevice(m_previous);
-        }
-    }
-
-    ScopedDevice(const ScopedDevice&)            = delete;
-    ScopedDevice& operator=(const ScopedDevice&) = delete;
-    ScopedDevice(ScopedDevice&&)                 = delete;
-    ScopedDevice& operator=(ScopedDevice&&)      = delete;
-
-private:
-    int m_previous{0};
-    bool m_changed{false};
 };
 
 /// RAII guard around DeviceWorkFence: orders @p stream after prior marked work

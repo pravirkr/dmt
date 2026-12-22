@@ -421,6 +421,7 @@ private:
         const bool interleaved = (st.ri == 1 && st.pol == 2 && st.time == 4);
         const float im_sign    = m_im_sign;
         const ComplexType* w   = m_window.data();
+        SizeType k             = 0;
         if (fmt.nbits == 8 && interleaved && fmt.is_signed) {
             constexpr float kC = 0.7071067811865475244F;
             const float w0r = w[0].real(), w0i = w[0].imag();
@@ -433,7 +434,6 @@ private:
             const float w7r = w[7].real(), w7i = w[7].imag();
             const uint8_t* __restrict__ base_ptr = data + sub_base + (f0 * 16);
             constexpr SizeType kVec              = 8;
-            SizeType k                           = 0;
             for (; k + kVec <= tscrunch; k += kVec) {
                 for (SizeType pol = 0; pol < 2; ++pol) {
                     const SizeType off = pol * 2;
@@ -546,25 +546,13 @@ private:
                     }
                 }
             }
-            ComplexType p0[8];
-            ComplexType p1[8];
-            auto* d0     = reinterpret_cast<float*>(p0);
-            auto* d1     = reinterpret_cast<float*>(p1);
-            double* dst1 = per_pol ? acc1 : acc0;
-            for (; k < tscrunch; ++k) {
-                const SizeType base = sub_base + ((f0 + k) * 4 * st.time);
-                decode_windowed(data, base, st, p0, p1);
-                dft8_detect_add(d0, acc0);
-                dft8_detect_add(d1, dst1);
-            }
-            return;
         }
         ComplexType p0[8];
         ComplexType p1[8];
         auto* d0     = reinterpret_cast<float*>(p0);
         auto* d1     = reinterpret_cast<float*>(p1);
         double* dst1 = per_pol ? acc1 : acc0;
-        for (SizeType k = 0; k < tscrunch; ++k) {
+        for (; k < tscrunch; ++k) {
             const SizeType base = sub_base + ((f0 + k) * 4 * st.time);
             decode_windowed(data, base, st, p0, p1);
             dft8_detect_add(d0, acc0);

@@ -258,7 +258,6 @@ __global__ void gather_chirp_kernel(const float2* __restrict__ spec,
                                     const float2* __restrict__ chirp,
                                     const int64_t* __restrict__ shifts,
                                     uint64_t c0,
-                                    uint64_t nchans,
                                     uint64_t n_p,
                                     uint64_t nfft,
                                     uint64_t nbin,
@@ -276,13 +275,7 @@ __global__ void gather_chirp_kernel(const float2* __restrict__ spec,
     if (b >= mbin) {
         return;
     }
-    float2* dst = work + (cc * nwin * 2 * mbin) + b;
-    if (c >= nchans) {
-        for (uint64_t r = 0; r < nwin * 2; ++r) {
-            dst[r * mbin] = {0.0F, 0.0F};
-        }
-        return;
-    }
+    float2* dst          = work + (cc * nwin * 2 * mbin) + b;
     const auto w         = channel_window(a, nf, msamp, shifts[c], lc);
     const float2 h       = chirp[(c * mbin) + b];
     const uint64_t isub  = c / n_p;
@@ -312,7 +305,6 @@ __global__ void detect_kernel(const float2* __restrict__ work,
                               const uint8_t* __restrict__ live,
                               bool norm,
                               uint64_t c0,
-                              uint64_t nchans,
                               uint64_t mbin,
                               uint64_t nwin,
                               uint64_t novc,
@@ -325,7 +317,7 @@ __global__ void detect_kernel(const float2* __restrict__ work,
         (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
     const uint64_t cc = blockIdx.y;
     const uint64_t c  = c0 + cc;
-    if (u >= static_cast<uint64_t>(nf) || c >= nchans) {
+    if (u >= static_cast<uint64_t>(nf)) {
         return;
     }
     const auto w    = channel_window(a, nf, msamp, shifts[c], lc);
@@ -379,10 +371,7 @@ template <int L> FusedKernel fused_kernel_for(int log2n) {
     }
 }
 
-// log2(n) if n is a power of two, else -1.
-int exact_log2(SizeType n) {
-    return std::has_single_bit(n) ? std::countr_zero(n) : -1;
-}
+using cfdmt_gpu::exact_log2;
 
 class CohFDMTCudaEngine final : public detail::CohFDMTEngine {
 public:
@@ -476,12 +465,15 @@ public:
                  std::span<float> dmt,
                  const CohFDMTMask& mask,
                  std::span<const SizeType> valid) override {
+        if (m_stepwise) {
+            throw std::logic_error(
+                "CohFDMT: a stepwise engine has no execute()");
+        }
         check_output(dmt.size());
         validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto d_groups = stage_host_groups(groups);
-        allocate_host_output();
         cudaStream_t stream = m_host.stream();
         gpu_utils::ScopedDeviceWork work(m_fence, stream);
         upload_mask(std::move(pm), stream);
@@ -1204,17 +1196,6 @@ private:
             "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
             "shorter block");
     }
-    void allocate_host_output() {
-        if (m_out.capacity() == 0) {
-            const SizeType need = m_plan.get_dmt_size() * sizeof(float);
-            const auto before   = gpu_utils::device_memory_info();
-            gpu_utils::check_free_memory(
-                "CohFDMT (" DMT_GPU_NAME ") host output", need, before,
-                "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-                "shorter block");
-            m_out.reserve(m_plan.get_dmt_size());
-        }
-    }
 
     struct PreparedMask {
         std::vector<uint8_t> keep;
@@ -1409,7 +1390,7 @@ private:
             gather_chirp_kernel<<<g_gather, kBlock, 0, stream>>>(
                 reinterpret_cast<const float2*>(m_spec.data()),
                 reinterpret_cast<const float2*>(m_chirp.data()), shifts, c0,
-                nchans, n_p, nfft, nbin, mbin, m_nwin, a, nf, msamp, l, work);
+                n_p, nfft, nbin, mbin, m_nwin, a, nf, msamp, l, work);
             const auto& inv_plan = (nc == m_chunk) ? *m_inv : *m_inv_rem;
             inv_plan.execute(work_span.subspan(0, nc * m_nwin * 2 * mbin),
                              stream);
@@ -1418,8 +1399,8 @@ private:
                                       kBlock),
                 static_cast<unsigned>(nc));
             detect_kernel<<<g_detect, kBlock, 0, stream>>>(
-                work, shifts, m_weights.data(), live_flags(), norm, c0, nchans,
-                mbin, m_nwin, novc, a, nf, msamp, l, m_waterfall.data());
+                work, shifts, m_weights.data(), live_flags(), norm, c0, mbin,
+                m_nwin, novc, a, nf, msamp, l, m_waterfall.data());
         }
     }
 

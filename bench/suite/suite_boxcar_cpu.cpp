@@ -71,38 +71,20 @@ std::shared_ptr<CpuContext> cpu_context(const std::string& key,
             ctx->error = e.what();
             return ctx;
         }
-        std::mt19937 random(42);
-        std::normal_distribution<float> noise;
         if (packed) {
             const SizeType row_bytes = ((block * config.input_nbits) + 7) / 8;
-            ctx->packed_input.resize(nchans * row_bytes);
-            if (config.input_nbits == 4) {
-                for (auto& x : ctx->packed_input) {
-                    const auto lo = static_cast<uint8_t>(std::clamp(
-                        std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
-                    const auto hi = static_cast<uint8_t>(std::clamp(
-                        std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
-                    x             = static_cast<uint8_t>(lo | (hi << 4U));
-                }
-            } else {
-                for (auto& x : ctx->packed_input) {
-                    x = static_cast<uint8_t>(
-                        std::clamp(std::round(127.0F + 12.0F * noise(random)),
-                                   0.0F, 255.0F));
-                }
-            }
+            ctx->packed_input =
+                make_cpu_packed_noise(nchans * row_bytes, config.input_nbits);
         } else {
+            std::mt19937 random(42);
+            std::normal_distribution<float> noise;
             ctx->input.resize(nchans * block);
             for (auto& x : ctx->input) {
                 x = noise(random);
             }
         }
-        uint64_t warmup = 1;
-        for (const auto& plane : ctx->search->get_search_plans()) {
-            for (const auto support : plane.warmup_samples) {
-                warmup = std::max(warmup, support + plane.widths.back() - 1);
-            }
-        }
+        const uint64_t warmup =
+            boxcar_warmup_samples(ctx->search->get_search_plans());
         // Every selected DM/width window valid (parkes_uwl: ~8 blocks).
         for (uint64_t filled = 0; filled < warmup; filled += block) {
             (void)ctx->run();
@@ -119,41 +101,19 @@ void bench_fdmt_boxcar_stream(
     SizeType input_nbits         = 32,
     BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
     bool trapezoid               = false,
-    float detect_thresh          = 6.0F,
-    float dm_max                 = kDmMaxRef) {
+    float detect_thresh          = 6.0F) {
     const auto& cfg = suite_config();
-    const Point point{Sweep::kNdms, cfg.nsamps_ref, dm_max, input_nbits};
-    auto plan   = make_plan(point, subband_depth);
-    float mean  = 0.0F;
-    float sigma = 1.0F;
-    if (input_nbits == 8) {
-        mean  = 127.0F;
-        sigma = 12.0F;
-    } else if (input_nbits == 4) {
-        mean  = 7.0F;
-        sigma = 2.0F;
-    }
+    const Point point{Sweep::kNdms, cfg.nsamps_ref, kDmMaxRef, input_nbits};
+    auto plan = make_plan(point, subband_depth);
     // The GPU benchmark's width sets (boxcars up to 100 ms), default threshold
     // 6, per-width peaks. Input preparation and construction are not timed.
-    const BoxcarConfig boxcar{.max_boxcar    = max_boxcar_100ms(),
-                              .wtsp          = wtsp,
-                              .detect_thresh = detect_thresh,
-                              .noise_sigma   = sigma,
-                              .peak_mode =
-                                  PeakFindingMode::kContiguousPeakPerWidth,
-                              .max_candidates   = 131072,
-                              .max_cands_per_dm = 4096,
-                              .skip_cold_prefix = true,
-                              .input_nbits      = input_nbits,
-                              .input_mean       = mean,
-                              .use_trapezoid    = trapezoid,
-                              .overflow_policy  = OverflowPolicy::kDropNew,
-                              .screen_mode      = screen_mode};
+    const BoxcarConfig boxcar = make_suite_boxcar_config(
+        wtsp, input_nbits, 4096, screen_mode, trapezoid, detect_thresh);
     const auto input_size = cfg.nchans * cfg.nsamps_ref;
     auto ctx = cpu_context(fmt::format("stream/{}/{}/{}/{}/{}/{}/{}/{}", wtsp,
                                        subband_depth, threads, input_nbits,
                                        screen_mode_name(screen_mode), trapezoid,
-                                       detect_thresh, dm_max),
+                                       detect_thresh, kDmMaxRef),
                            std::move(plan), boxcar, threads);
     if (!ctx->error.empty()) {
         state.SkipWithError(ctx->error);

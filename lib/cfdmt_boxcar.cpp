@@ -9,7 +9,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -521,8 +520,8 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
     const uint64_t keep_from  = drop_lead ? first + m_lead : first;
     const uint64_t local_keep = drop_lead ? m_lead : 0;
     // Nothing to keep: a tail too short to reach past the lead-in.
-    const SizeType ntrials = first + n > keep_from ? m_plan.get_ndm_coh() : 0;
-    const auto run_single_trial = [&](SizeType k) {
+    const SizeType ntrials  = first + n > keep_from ? m_plan.get_ndm_coh() : 0;
+    const auto launch_trial = [&](SizeType k) {
         const float* rows = m_gpu ? m_coh->trial_device(k, stream).data()
                                   : m_coh->trial(k).data();
         m_driver->set_rows(rows, 0, n);
@@ -536,11 +535,14 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
         if (m_gpu) {
             static_cast<void>(
                 m_scorer->execute_driven(0, n, true, local_keep, stream));
-            collect(m_scorer->copy_result(stream), k, first, local_keep);
-        } else {
-            collect(m_scorer->execute_driven(0, n, true, local_keep), k, first,
-                    local_keep);
+            return CandidateResultView{};
         }
+        return m_scorer->execute_driven(0, n, true, local_keep);
+    };
+    const auto run_single_trial = [&](SizeType k) {
+        const auto view = launch_trial(k);
+        collect(m_gpu ? m_scorer->copy_result(stream) : view, k, first,
+                local_keep);
     };
     const SizeType batch_slots = m_gpu ? m_scorer->result_batch_slots() : 0;
     if (batch_slots > 1 && ntrials > 1) {
@@ -548,17 +550,7 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
             const SizeType nb = std::min(batch_slots, ntrials - k0);
             m_scorer->begin_result_batch(nb, stream);
             for (SizeType s = 0; s < nb; ++s) {
-                const SizeType k  = k0 + s;
-                const float* rows = m_coh->trial_device(k, stream).data();
-                m_driver->set_rows(rows, 0, n);
-                m_scorer->reset_history(stream);
-                if (m_block_noise) {
-                    BlockNoise entry;
-                    entry.steady = m_tables;
-                    m_scorer->push_block_noise(std::move(entry));
-                }
-                static_cast<void>(
-                    m_scorer->execute_driven(0, n, true, local_keep, stream));
+                static_cast<void>(launch_trial(k0 + s));
                 m_scorer->stash_result(s, stream);
             }
             if (m_scorer->drain_result_batch(nb, stream, m_batch_counts,
@@ -608,15 +600,6 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
 namespace dmt::algorithms {
 
 namespace {
-
-template <BasebandDataType DataType>
-std::span<const uint8_t> bytes_of(std::span<const DataType> s) {
-    return utils::as_baseband_bytes(s);
-}
-template <BasebandDataType DataType>
-DeviceSpan<const uint8_t> bytes_of(DeviceSpan<const DataType> s) {
-    return utils::as_baseband_bytes(s, "CohFDMTBoxcar");
-}
 
 void check_boxcar_inputs(const CohFDMTBoxcarConfig& config) {
     if (!config.cfdmt.normalize) {
@@ -710,7 +693,7 @@ public:
         std::vector<std::span<const uint8_t>> bytes;
         bytes.reserve(groups.size());
         for (const auto& g : groups) {
-            bytes.push_back(bytes_of(g));
+            bytes.push_back(utils::as_baseband_bytes(g));
         }
         return next_block(
             [&](uint64_t first, bool drop_lead) {
@@ -734,7 +717,7 @@ public:
         for (const auto& g : groups) {
             detail::check_device(g.device, m_exec.backend, m_exec.device,
                                  "CohFDMTBoxcar::execute");
-            bytes.push_back(bytes_of(g));
+            bytes.push_back(utils::as_baseband_bytes(g, "CohFDMTBoxcar"));
         }
         return next_block(
             [&](uint64_t first, bool drop_lead) {

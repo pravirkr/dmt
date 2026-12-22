@@ -46,7 +46,6 @@ public:
     [[nodiscard]] SizeType scratch_size() const noexcept;
     /// @brief Bytes of the plan's own tables (not its FFTW plan object).
     [[nodiscard]] SizeType memory_bytes() const noexcept;
-    [[nodiscard]] SizeType modes() const noexcept;
     [[nodiscard]] SizeType fine_grid() const noexcept;
     [[nodiscard]] int width() const noexcept;
 
@@ -69,15 +68,12 @@ public:
     [[nodiscard]] std::span<const float> kernel_monomials() const noexcept;
     [[nodiscard]] int kernel_degree() const noexcept;
 
-    /// @brief f(d) for d < modes(); x.size() == a.size(), f.size() ==
-    /// modes(). Thread-safe with a distinct @p scratch per thread.
-    /// @param centred True if the caller already multiplied every strength
-    /// by exp(2 pi i half() x_j) (saves a sincos per point).
+    /// @brief f(d) for d < modes; x.size() == a.size(), f.size() == modes.
+    /// Thread-safe with a distinct @p scratch per thread.
     void execute(std::span<const double> x,
                  std::span<const ComplexType> a,
                  std::span<ComplexType> f,
-                 utils::FFTVector<ComplexType>& scratch,
-                 bool centred = false) const;
+                 utils::FFTVector<ComplexType>& scratch) const;
 
     /// @brief Scale of locate(): nf and w / 2.
     struct Locator {

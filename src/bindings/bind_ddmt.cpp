@@ -33,39 +33,6 @@ using namespace pybind11::literals; // NOLINT
 
 namespace {
 
-// Device-memory packed execute() / execute_time_major(): int32 output,
-// beam-major 3D at nbeams > 1 like the host overloads.
-template <typename Run>
-py::object ddmt_packed_device(DDMT& ddmt,
-                              std::string_view what,
-                              const DeviceArray& packed,
-                              SizeType nsamps,
-                              const py::object& out,
-                              const py::object& stream,
-                              BeamState* state,
-                              bool time_major,
-                              Run&& run) {
-    const char* name = time_major ? "filterbank_packed" : "waterfall_packed";
-    const DeviceCall call =
-        device_call(what, ddmt.backend(), ddmt.device(), packed, stream);
-    const auto input = call.consume<uint8_t>(packed.obj, name, false);
-    const auto& dl   = input.tensor();
-    check_ddmt_packed_shape(
-        ddmt, what, name,
-        std::span<const int64_t>(dl.shape, static_cast<SizeType>(dl.ndim)),
-        nsamps, time_major);
-    const SizeType nsamps_out = state != nullptr
-                                    ? ddmt.get_output_nsamps(*state, nsamps)
-                                    : ddmt.get_output_nsamps(nsamps);
-    const SizeType lead =
-        dl.ndim == 3 ? (state != nullptr ? SizeType{1} : ddmt.get_nbeams()) : 0;
-    return ddmt_execute_device<uint8_t, int32_t>(
-        ddmt, call, packed.obj, input, nsamps_out, lead, out,
-        [&](DeviceSpan<const uint8_t> in, DeviceSpan<int32_t> dmt, Stream s) {
-            run(in, nsamps, dmt, s);
-        });
-}
-
 /// Binds the constructor set shared by DDMT and SDMT.
 template <typename T, typename Cls> void def_ddmt_inits(Cls& cls) {
     cls.def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
@@ -387,10 +354,7 @@ void bind_ddmt(py::module_& mod) {
                     "DDMT.execute", out);
                 const std::span<const float> in_span(waterfall.data(),
                                                      waterfall.size());
-                const std::span<float> out_span =
-                    nsamps_out > 0
-                        ? std::span<float>(dmt.mutable_data(), dmt.size())
-                        : std::span<float>{};
+                const std::span<float> out_span(dmt.mutable_data(), dmt.size());
                 check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
                                      out_span.data(), out_span.size_bytes(),
                                      "DDMT.execute");
@@ -445,10 +409,8 @@ void bind_ddmt(py::module_& mod) {
                     "DDMT.execute", out);
                 const std::span<const uint8_t> in_span(waterfall_packed.data(),
                                                        waterfall_packed.size());
-                const std::span<int32_t> out_span =
-                    nsamps_out > 0
-                        ? std::span<int32_t>(dmt.mutable_data(), dmt.size())
-                        : std::span<int32_t>{};
+                const std::span<int32_t> out_span(dmt.mutable_data(),
+                                                  dmt.size());
                 check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
                                      out_span.data(), out_span.size_bytes(),
                                      "DDMT.execute");
@@ -545,9 +507,7 @@ void bind_ddmt(py::module_& mod) {
                     state != nullptr ? ddmt.get_output_nsamps(*state, nsamps)
                                      : ddmt.get_output_nsamps(nsamps);
                 const SizeType lead =
-                    input.tensor().ndim == 3
-                        ? (state != nullptr ? SizeType{1} : ddmt.get_nbeams())
-                        : 0;
+                    input.tensor().ndim == 3 ? ddmt.get_nbeams() : 0;
                 return ddmt_execute_device<float, float>(
                     ddmt, call, waterfall.obj, input, nsamps_out, lead, out,
                     [&](DeviceSpan<const float> in, DeviceSpan<float> dmt,
@@ -571,7 +531,7 @@ void bind_ddmt(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state =
                     extract_optional_beam_state(state_obj, "DDMT.execute");
-                return ddmt_packed_device(
+                return ddmt_packed_device<int32_t>(
                     ddmt, "DDMT.execute", waterfall_packed, nsamps, out, stream,
                     state, false,
                     [&](DeviceSpan<const uint8_t> in, SizeType n,
@@ -594,7 +554,7 @@ void bind_ddmt(py::module_& mod) {
                const py::object& state_obj) {
                 BeamState* state = extract_optional_beam_state(
                     state_obj, "DDMT.execute_time_major");
-                return ddmt_packed_device(
+                return ddmt_packed_device<int32_t>(
                     ddmt, "DDMT.execute_time_major", filterbank_packed, nsamps,
                     out, stream, state, true,
                     [&](DeviceSpan<const uint8_t> in, SizeType n,
@@ -617,8 +577,7 @@ void bind_ddmt(py::module_& mod) {
                const std::optional<py::array>& out) {
                 return ddmt_execute_batch_host<float, float>(
                     ddmt, "DDMT.execute_batch", waterfalls_obj, states_seq, out,
-                    std::nullopt, false, true,
-                    "(len(states)={}, nchans={}, nsamps)",
+                    std::nullopt, false, "(len(states)={}, nchans={}, nsamps)",
                     [&](std::span<const float> in, SizeType /*ns*/,
                         std::span<float> dmt,
                         std::span<BeamState* const> ptrs) {
@@ -636,7 +595,7 @@ void bind_ddmt(py::module_& mod) {
                const std::optional<py::array>& out) {
                 return ddmt_execute_batch_host<uint8_t, int32_t>(
                     ddmt, "DDMT.execute_batch", waterfalls_packed_obj,
-                    states_seq, out, nsamps, false, true, "",
+                    states_seq, out, nsamps, false, "",
                     [&](std::span<const uint8_t> in, SizeType ns,
                         std::span<int32_t> dmt,
                         std::span<BeamState* const> ptrs) {
@@ -654,8 +613,7 @@ void bind_ddmt(py::module_& mod) {
                const std::optional<py::array>& out) {
                 return ddmt_execute_batch_host<uint8_t, int32_t>(
                     ddmt, "DDMT.execute_batch_time_major",
-                    filterbanks_packed_obj, states_seq, out, nsamps, true, true,
-                    "",
+                    filterbanks_packed_obj, states_seq, out, nsamps, true, "",
                     [&](std::span<const uint8_t> in, SizeType ns,
                         std::span<int32_t> dmt,
                         std::span<BeamState* const> ptrs) {

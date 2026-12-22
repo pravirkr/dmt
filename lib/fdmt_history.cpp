@@ -10,27 +10,11 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/plan_hasher.hpp"
+
 namespace dmt::algorithms::detail {
 
 namespace {
-
-/// splitmix64 finaliser: every input bit reaches every output bit.
-constexpr uint64_t mix64(uint64_t x) noexcept {
-    x ^= x >> 30U;
-    x *= 0xBF58476D1CE4E5B9ULL;
-    x ^= x >> 27U;
-    x *= 0x94D049BB133111EBULL;
-    x ^= x >> 31U;
-    return x;
-}
-
-/// Order-sensitive hash of a sequence of integers.
-struct LayoutHasher {
-    uint64_t h{0x9E3779B97F4A7C15ULL};
-    void add(uint64_t v) noexcept {
-        h = mix64(h ^ (v + 0x9E3779B97F4A7C15ULL));
-    }
-};
 
 constexpr const char* kBadTreeHeader =
     "FDMT::load_history: not an FDMT history (no valid header; "
@@ -42,7 +26,7 @@ constexpr const char* kBadTreeHeader =
 uint64_t fdmt_tree_history_hash(const plans::FDMTPlan& plan,
                                 SizeType nbeams,
                                 bool use_box_smearing) {
-    LayoutHasher hash;
+    PlanHasher hash;
     hash.add(nbeams);
     hash.add(use_box_smearing ? 1 : 0);
     hash.add(plan.get_nchans());

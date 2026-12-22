@@ -4,7 +4,8 @@
 // by every algorithm and backend, so FDMT, FDMT-FFT (fractional merge
 // delays), DDMT, SDMT and DDMT-FFT (NUFFT) land on the same plots.
 // DMT_BENCH_CONFIG selects cryopaf_low (512 channels), cryopaf_lband (1152
-// channels), parkes_uwl (6656 channels) or meerkat_lband (4096 channels). Only
+// channels), parkes_uwl (6656 channels), meerkat_lband (4096 channels), or
+// dsa_full (10752 channels). Only
 // block length, DM range and input bit width are swept. See bench/README.md.
 //
 // GPU: median of 3 after warm-up; CPU: one measurement. Each timing follows
@@ -19,6 +20,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,6 +36,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/sdmt.hpp"
+#include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/build_info.hpp"
 #include "dmt/common/candidate.hpp"
 #include "dmt/common/dm_grids.hpp"
@@ -405,7 +409,8 @@ inline MemoryNeed estimate_bytes(Algo algo,
             const auto est = algorithms::DDMTFFT::estimate_memory(
                 dplan, p.nsamps, exec, 1,
                 algorithms::DDMTFFTOptions{
-                    .method = algorithms::DDMTFFTMethod::kNUFFT});
+                    .method           = algorithms::DDMTFFTMethod::kNUFFT,
+                    .max_memory_bytes = engine_budget()});
             return {static_cast<double>(est.usage.total()), input + out};
         }
         }
@@ -642,6 +647,106 @@ inline bool boxcar_screen_explicit() {
 
 /// Boxcar Stage-1 screen modes: DMT_BENCH_SCREEN (comma-separated, or "all"
 /// for the three explicit modes {prefix, kadane, none}).
+/// Split a comma-separated environment-variable string into unique parsed
+/// items.
+template <typename T, typename ParseFn>
+inline std::vector<T> split_csv_unique(std::string_view spec,
+                                       const ParseFn& parse) {
+    std::vector<T> out;
+    std::size_t start = 0;
+    while (start < spec.size()) {
+        const auto end   = spec.find(',', start);
+        const auto token = spec.substr(start, end - start);
+        if (!token.empty()) {
+            const T val = parse(token);
+            if (std::find(out.begin(), out.end(), val) == out.end()) {
+                out.push_back(val);
+            }
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+/// Bit width for multibeam benchmarks (DMT_BENCH_MULTIBEAM_NBITS, default 4).
+inline SizeType multibeam_nbits() {
+    const char* env = std::getenv("DMT_BENCH_MULTIBEAM_NBITS"); // NOLINT
+    if (env != nullptr && *env != '\0') {
+        return static_cast<SizeType>(std::stoull(env));
+    }
+    return SizeType{4};
+}
+
+/// Shared boxcar suite configuration for CPU and GPU benchmarks.
+inline BoxcarConfig
+make_suite_boxcar_config(float wtsp,
+                         SizeType input_nbits,
+                         SizeType max_cands_per_dm    = 0,
+                         BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
+                         bool trapezoid               = false,
+                         float detect_thresh          = 6.0F) {
+    float mean  = 0.0F;
+    float sigma = 1.0F;
+    if (input_nbits == 8) {
+        mean  = 127.0F;
+        sigma = 12.0F;
+    } else if (input_nbits == 4) {
+        mean  = 7.0F;
+        sigma = 2.0F;
+    }
+    return BoxcarConfig{.max_boxcar    = max_boxcar_100ms(),
+                        .wtsp          = wtsp,
+                        .detect_thresh = detect_thresh,
+                        .noise_sigma   = sigma,
+                        .peak_mode = PeakFindingMode::kContiguousPeakPerWidth,
+                        .max_candidates   = 131072,
+                        .max_cands_per_dm = max_cands_per_dm,
+                        .skip_cold_prefix = true,
+                        .input_nbits      = input_nbits,
+                        .input_mean       = mean,
+                        .use_trapezoid    = trapezoid,
+                        .overflow_policy  = OverflowPolicy::kDropNew,
+                        .screen_mode      = screen_mode};
+}
+
+/// Fill `nbytes` of host packed 4-bit or 8-bit Gaussian noise (seed 42).
+inline std::vector<uint8_t> make_cpu_packed_noise(SizeType nbytes,
+                                                  SizeType nbits) {
+    std::vector<uint8_t> buf(nbytes);
+    std::mt19937 random(42);
+    std::normal_distribution<float> noise;
+    if (nbits == 4) {
+        for (auto& x : buf) {
+            const auto lo = static_cast<uint8_t>(std::clamp(
+                std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
+            const auto hi = static_cast<uint8_t>(std::clamp(
+                std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
+            x             = static_cast<uint8_t>(lo | (hi << 4U));
+        }
+    } else {
+        for (auto& x : buf) {
+            x = static_cast<uint8_t>(std::clamp(
+                std::round(127.0F + 12.0F * noise(random)), 0.0F, 255.0F));
+        }
+    }
+    return buf;
+}
+
+/// Total warm-up samples needed so every boxcar plane window is full.
+inline uint64_t
+boxcar_warmup_samples(std::span<const plans::BoxcarPlanePlan> planes) {
+    uint64_t warmup = 1;
+    for (const auto& plane : planes) {
+        for (const auto support : plane.warmup_samples) {
+            warmup = std::max(warmup, support + plane.widths.back() - 1);
+        }
+    }
+    return warmup;
+}
+
 /// Unset defaults to {kAuto} (kKadane on CPU, kPrefix on GPU) with no name
 /// suffix so published suite names stay unchanged; "auto" runs kAuto with an
 /// explicit "/screen:auto" suffix.
@@ -655,22 +760,7 @@ inline std::vector<BoxcarScreenMode> boxcar_screen_modes() {
         return {BoxcarScreenMode::kPrefix, BoxcarScreenMode::kKadane,
                 BoxcarScreenMode::kNone};
     }
-    std::vector<BoxcarScreenMode> modes;
-    std::size_t start = 0;
-    while (start < spec.size()) {
-        const auto end   = spec.find(',', start);
-        const auto token = spec.substr(start, end - start);
-        if (!token.empty()) {
-            const auto mode = parse_screen_mode(token);
-            if (std::find(modes.begin(), modes.end(), mode) == modes.end()) {
-                modes.push_back(mode);
-            }
-        }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        start = end + 1;
-    }
+    auto modes = split_csv_unique<BoxcarScreenMode>(spec, parse_screen_mode);
     if (modes.empty()) {
         throw std::invalid_argument("DMT_BENCH_SCREEN must not be empty");
     }
@@ -710,26 +800,14 @@ inline std::vector<float> boxcar_thresh_modes() {
         return {6.0F};
     }
     const std::string_view spec(env);
-    std::vector<float> out;
-    std::size_t start = 0;
-    while (start < spec.size()) {
-        const auto end   = spec.find(',', start);
-        const auto token = spec.substr(start, end - start);
-        if (!token.empty()) {
-            const float v = std::stof(std::string(token));
-            if (v <= 0.0F) {
-                throw std::invalid_argument(
-                    fmt::format("DMT_BENCH_THRESH={}: expected > 0", spec));
-            }
-            if (std::find(out.begin(), out.end(), v) == out.end()) {
-                out.push_back(v);
-            }
+    auto out = split_csv_unique<float>(spec, [&](std::string_view token) {
+        const float v = std::stof(std::string(token));
+        if (v <= 0.0F) {
+            throw std::invalid_argument(
+                fmt::format("DMT_BENCH_THRESH={}: expected > 0", spec));
         }
-        if (end == std::string_view::npos) {
-            break;
-        }
-        start = end + 1;
-    }
+        return v;
+    });
     if (out.empty()) {
         throw std::invalid_argument("DMT_BENCH_THRESH must not be empty");
     }

@@ -156,47 +156,43 @@ inline void unpack_range_u8(const uint8_t* row,
     }
 }
 
-inline void copy_to_u8(
-    const Source& src, SizeType row, SizeType s0, SizeType n, uint8_t* out) {
+template <typename T>
+inline void
+copy_to_int(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
     if (src.f != nullptr) {
+        constexpr float kMax =
+            static_cast<float>(std::numeric_limits<T>::max());
         const float* in = src.f + (row * src.nsamps) + s0;
         for (SizeType i = 0; i < n; ++i) {
-            const float v = std::clamp(in[i], 0.0F, 255.0F);
-            out[i]        = static_cast<uint8_t>(std::lround(v));
+            out[i] = static_cast<T>(std::lround(std::clamp(in[i], 0.0F, kMax)));
         }
         return;
     }
     const uint8_t* r = src.p + (row * src.row_bytes);
-    switch (src.nbits) {
-    case 1:
-        unpack_range_u8<1>(r, s0, n, out);
-        break;
-    case 2:
-        unpack_range_u8<2>(r, s0, n, out);
-        break;
-    case 4:
-        unpack_range_u8<4>(r, s0, n, out);
-        break;
-    case 8:
-        unpack_range_u8<8>(r, s0, n, out);
-        break;
-    default:
-        std::abort();
+    if constexpr (sizeof(T) == 2) {
+        std::memcpy(out, r + (s0 * 2), n * sizeof(uint16_t));
+    } else {
+        bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
+            if constexpr (NB <= 8) {
+                unpack_range_u8<NB>(r, s0, n, out);
+            } else {
+                std::abort();
+            }
+        });
     }
 }
 
-inline void copy_to_u16(
+inline void copy_to_hist(
+    const Source& src, SizeType row, SizeType s0, SizeType n, uint8_t* out) {
+    copy_to_int(src, row, s0, n, out);
+}
+inline void copy_to_hist(
     const Source& src, SizeType row, SizeType s0, SizeType n, uint16_t* out) {
-    if (src.f != nullptr) {
-        const float* in = src.f + (row * src.nsamps) + s0;
-        for (SizeType i = 0; i < n; ++i) {
-            const float v = std::clamp(in[i], 0.0F, 65535.0F);
-            out[i]        = static_cast<uint16_t>(std::lround(v));
-        }
-        return;
-    }
-    const uint8_t* r = src.p + (row * src.row_bytes) + (s0 * 2);
-    std::memcpy(out, r, n * sizeof(uint16_t));
+    copy_to_int(src, row, s0, n, out);
+}
+inline void copy_to_hist(
+    const Source& src, SizeType row, SizeType s0, SizeType n, float* out) {
+    copy_samples(src, row, s0, n, out);
 }
 
 struct Geometry {
@@ -415,8 +411,6 @@ public:
         e.usage = memory_usage();
         e.time_major_staging =
             packed ? unpacked_size(nsamps) * sizeof(float) : 0;
-        e.max_memory_bytes = m_opts.max_memory_bytes;
-        e.selected_path    = selected_path();
         return e;
     }
 
@@ -579,13 +573,7 @@ public:
                            Stream /*s*/) override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            if (m_hist_nbits <= 8) {
-                std::memcpy(m_hist_u8.data(), src, bytes);
-            } else if (m_hist_nbits == 16) {
-                std::memcpy(m_hist_u16.data(), src, bytes);
-            } else {
-                std::memcpy(m_hist.data(), src, bytes);
-            }
+            with_hist([&](auto& h) { std::memcpy(h.data(), src, bytes); });
         }
         m_hist_head = static_cast<SizeType>(sc.words[0]);
         m_hist_len  = static_cast<SizeType>(sc.words[1]);
@@ -595,13 +583,8 @@ public:
                            Stream /*s*/) const override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            if (m_hist_nbits <= 8) {
-                std::memcpy(dst, m_hist_u8.data(), bytes);
-            } else if (m_hist_nbits == 16) {
-                std::memcpy(dst, m_hist_u16.data(), bytes);
-            } else {
-                std::memcpy(dst, m_hist.data(), bytes);
-            }
+            with_hist(
+                [&](const auto& h) { std::memcpy(dst, h.data(), bytes); });
         }
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_hist_head);
@@ -756,30 +739,34 @@ private:
         }
     }
 
-    void check_float(std::string_view what) const {
-        if (m_plan.get_nbits() != 32) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::{}: plan nbits={} != 32; use the packed overload",
-                what, m_plan.get_nbits()));
+    template <class F> void with_hist(F&& f) {
+        if (m_hist_nbits <= 8) {
+            f(m_hist_u8);
+        } else if (m_hist_nbits == 16) {
+            f(m_hist_u16);
+        } else {
+            f(m_hist);
         }
     }
-    void check_packed(std::string_view what) const {
-        if (!bit_pack_utils::detail::is_packed_nbits(
-                static_cast<unsigned>(m_plan.get_nbits()))) {
-            throw std::invalid_argument(
-                fmt::format("DDMTFFT::{}: plan nbits={} is not a packed width "
-                            "(1,2,4,8,16); use the float overload",
-                            what, m_plan.get_nbits()));
+    template <class F> void with_hist(F&& f) const {
+        if (m_hist_nbits <= 8) {
+            f(m_hist_u8);
+        } else if (m_hist_nbits == 16) {
+            f(m_hist_u16);
+        } else {
+            f(m_hist);
         }
+    }
+
+    void check_float(std::string_view what) const {
+        ddmt_fft::check_float(m_plan.get_nbits(), what);
+    }
+    void check_packed(std::string_view what) const {
+        ddmt_fft::check_packed(m_plan.get_nbits(), what);
     }
     static void
     check_size(SizeType got, SizeType expected, std::string_view what) {
-        if (got != expected) {
-            throw std::invalid_argument(
-                fmt::format("DDMTFFT: {} buffer size mismatch: expected {}, "
-                            "got {}",
-                            what, expected, got));
-        }
+        ddmt_fft::check_size(got, expected, what);
     }
 
     [[nodiscard]] Workspace& ws() {
@@ -992,14 +979,12 @@ private:
             m_geo_lru.push_back(n);
         }
         auto& g = it->second;
-        if (!m_runs.empty()) {
-            for (const auto& r : m_runs) {
-                if (r.run.count > dm_cap) {
-                    ensure_nufft_plan(dm_cap);
-                    const SizeType rem = r.run.count % dm_cap;
-                    if (rem > 0) {
-                        ensure_nufft_plan(rem);
-                    }
+        for (const auto& r : m_runs) {
+            if (r.run.count > dm_cap) {
+                ensure_nufft_plan(dm_cap);
+                const SizeType rem = r.run.count % dm_cap;
+                if (rem > 0) {
+                    ensure_nufft_plan(rem);
                 }
             }
         }
@@ -1018,29 +1003,19 @@ private:
         const SizeType ybn =
             is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
         const auto grow_ws = [&](Workspace& w) {
-            if (m_deferred.size(w.time) < nt) {
-                m_deferred.assign(w.time, nt, 0.0F);
-            }
-            if (m_deferred.size(w.batch) < fb * g->bins_stride) {
-                m_deferred.assign(w.batch, fb * g->bins_stride, ComplexType{});
-            }
-            if (is_nu) {
-                if (m_deferred.size(w.nu_l0) < l0n) {
-                    m_deferred.assign(w.nu_l0, l0n, std::int32_t{0});
+            const auto grow = [&](auto& v, SizeType need) {
+                using Elem = typename std::decay_t<decltype(v)>::value_type;
+                if (m_deferred.size(v) < need) {
+                    m_deferred.assign(v, need, Elem{});
                 }
-                if (m_deferred.size(w.nu_u) < l0n) {
-                    m_deferred.assign(w.nu_u, l0n, 0.0F);
-                }
-                if (m_deferred.size(w.nu_ar) < l0n) {
-                    m_deferred.assign(w.nu_ar, l0n, 0.0F);
-                }
-                if (m_deferred.size(w.nu_ai) < l0n) {
-                    m_deferred.assign(w.nu_ai, l0n, 0.0F);
-                }
-                if (m_deferred.size(w.nu_ybuf) < ybn) {
-                    m_deferred.assign(w.nu_ybuf, ybn, ComplexType{});
-                }
-            }
+            };
+            grow(w.time, nt);
+            grow(w.batch, fb * g->bins_stride);
+            grow(w.nu_l0, l0n);
+            grow(w.nu_u, l0n);
+            grow(w.nu_ar, l0n);
+            grow(w.nu_ai, l0n);
+            grow(w.nu_ybuf, ybn);
         };
         if (m_deferred.deferring()) {
             for (auto& w : m_ws) {
@@ -1122,8 +1097,10 @@ private:
                             const auto nd =
                                 std::min(dm_cap, m_brute_dms.size() - d0);
                             channel_sum_brute(g, slab_a0, slab_na, d0, nd);
-                            inverse_indexed(g, beam_out, n_out, p0, cnt, d0, nd,
-                                            accum);
+                            inverse(g, beam_out, n_out, p0, cnt, nd, accum,
+                                    [&](SizeType i) {
+                                        return m_brute_dms[d0 + i];
+                                    });
                         }
                     } else {
                         forward_nufft(g, data, b, src_beam, p0, slab_a0,
@@ -1147,21 +1124,22 @@ private:
                                 channel_sum_nufft_run(g, slab_a0, slab_na,
                                                       slab_pad, sub_run,
                                                       *sub_plan);
-                                inverse_range(g, beam_out, n_out, p0, cnt,
-                                              sub_run.begin, sub_run.count,
-                                              accum);
+                                inverse(g, beam_out, n_out, p0, cnt,
+                                        sub_run.count, accum, [&](SizeType i) {
+                                            return sub_run.begin + i;
+                                        });
                             }
                         }
-                        if (!m_brute_dms.empty()) {
-                            for (SizeType d0 = 0; d0 < m_brute_dms.size();
-                                 d0 += dm_cap) {
-                                const auto nd =
-                                    std::min(dm_cap, m_brute_dms.size() - d0);
-                                channel_sum_brute_binmajor(g, slab_a0, slab_na,
-                                                           slab_pad, d0, nd);
-                                inverse_indexed(g, beam_out, n_out, p0, cnt, d0,
-                                                nd, accum);
-                            }
+                        for (SizeType d0 = 0; d0 < m_brute_dms.size();
+                             d0 += dm_cap) {
+                            const auto nd =
+                                std::min(dm_cap, m_brute_dms.size() - d0);
+                            channel_sum_brute_binmajor(g, slab_a0, slab_na,
+                                                       slab_pad, d0, nd);
+                            inverse(g, beam_out, n_out, p0, cnt, nd, accum,
+                                    [&](SizeType i) {
+                                        return m_brute_dms[d0 + i];
+                                    });
                         }
                     }
                 }
@@ -1193,33 +1171,25 @@ private:
         const SizeType p0 = (m_hist_head + pos) % m_ctx;
         const SizeType n1 = std::min(len, m_ctx - p0);
         const SizeType n2 = len - n1;
-        if (m_hist_nbits <= 8) {
-            const uint8_t* h = m_hist_u8.data() + off;
+        with_hist([&](const auto& vec) {
+            const auto* h = vec.data() + off;
+            using Elem    = typename std::decay_t<decltype(vec)>::value_type;
+            if constexpr (std::is_same_v<Elem, float>) {
+                std::copy_n(h + p0, n1, dst);
+                if (n2 > 0) {
+                    std::copy_n(h, n2, dst + n1);
+                }
+            } else {
 #pragma omp simd
-            for (SizeType i = 0; i < n1; ++i) {
-                dst[i] = static_cast<float>(h[p0 + i]);
-            }
+                for (SizeType i = 0; i < n1; ++i) {
+                    dst[i] = static_cast<float>(h[p0 + i]);
+                }
 #pragma omp simd
-            for (SizeType i = 0; i < n2; ++i) {
-                dst[n1 + i] = static_cast<float>(h[i]);
+                for (SizeType i = 0; i < n2; ++i) {
+                    dst[n1 + i] = static_cast<float>(h[i]);
+                }
             }
-        } else if (m_hist_nbits == 16) {
-            const uint16_t* h = m_hist_u16.data() + off;
-#pragma omp simd
-            for (SizeType i = 0; i < n1; ++i) {
-                dst[i] = static_cast<float>(h[p0 + i]);
-            }
-#pragma omp simd
-            for (SizeType i = 0; i < n2; ++i) {
-                dst[n1 + i] = static_cast<float>(h[i]);
-            }
-        } else {
-            const float* h = m_hist.data() + off;
-            std::copy_n(h + p0, n1, dst);
-            if (n2 > 0) {
-                std::copy_n(h, n2, dst + n1);
-            }
-        }
+        });
     }
 
     // Row of combined positions [p0, p0 + N) of beam b (history), src_beam
@@ -1767,52 +1737,23 @@ private:
         }
     }
 
-    // Inverse C2R of contiguous DM rows [dm_begin, dm_begin + nd) from
-    // m_out_spec[0..nd), writing or accumulating [out_start, out_start + cnt).
-    void inverse_range(Geometry& g,
-                       float* out,
-                       SizeType n_out,
-                       SizeType p0,
-                       SizeType cnt,
-                       SizeType dm_begin,
-                       SizeType nd,
-                       bool accumulate) {
+    // Inverse C2R of DM rows mapped by row_of(local_d) from
+    // m_out_spec[0..nd), writing or accumulating [p0, p0 + cnt).
+    template <class RowOf>
+    void inverse(Geometry& g,
+                 float* out,
+                 SizeType n_out,
+                 SizeType p0,
+                 SizeType cnt,
+                 SizeType nd,
+                 bool accumulate,
+                 const RowOf& row_of) {
         const auto nd_i = static_cast<std::int64_t>(nd);
         const auto g0   = m_model.out_start();
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
         for (std::int64_t di = 0; di < nd_i; ++di) {
             const auto local_d = static_cast<SizeType>(di);
-            const auto d       = dm_begin + local_d;
-            float* row         = ws().time.data();
-            g.c2r->c2r(&m_out_spec[local_d * g.bins_stride], row);
-            float* dst       = out + (d * n_out) + p0;
-            const float* src = row + g0;
-            if (accumulate) {
-#pragma omp simd
-                for (SizeType j = 0; j < cnt; ++j) {
-                    dst[j] += src[j];
-                }
-            } else {
-                std::copy_n(src, cnt, dst);
-            }
-        }
-    }
-
-    // Inverse C2R of indexed brute DM rows m_brute_dms[dm_i0..dm_i0+nd).
-    void inverse_indexed(Geometry& g,
-                         float* out,
-                         SizeType n_out,
-                         SizeType p0,
-                         SizeType cnt,
-                         SizeType dm_i0,
-                         SizeType nd,
-                         bool accumulate) {
-        const auto nd_i = static_cast<std::int64_t>(nd);
-        const auto g0   = m_model.out_start();
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t di = 0; di < nd_i; ++di) {
-            const auto local_d = static_cast<SizeType>(di);
-            const auto d       = m_brute_dms[dm_i0 + local_d];
+            const auto d       = row_of(local_d);
             float* row         = ws().time.data();
             g.c2r->c2r(&m_out_spec[local_d * g.bins_stride], row);
             float* dst       = out + (d * n_out) + p0;
@@ -1857,22 +1798,16 @@ private:
         const auto nc      = static_cast<std::int64_t>(m_nchans);
         if (n_new >= m_ctx) {
             const SizeType src_off = n_new - m_ctx;
+            with_hist([&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-            for (std::int64_t ci = 0; ci < nc; ++ci) {
-                const auto c  = static_cast<SizeType>(ci);
-                const auto hr = (beam * m_nchans) + c;
-                const auto dr = (src_beam * m_nchans) + c;
-                if (m_hist_nbits <= 8) {
-                    copy_to_u8(data, dr, src_off, m_ctx,
-                               m_hist_u8.data() + (hr * m_ctx));
-                } else if (m_hist_nbits == 16) {
-                    copy_to_u16(data, dr, src_off, m_ctx,
-                                m_hist_u16.data() + (hr * m_ctx));
-                } else {
-                    copy_samples(data, dr, src_off, m_ctx,
-                                 m_hist.data() + (hr * m_ctx));
+                for (std::int64_t ci = 0; ci < nc; ++ci) {
+                    const auto c  = static_cast<SizeType>(ci);
+                    const auto hr = (beam * m_nchans) + c;
+                    const auto dr = (src_beam * m_nchans) + c;
+                    copy_to_hist(data, dr, src_off, m_ctx,
+                                 vec.data() + (hr * m_ctx));
                 }
-            }
+            });
             return;
         }
         const SizeType keep      = new_len - n_new;
@@ -1881,32 +1816,19 @@ private:
         const SizeType write_pos = (new_head + keep) % m_ctx;
         const SizeType n1        = std::min(n_new, m_ctx - write_pos);
         const SizeType n2        = n_new - n1;
+        with_hist([&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t ci = 0; ci < nc; ++ci) {
-            const auto c   = static_cast<SizeType>(ci);
-            const auto hr  = (beam * m_nchans) + c;
-            const auto dr  = (src_beam * m_nchans) + c;
-            const auto off = hr * m_ctx;
-            if (m_hist_nbits <= 8) {
-                uint8_t* h = m_hist_u8.data() + off;
-                copy_to_u8(data, dr, 0, n1, h + write_pos);
+            for (std::int64_t ci = 0; ci < nc; ++ci) {
+                const auto c  = static_cast<SizeType>(ci);
+                const auto hr = (beam * m_nchans) + c;
+                const auto dr = (src_beam * m_nchans) + c;
+                auto* h       = vec.data() + (hr * m_ctx);
+                copy_to_hist(data, dr, 0, n1, h + write_pos);
                 if (n2 > 0) {
-                    copy_to_u8(data, dr, n1, n2, h);
-                }
-            } else if (m_hist_nbits == 16) {
-                uint16_t* h = m_hist_u16.data() + off;
-                copy_to_u16(data, dr, 0, n1, h + write_pos);
-                if (n2 > 0) {
-                    copy_to_u16(data, dr, n1, n2, h);
-                }
-            } else {
-                float* h = m_hist.data() + off;
-                copy_samples(data, dr, 0, n1, h + write_pos);
-                if (n2 > 0) {
-                    copy_samples(data, dr, n1, n2, h);
+                    copy_to_hist(data, dr, n1, n2, h);
                 }
             }
-        }
+        });
     }
 };
 

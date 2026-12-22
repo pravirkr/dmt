@@ -59,11 +59,13 @@ differently.
 - **Every engine keeps up** on both backends at the reference point, and all
   points across the three presets (up to DM 5000 and 65 536 samples) fit
   within the 10 GiB memory budget.
-- **FDMT leads at high channel counts.** On `meerkat_lband` (4096 channels),
-  FDMT is fastest on both backends (294 ms / 68× real time on CPU; 48.2 ms /
-  416× on GPU), ahead of FDMT-FFT (382 ms CPU, 52.2 ms GPU) and DDMT-FFT
-  (408 ms CPU, 64.0 ms GPU). Brute-force DDMT takes 23× FDMT's time on the
-  CPU with 4096 channels, 6.5× with 1152 and 1.4× with 512.
+- **FDMT leads on `meerkat_lband`** (4096 channels), where it is fastest on
+  both backends (294 ms / 68× real time on CPU; 48.2 ms / 416× on GPU), ahead
+  of FDMT-FFT (382 ms CPU, 52.2 ms GPU) and DDMT-FFT (408 ms CPU, 64.0 ms
+  GPU). Brute-force DDMT takes 23× FDMT's time on the CPU with 4096 channels,
+  6.5× with 1152 and 1.4× with 512. On `dsa_full` (10 752 channels), FDMT
+  leads on the CPU (423 ms against 577 ms for FDMT-FFT) while FDMT-FFT leads
+  on the GPU (69.3 ms against 78.6 ms for FDMT).
 - **With fewer channels the engines converge and trade places.** On
   `cryopaf_lband` (1152 channels), FDMT (139 ms) and DDMT-FFT (142 ms) lead
   on the CPU, while FDMT-FFT (19.1 ms) and DDMT-FFT (20.0 ms) lead on the GPU
@@ -148,7 +150,7 @@ differently.
 - **FDMT** follows the tree's row count, which grows with the maximum delay
   as well as the trial count.
 - **DDMT** is linear in the trial count. **SDMT** shares partial sums within
-  subbands: most on dense grids, none where the Levin grid gets sparse
+  subbands: most on dense grids; on the GPU none where the grid gets sparse
   (`cryopaf_low` above DM 1000), where it runs the DDMT kernel.
 - **The Fourier-domain engines** are dominated by their FFTs and grow slowly
   with the trial count. DDMT-FFT wins where there are many trials per channel.
@@ -194,10 +196,10 @@ differently.
 :::
 ::::
 
-- **FDMT** is linear in the block length on both backends (`1.00×` per sample
-  from 8192 to 65536 samples), and **DDMT and SDMT** stay linear on the CPU
-  and within 10–15% per sample across 8192–65536 samples on the GPU: their
-  distance to real time stays nearly constant, so choose the block for latency.
+- **FDMT** is linear in the block length (within 2%; 13% more per sample at
+  8192 on `cryopaf_lband`, CPU), and **DDMT and SDMT** stay within 8% on the
+  CPU and 20% on the GPU: their distance to real time stays nearly constant,
+  so choose the block for latency.
 - **The Fourier-domain engines** get cheaper per sample with longer blocks,
   which amortise the overlap (the dispersion sweep).
 
@@ -243,8 +245,9 @@ differently.
 ::::
 
 - **FDMT on packed 1–4-bit input** runs its early tree levels in narrow
-  integer lanes, 1.2–1.5× faster than float32 on 8 CPU threads (1.17–1.46×)
-  and 1.35–1.5× faster on the GPU (1.36–1.49×) across all three presets.
+  integer lanes, 1.2–1.5× faster than float32 on 8 CPU threads (1.17–1.46×;
+  1.00–1.12× on `dsa_full`) and 1.35–1.5× faster on the GPU (1.36–1.49×)
+  across the L-band and low-band presets.
 - **16-bit** input is within a few per cent of float32 for FDMT (0.98–1.02×
   across both backends) and 0.93–1.24× for DDMT and SDMT.
 - **DDMT and SDMT on low-bit input** use bit-parallel and narrow integer

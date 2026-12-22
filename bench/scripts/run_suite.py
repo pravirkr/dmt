@@ -479,6 +479,9 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         # one-CPU affinity: every OpenMP thread runs on one core. Starting
         # with ASLR off (setarch -R) skips the re-exec.
         setarch = shutil.which("setarch") if sys.platform == "linux" else None
+        # Written next to the result and moved over it only when the run
+        # produced benchmarks: a failed or empty run keeps the old results.
+        tmp = out.with_name(out.name + ".partial")
         cmd = [
             *([setarch, "-R"] if setarch else []),
             str(binary),
@@ -487,7 +490,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             # one CPU measurement, or the median of three GPU calls.
             "--benchmark_repetitions=1",
             "--benchmark_min_time=1x",
-            f"--benchmark_out={out}",
+            f"--benchmark_out={tmp}",
             "--benchmark_out_format=json",
             "--benchmark_context="
             + context_arg(
@@ -501,13 +504,6 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         ]
         print(f"[{kind}] {binary.name} -> {out.relative_to(REPO)}", flush=True)
         start = time.monotonic()
-        # Written next to the result and moved over it only when the run
-        # produced benchmarks: a failed or empty run keeps the old results.
-        tmp = out.with_name(out.name + ".partial")
-        cmd = [
-            f"--benchmark_out={tmp}" if c.startswith("--benchmark_out=") else c
-            for c in cmd
-        ]
         subprocess.run(cmd, check=True, env=run_env, cwd=REPO)  # noqa: S603
         text = tmp.read_text() if tmp.is_file() else ""
         data = json.loads(text) if text.strip() else {}

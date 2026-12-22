@@ -15,6 +15,7 @@
 #include "dmt/baseband_decode.cuh"
 #include "dmt/baseband_filterbank_common.hpp"
 #include "dmt/baseband_layout.hpp"
+#include "dmt/cfdmt_fused_gpu.cuh"
 #include "dmt/engines.hpp"
 #include "dmt/fft_cuda.cuh"
 #include "dmt/fourier_gpu.cuh"
@@ -46,33 +47,14 @@ __host__ __device__ constexpr int fb_threads(int log2n) noexcept {
     return (log2n >= 10) ? 512 : 256;
 }
 
-int exact_log2(SizeType n) noexcept {
-    return std::has_single_bit(n) ? std::countr_zero(n) : -1;
-}
+using cfdmt_gpu::exact_log2;
+using cfdmt_gpu::detail::bfly2;
+using cfdmt_gpu::detail::cadd;
+using cfdmt_gpu::detail::csub;
 
 template <int Log2N>
 __device__ __forceinline__ constexpr uint32_t fb_slot(uint32_t p) noexcept {
-    if constexpr (Log2N <= 4) {
-        return p;
-    } else if constexpr (Log2N <= 7) {
-        return p ^ (5U * ((p >> 4U) & 3U));
-    } else if constexpr (Log2N == 8) {
-        return p ^ (5U * ((p >> 4U) & 3U)) ^ (p >> 7U);
-    } else {
-        return p ^ (5U * ((p >> 4U) & 3U)) ^ (p >> (Log2N - 4));
-    }
-}
-
-__device__ __forceinline__ float2 cadd(float2 a, float2 b) {
-    return {a.x + b.x, a.y + b.y};
-}
-__device__ __forceinline__ float2 csub(float2 a, float2 b) {
-    return {a.x - b.x, a.y - b.y};
-}
-__device__ __forceinline__ void bfly2(float2& a, float2& b, float2 w) {
-    const float2 s = cadd(a, b);
-    b              = fourier_gpu::cmul(csub(a, b), w);
-    a              = s;
+    return cfdmt_gpu::fused_slot<Log2N>(p);
 }
 
 template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {

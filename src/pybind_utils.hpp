@@ -186,6 +186,48 @@ inline bool has_non_host_dlpack_device(py::handle obj) {
     return type != kDLCPU && type != kDLCUDAHost && type != kDLROCMHost;
 }
 
+/// Validate a host mask object (rejecting device arrays and non-bool/integer
+/// dtypes). Returns empty optional when `obj` is None.
+inline std::optional<py::array>
+ensure_host_mask_array(const py::object& obj,
+                       std::string_view device_msg,
+                       std::string_view array_msg,
+                       std::string_view dtype_prefix,
+                       bool empty_is_ok_any_ndim) {
+    if (obj.is_none()) {
+        return std::nullopt;
+    }
+    if (py::hasattr(obj, "__cuda_array_interface__") ||
+        has_non_host_dlpack_device(obj)) {
+        throw py::type_error(std::string(device_msg));
+    }
+    const auto arr = py::array::ensure(obj);
+    if (!arr) {
+        throw py::type_error(std::string(array_msg));
+    }
+    if (arr.size() == 0 && (empty_is_ok_any_ndim || arr.ndim() == 1)) {
+        return std::nullopt;
+    }
+    const char kind = arr.dtype().kind();
+    if (kind != 'b' && kind != 'i' && kind != 'u') {
+        throw py::type_error(fmt::format(
+            "{}{}", dtype_prefix, py::str(arr.dtype()).cast<std::string>()));
+    }
+    return arr;
+}
+
+/// Convert a validated bool/integer host array to a contiguous 0/1 uint8 vec.
+inline std::vector<uint8_t> mask_array_to_u8(const py::array& arr,
+                                             std::string_view fail_msg) {
+    const auto keep =
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(
+            arr.attr("astype")(py::dtype::of<bool>()));
+    if (!keep) {
+        throw py::type_error(std::string(fail_msg));
+    }
+    return std::vector<uint8_t>(keep.data(), keep.data() + keep.size());
+}
+
 /// Per-channel kill mask from None (no mask), or a 1-D bool or integer array
 /// or sequence of any integer dtype. Nonzero keeps the channel (stored as 1)
 /// and 0 drops it; the value is tested before any narrowing, so 256 or -1
@@ -193,41 +235,22 @@ inline bool has_non_host_dlpack_device(py::handle obj) {
 /// read on the host, so device arrays are rejected (some, like Numba's, would
 /// otherwise copy themselves to the host silently).
 inline std::vector<uint8_t> extract_kill_mask(const py::object& obj) {
-    if (obj.is_none()) {
+    const auto arr = ensure_host_mask_array(
+        obj,
+        "kill_mask must be a host array (NumPy or a sequence), got a device "
+        "array",
+        "kill_mask must be a 1-D bool or integer array",
+        "kill_mask must be a 1-D bool or integer array (e.g. uint8 0/1), got "
+        "dtype ",
+        /*empty_is_ok_any_ndim=*/false);
+    if (!arr.has_value()) {
         return {};
     }
-    if (py::hasattr(obj, "__cuda_array_interface__") ||
-        has_non_host_dlpack_device(obj)) {
-        throw py::type_error(
-            "kill_mask must be a host array (NumPy or a sequence), got a "
-            "device array");
-    }
-    const auto arr = py::array::ensure(obj);
-    if (!arr) {
-        throw py::type_error("kill_mask must be a 1-D bool or integer array");
-    }
-    if (arr.ndim() == 1 && arr.size() == 0) {
-        return {}; // An empty list is float64 to NumPy; treat it as no mask.
-    }
-    const char kind = arr.dtype().kind();
-    if (kind != 'b' && kind != 'i' && kind != 'u') {
-        throw py::type_error(fmt::format(
-            "kill_mask must be a 1-D bool or integer array (e.g. uint8 0/1), "
-            "got dtype {}",
-            py::str(arr.dtype()).cast<std::string>()));
-    }
-    if (arr.ndim() != 1) {
+    if (arr->ndim() != 1) {
         throw py::value_error(fmt::format(
-            "kill_mask must be a 1-D array, got {} dimensions", arr.ndim()));
+            "kill_mask must be a 1-D array, got {} dimensions", arr->ndim()));
     }
-    // Nonzero -> true, then the bool -> uint8 cast gives 0/1.
-    const auto keep =
-        py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(
-            arr.attr("astype")(py::dtype::of<bool>()));
-    if (!keep) {
-        throw py::type_error("kill_mask could not be converted to uint8");
-    }
-    return std::vector<uint8_t>(keep.data(), keep.data() + keep.size());
+    return mask_array_to_u8(*arr, "kill_mask could not be converted to uint8");
 }
 
 enum class CustomGridType { kDt, kDm };
@@ -433,14 +456,11 @@ fdmt_output_buffer(const Engine& fdmt,
 // FDMT execute(): runs `run(dmt_span)` into the output buffer
 // and returns a zero-copy view of the transform: (ndms, nsamps) when
 // `batched` is false (nbeams must be 1), else (nbeams, ndms, nsamps). A
-// fresh buffer is allocated per call unless `out` is given. `expected_size`
-// is the full beam-major input size, used only for the error message.
+// fresh buffer is allocated per call unless `out` is given.
 template <typename Engine, typename Run>
 py::object fdmt_execute_to_array(const Engine& fdmt,
                                  std::string_view name,
                                  bool batched,
-                                 SizeType input_size,
-                                 SizeType expected_size,
                                  const void* in_ptr,
                                  SizeType in_bytes,
                                  const std::optional<py::array>& out,
@@ -452,12 +472,7 @@ py::object fdmt_execute_to_array(const Engine& fdmt,
     const auto nsamps   = static_cast<py::ssize_t>(plan.get_dmt_nsamps());
     const auto buf_size = static_cast<py::ssize_t>(plan.get_dmt_size());
     const auto fsize    = static_cast<py::ssize_t>(sizeof(float));
-    if (!batched && nbeams != 1) {
-        throw std::invalid_argument(
-            fmt::format("{}: Invalid size of waterfall. Expected {}, got {}",
-                        name, expected_size, input_size));
-    }
-    auto buf = fdmt_output_buffer(fdmt, name, out, method);
+    auto buf            = fdmt_output_buffer(fdmt, name, out, method);
     check_disjoint_bytes(in_ptr, in_bytes, buf.data(),
                          static_cast<SizeType>(buf.nbytes()),
                          fmt::format("{}.{}", name, method));

@@ -78,29 +78,6 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
                                double f_ref);
 
 /**
- * @brief Delay table for brute-force dedispersion, referenced to @p f_ref.
- *
- * Row-major (ndm x nchans): entry (d, c) = offset + round(dm[d] * K
- * (f_c^-2 - f_ref^-2) / tsamp) with offset = generate_delay_offset(), so
- * out[k] = sum_c in_c[k + delay(d, c)] is the sum for f_ref arrival at input
- * sample k + offset. Entries are >= 0.
- *
- * @param dm_arr DM values (pc cm^-3).
- * @param nchans Number of channels.
- * @param f_min Bottom band edge (MHz).
- * @param df Channel width (MHz), > 0.
- * @param tsamp Sampling time (s).
- * @param f_ref Reference frequency (MHz), finite and > 0 (DDMTPlan allows
- *        only f_min or f_max).
- */
-std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
-                                           SizeType nchans,
-                                           float f_min,
-                                           double df,
-                                           float tsamp,
-                                           double f_ref);
-
-/**
  * @brief Exact binary64 per-channel delay rates d(delay)/d(DM) in samples per
  * pc cm^-3: K (f_c^-2 - f_ref^-2) / tsamp.
  */

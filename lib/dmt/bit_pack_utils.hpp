@@ -20,12 +20,13 @@
 
 namespace dmt::bit_pack_utils {
 
-namespace detail {
-
-/// Compile-time widths supported by the packed-sample helpers.
-constexpr bool is_packed_nbits(unsigned nbits) noexcept {
+/** @brief True when @p nbits is one of the packed integer widths (1, 2, 4, 8,
+ * 16). */
+constexpr bool is_packed_width(SizeType nbits) noexcept {
     return nbits == 1 || nbits == 2 || nbits == 4 || nbits == 8 || nbits == 16;
 }
+
+namespace detail {
 
 /** @brief One LUT row: unpacked lanes for a single packed byte (LSB-first). */
 template <unsigned NBITS> struct UnpackLane {
@@ -70,7 +71,7 @@ template <unsigned NBITS> struct UnpackTable {
 template <unsigned NBITS>
 DMT_HD inline uint32_t read_packed_sample(const uint8_t* row,
                                           SizeType sample_idx) noexcept {
-    static_assert(detail::is_packed_nbits(NBITS),
+    static_assert(is_packed_width(NBITS),
                   "read_packed_sample: NBITS must be 1, 2, 4, 8, or 16");
     if constexpr (NBITS == 16) {
         // Byte loads: a uint16_t load faults on the GPU when the row is not
@@ -98,7 +99,7 @@ DMT_HD inline uint32_t read_packed_sample(const uint8_t* row,
 template <unsigned NBITS>
 DMT_HD inline void
 write_packed_sample(uint8_t* row, SizeType sample_idx, uint32_t val) noexcept {
-    static_assert(detail::is_packed_nbits(NBITS),
+    static_assert(is_packed_width(NBITS),
                   "write_packed_sample: NBITS must be 1, 2, 4, 8, or 16");
     if constexpr (NBITS == 16) {
         const SizeType byte = sample_idx * 2;
@@ -129,7 +130,7 @@ inline void copy_packed_samples(const uint8_t* src,
                                 uint8_t* dst,
                                 SizeType dst_offset,
                                 SizeType count) noexcept {
-    static_assert(detail::is_packed_nbits(NBITS),
+    static_assert(is_packed_width(NBITS),
                   "copy_packed_samples: NBITS must be 1, 2, 4, 8, or 16");
     if (count == 0) {
         return;
@@ -166,12 +167,6 @@ constexpr SizeType packed_row_bytes(SizeType nsamps, SizeType nbits) noexcept {
  */
 constexpr uint32_t max_sample_value(SizeType nbits) noexcept {
     return (1U << nbits) - 1U;
-}
-
-/** @brief True when @p nbits is one of the packed integer widths (1, 2, 4, 8,
- * 16). */
-constexpr bool is_packed_width(SizeType nbits) noexcept {
-    return nbits == 1 || nbits == 2 || nbits == 4 || nbits == 8 || nbits == 16;
 }
 
 /** @brief Byte length of one channel row holding @p nsamps samples (float when
@@ -374,7 +369,7 @@ template <unsigned NBITS, typename T>
 DMT_H inline void unpack_row(const uint8_t* __restrict__ row,
                              SizeType nsamps,
                              T* __restrict__ out) noexcept {
-    static_assert(detail::is_packed_nbits(NBITS),
+    static_assert(is_packed_width(NBITS),
                   "unpack_row: NBITS must be 1, 2, 4, 8, or 16");
     // NOLINTNEXTLINE(bugprone-branch-clone): if-constexpr discards two branches
     if constexpr (NBITS == 8) {

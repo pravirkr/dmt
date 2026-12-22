@@ -12,6 +12,8 @@
 
 #include "dmt/common/types.hpp"
 
+#include "delay_table_helper.hpp"
+
 namespace dmt {
 
 TEST_CASE("cff", "[fdmt_utils][cpu][internal]") {
@@ -114,8 +116,8 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
         const float df    = (f_max - f_min) / static_cast<float>(nchans);
         const auto offset = utils::generate_delay_offset(dm_arr, nchans, f_min,
                                                          df, tsamp, f_min);
-        const auto table  = utils::generate_delay_table(dm_arr, nchans, f_min,
-                                                        df, tsamp, f_min);
+        const auto table =
+            test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, f_min);
         REQUIRE(table.size() == dm_arr.size() * nchans);
         CHECK(offset > 0);
         // DM 0: no lag, every channel at the offset.
@@ -130,20 +132,20 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
         CHECK(table[nchans] > table.back());
         CHECK(table[nchans] <= offset);
         // Descending or non-positive bands are rejected.
-        CHECK_THROWS_AS(utils::generate_delay_table(dm_arr, nchans, f_max, -df,
-                                                    tsamp, f_min),
+        CHECK_THROWS_AS(test::generate_delay_table(dm_arr, nchans, f_max, -df,
+                                                   tsamp, f_min),
                         std::invalid_argument);
         CHECK_THROWS_AS(
-            utils::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, -1.0),
+            test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, -1.0),
             std::invalid_argument);
         const auto nan_d = std::bit_cast<double>(0x7FF8000000000000ULL);
         const auto inf_d = std::bit_cast<double>(0x7FF0000000000000ULL);
-        CHECK_THROWS_AS(utils::generate_delay_table(dm_arr, nchans, f_min, df,
-                                                    tsamp, nan_d),
-                        std::invalid_argument);
-        CHECK_THROWS_AS(utils::generate_delay_table(dm_arr, nchans, f_min, df,
-                                                    tsamp, inf_d),
-                        std::invalid_argument);
+        CHECK_THROWS_AS(
+            test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, nan_d),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, inf_d),
+            std::invalid_argument);
     }
 
     SECTION("f_ref at f_max needs no offset") {
@@ -153,7 +155,7 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
         CHECK(utils::generate_delay_offset(dm_arr, nchans, f_min, df, tsamp,
                                            fref) == 0);
         const auto table =
-            utils::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, fref);
+            test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, fref);
         // Delays grow toward the bottom channel.
         CHECK(table[nchans] > table.back());
     }

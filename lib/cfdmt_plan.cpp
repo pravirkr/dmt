@@ -402,18 +402,12 @@ public:
         return cached_lag_correlation(m_mbin, m_taper, max_lag);
     }
 
-    // variance_grid(), cached: the all-live grid per width, and per width
-    // the last masked one (an all-live mask is the all-live grid).
-    std::vector<float>
-    cached_variance_grid(SizeType boxcar_width,
-                         std::span<const uint8_t> live) const {
-        if (boxcar_width == 0) {
-            throw std::invalid_argument("boxcar_width must be greater than 0");
-        }
-        if (!live.empty() && live.size() != m_nchans) {
+    static std::vector<uint8_t> live_mask_key(std::span<const uint8_t> live,
+                                              SizeType nchans) {
+        if (!live.empty() && live.size() != nchans) {
             throw std::invalid_argument(fmt::format(
                 "CohFDMTPlan: live mask has {} entries, expected {} (nchans)",
-                live.size(), m_nchans));
+                live.size(), nchans));
         }
         std::vector<uint8_t> key;
         if (std::ranges::any_of(live, [](uint8_t v) { return v == 0; })) {
@@ -422,7 +416,19 @@ public:
                 return static_cast<uint8_t>(v != 0 ? 1 : 0);
             });
         }
-        auto& cache = m_var_cache;
+        return key;
+    }
+
+    // variance_grid(), cached: the all-live grid per width, and per width
+    // the last masked one (an all-live mask is the all-live grid).
+    std::vector<float>
+    cached_variance_grid(SizeType boxcar_width,
+                         std::span<const uint8_t> live) const {
+        if (boxcar_width == 0) {
+            throw std::invalid_argument("boxcar_width must be greater than 0");
+        }
+        const auto key = live_mask_key(live, m_nchans);
+        auto& cache    = m_var_cache;
         const std::scoped_lock lock(cache.mutex);
         if (key.empty()) {
             auto it = cache.all.find(boxcar_width);
@@ -647,24 +653,13 @@ public:
                               std::span<const uint32_t> row_indices,
                               std::span<const uint8_t> live,
                               std::span<double> out) const {
-        if (!live.empty() && live.size() != m_nchans) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMTPlan: live mask has {} entries, expected {} (nchans)",
-                live.size(), m_nchans));
-        }
+        const auto key   = live_mask_key(live, m_nchans);
         const auto nw    = widths.size();
         const auto nrows = row_indices.size();
         const auto nfine = ndm_fine();
         if (out.size() != nrows * nw) {
             throw std::logic_error(
                 "CohFDMTPlan: fine variance matrix output size mismatch");
-        }
-        std::vector<uint8_t> key;
-        if (std::ranges::any_of(live, [](uint8_t v) { return v == 0; })) {
-            key.resize(live.size());
-            std::ranges::transform(live, key.begin(), [](uint8_t v) {
-                return static_cast<uint8_t>(v != 0 ? 1 : 0);
-            });
         }
         auto& cache = m_var_cache;
         const std::scoped_lock lock(cache.mutex);
@@ -1188,7 +1183,7 @@ private:
         const bool automatic  = c.block_nsamps == 0;
         SizeType limit        = m_max_base_nfft;
         for (;;) {
-            choose_block(novc, lc, l, lead, limit);
+            choose_block(lc, l, lead, limit);
             build_fdmt_plan(delta);
             if (budget == 0 || !automatic) {
                 break;
@@ -1219,7 +1214,7 @@ private:
             // Held below the floor by the budget: name what the floor needs.
             const SizeType have_block = m_block_nsamps;
             const double have         = useful_fraction();
-            choose_block(novc, lc, l, lead, m_nfft_floor);
+            choose_block(lc, l, lead, m_nfft_floor);
             build_fdmt_plan(delta);
             const SizeType floor_bytes = memory_estimate().total();
             throw MemoryBudgetError(
@@ -1293,8 +1288,7 @@ private:
 
     // limit: largest automatic nfft (the memory budget's); an explicit
     // block_nsamps ignores it.
-    void choose_block(
-        SizeType novc, SizeType lc, SizeType l, SizeType lead, SizeType limit) {
+    void choose_block(SizeType lc, SizeType l, SizeType lead, SizeType limit) {
         const auto& c           = m_cfg;
         constexpr SizeType kPad = 8; // 64-byte FFT row alignment in ComplexType
         const SizeType raw_spec =
@@ -1405,7 +1399,6 @@ private:
         static_cast<void>(
             utils::baseband_block_bytes(c.format, m_block_nsamps, c.nsub));
         static_cast<void>(checked_mul(m_nfft, padded_spec, "spectrum bytes"));
-        static_cast<void>(novc);
 
         // Shortest block whose valid output (stride (nfft - g) l, g =
         // ceil((guard + lead) / lc)) is >= 80% of it (nfft l + 2 noverlap).

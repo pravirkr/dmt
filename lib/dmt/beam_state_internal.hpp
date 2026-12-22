@@ -182,6 +182,28 @@ BeamStorage resolve_beam_storage(std::optional<BeamStorage> requested,
                                  Backend backend,
                                  std::string_view engine_name);
 
+/// Base interface for engines that support swappable per-beam streaming state.
+struct BeamStateEngine {
+    virtual ~BeamStateEngine() = default;
+
+    [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual BeamScalars default_beam_scalars() const noexcept {
+        return {};
+    }
+    [[nodiscard]] virtual uint64_t beam_state_layout_hash() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual Stream beam_host_stream() noexcept { return {}; }
+    virtual void validate_beam_scalars(const BeamScalars& /*sc*/) const {}
+    virtual void import_beam_state(const void* /*src*/,
+                                   const BeamScalars& /*sc*/,
+                                   Stream /*s*/) {}
+    virtual void
+    export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
+};
+
 /// Allocate a freshly initialized BeamState (zeroed payload + default scalars).
 BeamState create_beam_state_impl(BeamEngineKind kind,
                                  std::uint64_t layout_id,
@@ -189,8 +211,18 @@ BeamState create_beam_state_impl(BeamEngineKind kind,
                                  const BeamScalars& init_scalars,
                                  std::span<const std::byte> init_aux,
                                  BeamStorage storage,
-                                 int device_id,
-                                 std::string_view engine_name);
+                                 int device_id);
+
+/// Allocate `n` freshly initialized BeamStates.
+std::vector<BeamState>
+create_beam_states_impl(SizeType n,
+                        BeamEngineKind kind,
+                        std::uint64_t layout_id,
+                        SizeType payload_bytes,
+                        const BeamScalars& init_scalars,
+                        std::span<const std::byte> init_aux,
+                        BeamStorage storage,
+                        int device_id);
 
 /// Deserialize and validate a binary checkpoint created by BeamState::save().
 BeamState load_beam_state_impl(std::span<const std::byte> serialized,
@@ -259,6 +291,28 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
+
+/// Run a validated batch of BeamStates through `swapper` if present, or
+/// directly on `compute_stream` (CPU or all-device fast path).
+template <class ImportFn, class ExecFn, class ExportFn>
+inline void run_beam_states(GpuBeamSwapper* swapper,
+                            std::span<BeamState* const> states,
+                            Stream compute_stream,
+                            const ImportFn& import_fn,
+                            const ExecFn& exec_fn,
+                            const ExportFn& export_fn) {
+    if (swapper != nullptr) {
+        swapper->run_batch(states, compute_stream, import_fn, exec_fn,
+                           export_fn);
+    } else {
+        for (SizeType i = 0; i < states.size(); ++i) {
+            auto* st = BeamStateAccess::get(*states[i]);
+            import_fn(st->data_ptr(), *st, compute_stream);
+            exec_fn(i, compute_stream);
+            export_fn(st->data_ptr(), *st, compute_stream);
+        }
+    }
+}
 
 /// Mode latch preventing silent corruption from mixing legacy stateless
 /// calls and external BeamState calls on the same nbeams == 1 engine.

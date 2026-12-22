@@ -186,23 +186,14 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
                          ? static_cast<SizeType>(input.scratch_slot)
                          : static_cast<SizeType>(omp_get_thread_num());
     using Prefix = std::conditional_t<std::is_integral_v<T>, uint64_t, double>;
-    Prefix* prefix       = nullptr;
-    C* carry             = nullptr;
     const SizeType index = (beam * m_rows.size()) + row_idx;
-    if constexpr (std::is_same_v<C, uint32_t>) {
+    Prefix* prefix       = nullptr;
+    if constexpr (std::is_integral_v<T>) {
         prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry32.empty()
-                     ? nullptr
-                     : m_integer_carry32.data() + (index * m_width);
-    } else if constexpr (std::is_integral_v<T>) {
-        prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry.empty()
-                     ? nullptr
-                     : m_integer_carry.data() + (index * m_width);
     } else {
         prefix = m_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_carry.empty() ? nullptr : m_carry.data() + (index * m_width);
     }
+    C* carry             = carry_of<T, C>(index);
     auto* peaks          = m_peaks.data() + (index * m_peak_count);
     const auto& row      = m_rows[row_idx];
     const bool root      = plane.level == m_plan.get_niters();
@@ -224,20 +215,19 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
         const uint64_t first = input.sample_begin;
         prefix[0]            = 0;
         const SizeType cold =
-            first >= lookback ? 0 : lookback - static_cast<SizeType>(first);
+            carry == nullptr
+                ? lookback
+                : (first >= lookback ? 0
+                                     : lookback - static_cast<SizeType>(first));
         for (SizeType j = 0; j < cold; ++j) {
             prefix[j + 1] = prefix[j];
         }
-        if (cold < lookback && carry != nullptr) {
+        if (cold < lookback) {
             auto slot =
                 static_cast<SizeType>((first - (lookback - cold)) % m_width);
             for (SizeType j = cold; j < lookback; ++j) {
                 prefix[j + 1] = prefix[j] + carry[slot];
                 slot          = slot + 1 == m_width ? 0 : slot + 1;
-            }
-        } else if (cold < lookback) {
-            for (SizeType j = cold; j < lookback; ++j) {
-                prefix[j + 1] = prefix[j];
             }
         }
     }
@@ -516,8 +506,7 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
         // Float rows and packed rows under per-call masks (Noise) take
         // the tile's tables; other packed rows the planes'. Mixed tiles go
         // in runs of samples with one table each; otherwise the tile is one
-        // run. The per-sample body stays inline here: moved into a lambda
-        // the scorer ran 35% slower, even forced inline.
+        // run. The per-sample body stays inline to avoid closure overhead.
         constexpr bool kInt = std::is_integral_v<T>;
         const float* thr_row =
             kInt && !Noise ? plane.raw_thresh_lut.data() + (dm * m_filters)

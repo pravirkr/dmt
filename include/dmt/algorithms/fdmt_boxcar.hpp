@@ -107,8 +107,7 @@ struct FDMTBoxcarMemoryEstimate {
  * An instance is not safe for concurrent calls. CPU device calls throw.
  *
  * Memory: max_memory_bytes is the only memory setting (the block length
- * nsamps is the caller's I/O unit and does not change the FDMT's memory,
- * though a CPU kill mask copies the block into budgeted staging;
+ * nsamps is the caller's I/O unit and does not change the FDMT's memory;
  * chunk_nsamps is an expert override, 0 = automatic, and a forced
  * chunk can throw where the automatic one fits). Plan with
  * estimate_memory() (usage, chunk, path and search latency of a budget)
@@ -144,11 +143,9 @@ struct FDMTBoxcarMemoryEstimate {
  * 0 for packed input) and are left out of every row's noise model and
  * packed mean, so S/N stays calibrated on the remaining channels (a pulse
  * scores the S/N of its signal in them). Zeroing channels upstream instead
- * leaves sigma too high by sqrt(N / (N - k)). On the CPU each block is
- * copied to a staging buffer to zero its killed rows (counted in
- * get_memory_usage().staging and the memory budget); on a GPU the
- * transform reads killed rows as zero (one byte per beam and channel, no
- * copy of the block).
+ * leaves sigma too high by sqrt(N / (N - k)). On both CPU and GPU the
+ * transform reads killed rows as zero from a one-byte-per-beam-and-channel
+ * keep-flag table (no copy of the block).
  *
  * Per-call kill mask: execute(waterfall, kill_mask) also takes a mask for that
  * block (same format and convention; nonzero is active). Packed input (CPU and

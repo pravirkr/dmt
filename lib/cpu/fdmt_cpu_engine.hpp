@@ -93,7 +93,6 @@ struct FDMTWorkspace {
     SizeType stride{0};
     SizeType row_bytes{0};   ///< one row of nsamps samples, <= 8 bytes each
     SizeType fused_bytes{0}; ///< one fusion ping-pong buffer
-    int nthreads{1};
 
     [[nodiscard]] std::byte* slice(SizeType tid) const noexcept {
         return base + (tid * stride);
@@ -377,6 +376,9 @@ public:
                            detail::BeamScalars& sc,
                            Stream s) const override;
 
+    [[nodiscard]] std::span<std::byte> tree_ring_bytes() noexcept;
+    [[nodiscard]] std::span<const std::byte> tree_ring_bytes() const noexcept;
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return Backend::kCPU;
@@ -649,7 +651,7 @@ private:
     // Automatic fusion depth (kFDMTAutoFuse): the deepest depth whose two
     // per-thread scratch buffers fit max(kFuseBudgetTotal / nthreads,
     // kFuseBudgetPerThread) -- determined by plan and thread count only.
-    // Valid mode fuses in time tiles instead (initialise_fused_tiled): the
+    // Valid mode fuses in time tiles instead (initialise_fused_tiled_beam): the
     // deepest depth whose mean per-group working set (fused_tile_working_set)
     // over kFuseDepthTile samples fits kFuseTileBudget with at least
     // kFuseGroupsPerThread groups per thread; tile length stays kFuseTile
@@ -778,9 +780,6 @@ private:
     [[nodiscard]] double fused_tile_working_set(SizeType fuse,
                                                 SizeType tile) const noexcept;
 
-    // Tile length for valid-mode fusion: kFuseTile, capped at the chunk.
-    [[nodiscard]] SizeType fuse_tile_for(SizeType fuse) const noexcept;
-
     // kFDMTAutoFuse (see kFuseBudgetTotal and kFuseTileBudget).
     [[nodiscard]] SizeType auto_fuse_levels() const noexcept;
 
@@ -793,7 +792,6 @@ private:
      * group's rows (a few rows per channel) stay cache-resident, removing
      * the main-memory write + read of every intermediate level.
      */
-    void initialise_fused(SizeType fuse);
     void initialise_fused_beam(SizeType fuse,
                                SizeType b,
                                SizeType slot,
@@ -827,7 +825,6 @@ private:
                              SizeType n,
                              SizeType slot) noexcept;
 
-    void initialise_fused_tiled(SizeType fuse);
     void initialise_fused_tiled_beam(SizeType fuse,
                                      SizeType b,
                                      SizeType slot,
@@ -872,7 +869,7 @@ private:
                            SizeType slot,
                            int inner_threads);
 
-    void execute_iter(SizeType i_iter, bool regular_only = false);
+    void execute_iter(SizeType i_iter);
 
 }; // End FDMTCpuEngine definition
 

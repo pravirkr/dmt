@@ -243,12 +243,8 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
 
     if (host_order.empty()) {
         // Fast path: all kDevice (or zero-byte payload). No copy_stream needed.
-        for (SizeType i = 0; i < n; ++i) {
-            auto* st = BeamStateAccess::get(*states[i]);
-            import_fn(st->data_ptr(), *st, compute_stream);
-            exec_fn(i, compute_stream);
-            export_fn(st->data_ptr(), *st, compute_stream);
-        }
+        run_beam_states(nullptr, states, compute_stream, import_fn, exec_fn,
+                        export_fn);
         return;
     }
 

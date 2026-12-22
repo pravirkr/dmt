@@ -15,6 +15,7 @@
 
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/dm_utils.hpp"
+#include "dmt/plan_hasher.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -57,31 +58,20 @@ inline constexpr uint16_t kDDMTHistVersion      = 1U;
 
 [[nodiscard]] inline uint64_t ddmt_history_hash(const plans::DDMTPlan& plan,
                                                 SizeType nbeams) noexcept {
-    auto mix = [](uint64_t x) noexcept {
-        x ^= x >> 30U;
-        x *= 0xBF58476D1CE4E5B9ULL;
-        x ^= x >> 27U;
-        x *= 0x94D049BB133111EBULL;
-        x ^= x >> 31U;
-        return x;
-    };
-    uint64_t h = 0x9E3779B97F4A7C15ULL;
-    auto add   = [&](uint64_t v) noexcept {
-        h = mix(h ^ (v + 0x9E3779B97F4A7C15ULL));
-    };
+    PlanHasher h;
     const auto max_delay = plan.get_max_delay();
     const auto nbits     = plan.get_nbits();
-    add(nbeams);
-    add(plan.get_nchans());
-    add(nbits);
-    add(max_delay);
-    add(plan.get_time_offset());
-    add(ddmt_history_row_bytes(max_delay, nbits));
-    add(std::bit_cast<uint32_t>(plan.get_f_min()));
-    add(std::bit_cast<uint32_t>(plan.get_f_max()));
-    add(std::bit_cast<uint32_t>(plan.get_f_ref()));
-    add(std::bit_cast<uint32_t>(plan.get_tsamp()));
-    return h;
+    h.add(nbeams);
+    h.add(plan.get_nchans());
+    h.add(nbits);
+    h.add(max_delay);
+    h.add(plan.get_time_offset());
+    h.add(ddmt_history_row_bytes(max_delay, nbits));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_min()));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_max()));
+    h.add(std::bit_cast<uint32_t>(plan.get_f_ref()));
+    h.add(std::bit_cast<uint32_t>(plan.get_tsamp()));
+    return h.h;
 }
 
 inline std::array<uint16_t, kDDMTHistHeaderFloats> pack_ddmt_history_words(

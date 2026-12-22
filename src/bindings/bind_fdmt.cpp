@@ -260,7 +260,6 @@ py::object fdmt_execute_host(Engine& eng,
                              const std::optional<py::array>& out,
                              std::optional<SizeType> n_tail = std::nullopt,
                              BeamState* state               = nullptr) {
-    const auto& plan         = eng.get_plan();
     const std::string_view m = n_tail.has_value() ? "execute_tail" : "execute";
     const std::string what   = fmt::format("{}.{}", name, m);
     if (nbits.has_value()) {
@@ -269,10 +268,8 @@ py::object fdmt_execute_host(Engine& eng,
         check_packed_waterfall(eng, what, packed, *nbits);
         const std::span<const uint8_t> in_span(packed.data(), packed.size());
         return fdmt_execute_to_array(
-            eng, name, packed.ndim() == 3, static_cast<SizeType>(packed.size()),
-            eng.get_nbeams() * plan.get_nchans() *
-                packed_bytes(plan.get_nsamps(), *nbits),
-            in_span.data(), in_span.size_bytes(), out,
+            eng, name, packed.ndim() == 3, in_span.data(), in_span.size_bytes(),
+            out,
             [&](std::span<float> dmt) {
                 if (n_tail.has_value()) {
                     if (state != nullptr) {
@@ -291,10 +288,8 @@ py::object fdmt_execute_host(Engine& eng,
     const auto waterfall = require_float_waterfall(eng, what, waterfall_obj);
     const std::span<const float> in_span(waterfall.data(), waterfall.size());
     return fdmt_execute_to_array(
-        eng, name, waterfall.ndim() == 3,
-        static_cast<SizeType>(waterfall.size()),
-        eng.get_nbeams() * plan.get_nchans() * plan.get_nsamps(),
-        in_span.data(), in_span.size_bytes(), out,
+        eng, name, waterfall.ndim() == 3, in_span.data(), in_span.size_bytes(),
+        out,
         [&](std::span<float> dmt) {
             if (n_tail.has_value()) {
                 if (state != nullptr) {
@@ -317,15 +312,12 @@ py::object fdmt_execute_batch_host(Engine& eng,
                                    const py::array& waterfalls_obj,
                                    const py::sequence& states_seq,
                                    std::optional<SizeType> nbits,
-                                   const std::optional<py::array>& out) {
-    const std::string what = fmt::format("{}.execute_batch", name);
-    auto ex                = extract_beam_states(states_seq, what);
-    const SizeType n       = ex.ptrs.size();
-    const auto& plan       = eng.get_plan();
-    const SizeType nchans  = plan.get_nchans();
-    const SizeType row     = nbits.has_value()
-                                 ? packed_bytes(plan.get_nsamps(), *nbits)
-                                 : plan.get_nsamps();
+                                   const std::optional<py::array>& out,
+                                   bool time_major = false) {
+    const std::string_view method =
+        time_major ? "execute_batch_time_major" : "execute_batch";
+    const std::string what = fmt::format("{}.{}", name, method);
+    const char* arg_name   = time_major ? "filterbanks_packed" : "waterfalls";
     if (nbits.has_value()) {
         static_cast<void>(
             require_contiguous_array<uint8_t>(waterfalls_obj, what, "uint8"));
@@ -333,20 +325,29 @@ py::object fdmt_execute_batch_host(Engine& eng,
         static_cast<void>(
             require_contiguous_array<float>(waterfalls_obj, what, "float32"));
     }
+    auto ex             = extract_beam_states(states_seq, what);
+    const SizeType n    = ex.ptrs.size();
+    const auto& plan    = eng.get_plan();
+    const SizeType dim1 = time_major ? plan.get_nsamps() : plan.get_nchans();
+    const SizeType dim2 =
+        time_major
+            ? packed_bytes(plan.get_nchans(), *nbits)
+            : (nbits.has_value() ? packed_bytes(plan.get_nsamps(), *nbits)
+                                 : plan.get_nsamps());
     if (waterfalls_obj.ndim() != 3 ||
         std::cmp_not_equal(waterfalls_obj.shape(0), n) ||
-        std::cmp_not_equal(waterfalls_obj.shape(1), nchans) ||
-        std::cmp_not_equal(waterfalls_obj.shape(2), row)) {
+        std::cmp_not_equal(waterfalls_obj.shape(1), dim1) ||
+        std::cmp_not_equal(waterfalls_obj.shape(2), dim2)) {
         throw std::invalid_argument(
-            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
-                        nchans, row));
+            fmt::format("{}: {} must have shape ({}, {}, {})", what, arg_name,
+                        n, dim1, dim2));
     }
     const auto ndms       = static_cast<py::ssize_t>(plan.get_dmt_ndms());
     const auto dmt_ns     = static_cast<py::ssize_t>(plan.get_dmt_nsamps());
     const auto buf_size   = static_cast<py::ssize_t>(plan.get_dmt_size());
     const SizeType needed = n * plan.get_dmt_size();
     auto dmt = float_output_buffer(needed, name, "len(states) * plan.dmt_size",
-                                   out, "execute_batch");
+                                   out, method);
     const std::span<float> dmt_span(dmt.mutable_data(), needed);
     const SizeType in_bytes = static_cast<SizeType>(waterfalls_obj.size()) *
                               static_cast<SizeType>(waterfalls_obj.itemsize());
@@ -355,11 +356,19 @@ py::object fdmt_execute_batch_host(Engine& eng,
     {
         const py::gil_scoped_release release;
         if (nbits.has_value()) {
-            eng.execute_batch(
-                std::span<const uint8_t>(
-                    static_cast<const uint8_t*>(waterfalls_obj.data()),
-                    static_cast<SizeType>(waterfalls_obj.size())),
-                *nbits, dmt_span, ex.ptrs);
+            const std::span<const uint8_t> in_span(
+                static_cast<const uint8_t*>(waterfalls_obj.data()),
+                static_cast<SizeType>(waterfalls_obj.size()));
+            if constexpr (std::is_same_v<Engine, FDMTFFT>) {
+                if (time_major) {
+                    eng.execute_batch_time_major(in_span, *nbits, dmt_span,
+                                                 ex.ptrs);
+                } else {
+                    eng.execute_batch(in_span, *nbits, dmt_span, ex.ptrs);
+                }
+            } else {
+                eng.execute_batch(in_span, *nbits, dmt_span, ex.ptrs);
+            }
         } else {
             eng.execute_batch(
                 std::span<const float>(
@@ -381,27 +390,30 @@ py::object fdmt_execute_batch_device(Engine& eng,
                                      const py::sequence& states_seq,
                                      std::optional<SizeType> nbits,
                                      const py::object& out,
-                                     const py::object& stream) {
+                                     const py::object& stream,
+                                     bool time_major = false) {
+    const char* arg_name = time_major ? "filterbanks_packed" : "waterfalls";
     const DeviceCall call =
         device_call(what, eng.backend(), eng.device(), waterfalls, stream);
-    auto ex               = extract_beam_states(states_seq, what);
-    const SizeType n      = ex.ptrs.size();
-    const auto& plan      = eng.get_plan();
-    const SizeType nchans = plan.get_nchans();
-    const SizeType row    = nbits.has_value()
-                                ? packed_bytes(plan.get_nsamps(), *nbits)
-                                : plan.get_nsamps();
-    auto input =
-        nbits.has_value()
-            ? call.consume<uint8_t>(waterfalls.obj, "waterfalls", false)
-            : call.consume<float>(waterfalls.obj, "waterfalls", false);
+    auto ex             = extract_beam_states(states_seq, what);
+    const SizeType n    = ex.ptrs.size();
+    const auto& plan    = eng.get_plan();
+    const SizeType dim1 = time_major ? plan.get_nsamps() : plan.get_nchans();
+    const SizeType dim2 =
+        time_major
+            ? packed_bytes(plan.get_nchans(), *nbits)
+            : (nbits.has_value() ? packed_bytes(plan.get_nsamps(), *nbits)
+                                 : plan.get_nsamps());
+    auto input = nbits.has_value()
+                     ? call.consume<uint8_t>(waterfalls.obj, arg_name, false)
+                     : call.consume<float>(waterfalls.obj, arg_name, false);
     const auto& dl = input.tensor();
     if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
-        std::cmp_not_equal(dl.shape[1], nchans) ||
-        std::cmp_not_equal(dl.shape[2], row)) {
+        std::cmp_not_equal(dl.shape[1], dim1) ||
+        std::cmp_not_equal(dl.shape[2], dim2)) {
         throw std::invalid_argument(
-            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
-                        nchans, row));
+            fmt::format("{}: {} must have shape ({}, {}, {})", what, arg_name,
+                        n, dim1, dim2));
     }
     auto result =
         device_output<float>(call, waterfalls.obj, out,
@@ -410,9 +422,20 @@ py::object fdmt_execute_batch_device(Engine& eng,
     {
         const py::gil_scoped_release release;
         if (nbits.has_value()) {
-            eng.execute_batch(call.span<const uint8_t>(input), *nbits,
-                              call.span<float>(result.tensor), ex.ptrs,
-                              call.native_stream());
+            const auto in_span  = call.span<const uint8_t>(input);
+            const auto out_span = call.span<float>(result.tensor);
+            if constexpr (std::is_same_v<Engine, FDMTFFT>) {
+                if (time_major) {
+                    eng.execute_batch_time_major(in_span, *nbits, out_span,
+                                                 ex.ptrs, call.native_stream());
+                } else {
+                    eng.execute_batch(in_span, *nbits, out_span, ex.ptrs,
+                                      call.native_stream());
+                }
+            } else {
+                eng.execute_batch(in_span, *nbits, out_span, ex.ptrs,
+                                  call.native_stream());
+            }
         } else {
             eng.execute_batch(call.span<const float>(input),
                               call.span<float>(result.tensor), ex.ptrs,
@@ -1976,11 +1999,8 @@ void bind_fdmt(py::module_& mod) {
                 const std::span<const uint8_t> in_span(packed.data(),
                                                        packed.size());
                 return fdmt_execute_to_array(
-                    fdmt, "FDMTFFT", packed.ndim() == 3,
-                    static_cast<SizeType>(packed.size()),
-                    fdmt.get_nbeams() * fdmt.get_plan().get_nsamps() *
-                        packed_bytes(fdmt.get_plan().get_nchans(), nbits),
-                    in_span.data(), in_span.size_bytes(), out,
+                    fdmt, "FDMTFFT", packed.ndim() == 3, in_span.data(),
+                    in_span.size_bytes(), out,
                     [&](std::span<float> dmt) {
                         if (state != nullptr) {
                             fdmt.execute_time_major(in_span, nbits, dmt,
@@ -2130,45 +2150,9 @@ void bind_fdmt(py::module_& mod) {
             [](FDMTFFT& fdmt, const py::array& fb_obj,
                const py::sequence& states_seq, SizeType nbits,
                const std::optional<py::array>& out) -> py::object {
-                const auto fb = require_contiguous_array<uint8_t>(
-                    fb_obj, "FDMTFFT.execute_batch_time_major", "uint8");
-                auto ex = extract_beam_states(
-                    states_seq, "FDMTFFT.execute_batch_time_major");
-                const SizeType n      = ex.ptrs.size();
-                const auto& plan      = fdmt.get_plan();
-                const SizeType sbytes = packed_bytes(plan.get_nchans(), nbits);
-                if (fb.ndim() != 3 || std::cmp_not_equal(fb.shape(0), n) ||
-                    std::cmp_not_equal(fb.shape(1), plan.get_nsamps()) ||
-                    std::cmp_not_equal(fb.shape(2), sbytes)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTFFT.execute_batch_time_major: filterbanks_packed "
-                        "must have shape ({}, {}, {})",
-                        n, plan.get_nsamps(), sbytes));
-                }
-                const auto ndms = static_cast<py::ssize_t>(plan.get_dmt_ndms());
-                const auto dmt_ns =
-                    static_cast<py::ssize_t>(plan.get_dmt_nsamps());
-                const auto buf_size =
-                    static_cast<py::ssize_t>(plan.get_dmt_size());
-                const SizeType needed = n * plan.get_dmt_size();
-                auto dmt = float_output_buffer(needed, "FDMTFFT",
-                                               "len(states) * plan.dmt_size",
-                                               out, "execute_batch_time_major");
-                const std::span<const uint8_t> in_span(fb.data(), fb.size());
-                const std::span<float> dmt_span(dmt.mutable_data(), needed);
-                check_disjoint_bytes(in_span.data(), in_span.size_bytes(),
-                                     dmt_span.data(), dmt_span.size_bytes(),
-                                     "FDMTFFT.execute_batch_time_major");
-                {
-                    const py::gil_scoped_release release;
-                    fdmt.execute_batch_time_major(in_span, nbits, dmt_span,
-                                                  ex.ptrs);
-                }
-                const auto fsize = static_cast<py::ssize_t>(sizeof(float));
-                return py::array_t<float>(
-                    {static_cast<py::ssize_t>(n), ndms, dmt_ns},
-                    {buf_size * fsize, dmt_ns * fsize, fsize},
-                    dmt.mutable_data(), dmt);
+                return fdmt_execute_batch_host(fdmt, "FDMTFFT", fb_obj,
+                                               states_seq, nbits, out,
+                                               /*time_major=*/true);
             },
             py::arg("filterbanks_packed").noconvert(), py::arg("states"),
             py::kw_only(), py::arg("nbits"), py::arg("out") = py::none(),
@@ -2179,37 +2163,9 @@ void bind_fdmt(py::module_& mod) {
             [](FDMTFFT& fdmt, const DeviceArray& fb,
                const py::sequence& states_seq, SizeType nbits,
                const py::object& out, const py::object& stream) {
-                const DeviceCall call =
-                    device_call("FDMTFFT.execute_batch_time_major",
-                                fdmt.backend(), fdmt.device(), fb, stream);
-                auto ex = extract_beam_states(
-                    states_seq, "FDMTFFT.execute_batch_time_major");
-                const SizeType n      = ex.ptrs.size();
-                const auto& plan      = fdmt.get_plan();
-                const SizeType sbytes = packed_bytes(plan.get_nchans(), nbits);
-                auto input =
-                    call.consume<uint8_t>(fb.obj, "filterbanks_packed", false);
-                const auto& dl = input.tensor();
-                if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
-                    std::cmp_not_equal(dl.shape[1], plan.get_nsamps()) ||
-                    std::cmp_not_equal(dl.shape[2], sbytes)) {
-                    throw std::invalid_argument(fmt::format(
-                        "FDMTFFT.execute_batch_time_major: filterbanks_packed "
-                        "must have shape ({}, {}, {})",
-                        n, plan.get_nsamps(), sbytes));
-                }
-                auto result = device_output<float>(
-                    call, fb.obj, out,
-                    {n, plan.get_dmt_ndms(), plan.get_dmt_nsamps()});
-                check_disjoint_device(input, result.tensor, call.what);
-                {
-                    const py::gil_scoped_release release;
-                    fdmt.execute_batch_time_major(
-                        call.span<const uint8_t>(input), nbits,
-                        call.span<float>(result.tensor), ex.ptrs,
-                        call.native_stream());
-                }
-                return result.array;
+                return fdmt_execute_batch_device(
+                    fdmt, "FDMTFFT.execute_batch_time_major", fb, states_seq,
+                    nbits, out, stream, /*time_major=*/true);
             },
             py::arg("filterbanks_packed"), py::arg("states"), py::kw_only(),
             py::arg("nbits"), py::arg("out") = py::none(),

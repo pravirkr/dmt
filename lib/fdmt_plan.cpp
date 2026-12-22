@@ -252,9 +252,6 @@ void FDMTPlan::Impl::smearing_row(SizeType level,
 std::vector<float> FDMTPlan::Impl::get_smearing_grid_final() const {
     const auto ndms = get_dmt_ndms();
     std::vector<float> smearing_grid(ndms * m_nchans, 0.0F);
-    if (m_niters == 0 || m_nchans == 0) {
-        return smearing_grid;
-    }
     for (SizeType i_dm = 0; i_dm < ndms; ++i_dm) {
         smearing_row(
             m_niters, i_dm,
@@ -264,7 +261,7 @@ std::vector<float> FDMTPlan::Impl::get_smearing_grid_final() const {
 }
 
 SizeType FDMTPlan::Impl::get_startup_samples() const {
-    if (m_niters == 0 || m_nchans == 0 || get_dmt_ndms() == 0) {
+    if (get_dmt_ndms() == 0) {
         return 0;
     }
     // Exact bottom-up signed max-plus DP matching trace_dm() in O(sum ncoords).
@@ -321,9 +318,6 @@ SizeType FDMTPlan::Impl::get_startup_samples() const {
 
 std::vector<IndexType> FDMTPlan::Impl::trace_dm(SizeType dm_idx) const {
     std::vector<IndexType> shifts(m_nchans, 0);
-    if (m_niters == 0 || m_nchans == 0) {
-        return shifts;
-    }
     const auto ndms = get_dmt_ndms();
     if (dm_idx >= ndms) {
         throw std::out_of_range("dm_idx " + std::to_string(dm_idx) +
@@ -715,7 +709,5 @@ std::vector<ComplexType> FDMTPlan::get_fft_phasor_table() const {
 std::string FDMTPlan::summary(std::string_view prefix) const {
     return m_impl->summary(prefix);
 }
-
-// --- Definitions for DDMTPlan ---
 
 } // namespace dmt::plans

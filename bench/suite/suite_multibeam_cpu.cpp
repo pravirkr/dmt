@@ -26,78 +26,19 @@
 namespace dmt::bench_suite {
 namespace {
 
-SizeType multibeam_nbits() {
-    const char* env = std::getenv("DMT_BENCH_MULTIBEAM_NBITS"); // NOLINT
-    if (env != nullptr && *env != '\0') {
-        return static_cast<SizeType>(std::stoull(env));
-    }
-    return SizeType{4};
-}
-
-BoxcarConfig make_mb_config(SizeType input_nbits) {
-    float mean  = 0.0F;
-    float sigma = 1.0F;
-    if (input_nbits == 8) {
-        mean  = 127.0F;
-        sigma = 12.0F;
-    } else if (input_nbits == 4) {
-        mean  = 7.0F;
-        sigma = 2.0F;
-    }
-    return BoxcarConfig{.max_boxcar    = max_boxcar_100ms(),
-                        .wtsp          = kRtWtsp,
-                        .detect_thresh = 6.0F,
-                        .noise_sigma   = sigma,
-                        .peak_mode = PeakFindingMode::kContiguousPeakPerWidth,
-                        .max_candidates   = 131072,
-                        .max_cands_per_dm = 4096,
-                        .skip_cold_prefix = true,
-                        .input_nbits      = input_nbits,
-                        .input_mean       = mean,
-                        .use_trapezoid    = false,
-                        .overflow_policy  = OverflowPolicy::kDropNew,
-                        .screen_mode      = BoxcarScreenMode::kAuto};
-}
-
 std::vector<uint8_t> make_cpu_packed_slab(SizeType nbeams,
                                           SizeType nchans,
                                           SizeType block,
                                           SizeType nbits) {
     const SizeType row_bytes = ((block * nbits) + 7) / 8;
     const SizeType per_beam  = nchans * row_bytes;
-    std::vector<uint8_t> one_beam(per_beam);
-    std::mt19937 random(42);
-    std::normal_distribution<float> noise;
-    if (nbits == 4) {
-        for (auto& x : one_beam) {
-            const auto lo = static_cast<uint8_t>(std::clamp(
-                std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
-            const auto hi = static_cast<uint8_t>(std::clamp(
-                std::round(7.0F + 2.0F * noise(random)), 0.0F, 15.0F));
-            x             = static_cast<uint8_t>(lo | (hi << 4U));
-        }
-    } else {
-        for (auto& x : one_beam) {
-            x = static_cast<uint8_t>(std::clamp(
-                std::round(127.0F + 12.0F * noise(random)), 0.0F, 255.0F));
-        }
-    }
+    const auto one_beam      = make_cpu_packed_noise(per_beam, nbits);
     std::vector<uint8_t> slab(nbeams * per_beam);
     for (SizeType b = 0; b < nbeams; ++b) {
         std::copy(one_beam.begin(), one_beam.end(),
                   slab.begin() + static_cast<std::ptrdiff_t>(b * per_beam));
     }
     return slab;
-}
-
-uint64_t cpu_warmup_samples(std::span<const plans::BoxcarPlanePlan> planes) {
-    uint64_t warmup = 1;
-    for (const auto& plane : planes) {
-        for (const auto support : plane.warmup_samples) {
-            warmup = std::max(warmup, support + plane.widths.back() - 1);
-        }
-    }
-    return warmup;
 }
 
 void bench_multibeam_cpu(benchmark::State& state,
@@ -113,7 +54,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     const Point point{Sweep::kNdms, cfg.nsamps_ref, cfg.dm_max_ref,
                       input_nbits};
     auto plan         = make_plan(point, subband_depth);
-    const auto config = make_mb_config(input_nbits);
+    const auto config = make_suite_boxcar_config(kRtWtsp, input_nbits, 4096);
 
     const SizeType engine_nbeams = use_beam_state ? SizeType{1} : nbeams;
     std::unique_ptr<algorithms::FDMTBoxcar> search;
@@ -163,7 +104,7 @@ void bench_multibeam_cpu(benchmark::State& state,
         }
     };
 
-    const uint64_t warmup = cpu_warmup_samples(search->get_search_plans());
+    const uint64_t warmup = boxcar_warmup_samples(search->get_search_plans());
     for (uint64_t filled = 0; filled < warmup; filled += cfg.nsamps_ref) {
         run_once();
     }

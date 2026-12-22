@@ -101,7 +101,6 @@ public:
     /// The packed search, input as search_float().
     template <typename Source>
     void search_packed(const Source& chunk_at,
-                       SizeType nbits,
                        detail::FDMTSearchSink& sink,
                        Stream queue);
 
@@ -203,10 +202,10 @@ public:
                  std::span<float> dmt_h) override;
 
     // Host-memory execute() staging: device copies of the input and of the
-    // (nbeams * dmt_size) output, allocated on the first host call inside
-    // max_memory_bytes (with free-memory precheck) and reused, so steady-state
-    // host calls allocate nothing (device-memory callers never pay for them).
-    // Transfers and the block's kernels run on m_host.stream().
+    // (nbeams * dmt_size) output, allocated lazily on the first host call
+    // outside max_memory_bytes (with free-memory precheck) and reused, so
+    // steady-state host calls allocate nothing (device-memory callers never
+    // pay for them). Transfers and the block's kernels run on m_host.stream().
     void
     ensure_host_staging(SizeType wf_bytes, SizeType dmt_elems, bool packed);
 
@@ -494,7 +493,6 @@ private:
     SizeType m_ring_low_base{0};
     SizeType m_ring_low_size{0};
     SizeType m_ring_high_orig_base{0};
-    SizeType m_ring_high_size{0};
     bool m_full_tree_ring{false};
     std::vector<SizeType> m_level_max_extra;
     bool m_parity{false};
@@ -609,7 +607,8 @@ private:
     SizeType m_direct_nbits{0};
     // Stream position until which the direct float input window/ring may still
     // contain non-packed float history (negative/fractional/>65535); packed
-    // direct chunks stay on double running sums until m_chunk_pos reaches this.
+    // direct chunks stay on DirectFloat2 running sums until m_chunk_pos
+    // reaches this.
     uint64_t m_direct_f32_until{0};
     bool m_direct_f32_dirty{false};
     bool m_direct_f32_has_nonpacked{false};
@@ -1360,6 +1359,44 @@ private:
     /// counters (shared by `reset_history()` and `reset_search_history()`).
     void zero_history(cudaStream_t stream, bool throw_on_error);
 
+    template <typename F> void for_each_beam(const F& fn) {
+        const StreamCursors saved   = save_cursors();
+        StreamCursors final_cursors = saved;
+        for (SizeType beam = 0; beam < m_nbeams; ++beam) {
+            restore_cursors(saved);
+            m_active_beam = beam;
+            m_exec_beams  = 1;
+            fn(beam);
+            if (beam == 0) {
+                final_cursors = save_cursors();
+            }
+        }
+        m_active_beam = 0;
+        restore_cursors(final_cursors);
+    }
+
+    template <typename Fn> void with_mode_smear(Fn&& fn) const {
+        const auto dispatch_smear = [&](auto mode_tag) {
+            if (m_use_box_smearing) {
+                fn(mode_tag, std::true_type{});
+            } else {
+                fn(mode_tag, std::false_type{});
+            }
+        };
+        using Full  = std::integral_constant<FDMTMode, FDMTMode::kFull>;
+        using Roll  = std::integral_constant<FDMTMode, FDMTMode::kRoll>;
+        using Valid = std::integral_constant<FDMTMode, FDMTMode::kValid>;
+        if (m_mode == FDMTMode::kFull) {
+            dispatch_smear(Full{});
+        } else if (m_mode == FDMTMode::kRoll) {
+            dispatch_smear(Roll{});
+        } else {
+            dispatch_smear(Valid{});
+        }
+    }
+
+    template <typename Fn> void for_each_fused_kernel(Fn&& fn) const;
+
     /// Single launch helper for `kernel_execute_iter` across all FDMT paths.
     /// Returns true when the ring advance was fused into the merge kernel.
     template <FDMTMode Mode,
@@ -1392,20 +1429,10 @@ private:
                         std::min(count, kMaxGridY), nbeams);
         gpu_utils::check_kernel_launch_params(grid, block);
         const bool fuse_ring = allow_fuse_ring && grid.x == 1;
-        if constexpr (Mode == FDMTMode::kValid) {
-            kernel_execute_iter<Mode, TIn, TOut, THist>
-                <<<grid, block, 0, stream>>>(
-                    in_ptr, out_ptr, sums, copies, hist_ptr, nsamps, nsum,
-                    ncopy, in_beam_stride, out_beam_stride, hist_stride,
-                    hist_base, hist_ring, int_unit, active, fuse_ring,
-                    skew_stride);
-        } else {
-            kernel_execute_iter<Mode, TIn, TOut, THist>
-                <<<grid, block, 0, stream>>>(
-                    in_ptr, out_ptr, sums, copies, hist_ptr, nsamps, nsum,
-                    ncopy, in_beam_stride, out_beam_stride, hist_stride,
-                    hist_base, hist_ring, int_unit, active);
-        }
+        kernel_execute_iter<Mode, TIn, TOut, THist><<<grid, block, 0, stream>>>(
+            in_ptr, out_ptr, sums, copies, hist_ptr, nsamps, nsum, ncopy,
+            in_beam_stride, out_beam_stride, hist_stride, hist_base, hist_ring,
+            int_unit, active, fuse_ring, skew_stride);
         return fuse_ring;
     }
 

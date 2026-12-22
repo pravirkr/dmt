@@ -140,35 +140,6 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
     return static_cast<SizeType>(offset);
 }
 
-std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
-                                           SizeType nchans,
-                                           float f_min,
-                                           double df,
-                                           float tsamp,
-                                           double f_ref) {
-    const auto offset =
-        generate_delay_offset(dm_arr, nchans, f_min, df, tsamp, f_ref);
-    const auto ndm = dm_arr.size();
-    std::vector<double> rate(nchans);
-    for (SizeType c = 0; c < nchans; ++c) {
-        rate[c] = delay_rate(c, f_min, df, tsamp, f_ref);
-    }
-    std::vector<SizeType> delay_table(nchans * ndm);
-    for (SizeType idm = 0; idm < ndm; ++idm) {
-        const auto dm = static_cast<double>(dm_arr[idm]);
-        for (SizeType c = 0; c < nchans; ++c) {
-            // A channel's sample for f_ref arrival time t is t + delay; the
-            // table holds offset + delay, >= 0 because offset is the
-            // ceiling of the most negative delay.
-            const double total =
-                static_cast<double>(offset) + std::nearbyint(dm * rate[c]);
-            check_size(total, dm);
-            delay_table[(idm * nchans) + c] = static_cast<SizeType>(total);
-        }
-    }
-    return delay_table;
-}
-
 std::vector<double> generate_delay_rates(
     SizeType nchans, float f_min, double df, float tsamp, double f_ref) {
     check_band(nchans, f_min, df, tsamp, f_ref);
