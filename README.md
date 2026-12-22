@@ -160,7 +160,7 @@ preset is a typical L-band survey setup: 4096 channels at 856–1712 MHz and
 
 Every engine runs faster than real time on both backends. On float32 input,
 FDMT is the fastest on both backends, at 68× real time on 8 CPU threads
-(23× faster than brute-force DDMT) and 416× on the RTX 6000 Ada (6.9× faster
+(23× faster than brute-force DDMT) and 417× on the RTX 6000 Ada (6.9× faster
 than DDMT). Sweeps over DM range,
 block length and input width, the other presets (including the 6656-channel
 Parkes UWL search within a 10 GiB memory budget), and CohFDMT are on the

@@ -213,20 +213,20 @@ search computes levels 0–3 directly from integer running sums and, where the
 plan allows, sums the upper levels' rows straight from a lower level (the
 direct top of the float transform, see the performance guide), all in exact
 integers. 8-bit input is faster than float32 on the GPU at full band
-(0.89–0.96× of the float32 search time at subband depth 0 across the three
-presets, 0.97–1.05× across subband depths 1–3; boxcar suite). 4-bit input is
+(0.87–0.96× of the float32 search time at subband depth 0 across the three
+presets, 0.93–1.05× across subband depths 1–3; boxcar suite). 4-bit input is
 faster than both float32 and 8-bit on the GPU across every preset and depth
-(0.75–0.96× of float32 at depth 0: 40.5 ms / 495× real time on
-`meerkat_lband`, 23.1 ms / 647× on `cryopaf_lband`, 36.3 ms / 463× on
-`cryopaf_low`; 0.87–0.95× at depth 3, 235–252× real time) and halves the
+(0.74–0.96× of float32 at depth 0: 41.3 ms / 486× real time on
+`meerkat_lband`, 22.6 ms / 660× on `cryopaf_lband`, 36.2 ms / 463× on
+`cryopaf_low`; 0.86–0.95× at depth 3, 235–252× real time) and halves the
 input buffer relative to 8-bit, because tighter 4-bit value bounds keep more
 intermediate tree levels in `uint8`/`uint16`. On 8 CPU threads, the packed
 search fuses its first tree levels (with `uint16` low levels where bounds
-fit): 8-bit takes 1.00–1.01× the float32 time on `meerkat_lband` and
+fit): 8-bit takes 0.98–1.00× the float32 time on `meerkat_lband` and
 `cryopaf_lband` at depth 0 and 4-bit matches or beats float32 across depths
-0–3 (0.94–0.99×); on `cryopaf_low`, both 8-bit and 4-bit switch to the
-compact skewed path, cutting memory from 1.44 to 0.59–0.60 GiB at 1.97× the
-float32 time (629–633 ms vs 320 ms at depth 0).
+0–3 (0.92–1.00×); on `cryopaf_low`, both 8-bit and 4-bit switch to the
+compact skewed path, cutting memory from 1.44 to 0.59–0.60 GiB at 1.98–2.00×
+the float32 time (646–651 ms vs 326 ms at depth 0).
 
 ## Running a search
 
@@ -762,26 +762,26 @@ point):
 
 | preset, backend (DM 0–3000) | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 (`sb:0`) | `FDMTBoxcar`, wtsp 1.0 (`sb:0`) | `FDMTBoxcar`, wtsp 1.5 (`sb:3`) |
 | :--- | ---: | ---: | ---: | ---: |
-| `meerkat_lband` (9158 trials), GPU | 48.8 ms | 54.1 ms (13 widths) | 56.4 ms (163 widths) | 98.3 ms |
-| `cryopaf_lband` (4192 trials), GPU | 25.2 ms | 28.1 ms (14 widths) | 29.3 ms (219 widths) | 69.4 ms |
+| `meerkat_lband` (9158 trials), GPU | 48.8 ms | 55.6 ms (13 widths) | 57.2 ms (163 widths) | 99.4 ms |
+| `cryopaf_lband` (4192 trials), GPU | 25.3 ms | 28.4 ms (14 widths) | 29.4 ms (219 widths) | 69.0 ms |
 | `cryopaf_low` (2803 trials), GPU | 36.8 ms | 38.0 ms (13 widths) | 38.9 ms (195 widths) | 69.8 ms |
-| `meerkat_lband`, CPU | 294 ms | 311 ms | 317 ms | 569 ms |
-| `cryopaf_lband`, CPU | 139 ms | 145 ms | 177 ms | 280 ms |
-| `cryopaf_low`, CPU | 311 ms | 320 ms | 372 ms | 532 ms |
+| `meerkat_lband`, CPU | 296 ms | 309 ms | 321 ms | 571 ms |
+| `cryopaf_lband`, CPU | 139 ms | 151 ms | 179 ms | 282 ms |
+| `cryopaf_low`, CPU | 318 ms | 326 ms | 373 ms | 540 ms |
 
 On the GPU the root merge the search saves costs about as much as scoring a
-dozen widths, so the full-band search adds 3–12%; searching down to subband
-depth 3 (64–107 MHz subbands) takes 1.9–2.8× the transform time on the GPU
-(204–240× real time) and 1.7–2.0× on the CPU (32–53× real time on float32).
+dozen widths, so the full-band search adds 3–14%; searching down to subband
+depth 3 (64–107 MHz subbands) takes 1.9–2.7× the transform time on the GPU
+(202–240× real time) and 1.7–2.0× on the CPU (31–53× real time on float32).
 On the CPU the scorer is a separate pass over each chunk's searched rows;
-full-band `wtsp = 1.5` adds 3–6%, and scoring every integer width up to
-100 ms (`wtsp = 1.0`) costs 2–4% more on the GPU and 2–22% more on the CPU.
+full-band `wtsp = 1.5` adds 3–9%, and scoring every integer width up to
+100 ms (`wtsp = 1.0`) costs 2–4% more on the GPU and 4–19% more on the CPU.
 Stage-1 tile screening (`screen_mode="auto"`, default) cuts deep subband
 scoring sharply — on 4-bit wide-band depth-4 search (`gpu_boxcar_screen` and
 `cpu_boxcar_screen` studies in `bench/results/studies/`), it delivers a 2.5×
 GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.2× CPU at
 threshold 4 with over $10^6$ detections per block), while
-`use_trapezoid=True` adds 3% at full band and 19% at depth 4 on the GPU.
+`use_trapezoid=True` adds 3% at full band and 18% at depth 4 on the GPU.
 `working_bytes` in the results is the allocation plus the input block, not
 process RSS.
 
@@ -833,11 +833,13 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   input makes no full-block float32 copy and is decoded inside each segment
   (see [Packed integer input](#packed-integer-input)).
   `estimate_minimum_memory()` reports the smallest budget an instance can be
-  built with. On `parkes_uwl` (the suite's 64 µs, `max_snr_loss = 0.10` plan),
-  float32 input needs about 14.1 GiB on 8 CPU threads and 15.3 GiB on the GPU
-  (above the 10 GiB default, so pass a larger `max_memory_bytes`); packed
-  8-bit input fits the 10 GiB default on the CPU (9.42 GiB) and sits just
-  above it on the GPU (10.01 GiB).
+  built with. On `parkes_uwl` (the suite's 64 µs, `max_snr_loss = 0.10`,
+  32 768-sample plan, `max_boxcar = 1562`, `wtsp = 1.5`),
+  `FDMTFFTBoxcar.estimate_minimum_memory(plan, cfg, backend=..., nthreads=8)`
+  reports 14.14 GiB on 8 CPU threads and 15.34 GiB on the GPU (`budgeted`) for
+  float32 input (above the 10 GiB default, so pass a larger
+  `max_memory_bytes`), and 9.42 GiB on the CPU versus 10.01 GiB on the GPU for
+  packed 8-bit input.
 - **End of stream.** `drain()` searches the last `output_latency` samples
   (`search_latency` is the same value under `FDMTBoxcar`'s name);
   `drain(block, n_tail=n)` first searches a short last block, its padding

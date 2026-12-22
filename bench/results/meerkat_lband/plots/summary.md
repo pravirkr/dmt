@@ -4,7 +4,7 @@
 
 | results | CPU | GPU | RAM | CPU threads | placement | load (1/5/15 min) | dmt |
 | :--- | :--- | :--- | ---: | :--- | :--- | :--- | :--- |
-| `rtx6000ada-epyc9654` | AMD EPYC 9654 96-Core Processor | NVIDIA RTX 6000 Ada Generation | 755 GB | 8 | {8}:8:8 | 1.1 0.7 0.4 of 384 CPUs → 8.5 5.5 2.6 of 384 CPUs | 0.9.5 |
+| `rtx6000ada-epyc9654` | AMD EPYC 9654 96-Core Processor | NVIDIA RTX 6000 Ada Generation | 755 GB | 8 | {8}:8:8 | 0.2 0.7 1.1 of 384 CPUs → 7.1 4.9 2.8 of 384 CPUs | 0.9.5 |
 
 <!-- results -->
 
@@ -12,66 +12,66 @@
 
 | platform | FDMT | FDMT-FFT | DDMT | SDMT | DDMT-FFT | DDMT / FDMT | SDMT / FDMT | FDMT-FFT / FDMT | FDMT real-time factor |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| AMD EPYC 9654 96-Core Processor · 8 thr | 294 ms | 382 ms | 6.83 s | 2.81 s | 408 ms | 23× | 9.6× | 1.3× | 68× |
-| NVIDIA RTX 6000 Ada Generation | 48.2 ms | 52.2 ms | 333 ms | 148 ms | 64 ms | 6.9× | 3.1× | 1.1× | 416× |
+| AMD EPYC 9654 96-Core Processor · 8 thr | 296 ms | 383 ms | 6.89 s | 2.89 s | 420 ms | 23× | 9.8× | 1.3× | 68× |
+| NVIDIA RTX 6000 Ada Generation | 48.1 ms | 51.6 ms | 335 ms | 151 ms | 64.7 ms | 6.9× | 3.1× | 1.1× | 417× |
 
 **Peak memory at the reference point** (float32 input): process peak resident set size on the CPU (input, output, engine and the benchmark process itself), device memory in use on the GPU (input, output and engine; sampled every millisecond). Measured in the same runs as the times above.
 
 | platform | FDMT | FDMT-FFT | DDMT | SDMT | DDMT-FFT |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| AMD EPYC 9654 96-Core Processor · 8 thr | 3.89 GiB | 4.92 GiB | 2.10 GiB | 2.34 GiB | 3.87 GiB |
-| NVIDIA RTX 6000 Ada Generation | 4.68 GiB | 4.92 GiB | 2.01 GiB | 1.98 GiB | 3.79 GiB |
+| AMD EPYC 9654 96-Core Processor · 8 thr | 3.89 GiB | 4.92 GiB | 2.09 GiB | 2.29 GiB | 3.86 GiB |
+| NVIDIA RTX 6000 Ada Generation | 4.40 GiB | 4.92 GiB | 2.01 GiB | 1.98 GiB | 3.79 GiB |
 
 **Real-time factor by input width** (data seconds per compute second, 32768 samples × 9158 DM trials):
 
 | platform | engine | 1-bit | 2-bit | 4-bit | 8-bit | 16-bit | float32 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| AMD EPYC 9654 96-Core Processor | FDMT, 8 threads | 90.2× | 80.3× | 82.2× | 68.8× | 68.7× | 68.4× |
-| AMD EPYC 9654 96-Core Processor | DDMT, 8 threads | 27.8× | 14.1× | 8.2× | 5.7× | 3.0× | 2.9× |
-| AMD EPYC 9654 96-Core Processor | SDMT, 8 threads | 19.8× | 19.0× | 18.1× | 13.5× | 7.1× | 7.1× |
-| AMD EPYC 9654 96-Core Processor | FDMT-FFT, 8 threads | 52.9× | 52.7× | 52.8× | 53.1× | 52.9× | 52.5× |
-| AMD EPYC 9654 96-Core Processor | DDMT-FFT, 8 threads | 49.9× | 49.9× | 49.2× | 50.1× | 49.9× | 49.2× |
-| NVIDIA RTX 6000 Ada Generation | FDMT, device-resident | 613.1× | 593.3× | 575.0× | 462.2× | 421.7× | 416.5× |
-| NVIDIA RTX 6000 Ada Generation | DDMT, device-resident | 644.2× | 272.6× | 130.5× | 91.1× | 59.9× | 60.2× |
-| NVIDIA RTX 6000 Ada Generation | SDMT, device-resident | 652.2× | 325.6× | 282.7× | 174.9× | 144.6× | 135.2× |
-| NVIDIA RTX 6000 Ada Generation | FDMT-FFT, device-resident | 386.6× | 387.0× | 383.7× | 384.9× | 381.9× | 384.6× |
-| NVIDIA RTX 6000 Ada Generation | DDMT-FFT, device-resident | 312.4× | 312.9× | 312.4× | 311.2× | 308.1× | 313.4× |
+| AMD EPYC 9654 96-Core Processor | FDMT, 8 threads | 92.9× | 80.1× | 79.7× | 69.4× | 66.8× | 67.9× |
+| AMD EPYC 9654 96-Core Processor | DDMT, 8 threads | 25.9× | 13.7× | 8.6× | 5.5× | 3.1× | 2.9× |
+| AMD EPYC 9654 96-Core Processor | SDMT, 8 threads | 19.8× | 18.3× | 18.3× | 12.6× | 7.5× | 6.9× |
+| AMD EPYC 9654 96-Core Processor | FDMT-FFT, 8 threads | 53.4× | 52.8× | 53.4× | 53.0× | 52.6× | 52.4× |
+| AMD EPYC 9654 96-Core Processor | DDMT-FFT, 8 threads | 49.2× | 49.4× | 49.5× | 49.8× | 49.9× | 47.8× |
+| NVIDIA RTX 6000 Ada Generation | FDMT, device-resident | 607.4× | 594.3× | 578.7× | 470.4× | 426.5× | 416.9× |
+| NVIDIA RTX 6000 Ada Generation | DDMT, device-resident | 656.6× | 275.3× | 133.0× | 93.6× | 59.9× | 60.0× |
+| NVIDIA RTX 6000 Ada Generation | SDMT, device-resident | 650.5× | 283.2× | 241.7× | 171.1× | 143.2× | 133.3× |
+| NVIDIA RTX 6000 Ada Generation | FDMT-FFT, device-resident | 388.5× | 388.0× | 388.0× | 387.2× | 384.0× | 389.3× |
+| NVIDIA RTX 6000 Ada Generation | DDMT-FFT, device-resident | 315.2× | 313.2× | 313.5× | 310.9× | 309.1× | 310.4× |
 
 **FDMTBoxcar** (`run_suite.py --suite boxcar`): 32768 samples × 9158 DM trials, boxcars to 100 ms, threshold 6, time per block (GPU: median of 3 after warm-up; CPU: one measurement). *allocated*: the library's own accounting plus the input block; *peak*: process peak RSS (CPU) or device memory in use (GPU), measured in the same run.
 
 | benchmark | time per block | real-time factor | allocated | peak |
 | :--- | ---: | ---: | ---: | ---: |
-| `cuda: fft_fused/wtsp:1` | 56.1 ms | 358× | 4.45 GiB | 4.39 GiB |
-| `cuda: fft_fused/wtsp:1.5` | 53.1 ms | 378× | 4.37 GiB | 4.32 GiB |
-| `cuda: fft_transform` | 52.1 ms | 385× | 4.90 GiB | 4.92 GiB |
-| `cuda: fused/wtsp:1.5/sb:0` | 54.1 ms | 371× | 3.20 GiB | 3.16 GiB |
-| `cuda: fused/wtsp:1.5/sb:1` | 67.9 ms | 296× | 2.13 GiB | 2.08 GiB |
+| `cuda: fft_fused/wtsp:1` | 58.6 ms | 342× | 4.45 GiB | 4.39 GiB |
+| `cuda: fft_fused/wtsp:1.5` | 54.4 ms | 369× | 4.37 GiB | 4.32 GiB |
+| `cuda: fft_transform` | 53.3 ms | 376× | 4.90 GiB | 4.92 GiB |
+| `cuda: fused/wtsp:1.5/sb:0` | 55.6 ms | 361× | 3.20 GiB | 3.16 GiB |
+| `cuda: fused/wtsp:1.5/sb:1` | 67.9 ms | 295× | 2.13 GiB | 2.08 GiB |
 | `cuda: fused/wtsp:1.5/sb:2` | 81.8 ms | 245× | 2.29 GiB | 2.22 GiB |
-| `cuda: fused/wtsp:1.5/sb:3` | 98.3 ms | 204× | 2.43 GiB | 2.37 GiB |
-| `cuda: fused/wtsp:1/sb:0` | 56.4 ms | 356× | 3.28 GiB | 3.23 GiB |
-| `cuda: fused_uint4/wtsp:1.5/sb:0` | 40.5 ms | 495× | 2.53 GiB | 2.49 GiB |
+| `cuda: fused/wtsp:1.5/sb:3` | 99.4 ms | 202× | 2.43 GiB | 2.37 GiB |
+| `cuda: fused/wtsp:1/sb:0` | 57.2 ms | 351× | 3.28 GiB | 3.23 GiB |
+| `cuda: fused_uint4/wtsp:1.5/sb:0` | 41.3 ms | 486× | 2.53 GiB | 2.49 GiB |
 | `cuda: fused_uint4/wtsp:1.5/sb:1` | 53.4 ms | 376× | 1.59 GiB | 1.53 GiB |
-| `cuda: fused_uint4/wtsp:1.5/sb:2` | 66.9 ms | 300× | 1.75 GiB | 1.68 GiB |
-| `cuda: fused_uint4/wtsp:1.5/sb:3` | 85.4 ms | 235× | 1.91 GiB | 1.83 GiB |
-| `cuda: fused_uint8/wtsp:1.5/sb:0` | 48 ms | 419× | 2.61 GiB | 2.56 GiB |
-| `cuda: fused_uint8/wtsp:1.5/sb:1` | 66.1 ms | 303× | 1.66 GiB | 1.60 GiB |
-| `cuda: fused_uint8/wtsp:1.5/sb:2` | 83 ms | 242× | 1.82 GiB | 1.75 GiB |
+| `cuda: fused_uint4/wtsp:1.5/sb:2` | 67.1 ms | 299× | 1.75 GiB | 1.68 GiB |
+| `cuda: fused_uint4/wtsp:1.5/sb:3` | 85.5 ms | 235× | 1.91 GiB | 1.83 GiB |
+| `cuda: fused_uint8/wtsp:1.5/sb:0` | 48.4 ms | 415× | 2.61 GiB | 2.56 GiB |
+| `cuda: fused_uint8/wtsp:1.5/sb:1` | 66.4 ms | 302× | 1.66 GiB | 1.60 GiB |
+| `cuda: fused_uint8/wtsp:1.5/sb:2` | 83.1 ms | 242× | 1.82 GiB | 1.75 GiB |
 | `cuda: fused_uint8/wtsp:1.5/sb:3` | 103 ms | 195× | 1.98 GiB | 1.90 GiB |
-| `cuda: fused_uint8/wtsp:1/sb:0` | 51.7 ms | 388× | 2.73 GiB | 2.66 GiB |
-| `cuda: separate/wtsp:1` | 57.3 ms | 350× | 5.32 GiB | 5.27 GiB |
-| `cuda: separate/wtsp:1.5` | 54.3 ms | 370× | 5.24 GiB | 5.20 GiB |
-| `cuda: transform` | 48.8 ms | 412× | 4.66 GiB | 4.68 GiB |
-| `cpu: uint4/wtsp:1.5/sb:0/cpu8` | 308 ms | 65× | 2.28 GiB | 2.31 GiB |
-| `cpu: uint4/wtsp:1.5/sb:1/cpu8` | 375 ms | 54× | 2.38 GiB | 2.42 GiB |
-| `cpu: uint4/wtsp:1.5/sb:2/cpu8` | 463 ms | 43× | 2.51 GiB | 2.56 GiB |
-| `cpu: uint4/wtsp:1.5/sb:3/cpu8` | 562 ms | 36× | 2.64 GiB | 2.71 GiB |
-| `cpu: uint8/wtsp:1.5/sb:0/cpu8` | 310 ms | 65× | 2.34 GiB | 2.39 GiB |
-| `cpu: uint8/wtsp:1.5/sb:1/cpu8` | 403 ms | 50× | 2.45 GiB | 2.48 GiB |
-| `cpu: uint8/wtsp:1.5/sb:2/cpu8` | 525 ms | 38× | 2.57 GiB | 2.63 GiB |
-| `cpu: uint8/wtsp:1.5/sb:3/cpu8` | 659 ms | 30× | 2.70 GiB | 2.77 GiB |
-| `cpu: uint8/wtsp:1/sb:0/cpu8` | 331 ms | 61× | 2.46 GiB | 2.51 GiB |
-| `cpu: wtsp:1.5/sb:0/cpu8` | 311 ms | 64× | 2.72 GiB | 2.76 GiB |
-| `cpu: wtsp:1.5/sb:1/cpu8` | 381 ms | 53× | 2.81 GiB | 2.84 GiB |
-| `cpu: wtsp:1.5/sb:2/cpu8` | 473 ms | 42× | 2.93 GiB | 2.96 GiB |
-| `cpu: wtsp:1.5/sb:3/cpu8` | 569 ms | 35× | 3.04 GiB | 3.08 GiB |
-| `cpu: wtsp:1/sb:0/cpu8` | 317 ms | 63× | 2.79 GiB | 2.83 GiB |
+| `cuda: fused_uint8/wtsp:1/sb:0` | 52 ms | 386× | 2.73 GiB | 2.66 GiB |
+| `cuda: separate/wtsp:1` | 59.6 ms | 337× | 4.54 GiB | 4.49 GiB |
+| `cuda: separate/wtsp:1.5` | 53.7 ms | 374× | 4.46 GiB | 4.42 GiB |
+| `cuda: transform` | 48.8 ms | 412× | 4.38 GiB | 4.40 GiB |
+| `cpu: uint4/wtsp:1.5/sb:0/cpu8` | 303 ms | 66× | 2.28 GiB | 2.32 GiB |
+| `cpu: uint4/wtsp:1.5/sb:1/cpu8` | 372 ms | 54× | 2.38 GiB | 2.43 GiB |
+| `cpu: uint4/wtsp:1.5/sb:2/cpu8` | 463 ms | 43× | 2.51 GiB | 2.58 GiB |
+| `cpu: uint4/wtsp:1.5/sb:3/cpu8` | 571 ms | 35× | 2.64 GiB | 2.70 GiB |
+| `cpu: uint8/wtsp:1.5/sb:0/cpu8` | 308 ms | 65× | 2.34 GiB | 2.39 GiB |
+| `cpu: uint8/wtsp:1.5/sb:1/cpu8` | 429 ms | 47× | 2.45 GiB | 2.50 GiB |
+| `cpu: uint8/wtsp:1.5/sb:2/cpu8` | 534 ms | 38× | 2.57 GiB | 2.64 GiB |
+| `cpu: uint8/wtsp:1.5/sb:3/cpu8` | 659 ms | 30× | 2.70 GiB | 2.76 GiB |
+| `cpu: uint8/wtsp:1/sb:0/cpu8` | 318 ms | 63× | 2.46 GiB | 2.51 GiB |
+| `cpu: wtsp:1.5/sb:0/cpu8` | 309 ms | 65× | 2.72 GiB | 2.76 GiB |
+| `cpu: wtsp:1.5/sb:1/cpu8` | 377 ms | 53× | 2.81 GiB | 2.85 GiB |
+| `cpu: wtsp:1.5/sb:2/cpu8` | 474 ms | 42× | 2.93 GiB | 2.98 GiB |
+| `cpu: wtsp:1.5/sb:3/cpu8` | 571 ms | 35× | 3.04 GiB | 3.09 GiB |
+| `cpu: wtsp:1/sb:0/cpu8` | 321 ms | 62× | 2.79 GiB | 2.83 GiB |

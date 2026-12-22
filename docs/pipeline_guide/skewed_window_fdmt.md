@@ -185,8 +185,8 @@ depend on the padding it pushes through).
   windowed top runs best at long chunks.
   The skewed level-3 kernel stages each slice's channels once for up to 16
   rows; a slice groups rows whose shifts lie within 1024 samples. Under the
-  default 10 GiB budget, float32 input on `parkes_uwl` runs at chunk 1024
-  and 8-bit input at 4096 (boxcar suite).
+  default 10 GiB budget, the depth-4 search at 64 µs on `parkes_uwl` runs at
+  chunk 512 for float32 input and chunk 2048 for 8-bit input (boxcar suite).
 
 Both are tested against the tree path (`tests/cpp/fdmt_skew_cpu_t.cpp`,
 `[skew][boxcar]`): identical candidates and S/N at depths 1, 3 and 5,

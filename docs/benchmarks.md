@@ -61,19 +61,19 @@ differently.
   points across the three presets (up to DM 5000 and 65 536 samples) fit
   within the 10 GiB memory budget.
 - **FDMT leads on `meerkat_lband`** (4096 channels), where it is fastest on
-  both backends (294 ms / 68× real time on CPU; 48.2 ms / 416× on GPU), ahead
-  of FDMT-FFT (382 ms CPU, 52.2 ms GPU) and DDMT-FFT (408 ms CPU, 64.0 ms
+  both backends (296 ms / 68× real time on CPU; 48.1 ms / 417× on GPU), ahead
+  of FDMT-FFT (383 ms CPU, 51.6 ms GPU) and DDMT-FFT (420 ms CPU, 64.7 ms
   GPU). Brute-force DDMT takes 23× FDMT's time on the CPU with 4096 channels,
   6.5× with 1152 and 1.4× with 512. On `dsa_full` (10 752 channels), FDMT
-  leads on the CPU (423 ms against 577 ms for FDMT-FFT) while FDMT-FFT leads
-  on the GPU (69.3 ms against 78.6 ms for FDMT).
+  leads on the CPU (429 ms against 605 ms for FDMT-FFT) while FDMT-FFT leads
+  on the GPU (67.7 ms against 78.5 ms for FDMT).
 - **With fewer channels the engines converge and trade places.** On
-  `cryopaf_lband` (1152 channels), FDMT (139 ms) and DDMT-FFT (142 ms) lead
-  on the CPU, while FDMT-FFT (19.1 ms) and DDMT-FFT (20.0 ms) lead on the GPU
-  ahead of SDMT (24.7 ms) and FDMT (24.9 ms). On `cryopaf_low` (512 channels),
+  `cryopaf_lband` (1152 channels), FDMT (139 ms) and DDMT-FFT (143 ms) lead
+  on the CPU, while FDMT-FFT (18.6 ms) and DDMT-FFT (19.9 ms) lead on the GPU
+  ahead of FDMT (23.6 ms) and SDMT (23.8 ms). On `cryopaf_low` (512 channels),
   long dispersion sweeps make every tree level large and memory-bound while
   direct engines reuse each input window from cache: DDMT-FFT is fastest on
-  the CPU (all five within 2.8×) and SDMT/DDMT are fastest on the GPU (all
+  the CPU (all five within 2.7×) and SDMT/DDMT are fastest on the GPU (all
   five within 2.6×).
 
 :::::{dropdown} Exact numbers (time per block, memory, input widths)
@@ -246,14 +246,14 @@ differently.
 ::::
 
 - **FDMT on packed 1–4-bit input** runs its early tree levels in narrow
-  integer lanes, 1.2–1.5× faster than float32 on 8 CPU threads (1.17–1.46×;
-  1.00–1.12× on `dsa_full`) and 1.35–1.5× faster on the GPU (1.36–1.49×)
+  integer lanes, 1.2–1.4× faster than float32 on 8 CPU threads (1.17–1.44×;
+  1.00–1.01× on `dsa_full`) and 1.3–1.5× faster on the GPU (1.30–1.49×)
   across the L-band and low-band presets.
-- **16-bit** input is within a few per cent of float32 for FDMT (0.98–1.02×
-  across both backends) and 0.93–1.24× for DDMT and SDMT.
+- **16-bit** input is within a few per cent of float32 for FDMT (0.97–1.02×
+  across both backends) and 0.94–1.28× for DDMT and SDMT.
 - **DDMT and SDMT on low-bit input** use bit-parallel and narrow integer
-  kernels: 1–4-bit input accelerates DDMT by 2.6–9.5× on the CPU and 1.5–11×
-  on the GPU (SDMT by 2.3–2.8× on the CPU and 1.5–5.8× on the GPU), making
+  kernels: 1–4-bit input accelerates DDMT by 2.6–8.9× on the CPU and 1.5–11×
+  on the GPU (SDMT by 2.6–3.0× on the CPU and 1.5–5.9× on the GPU), making
   1-bit GPU DDMT and SDMT the fastest engines on all three presets. **The
   Fourier-domain engines** transform complex floats whatever the input, so
   their curves are flat.
@@ -331,12 +331,12 @@ exceeds the 10 GiB budget).
   chunks and runs at 0.55× real time.
 - **From 256 µs on, each halving of the resolution is 3.0–4.1× cheaper on
   the GPU and 2.7–4.2× on the CPU.** From 256 µs, 8 CPU threads keep up
-  (4.2–5.1×). At high DM the bottom channels are smeared far beyond 256 µs
+  (4.2–5.0×). At high DM the bottom channels are smeared far beyond 256 µs
   anyway, so a real-time system can search at 256–512 µs and keep the 64 µs
   data around triggers.
-- **On the CPU, 64 µs** is for offline processing (0.45× uint8, 0.10×
+- **On the CPU, 64 µs** is for offline processing (0.44× uint8, 0.10×
   float32). From 512 µs on, 8-bit and float32 run at comparable speed on the
-  CPU (0.92–0.96×).
+  CPU (0.88–0.94×).
 
 :::{dropdown} Exact numbers
 :icon: table
@@ -383,20 +383,20 @@ stitched GBT 820 MHz GUPPI band (96 × 2.93 MHz, 660.84–942.09 MHz, int8 FTPRI
 descending + lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`,
 10 GiB budget). The noise gives no candidates above the threshold:
 
-- **Single-stage skewed `CohFDMTBoxcar`** runs at 9.8–24.8× real time on the
-  GPU at 21.8 µs (`n_p = 64`), 5.1–20.8× at 10.9 µs (`n_p = 32`), 2.2–15.1× at
+- **Single-stage skewed `CohFDMTBoxcar`** runs at 7.0–24.7× real time on the
+  GPU at 21.8 µs (`n_p = 64`), 5.1–20.8× at 10.9 µs (`n_p = 32`), 2.2–15.2× at
   5.5 µs (`n_p = 16`), and 2.2–4.8× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
   1.4–1.6 GiB of engine memory on the fused kernel. Eight CPU threads run above
   real time at 21.8 µs and 10.9 µs for ΔDM ≤ 5 (1.4–1.9× RT) and at 5.5 µs for
   ΔDM = 2 (1.27× RT).
 - **Two-stage `BasebandDechirp(500)` + `CohFDMTBoxcar(0, ΔDM)`** avoids the
   long channel FFT at high DM for `n_p <= 4`: at 1.37 µs (`n_p = 4`), it is
-  4.0–4.6× faster than single-stage (1.73× real time at ΔDM = 2) with 3.5–10×
+  4.0–4.6× faster than single-stage (1.75× real time at ΔDM = 2) with 3.5–10×
   less engine memory (0.54–1.53 GiB vs 5.34–5.35 GiB; peak device memory
   1.8–4.4× lower), and stays on the fused GPU kernel down to 0.68 µs (`n_p = 2`).
 - **`BasebandFilterbank`** produces diagnostic and RFI views of a 179 ms raw
-  block in 1.4–3.9 ms on the GPU (46–128× real time, < 1 MiB fused workspace)
-  and 29–43 ms on 8 CPU threads (4.2–6.2× real time).
+  block in 1.4–3.9 ms on the GPU (46–127× real time, < 1 MiB fused workspace)
+  and 31–41 ms on 8 CPU threads (4.4–5.7× real time).
 
 :::{dropdown} Exact numbers (GUPPI 820 MHz matrix)
 :icon: table

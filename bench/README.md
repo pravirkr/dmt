@@ -43,9 +43,10 @@ and `max_snr_loss = 0.05`; `parkes_uwl` runs DM 0–2000 at `max_snr_loss = 0.10
   sweep is 16.23 s; the plan's maximum delay, 253706 samples (16.24 s),
   spans eight reference blocks, so histories are warmed before timing. It
   is not in the five-engine plots: plain float32 FDMT-FFT exceeds the 10 GiB
-  budget on this plan (~14.1 GiB on the CPU and ~15.3 GiB on the GPU; packed
-  8-bit `FDMTFFTBoxcar` fits on the CPU at 9.42 GiB and sits just above
-  10 GiB on the GPU at 10.01 GiB), and the other engines are not run on it.
+  budget on this plan (`FDMTFFT.estimate_minimum_memory()`: 13.88 GiB on 8 CPU
+  threads and 14.31 GiB on the GPU; `FDMTFFTBoxcar.estimate_minimum_memory()`:
+  14.14 GiB CPU and 15.34 GiB GPU on float32, or 9.42 GiB CPU and 10.01 GiB
+  GPU on packed 8-bit input), and the other engines are not run on it.
 
 The CohFDMT baseband search has its own configuration (`cfdmt`, below).
 
@@ -225,7 +226,7 @@ takes most of a `main` CPU run.
 - The FDMT is L3-bound. On CPUs whose L3 is split per core complex (AMD
   EPYC: 32 MiB per 8-core CCD), `OMP_PLACES=cores` packs 8 threads into one
   CCD: the `cryopaf_low` transform (32768 samples, DM 0–3000, 8 threads)
-  takes 742 ms on the eight cores of one CCD (`'{8}:8'`) against 317 ms with
+  takes 743 ms on the eight cores of one CCD (`'{8}:8'`) against 311 ms with
   one thread per CCD (`'{8}:8:8'`; studies `cpu_place_88` and `cpu_place_888`).
 - The runner starts the binaries under `setarch -R`. Google Benchmark 1.10
   re-executes itself to turn off ASLR, and the re-executed process inherits
