@@ -410,23 +410,19 @@ void offset_add(const TIn* __restrict__ data_tail,
             }
             const auto add_hist = [&](SizeType i0, SizeType i1,
                                       SizeType slot0) {
-                const float* __restrict__ ring = hist + slot0;
-                const TIn* __restrict__ tl     = data_tail + i0;
-                TOut* __restrict__ o           = out + i0;
-                const SizeType m               = i1 - i0;
                 if constexpr (std::is_integral_v<TOut>) {
                     // Canonical history -> integer units (exact).
                     const float to_int = 1.0F / int_unit;
-#pragma omp simd
-                    for (SizeType j = 0; j < m; ++j) {
-                        o[j] = fdmt_add<TOut>(
-                            tl[j], static_cast<TOut>(ring[j] * to_int));
+                    for (SizeType i = i0; i < i1; ++i) {
+                        out[i] = fdmt_add<TOut>(
+                            data_tail[i],
+                            static_cast<TOut>(hist[slot0 + i - i0] * to_int));
                     }
                 } else {
-#pragma omp simd
-                    for (SizeType j = 0; j < m; ++j) {
-                        o[j] = fdmt_add<TOut>(
-                            fdmt_convert<float>(tl[j], int_unit), ring[j]);
+                    for (SizeType i = i0; i < i1; ++i) {
+                        out[i] = fdmt_add<TOut>(
+                            fdmt_convert<float>(data_tail[i], int_unit),
+                            hist[slot0 + i - i0]);
                     }
                 }
             };
@@ -521,11 +517,6 @@ inline SizeType fdmt_thread_id() noexcept {
     return static_cast<SizeType>(omp_get_thread_num());
 }
 
-/// Minimum output-level footprint (bytes) before using non-temporal streaming
-/// stores. Below this threshold, keeping the written level resident in L2/L3
-/// avoids cold misses on the immediately following tree level.
-inline constexpr SizeType kStreamMinBytes = SizeType{4} << 20;
-
 /// @brief One tree level: every op (a merge, or a copy when head is
 /// SIZE_MAX), in parallel.
 template <FDMTMode Mode, typename TIn = float, typename TOut = float>
@@ -539,36 +530,21 @@ void fdmt_iter(const TIn* __restrict__ state_in,
                [[maybe_unused]] int nthreads) noexcept {
     const FDMTMergeOp* ops = level_ops.data();
     const SizeType nops    = level_ops.size();
-    const bool use_stream =
-        nops > 0 && (nops * len.out(ops[0]) * sizeof(TOut)) >= kStreamMinBytes;
-#pragma omp parallel if (nthreads > 1) default(none) num_threads(nthreads)     \
-    shared(state_in, state_out, hist_ptr, ops, nops, len, int_unit,            \
-               stream_pos, use_stream)
+    // A level of the unfused path is far larger than the caches: stream it.
+#pragma omp parallel default(none) num_threads(nthreads) shared(               \
+        state_in, state_out, hist_ptr, ops, nops, len, int_unit, stream_pos)
     {
-        if (use_stream) {
 #pragma omp for nowait
-            for (SizeType i = 0; i < nops; ++i) {
-                if (ops[i].head == SIZE_MAX) {
-                    fdmt_copy_op(state_in, state_out, ops[i], len, int_unit);
-                } else {
-                    fdmt_merge_op<Mode, TIn, TOut, true>(state_in, state_out,
-                                                         hist_ptr, ops[i], len,
-                                                         int_unit, stream_pos);
-                }
-            }
-            fdmt_stream_fence();
-        } else {
-#pragma omp for
-            for (SizeType i = 0; i < nops; ++i) {
-                if (ops[i].head == SIZE_MAX) {
-                    fdmt_copy_op(state_in, state_out, ops[i], len, int_unit);
-                } else {
-                    fdmt_merge_op<Mode, TIn, TOut, false>(state_in, state_out,
-                                                          hist_ptr, ops[i], len,
-                                                          int_unit, stream_pos);
-                }
+        for (SizeType i = 0; i < nops; ++i) {
+            if (ops[i].head == SIZE_MAX) {
+                fdmt_copy_op(state_in, state_out, ops[i], len, int_unit);
+            } else {
+                fdmt_merge_op<Mode, TIn, TOut, true>(state_in, state_out,
+                                                     hist_ptr, ops[i], len,
+                                                     int_unit, stream_pos);
             }
         }
+        fdmt_stream_fence();
     }
 }
 
@@ -707,18 +683,6 @@ void fdmt_init_row0_box(const TS* __restrict__ wf_sub,
     // The last pass also writes the row's box mean out[i] = scale(acc[i]);
     // the running sum is kept only if a wider row extends it.
     if (s0 == 0) {
-        if constexpr (std::is_same_v<Scale, FDMTBoxScaleF32> &&
-                      std::is_same_v<TS, float> &&
-                      std::is_same_v<TAcc, float> &&
-                      std::is_same_v<TOut, float>) {
-            if (scale.w == 1.0F) {
-                if (keep_acc) {
-                    std::copy_n(wf_sub, nsamps, acc);
-                }
-                std::copy_n(wf_sub, nsamps, out);
-                return;
-            }
-        }
         // NOLINTNEXTLINE(bugprone-branch-clone): differs; omp simd compares equal
         if (keep_acc) {
 #pragma omp simd
@@ -1471,7 +1435,7 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
         };
         const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
-#pragma omp parallel if (m_nthreads > 1) num_threads(m_nthreads)
+#pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
@@ -1698,7 +1662,7 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
         };
         const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
-#pragma omp parallel if (m_nthreads > 1) num_threads(m_nthreads)
+#pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
@@ -1834,7 +1798,7 @@ void FDMTCpuEngine::run_block(const FDMTInput& input,
         };
         const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
         if (nc > 0) {
-#pragma omp parallel if (m_nthreads > 1) num_threads(m_nthreads)
+#pragma omp parallel num_threads(m_nthreads)
             {
                 const SizeType tid = fdmt_thread_id();
 #pragma omp for schedule(static)
@@ -2131,11 +2095,9 @@ void FDMTCpuEngine::fused_merge_tile(const TIn* __restrict__ in,
         }
         const TIn* head  = in + ((op.head_row - in_base) * tile);
         const SizeType d = op.delay;
-        // Stream level F only when the full level exceeds the cache threshold.
-        const bool use_stream = to_level && (ops.size() * m_row_len[l] *
-                                             sizeof(TOut)) >= kStreamMinBytes;
-        const auto merge      = [&](SizeType dd, float* hist, SizeType rp0) {
-            if (use_stream) {
+        // Level F goes to main memory: stream it (see fdmt_stream_add).
+        const auto merge = [&](SizeType dd, float* hist, SizeType rp0) {
+            if (to_level) {
                 offset_add<FDMTMode::kValid, TIn, TOut, true>(
                     tail, n, head, n, o, n, dd, hist, m_int_unit, pos, rp0);
             } else {
