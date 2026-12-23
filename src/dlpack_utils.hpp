@@ -356,6 +356,7 @@ private:
         PyObject* cai_owner                 = nullptr;
     };
 
+    // NOLINTNEXTLINE(bugprone-exception-escape): the interpreter is running
     static void release_capsules(DLManagedTensorVersioned* versioned,
                                  DLManagedTensor* unversioned,
                                  PyObject* cai_owner = nullptr) noexcept {
@@ -537,6 +538,7 @@ private:
             throw py::error_already_set();
         }
     }
+    // NOLINTNEXTLINE(bugprone-exception-escape): the interpreter is running
     void release() noexcept {
         PyObject* cai_owner = m_cai ? m_cai->owner.release().ptr() : nullptr;
         if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr ||

@@ -505,13 +505,20 @@ void FDMTPlan::Impl::make_plan_iter0(
     m_container.grids[i_iter].resize(m_nchans);
     SizeType max_dt_overall = 0;
     SizeType total_l0       = 0;
-    for (SizeType i_sub = 0; i_sub < m_nchans; ++i_sub) {
-        if (active_level0[i_sub].empty()) {
-            total_l0 += 1;
-        } else {
-            total_l0 += static_cast<SizeType>(active_level0[i_sub].back() -
-                                              active_level0[i_sub].front() + 1);
-        }
+    for (const auto& dts : active_level0) { // each already sorted
+        const IndexType dt_lo = dts.empty() ? 0 : dts.front();
+        const IndexType dt_hi = dts.empty() ? 0 : dts.back();
+        max_dt_overall        = std::max({
+            max_dt_overall,
+            static_cast<SizeType>(std::abs(dt_lo)),
+            static_cast<SizeType>(std::abs(dt_hi)),
+        });
+        total_l0 += static_cast<SizeType>(dt_hi - dt_lo + 1);
+    }
+    // Checked before anything is sized by the delays.
+    if (m_chan_dm == 0.0 && max_dt_overall >= (SizeType{1} << 29U)) {
+        throw std::invalid_argument(
+            "FDMT: level-0 box width exceeds 2^29 samples");
     }
     m_container.coordinates[i_iter].reserve(total_l0);
 
@@ -526,15 +533,6 @@ void FDMTPlan::Impl::make_plan_iter0(
         if (!active_level0[i_sub].empty()) {
             min_dt_chan = active_level0[i_sub].front();
             max_dt_chan = active_level0[i_sub].back(); // already sorted
-        }
-        max_dt_overall = std::max({
-            max_dt_overall,
-            static_cast<SizeType>(std::abs(min_dt_chan)),
-            static_cast<SizeType>(std::abs(max_dt_chan)),
-        });
-        if (m_chan_dm == 0.0 && max_dt_overall >= (SizeType{1} << 29U)) {
-            throw std::invalid_argument(
-                "FDMT: level-0 box width exceeds 2^29 samples");
         }
 
         std::vector<IndexType> dt_sub;

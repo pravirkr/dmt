@@ -245,6 +245,7 @@ inline void transpose_time_major_to_float(const uint8_t* src,
     }
 }
 
+// NOLINTNEXTLINE(bugprone-exception-escape): nbits is checked first
 inline void transpose_time_major_to_float(const uint8_t* src,
                                           SizeType nbits,
                                           SizeType nbeams,

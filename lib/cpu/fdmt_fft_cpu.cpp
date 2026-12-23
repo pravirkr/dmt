@@ -1511,6 +1511,7 @@ private:
     }
 
     template <typename T>
+    // NOLINTNEXTLINE(bugprone-exception-escape): nbits is already validated
     void write_compact_span(const Source& src,
                             SizeType src_row,
                             SizeType s0,
