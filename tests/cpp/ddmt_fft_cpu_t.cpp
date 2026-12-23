@@ -883,16 +883,16 @@ TEST_CASE("DDMTFFT all-killed channels, 64B history validation and budget "
                                    0.0F);
         const SizeType ns = 1024;
         const auto emin =
-            DDMTFFT::estimate_minimum_memory(plan, ns, Exec::cpu(2));
+            DDMTFFT::estimate_minimum_memory(plan, ns, Exec::cpu(1));
         algorithms::DDMTFFTOptions unlim_opts{};
         unlim_opts.max_memory_bytes = 0;
         const auto eunlim =
-            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(2), 1, unlim_opts);
+            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, unlim_opts);
         REQUIRE(emin.usage.total() < eunlim.usage.total());
         algorithms::DDMTFFTOptions below_opts{};
         below_opts.max_memory_bytes = emin.usage.total() - 1;
         CHECK_THROWS_AS(
-            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(2), 1, below_opts),
+            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, below_opts),
             MemoryBudgetError);
         for (SizeType i = 0; i < 20; ++i) {
             const SizeType b =
@@ -901,13 +901,13 @@ TEST_CASE("DDMTFFT all-killed channels, 64B history validation and budget "
             algorithms::DDMTFFTOptions bo{};
             bo.max_memory_bytes = b;
             const auto eb =
-                DDMTFFT::estimate_memory(plan, ns, Exec::cpu(2), 1, bo);
+                DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, bo);
             CHECK(eb.usage.total() <= b);
         }
         algorithms::DDMTFFTOptions mid_opts{};
         mid_opts.max_memory_bytes = (eunlim.usage.total() * 55) / 100;
-        DDMTFFT eng_u(plan, Exec::cpu(2), 1, unlim_opts);
-        DDMTFFT eng_m(plan, Exec::cpu(2), 1, mid_opts);
+        DDMTFFT eng_u(plan, Exec::cpu(1), 1, unlim_opts);
+        DDMTFFT eng_m(plan, Exec::cpu(1), 1, mid_opts);
         std::vector<float> wf(256 * ns);
         for (SizeType i = 0; i < wf.size(); ++i) {
             wf[i] = static_cast<float>((i * 17) % 23) * 0.1F - 1.0F;

@@ -352,7 +352,7 @@ public:
         if (m_natural_dm_cap > 0 && m_last_dm_cap < m_natural_dm_cap) {
             s += fmt::format(", dm_cap={}", m_last_dm_cap);
         }
-        s += ")";
+        s.push_back(')');
         return s;
     }
     [[nodiscard]] const std::vector<double>&
@@ -1004,7 +1004,7 @@ private:
             is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
         const auto grow_ws = [&](Workspace& w) {
             const auto grow = [&](auto& v, SizeType need) {
-                using Elem = typename std::decay_t<decltype(v)>::value_type;
+                using Elem = std::decay_t<decltype(v)>::value_type;
                 if (m_deferred.size(v) < need) {
                     m_deferred.assign(v, need, Elem{});
                 }
@@ -1173,7 +1173,7 @@ private:
         const SizeType n2 = len - n1;
         with_hist([&](const auto& vec) {
             const auto* h = vec.data() + off;
-            using Elem    = typename std::decay_t<decltype(vec)>::value_type;
+            using Elem    = std::decay_t<decltype(vec)>::value_type;
             if constexpr (std::is_same_v<Elem, float>) {
                 std::copy_n(h + p0, n1, dst);
                 if (n2 > 0) {

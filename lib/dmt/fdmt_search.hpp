@@ -42,7 +42,7 @@ struct FDMTSearchInput {
     /// row_stride.
     SizeType row_begin = 0;
     SizeType row_count = SIZE_MAX;
-    Stream stream{};
+    Stream stream;
     const uint64_t* integer_state        = nullptr;
     const uint64_t* integer_prev_state   = nullptr;
     const uint64_t* integer_history      = nullptr;

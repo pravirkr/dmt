@@ -58,8 +58,10 @@ public:
     /// Stable hash of engine kind, plan, configuration and state layout.
     [[nodiscard]] std::uint64_t layout_id() const noexcept;
 
-    /// Persistent numeric state payload size in bytes (excluding metadata and
-    /// optional boxcar per-call mask history).
+    /// Persistent numeric state payload size in bytes (excluding metadata,
+    /// optional boxcar per-call mask history, and per-state cached boxcar
+    /// noise tables: `rows * widths * 8` bytes, or `16` for packed inputs,
+    /// per distinct mask, held outside the engine's `max_memory_bytes`).
     [[nodiscard]] SizeType payload_bytes() const noexcept;
 
     /// Where the persistent numeric payload resides.

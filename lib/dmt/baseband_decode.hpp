@@ -26,6 +26,21 @@ template <bool Signed>
     }
 }
 
+template <bool Signed>
+inline void decode8_interleaved_cpu(const uint8_t* __restrict__ src,
+                                    float* __restrict__ d0,
+                                    float* __restrict__ d1,
+                                    SizeType n,
+                                    float im_sign) noexcept {
+#pragma omp simd
+    for (SizeType i = 0; i < n; ++i) {
+        d0[2 * i]       = decode8_cpu<Signed>(src[4 * i]);
+        d0[(2 * i) + 1] = im_sign * decode8_cpu<Signed>(src[(4 * i) + 1]);
+        d1[2 * i]       = decode8_cpu<Signed>(src[(4 * i) + 2]);
+        d1[(2 * i) + 1] = im_sign * decode8_cpu<Signed>(src[(4 * i) + 3]);
+    }
+}
+
 [[nodiscard]] inline float load_f32_elem(const uint8_t* data,
                                          SizeType elem) noexcept {
     float v = 0.0F;
@@ -85,25 +100,9 @@ inline void decode_baseband_block(const BasebandFormat& fmt,
         if (interleaved) {
             const uint8_t* __restrict__ src = data + base;
             if (fmt.is_signed) {
-#pragma omp simd
-                for (SizeType i = 0; i < n; ++i) {
-                    d0[2 * i] = decode8_cpu<true>(src[4 * i]);
-                    d0[(2 * i) + 1] =
-                        im_sign * decode8_cpu<true>(src[(4 * i) + 1]);
-                    d1[2 * i] = decode8_cpu<true>(src[(4 * i) + 2]);
-                    d1[(2 * i) + 1] =
-                        im_sign * decode8_cpu<true>(src[(4 * i) + 3]);
-                }
+                decode8_interleaved_cpu<true>(src, d0, d1, n, im_sign);
             } else {
-#pragma omp simd
-                for (SizeType i = 0; i < n; ++i) {
-                    d0[2 * i] = decode8_cpu<false>(src[4 * i]);
-                    d0[(2 * i) + 1] =
-                        im_sign * decode8_cpu<false>(src[(4 * i) + 1]);
-                    d1[2 * i] = decode8_cpu<false>(src[(4 * i) + 2]);
-                    d1[(2 * i) + 1] =
-                        im_sign * decode8_cpu<false>(src[(4 * i) + 3]);
-                }
+                decode8_interleaved_cpu<false>(src, d0, d1, n, im_sign);
             }
             return;
         }

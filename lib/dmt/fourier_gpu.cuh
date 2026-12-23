@@ -107,6 +107,8 @@ public:
         } else if (n > 0) {
             gpu_utils::check_gpu_call(cudaMemset(m_ptr, 0, n * sizeof(T)),
                                       "device memset failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device memset sync failed");
         }
     }
     /// Synchronous upload (set-up only).
@@ -121,6 +123,8 @@ public:
                                                  h.size_bytes(),
                                                  cudaMemcpyHostToDevice),
                                       "device upload failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device upload sync failed");
         }
     }
     /// Asynchronous upload on @p s (non-deferred scratch only).
@@ -168,9 +172,13 @@ public:
                                                  host.size() * sizeof(T),
                                                  cudaMemcpyHostToDevice),
                                       "device upload failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device upload sync failed");
         } else if (zero && n > 0) {
             gpu_utils::check_gpu_call(cudaMemset(m_ptr, 0, n * sizeof(T)),
                                       "device memset failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device memset sync failed");
         }
     }
     void detach() noexcept override {

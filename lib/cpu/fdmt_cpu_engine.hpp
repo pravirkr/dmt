@@ -442,7 +442,7 @@ private:
     /// the saved position is this plus m_stream_pos.
     uint64_t m_hist_pos_base{0};
     /// Stream position until which earlier input of each width {1,2,4,8,16,32}
-    /// may still be read from valid-mode tree history (P0-3).
+    /// may still be read from valid-mode tree history.
     std::array<uint64_t, 6> m_width_until{};
     FDMTLargeArray<uint64_t> m_integer_history;
     FDMTLargeArray<uint32_t> m_integer32_history;

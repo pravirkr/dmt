@@ -388,7 +388,7 @@ TEST_CASE("BasebandDechirp GPU direct chirp fallback handles large multi-FFT "
                                     .dm_ref       = 10.0F,
                                     .block_nsamps = kBlock,
                                     .nbin         = kNbin};
-    const BasebandDechirp cpu(cfg, Exec::cpu(4));
+    const BasebandDechirp cpu(cfg, Exec::cpu(1));
     const BasebandDechirp gpu(cfg, test::gpu_exec());
     REQUIRE(gpu.get_nbin() == kNbin);
     REQUIRE(gpu.get_nfft() == 2);

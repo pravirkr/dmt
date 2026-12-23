@@ -77,6 +77,7 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
         m_direct_filled = static_cast<SizeType>(m_direct->window);
     }
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
@@ -367,6 +368,23 @@ void FDMTCudaEngine::validate_beam_scalars(
             sc.words[0], sc.words[4], max_direct, sc.words[9], max_top,
             sc.words[10]));
     }
+    const uint64_t pos   = sc.words[2];
+    const uint64_t reach = wide_reach();
+    for (const SizeType idx : detail::kFDMTWidthWords) {
+        const uint64_t w = sc.words[idx];
+        if (w > pos && w - pos > reach) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
+                "(max reach {})",
+                w, pos, reach));
+        }
+    }
+    const uint64_t dnb = sc.words[detail::kFDMTDirectNbitsWord];
+    if (dnb != 0ULL && dnb != 1ULL && dnb != 2ULL && dnb != 4ULL &&
+        dnb != 8ULL && dnb != 16ULL) {
+        throw std::invalid_argument(fmt::format(
+            "FDMT::load_beam_state: invalid direct_nbits scalar {}", dnb));
+    }
 }
 
 void FDMTCudaEngine::import_beam_state(const void* src,
@@ -421,7 +439,11 @@ void FDMTCudaEngine::import_beam_state(const void* src,
     m_top_ring_elem            = static_cast<Elem>(sc.words[10]);
     m_top_ring_empty           = (sc.words[11] != 0ULL);
     m_top_stale                = (sc.words[12] != 0ULL);
-    m_width_until.fill(0);
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        m_width_until[i] = sc.words[detail::kFDMTWidthWords[i]];
+    }
+    m_direct_nbits =
+        static_cast<SizeType>(sc.words[detail::kFDMTDirectNbitsWord]);
     m_is_initialized = false;
 }
 
@@ -477,6 +499,11 @@ void FDMTCudaEngine::export_beam_state(void* dst,
     sc.words[10] = static_cast<uint64_t>(m_top_ring_elem);
     sc.words[11] = m_top_ring_empty ? 1ULL : 0ULL;
     sc.words[12] = m_top_stale ? 1ULL : 0ULL;
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        sc.words[detail::kFDMTWidthWords[i]] = m_width_until[i];
+    }
+    sc.words[detail::kFDMTDirectNbitsWord] =
+        static_cast<uint64_t>(m_direct_nbits);
 }
 
 SizeType FDMTCudaEngine::history_state_size() const noexcept {
@@ -644,8 +671,10 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                                       "FDMT::load_history");
             off += b.size;
         }
-        m_chunk_pos       = pos;
-        m_next_pos        = pos;
+        m_chunk_pos = pos;
+        m_next_pos  = pos;
+        m_width_until.fill(0);
+        m_width_until[5]  = pos + wide_reach();
         m_is_initialized  = false;
         m_direct_stale    = false;
         m_top_stale       = false;
@@ -721,6 +750,7 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     m_is_initialized           = false;
     m_direct_filled            = 0;
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
@@ -863,8 +893,10 @@ void FDMTCudaEngine::load_skew_history_d(const float* src,
             "FDMT::load_history");
         off += b.size;
     }
-    m_chunk_pos      = pos;
-    m_next_pos       = pos;
+    m_chunk_pos = pos;
+    m_next_pos  = pos;
+    m_width_until.fill(0);
+    m_width_until[5] = pos + wide_reach();
     m_is_initialized = false;
     m_direct_stale   = false;
     m_top_stale      = false;
@@ -963,7 +995,11 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
         src += detail::kFDMTHistHeader;
     }
     m_hist_pos_base = pos_base;
-    auto& level0    = next_level0_history();
+    m_width_until.fill(0);
+    if (history_state_size() != 0) {
+        m_width_until[5] = wide_reach();
+    }
+    auto& level0 = next_level0_history();
     if (!level0.empty()) {
         gpu_utils::check_gpu_call(
             cudaMemcpyAsync(thrust::raw_pointer_cast(level0.data()), src,
@@ -996,6 +1032,7 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
     // (from the loaded histories) until the window has refilled.
     m_direct_filled            = 0;
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;

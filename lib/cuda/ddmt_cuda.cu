@@ -444,18 +444,6 @@ public:
         const auto need      = tm_scratch_bytes(nsamps);
         if (need > m_tm_scratch.bytes()) {
             const auto fixed = held().plan + held().history;
-            if (m_max_memory_bytes > 0 && fixed + need > m_max_memory_bytes) {
-                throw MemoryBudgetError(
-                    fmt::format("{} (" DMT_GPU_NAME
-                                "): device time-major scratch ({:.2f} MiB) "
-                                "plus fixed engine memory ({:.2f} MiB) exceeds "
-                                "max_memory_bytes ({:.2f} MiB)",
-                                name(), static_cast<double>(need) / 1048576.0,
-                                static_cast<double>(fixed) / 1048576.0,
-                                static_cast<double>(m_max_memory_bytes) /
-                                    1048576.0),
-                    fixed + need, m_max_memory_bytes);
-            }
             // Wait for any previous async user of m_tm_scratch before freeing
             // and reallocating it from the host.
             gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
@@ -740,7 +728,8 @@ private:
 
     DeviceBytes m_tm_scratch;
 
-    // Host-path pipeline (staged one beam at a time).
+    // Host-path pipeline (double-buffered slabs of up to 64 MiB, at least 1
+    // beam, outside max_memory_bytes).
     cudaStream_t m_htod_stream = nullptr;
     cudaStream_t m_exec_stream = nullptr;
     cudaStream_t m_dtoh_stream = nullptr;
@@ -877,14 +866,16 @@ private:
             // Host staging sits outside max_memory_bytes: honour explicit gulp.
             return c;
         }
-        // Binary-search the largest 8-sample-aligned chunk that fits the
-        // budget; if even 8 samples exceed it, return the 8-sample floor
-        // without throwing (host staging sits outside the budget).
-        const auto min_c = host_caps_for<NBITS>(nsamps, 8, 1, samp_bytes);
+        // Binary-search the largest 8-sample-aligned chunk in [floor_n,
+        // desired] that fits the budget; if even floor_n exceeds it, use
+        // floor_n anyway (host staging sits outside the budget).
+        const SizeType floor_n = std::max<SizeType>(
+            8, (std::min(desired, kMinAutoChunk) + 7) / 8 * 8);
+        const auto min_c = host_caps_for<NBITS>(nsamps, floor_n, 1, samp_bytes);
         if (fixed + staging(min_c) > m_max_memory_bytes) {
             return min_c;
         }
-        SizeType lo = 1; // in units of 8 samples
+        SizeType lo = floor_n / 8; // in units of 8 samples
         SizeType hi = desired / 8;
         while (lo < hi) {
             const SizeType mid = lo + ((hi - lo + 1) / 2);
@@ -1288,14 +1279,10 @@ private:
         if (m_ndm == 0 || active.empty()) {
             return;
         }
-        int sm_total_smem = 0;
-        gpu_utils::check_gpu_call(
-            cudaDeviceGetAttribute(&sm_total_smem,
-                                   cudaDevAttrMaxSharedMemoryPerMultiprocessor,
-                                   m_device_id),
-            "DDMT: SM shared memory query failed");
-        const auto sm_half =
-            static_cast<SizeType>(std::max(sm_total_smem, 0)) / 2;
+        // Fixed preferred per-block shared-memory budget (capped by the
+        // device's per-block dynamic limit) so kernel choice and memory do not
+        // depend on per-SM shared memory.
+        constexpr SizeType kPreferredSmemBytes = SizeType{48} << 10;
 
         if constexpr (NBITS == 1 || NBITS == 2) {
             constexpr std::uint64_t kMaxSample = (1ULL << NBITS) - 1ULL;
@@ -1306,9 +1293,8 @@ private:
                 const auto kernel  = ddmt_gpu::ddmt_bitslice_kernel<NBITS>;
                 const auto per_blk = gpu_utils::dynamic_smem_limit(
                     kernel, m_device_id, "DDMT: shared memory limit");
-                const auto budget =
-                    sm_half > 0 ? std::min(per_blk, sm_half) : per_blk;
-                const int spread = tile_spread(active, Shape::kTDM);
+                const auto budget = std::min(per_blk, kPreferredSmemBytes);
+                const int spread  = tile_spread(active, Shape::kTDM);
                 if (spread < 32768) {
                     for (int ch = Shape::kMaxChunk; ch >= 16; ch /= 2) {
                         const auto bytes = Shape::smem_bytes(spread, ch);
@@ -1336,9 +1322,8 @@ private:
             const auto kernel  = ddmt_gpu::ddmt_tiled_kernel<NBITS, Cfg>;
             const auto per_blk = gpu_utils::dynamic_smem_limit(
                 kernel, m_device_id, "DDMT: shared memory limit");
-            const auto budget = two_blocks && sm_half > 0
-                                    ? std::min(per_blk, sm_half)
-                                    : per_blk;
+            const auto budget =
+                two_blocks ? std::min(per_blk, kPreferredSmemBytes) : per_blk;
             if (!kWide || m_ndm > static_cast<SizeType>(Shape::kTDM / 2)) {
                 const int spread = tile_spread(active, Shape::kTDM);
                 if (spread < 32768) {
@@ -1381,19 +1366,12 @@ private:
         if (m_ndm == 0 || active.empty()) {
             return std::nullopt;
         }
-        using E           = sdmt_gpu::Elem<NBITS>;
-        constexpr int W   = sdmt_gpu::kArenaW<NBITS>;
-        int sm_total_smem = 0;
-        gpu_utils::check_gpu_call(
-            cudaDeviceGetAttribute(&sm_total_smem,
-                                   cudaDevAttrMaxSharedMemoryPerMultiprocessor,
-                                   m_device_id),
-            "SDMT: SM shared memory query failed");
-        const auto sm_half =
-            static_cast<SizeType>(std::max(sm_total_smem, 0)) / 2;
+        using E                                = sdmt_gpu::Elem<NBITS>;
+        constexpr int W                        = sdmt_gpu::kArenaW<NBITS>;
+        constexpr SizeType kPreferredSmemBytes = SizeType{48} << 10;
         const auto per_blk = gpu_utils::max_shared_mem_per_block(
             m_device_id, "SDMT: shared memory limit");
-        const auto budget = sm_half > 0 ? std::min(per_blk, sm_half) : per_blk;
+        const auto budget = std::min(per_blk, kPreferredSmemBytes);
 
         // Single-pass preference: build TDM=128 first when ndm > 64; only try
         // TDM=64 if TDM=128 does not fit or splits subbands heavily.
@@ -1780,10 +1758,11 @@ private:
     }
 
     /**
-     * @brief Host-memory execute: streams one beam at a time in chunks of
-     * budget-checked gulp samples, overlapping H2D / kernel / D2H across
-     * chunks and beams (double buffered). Eliminates the nbeams* multiplier on
-     * VRAM and pinned staging.
+     * @brief Host-memory execute: streams double-buffered slabs of up to
+     * 64 MiB (at least one beam), outside max_memory_bytes, overlapping
+     * H2D / kernel / D2H across chunks and beam slabs. Automatic gulp is
+     * shortened to fit max_memory_bytes where it can; an explicit gulp is used
+     * as given.
      */
     template <unsigned NBITS, typename Stage>
     void run_host(SizeType nsamps,
@@ -1800,18 +1779,28 @@ private:
         const auto nchunk  = (nsamps + chunk - 1) / chunk;
         if (m_max_memory_bytes > 0) {
             const auto fixed    = held().plan + held().history;
-            const SizeType need = 2 * (caps.in + caps.out + caps.cm);
-            SizeType cur_host   = 0;
+            SizeType after_host = 0;
+            bool need_grow      = false;
             for (int i = 0; i < 2; ++i) {
-                cur_host +=
-                    m_d_in[i].bytes() + m_d_out[i].bytes() + m_d_cm[i].bytes();
+                const SizeType di  = m_d_in[i].bytes();
+                const SizeType do_ = m_d_out[i].bytes();
+                const SizeType dc  = m_d_cm[i].bytes();
+                const SizeType ni  = caps.in;
+                const SizeType no  = caps.out;
+                const SizeType nc  = samp_bytes > 0 ? caps.cm : 0;
+                if (ni > di || no > do_ || nc > dc) {
+                    need_grow = true;
+                }
+                after_host +=
+                    std::max(di, ni) + std::max(do_, no) + std::max(dc, nc);
             }
             if (m_tm_scratch.bytes() > 0 &&
-                fixed + need + m_tm_scratch.bytes() > m_max_memory_bytes) {
+                fixed + after_host + m_tm_scratch.bytes() >
+                    m_max_memory_bytes) {
                 gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
                 m_tm_scratch.release();
             }
-            if (fixed + std::max(cur_host, need) > m_max_memory_bytes) {
+            if (need_grow && fixed + after_host > m_max_memory_bytes) {
                 for (int i = 0; i < 2; ++i) {
                     m_d_in[i].release();
                     m_d_out[i].release();
@@ -1819,14 +1808,42 @@ private:
                 }
             }
         }
+        SizeType add_dev = 0;
         for (int i = 0; i < 2; ++i) {
-            m_h_in[i].reserve(caps.in);
-            m_d_in[i].reserve(caps.in);
-            m_h_out[i].reserve(caps.out);
-            m_d_out[i].reserve(caps.out);
-            if (samp_bytes > 0) {
-                m_d_cm[i].reserve(caps.cm);
+            if (caps.in > m_d_in[i].bytes()) {
+                add_dev += caps.in - m_d_in[i].bytes();
             }
+            if (caps.out > m_d_out[i].bytes()) {
+                add_dev += caps.out - m_d_out[i].bytes();
+            }
+            if (samp_bytes > 0 && caps.cm > m_d_cm[i].bytes()) {
+                add_dev += caps.cm - m_d_cm[i].bytes();
+            }
+        }
+        const auto mem_before = add_dev > 0 ? gpu_utils::device_memory_info()
+                                            : gpu_utils::DeviceMemoryInfo{};
+        if (add_dev > 0) {
+            gpu_utils::check_free_memory(tag(), add_dev, mem_before,
+                                         gpu_utils::kAdviceBudget);
+        }
+        try {
+            for (int i = 0; i < 2; ++i) {
+                m_h_in[i].reserve(caps.in);
+                m_d_in[i].reserve(caps.in);
+                m_h_out[i].reserve(caps.out);
+                m_d_out[i].reserve(caps.out);
+                if (samp_bytes > 0) {
+                    m_d_cm[i].reserve(caps.cm);
+                }
+            }
+        } catch (const std::exception& e) {
+            for (int i = 0; i < 2; ++i) {
+                m_d_in[i].release();
+                m_d_out[i].release();
+                m_d_cm[i].release();
+            }
+            throw gpu_utils::allocation_failure(tag(), add_dev, mem_before, e,
+                                                gpu_utils::kAdviceBudget);
         }
         StreamDrainGuard drain_guard{m_htod_stream, m_exec_stream,
                                      m_dtoh_stream, true};

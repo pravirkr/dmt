@@ -437,7 +437,12 @@ public:
         struct Guard {
             SizeType& slot;
             SizeType prev;
-            ~Guard() { slot = prev; }
+            Guard(SizeType& s, SizeType p) noexcept : slot(s), prev(p) {}
+            ~Guard() noexcept { slot = prev; }
+            Guard(const Guard&)            = delete;
+            Guard& operator=(const Guard&) = delete;
+            Guard(Guard&&)                 = delete;
+            Guard& operator=(Guard&&)      = delete;
         } guard{m_valid_nsamps, saved};
         m_valid_nsamps = 0;
         const Source zero_src{.f = nullptr, .nsamps = m_nsamps, .n_valid = 0};
@@ -990,7 +995,7 @@ private:
             m_deferred.assign(ws.cplx, g.bins_stride, ComplexType{});
             m_deferred.assign(ws.batch, kFwdBatch * g.bins_stride,
                               ComplexType{});
-            if (static_cast<int>(ti) < m_tree_threads) {
+            if (std::cmp_less(ti, m_tree_threads)) {
                 m_deferred.assign(ws.q, (m_q_max + 1) * kTileFl, 0.0F);
                 m_deferred.assign(
                     ws.w0,

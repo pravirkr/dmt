@@ -61,10 +61,17 @@ bool skip_if_over_device_budget(benchmark::State& state,
     const double budget = memory_budget_bytes();
     const double usable = 0.9 * static_cast<double>(free_bytes);
     if (need.engine > budget) {
-        state.SkipWithError(fmt::format(
-            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB budget "
-            "(DMT_BENCH_MAX_GB)",
-            need.engine / 1.0737e9, budget / 1.0737e9));
+        if (need.engine >= std::numeric_limits<double>::max() * 0.5) {
+            state.SkipWithError(fmt::format(
+                "skipped: no configuration fits the {:.1f} GiB budget "
+                "(DMT_BENCH_MAX_GB)",
+                budget / 1.0737e9));
+        } else {
+            state.SkipWithError(fmt::format(
+                "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB "
+                "budget (DMT_BENCH_MAX_GB)",
+                need.engine / 1.0737e9, budget / 1.0737e9));
+        }
         return true;
     }
     if (need.engine + need.arrays > usable) {

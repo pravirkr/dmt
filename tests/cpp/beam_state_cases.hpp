@@ -23,8 +23,9 @@ inline std::vector<float> make_noise(SizeType n, uint32_t seed) {
     return out;
 }
 
-inline std::vector<float>
-slice_beam(const std::vector<float>& all, SizeType beam, SizeType beam_elems) {
+template <typename T>
+inline std::vector<T>
+slice_beam(const std::vector<T>& all, SizeType beam, SizeType beam_elems) {
     return {all.begin() + static_cast<std::ptrdiff_t>(beam * beam_elems),
             all.begin() + static_cast<std::ptrdiff_t>((beam + 1) * beam_elems)};
 }

@@ -133,6 +133,22 @@ inline void check_budget(const Exec& exec) {
                     MemoryBudgetError);
     CHECK_THROWS_WITH(estimate("roll", true, roll.usage.total() - 1),
                       Catch::Matchers::ContainsSubstring("mode 'roll'"));
+
+    // Plan with >256 DM rows and a budget that shorter segments alone satisfy
+    // must not introduce dm_batch= on CPU (shortens segments first).
+    if (exec.backend == Backend::kCPU) {
+        const plans::FDMTPlan wide_plan(1000.0F, 1500.0F, 256, 8192, 0.001F,
+                                        400, 0, 1, "valid");
+        REQUIRE(wide_plan.get_dmt_ndms() > 256);
+        const auto e_unlim = FDMTFFT::estimate_memory(wide_plan, true, exec, 1,
+                                                      true, {}, kNoCap);
+        const SizeType mid_budget = e_unlim.usage.total() - (SizeType{1} << 20);
+        const auto e_mid = FDMTFFT::estimate_memory(wide_plan, true, exec, 1,
+                                                    true, {}, mid_budget);
+        CHECK(e_mid.usage.total() <= mid_budget);
+        CHECK(e_mid.chunk_nsamps < e_unlim.chunk_nsamps);
+        CHECK(e_mid.selected_path.find("dm_batch=") == std::string::npos);
+    }
 }
 
 /// execute_tail(): the padding reads as zero whatever it holds (the result

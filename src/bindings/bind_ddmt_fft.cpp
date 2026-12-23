@@ -100,10 +100,11 @@ void bind_ddmt_fft(py::module_& mod) {
 
         ``usage`` equals that instance's ``memory_usage`` once a cold stream
         of such calls is warm (``staging`` and ``pinned`` 0: CPU calls, GPU
-        calls on float device arrays). The staging calls of another kind add:
-        ``host_staging`` and ``host_pinned`` for host arrays (GPU; 0 on the
-        CPU), ``time_major_staging`` for ``execute_time_major`` (packed plans)
-        and ``device_staging`` for packed device arrays (GPU).
+        calls on channel-major device arrays). The staging calls of another
+        kind add: ``host_staging`` and ``host_pinned`` for host arrays (GPU; 0
+        on the CPU), ``time_major_staging`` for host ``execute_time_major``
+        (packed plans) and ``device_staging`` for device-memory
+        ``execute_time_major`` (GPU, packed plans).
         )doc")
         .def_readonly("usage", &DDMTFFTMemoryEstimate::usage)
         .def_readonly("host_staging", &DDMTFFTMemoryEstimate::host_staging)
@@ -165,6 +166,10 @@ void bind_ddmt_fft(py::module_& mod) {
             Keyword-only. Interpolation context kept around every segment
             (default 64); ``max_delay`` is ``plan.time_offset`` plus the
             largest positive delay (rounded up) plus ``guard``.
+        max_memory_bytes : int, optional
+            Keyword-only. Memory budget in bytes (default 10 GiB; ``0`` =
+            unlimited). Raises :class:`MemoryBudgetError` if no configuration
+            fits.
         backend, device, f_ref
             Keyword-only, as for :class:`DDMT`.
 

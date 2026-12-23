@@ -867,6 +867,87 @@ TEST_CASE("FDMT device load_history checks the history header",
     REQUIRE_NOTHROW(make(true).load_history(hist_in));
 }
 
+TEST_CASE("FDMT device load_history updates input width record",
+          "[fdmt_gpu][gpu][history]") {
+    const SizeType nchans  = 32;
+    const SizeType nsamps  = 256;
+    const IndexType dt_max = 64;
+    const float bound      = (0.5F * static_cast<float>(nchans)) + 1.0F;
+    const plans::FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt_max,
+                               0, 1, "valid");
+    const SizeType dsz = plan.get_dmt_size();
+
+    for (const SizeType fuse : {SizeType{0}, dmt::algorithms::kFDMTAutoFuse}) {
+        DYNAMIC_SECTION("fuse=" << fuse) {
+            FDMT eng_a(plan, true, test::gpu_exec(), 1, fuse, true);
+            FDMT eng_dev(plan, true, test::gpu_exec(), 1, fuse, true);
+            FDMT eng_host(plan, true, test::gpu_exec(), 1, fuse, true);
+            FDMT eng_ref(plan, true, test::gpu_exec(), 1, 0, false);
+
+            const std::vector<float> wf_f(nchans * nsamps, 1000.0F);
+            const std::vector<uint8_t> wf_u8(nchans * nsamps, 0);
+            const std::vector<float> wf_f0(nchans * nsamps, 0.0F);
+            std::vector<float> out_a(dsz), out_dev(dsz), out_host(dsz),
+                out_ref(dsz);
+
+            eng_a.execute(wf_f, out_a);
+            eng_ref.execute(wf_f, out_ref);
+
+            const auto hsize = eng_a.history_state_size();
+            thrust::device_vector<float> d_hist(hsize);
+            eng_a.save_history(DeviceSpan<float>(
+                thrust::raw_pointer_cast(d_hist.data()), hsize));
+            cudaDeviceSynchronize();
+            std::vector<float> h_hist(hsize);
+            eng_a.save_history(std::span<float>(h_hist));
+
+            eng_dev.load_history(DeviceSpan<const float>(
+                thrust::raw_pointer_cast(d_hist.data()), hsize));
+            eng_host.load_history(std::span<const float>(h_hist));
+            cudaDeviceSynchronize();
+
+            eng_dev.execute(std::span<const uint8_t>(wf_u8), 8, out_dev);
+            eng_host.execute(std::span<const uint8_t>(wf_u8), 8, out_host);
+            eng_ref.execute(wf_f0, out_ref);
+
+            REQUIRE_THAT(out_dev, Catch::Matchers::Equals(out_host));
+            for (SizeType i = 0; i < dsz; ++i) {
+                INFO("i=" << i << " got=" << out_dev[i]
+                          << " ref=" << out_ref[i]);
+                REQUIRE(std::abs(out_dev[i] - out_ref[i]) <= bound);
+            }
+
+            // Used-engine case: float block, several 8-bit blocks, then device
+            // load of a 4-bit stream; after dt_max + dt0_max + window samples
+            // output must be bit-identical to the uninterrupted 4-bit stream.
+            FDMT used(plan, true, test::gpu_exec(), 1, fuse, true);
+            FDMT src4(plan, true, test::gpu_exec(), 1, fuse, true);
+            FDMT ref4(plan, true, test::gpu_exec(), 1, fuse, true);
+            used.execute(wf_f, out_a);
+            for (int k = 0; k < 4; ++k) {
+                used.execute(std::span<const uint8_t>(wf_u8), 8, out_a);
+            }
+            const auto wf4_0 = test::random_packed(nchans, nsamps, 4, 41);
+            src4.execute(std::span<const uint8_t>(wf4_0.packed), 4, out_a);
+            ref4.execute(std::span<const uint8_t>(wf4_0.packed), 4, out_ref);
+            src4.save_history(DeviceSpan<float>(
+                thrust::raw_pointer_cast(d_hist.data()), hsize));
+            used.load_history(DeviceSpan<const float>(
+                thrust::raw_pointer_cast(d_hist.data()), hsize));
+            cudaDeviceSynchronize();
+            for (int blk = 1; blk <= 3; ++blk) {
+                const auto wf4 =
+                    test::random_packed(nchans, nsamps, 4, 41 + blk);
+                used.execute(std::span<const uint8_t>(wf4.packed), 4, out_dev);
+                ref4.execute(std::span<const uint8_t>(wf4.packed), 4, out_ref);
+                if (blk >= 2) {
+                    REQUIRE_THAT(out_dev, Catch::Matchers::Equals(out_ref));
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history isolated",
           "[fdmt_gpu][gpu]") {
     const float f_min         = 1000.0F;

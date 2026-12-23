@@ -248,8 +248,8 @@ inline void check_call_lengths(const Exec& exec) {
     check_usage(e.usage, 0, 0, unused.get_memory_usage());
 }
 
-/// A configuration whose history alone (two copies of nbeams x 16 channels
-/// x context floats) is `nbeams` x 7.7 kB.
+/// A configuration whose circular history ring alone (one ring of nbeams x 16
+/// channels x context floats) scales linearly with `nbeams`.
 inline Case many_beams(SizeType nbeams) {
     auto o             = with(DDMTFFTMethod::kBrute);
     o.max_memory_bytes = 0; // unlimited: tests zero-alloc sizing > device RAM

@@ -427,8 +427,8 @@ public:
         if (boxcar_width == 0) {
             throw std::invalid_argument("boxcar_width must be greater than 0");
         }
-        const auto key = live_mask_key(live, m_nchans);
-        auto& cache    = m_var_cache;
+        auto key    = live_mask_key(live, m_nchans);
+        auto& cache = m_var_cache;
         const std::scoped_lock lock(cache.mutex);
         if (key.empty()) {
             auto it = cache.all.find(boxcar_width);

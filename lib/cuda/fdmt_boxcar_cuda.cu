@@ -702,8 +702,8 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     }
     m_driver    = std::move(driver);
     m_kill_runs = std::move(kill_runs);
-    // FDMT reads killed rows as zero itself (one byte per row); other
-    // drivers read a staging copy with the rows zeroed.
+    // Drivers read killed rows as zero inside the transform (one byte per
+    // channel, without a staging copy).
     m_keep_in_transform = m_driver->set_search_keep(nullptr, 0.0F);
     // A subband search or chan_dm plan may pad the stream on drain(): its
     // zero blocks are read as killed rows (execute_zero()).
@@ -1400,12 +1400,11 @@ uint64_t FDMTBoxcarCudaEngine::open_begin_min() const noexcept {
 }
 
 SizeType FDMTBoxcarCudaEngine::block_noise_bytes() const noexcept {
-    // Staging (unless allocated), the row supports, and the table slots
-    // on the device and in pinned host memory.
+    // Device bytes only: row flags (unless allocated), row supports, and the
+    // device table slots (the host halves of the slots are not budgeted).
     const SizeType staging = (m_keep_in_transform && m_keep_d.empty())
                                  ? (m_beams * m_plan.get_nchans())
                                  : 0;
-    // Device bytes only (the host halves of the slots are not budgeted).
     return staging + (m_rows.size() * sizeof(uint64_t)) +
            (slot_count() * slot_floats() * sizeof(float));
 }

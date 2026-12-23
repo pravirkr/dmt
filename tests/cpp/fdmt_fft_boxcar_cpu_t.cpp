@@ -468,7 +468,7 @@ TEST_CASE("FDMTFFTBoxcar drain() allocates no extra memory (cpu)",
     cfg.max_boxcar  = 8;
     cfg.input_nbits = 8;
     cfg.input_mean  = 127.5F;
-    FDMTFFTBoxcar search(plan, cfg, true, Exec::cpu(2));
+    FDMTFFTBoxcar search(plan, cfg, true, Exec::cpu(1));
     const std::vector<uint8_t> block(32 * 512, 128);
     (void)search.execute(std::span<const uint8_t>(block));
     const auto before = search.get_memory_usage();

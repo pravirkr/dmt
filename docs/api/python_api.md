@@ -27,6 +27,14 @@
    :members:
    :undoc-members:
 
+.. autoclass:: dmtlib.CohFDMTMemoryUsage
+   :members:
+   :undoc-members:
+
+.. autoclass:: dmtlib.CohFDMTPlanEstimate
+   :members:
+   :undoc-members:
+
 .. autoclass:: dmtlib.BasebandFormat
    :members:
    :undoc-members:
@@ -303,13 +311,15 @@ it with any result you publish.
    :members:
    :undoc-members:
 
-.. autoclass:: dmtlib.CohFDMTBoxcarPlan
-   :members:
-   :undoc-members:
-
 .. autoclass:: dmtlib.CohFDMTBoxcarPlanEstimate
    :members:
    :undoc-members:
+
+.. autodata:: dmtlib.CANDIDATE_FLAG_STAGGERED
+
+.. autodata:: dmtlib.CANDIDATE_FLAG_MASK_TRANSITION
+
+.. autodata:: dmtlib.CANDIDATE_FLAG_TRAPEZOID
 
 .. autoexception:: dmtlib.MemoryBudgetError
    :members:
@@ -365,6 +375,14 @@ it with any result you publish.
 
 ```{eval-rst}
 .. automodule:: dmtlib.grid
+   :members:
+   :undoc-members:
+```
+
+## Sensitivity utilities (`dmtlib.sensitivity`)
+
+```{eval-rst}
+.. automodule:: dmtlib.sensitivity
    :members:
    :undoc-members:
 ```

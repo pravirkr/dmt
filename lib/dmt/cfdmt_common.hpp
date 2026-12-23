@@ -665,7 +665,7 @@ auto fit_auto_block(const CohFDMTConfig& config,
         // First try shrinking work_bytes at the full automatic block length.
         SizeType full_min = budgeted(initial);
         if (auto shrunk = fit_work(initial, full_min)) {
-            return std::move(*shrunk);
+            return shrunk;
         }
         const auto& p0 = plan_of(initial);
         SizeType lo    = Access::floor_base_nfft(p0);

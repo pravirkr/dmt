@@ -40,8 +40,10 @@ static_assert(kChanGroup<float> <= kMaxSources);
 
 // Channel group size for AVX-512 bit-sliced 1-bit and 2-bit DDMT:
 // 64 channels * 192 B = 12 KiB (1b) / 24 KiB (2b), fitting inside L1D.
-constexpr int kBsChanGroup       = 64;
+constexpr int kBsChanGroup = 64;
+#if defined(__AVX512F__)
 constexpr SizeType kBsGuardBytes = 16;
+#endif
 
 constexpr bool can_use_cpu_bitslice(SizeType nbits, SizeType nact) noexcept {
 #if defined(__AVX512F__)
@@ -605,7 +607,9 @@ public:
         }
         return (m_offs.capacity() * sizeof(uint16_t)) + m_scratch.capacity();
     }
-    [[nodiscard]] std::string selected_path() const { return "direct"; }
+    [[nodiscard]] static std::string_view selected_path() noexcept {
+        return "direct";
+    }
 };
 
 } // namespace

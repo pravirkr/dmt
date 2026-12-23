@@ -304,7 +304,7 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
             const int omp_threads = std::max(1, nthreads);
 #pragma omp parallel for num_threads(omp_threads)                              \
     schedule(static) if (omp_threads > 1 && nsel >= 512)                       \
-    reduction(| : err_float, err_int)
+    reduction(|| : err_float, err_int)
             for (SizeType k = 0; k < nsel; ++k) {
                 const SizeType d = out.coord_indices[k];
                 // Leaf lengths of the row, as a histogram: a row has one

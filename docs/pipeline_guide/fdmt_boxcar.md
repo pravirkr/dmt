@@ -184,12 +184,11 @@ channels; the engine does not estimate them. Float32 remains the default
 - **C++.** The C++ overloads accept `std::span<const uint8_t>` or
   `DeviceSpan<const uint8_t>` with the same layout on CPU and GPU backends.
 - **`FDMTFFTBoxcar`.** It takes the same configuration and layout but has
-  no integer search: each packed block is converted to the float rows
-  `code - input_mean` and searched as float input of those values (the same
-  candidates, bit for bit). The float32 block is inside `max_memory_bytes`:
-  on the CPU it is a copy the instance adds; on a GPU it is the device block
-  host input is staged in anyway, and a device copy of one packed host block
-  is added.
+  no integer search: each packed block is decoded as the float rows
+  `code - input_mean` inside each overlap-save segment, producing the same
+  candidates bit for bit without allocating a full-block float32 copy (on a
+  GPU, one packed host block is staged on the device inside
+  `max_memory_bytes`).
   The rest of this section is about `FDMTBoxcar`.
 
 :::{dropdown} Integer arithmetic and thresholds
@@ -831,8 +830,8 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   when nothing does. Shorter segments change the rows as blocking does (see
   Streaming). On a GPU the device copy of a host-memory block is reserved
   inside this budget at construction, so host calls allocate nothing; packed
-  input adds a float32 block on the CPU and a packed block on a GPU (see
-  [Packed integer input](#packed-integer-input)).
+  input makes no full-block float32 copy and is decoded inside each segment
+  (see [Packed integer input](#packed-integer-input)).
   `estimate_minimum_memory()` reports the smallest budget an instance can be
   built with. On `parkes_uwl` (the suite's 64 µs, `max_snr_loss = 0.10` plan),
   float32 input needs about 14.1 GiB on 8 CPU threads and 15.3 GiB on the GPU

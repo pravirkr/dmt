@@ -212,11 +212,16 @@ TEST_CASE("BasebandUnpackerCUDA stats match CPU on tail, partial unpack, and "
              static_cast<float>(static_cast<int>(rng() % 9) - 4)};
     }
     // Inject non-finite elements inside valid region of subband 1 & 2.
-    raw[(1 * nsamps * 2) + (5 * 2) + 0] = {
-        std::numeric_limits<float>::quiet_NaN(), 2.0F};
-    raw[(2 * nsamps * 2) + (12 * 2) + 1] = {
-        -std::numeric_limits<float>::infinity(),
-        std::numeric_limits<float>::infinity()};
+    {
+        auto* p1 =
+            reinterpret_cast<float*>(&raw[(1 * nsamps * 2) + (5 * 2) + 0]);
+        test::set_float_bits(p1[0], 0x7FC00000U); // quiet NaN
+        p1[1] = 2.0F;
+        auto* p2 =
+            reinterpret_cast<float*>(&raw[(2 * nsamps * 2) + (12 * 2) + 1]);
+        test::set_float_bits(p2[0], 0xFF800000U); // -Inf
+        test::set_float_bits(p2[1], 0x7F800000U); // +Inf
+    }
 
     const std::vector<SizeType> groups{nsub};
     const std::vector<SizeType> valid{nsamps, nsamps - 20, nsamps - 40, nsamps};
@@ -254,8 +259,8 @@ TEST_CASE("BasebandUnpackerCUDA stats match CPU on tail, partial unpack, and "
 
     const thrust::host_vector<ComplexTypeGPU> got = d_out;
     for (SizeType i = 0; i < cpu_out.size(); ++i) {
-        CHECK(std::isfinite(got[i].real()));
-        CHECK(std::isfinite(got[i].imag()));
+        CHECK(test::finite_bits(got[i].real()));
+        CHECK(test::finite_bits(got[i].imag()));
         CHECK(got[i].real() == Catch::Approx(cpu_out[i].real()).margin(1e-6F));
         CHECK(got[i].imag() == Catch::Approx(cpu_out[i].imag()).margin(1e-6F));
     }

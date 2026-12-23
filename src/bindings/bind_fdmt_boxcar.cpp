@@ -589,11 +589,10 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``kill_mask`` (keyword-only): ``None`` or one host bool/integer per
         channel, low frequency first. Channels with 0 read as zero (code 0
         for packed input) and are left out of every row's noise model, so
-        S/N stays calibrated on the remaining channels. On the CPU each
-        block is copied once to zero them; on a GPU the transform reads them
-        as zero, without a copy. :meth:`execute` and :meth:`drain` (with a
-        ``tail`` block) also take a host mask per block (float or packed
-        input), ANDed with this one.
+        S/N stays calibrated on the remaining channels. Both CPU and GPU
+        transforms read killed channels as zero without making a block copy.
+        :meth:`execute` and :meth:`drain` (with a ``tail`` block) also take a
+        host mask per block (float or packed input), ANDed with this one.
 
         ``config.screen_mode`` (:class:`BoxcarScreenMode`, default ``AUTO``)
         chooses the Stage-1 tile screening mode on both CPU and GPU:

@@ -573,7 +573,7 @@ void FDMTBoxcarCpuEngine::reset_history(Stream /*unused*/) {
 SizeType FDMTBoxcarCpuEngine::beam_state_bytes() const noexcept {
     SizeType bytes = m_driver->beam_state_bytes();
     const auto add = [&](const auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        using ElemT = std::remove_reference_t<decltype(v)>::value_type;
         bytes += (m_deferred.size(v) / m_beams) * sizeof(ElemT);
     };
     add(m_carry);
@@ -624,7 +624,7 @@ void FDMTBoxcarCpuEngine::import_beam_state(const void* src,
     m_driver->import_beam_state(p, sc, s);
     p += drv_bytes;
     const auto copy_in = [&](auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        using ElemT      = std::remove_reference_t<decltype(v)>::value_type;
         const SizeType b = v.size() * sizeof(ElemT);
         if (b > 0) {
             std::memcpy(v.data(), p, b);
@@ -655,7 +655,7 @@ void FDMTBoxcarCpuEngine::export_beam_state(void* dst,
     m_driver->export_beam_state(p, sc, s);
     p += drv_bytes;
     const auto copy_out = [&](const auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        using ElemT      = std::remove_reference_t<decltype(v)>::value_type;
         const SizeType b = v.size() * sizeof(ElemT);
         if (b > 0) {
             std::memcpy(p, v.data(), b);

@@ -158,7 +158,7 @@ struct FDMTEngineConfig {
 class FDMTEngine : public BeamStateEngine {
 public:
     FDMTEngine()                             = default;
-    virtual ~FDMTEngine()                    = default;
+    ~FDMTEngine() override                   = default;
     FDMTEngine(const FDMTEngine&)            = delete;
     FDMTEngine& operator=(const FDMTEngine&) = delete;
     FDMTEngine(FDMTEngine&&)                 = delete;
@@ -324,7 +324,7 @@ std::unique_ptr<FDMTEngine> make_fdmt_cpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
 std::unique_ptr<FDMTEngine> make_fdmt_gpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
-/// GPU: the automatic chunk whose two state halves fit the device L2 cache
+/// GPU: the automatic chunk whose two state halves fit the fixed 96 MiB cache
 /// target (fdmt_cache_chunk()) for this plan and config; 0 when none fits.
 SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
                               const FDMTEngineConfig& cfg);
@@ -348,7 +348,7 @@ struct DDMTEngineConfig {
 class DDMTEngine : public BeamStateEngine {
 public:
     DDMTEngine()                             = default;
-    virtual ~DDMTEngine()                    = default;
+    ~DDMTEngine() override                   = default;
     DDMTEngine(const DDMTEngine&)            = delete;
     DDMTEngine& operator=(const DDMTEngine&) = delete;
     DDMTEngine(DDMTEngine&&)                 = delete;
@@ -429,7 +429,7 @@ struct DDMTFFTEngineConfig {
 class DDMTFFTEngine : public BeamStateEngine {
 public:
     DDMTFFTEngine()                                = default;
-    virtual ~DDMTFFTEngine()                       = default;
+    ~DDMTFFTEngine() override                      = default;
     DDMTFFTEngine(const DDMTFFTEngine&)            = delete;
     DDMTFFTEngine& operator=(const DDMTFFTEngine&) = delete;
     DDMTFFTEngine(DDMTFFTEngine&&)                 = delete;
@@ -540,7 +540,7 @@ struct FDMTFFTEngineConfig {
 class FDMTFFTEngine : public BeamStateEngine {
 public:
     FDMTFFTEngine()                                = default;
-    virtual ~FDMTFFTEngine()                       = default;
+    ~FDMTFFTEngine() override                      = default;
     FDMTFFTEngine(const FDMTFFTEngine&)            = delete;
     FDMTFFTEngine& operator=(const FDMTFFTEngine&) = delete;
     FDMTFFTEngine(FDMTFFTEngine&&)                 = delete;

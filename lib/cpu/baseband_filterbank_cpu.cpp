@@ -335,8 +335,8 @@ private:
         return std::min({by_cache, kMaxBatch, tscrunch});
     }
 
-    static inline void dft8_detect_add(const float* __restrict__ x,
-                                       double* __restrict__ acc) noexcept {
+    static void dft8_detect_add(const float* __restrict__ x,
+                                double* __restrict__ acc) noexcept {
         constexpr float kC = 0.7071067811865475244F;
         // Even 4-pt DFT: indices 0, 2, 4, 6
         const float t0r = x[0] + x[8];
@@ -667,6 +667,49 @@ private:
         acc1 = s1;
     }
 
+    template <bool IsSigned>
+    static void decode_windowed_8bit_real(const uint8_t* __restrict__ src,
+                                          const ComplexType* __restrict__ w,
+                                          float* __restrict__ d0,
+                                          float* __restrict__ d1,
+                                          SizeType n_v,
+                                          float im_sign) noexcept {
+#pragma omp simd
+        for (SizeType i = 0; i < n_v; ++i) {
+            const float wr = w[i].real();
+            d0[2 * i]      = wr * utils::decode8_cpu<IsSigned>(src[4 * i]);
+            d0[(2 * i) + 1] =
+                wr * im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
+            d1[2 * i] = wr * utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
+            d1[(2 * i) + 1] =
+                wr * im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
+        }
+    }
+
+    template <bool IsSigned>
+    static void decode_windowed_8bit_complex(const uint8_t* __restrict__ src,
+                                             const ComplexType* __restrict__ w,
+                                             float* __restrict__ d0,
+                                             float* __restrict__ d1,
+                                             SizeType n_v,
+                                             float im_sign) noexcept {
+#pragma omp simd
+        for (SizeType i = 0; i < n_v; ++i) {
+            const float wr = w[i].real();
+            const float wi = w[i].imag();
+            const float a0 = utils::decode8_cpu<IsSigned>(src[4 * i]);
+            const float b0 =
+                im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
+            const float a1 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
+            const float b1 =
+                im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
+            d0[2 * i]       = (wr * a0) - (wi * b0);
+            d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
+            d1[2 * i]       = (wr * a1) - (wi * b1);
+            d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
+        }
+    }
+
     template <bool RealWindow, bool IsSigned>
     static void decode_windowed_8bit(const uint8_t* __restrict__ src,
                                      const ComplexType* __restrict__ w,
@@ -675,34 +718,43 @@ private:
                                      SizeType n_v,
                                      float im_sign) noexcept {
         if constexpr (RealWindow) {
-#pragma omp simd
-            for (SizeType i = 0; i < n_v; ++i) {
-                const float wr = w[i].real();
-                d0[2 * i]      = wr * utils::decode8_cpu<IsSigned>(src[4 * i]);
-                d0[(2 * i) + 1] =
-                    wr * im_sign *
-                    utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
-                d1[2 * i] = wr * utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
-                d1[(2 * i) + 1] =
-                    wr * im_sign *
-                    utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
-            }
+            decode_windowed_8bit_real<IsSigned>(src, w, d0, d1, n_v, im_sign);
         } else {
+            decode_windowed_8bit_complex<IsSigned>(src, w, d0, d1, n_v,
+                                                   im_sign);
+        }
+    }
+
+    static void apply_real_window(const ComplexType* __restrict__ w,
+                                  float* __restrict__ d0,
+                                  float* __restrict__ d1,
+                                  SizeType n_v) noexcept {
 #pragma omp simd
-            for (SizeType i = 0; i < n_v; ++i) {
-                const float wr = w[i].real();
-                const float wi = w[i].imag();
-                const float a0 = utils::decode8_cpu<IsSigned>(src[4 * i]);
-                const float b0 =
-                    im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
-                const float a1 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
-                const float b1 =
-                    im_sign * utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
-                d0[2 * i]       = (wr * a0) - (wi * b0);
-                d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
-                d1[2 * i]       = (wr * a1) - (wi * b1);
-                d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
-            }
+        for (SizeType i = 0; i < n_v; ++i) {
+            const float wr = w[i].real();
+            d0[2 * i] *= wr;
+            d0[(2 * i) + 1] *= wr;
+            d1[2 * i] *= wr;
+            d1[(2 * i) + 1] *= wr;
+        }
+    }
+
+    static void apply_complex_window(const ComplexType* __restrict__ w,
+                                     float* __restrict__ d0,
+                                     float* __restrict__ d1,
+                                     SizeType n_v) noexcept {
+#pragma omp simd
+        for (SizeType i = 0; i < n_v; ++i) {
+            const float wr  = w[i].real();
+            const float wi  = w[i].imag();
+            const float a0  = d0[2 * i];
+            const float b0  = d0[(2 * i) + 1];
+            const float a1  = d1[2 * i];
+            const float b1  = d1[(2 * i) + 1];
+            d0[2 * i]       = (wr * a0) - (wi * b0);
+            d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
+            d1[2 * i]       = (wr * a1) - (wi * b1);
+            d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
         }
     }
 
@@ -745,28 +797,9 @@ private:
                                      pol0, pol1);
         if (m_real_window) {
             // Odd n_v: window is purely real (imag == 0.0F).
-#pragma omp simd
-            for (SizeType i = 0; i < n_v; ++i) {
-                const float wr = w[i].real();
-                d0[2 * i] *= wr;
-                d0[(2 * i) + 1] *= wr;
-                d1[2 * i] *= wr;
-                d1[(2 * i) + 1] *= wr;
-            }
+            apply_real_window(w, d0, d1, n_v);
         } else {
-#pragma omp simd
-            for (SizeType i = 0; i < n_v; ++i) {
-                const float wr  = w[i].real();
-                const float wi  = w[i].imag();
-                const float a0  = d0[2 * i];
-                const float b0  = d0[(2 * i) + 1];
-                const float a1  = d1[2 * i];
-                const float b1  = d1[(2 * i) + 1];
-                d0[2 * i]       = (wr * a0) - (wi * b0);
-                d0[(2 * i) + 1] = (wr * b0) + (wi * a0);
-                d1[2 * i]       = (wr * a1) - (wi * b1);
-                d1[(2 * i) + 1] = (wr * b1) + (wi * a1);
-            }
+            apply_complex_window(w, d0, d1, n_v);
         }
     }
 

@@ -330,10 +330,10 @@ py::object fdmt_execute_batch_host(Engine& eng,
     const auto& plan    = eng.get_plan();
     const SizeType dim1 = time_major ? plan.get_nsamps() : plan.get_nchans();
     const SizeType dim2 =
-        time_major
-            ? packed_bytes(plan.get_nchans(), *nbits)
-            : (nbits.has_value() ? packed_bytes(plan.get_nsamps(), *nbits)
-                                 : plan.get_nsamps());
+        nbits.has_value()
+            ? packed_bytes(time_major ? plan.get_nchans() : plan.get_nsamps(),
+                           *nbits)
+            : plan.get_nsamps();
     if (waterfalls_obj.ndim() != 3 ||
         std::cmp_not_equal(waterfalls_obj.shape(0), n) ||
         std::cmp_not_equal(waterfalls_obj.shape(1), dim1) ||
@@ -400,10 +400,10 @@ py::object fdmt_execute_batch_device(Engine& eng,
     const auto& plan    = eng.get_plan();
     const SizeType dim1 = time_major ? plan.get_nsamps() : plan.get_nchans();
     const SizeType dim2 =
-        time_major
-            ? packed_bytes(plan.get_nchans(), *nbits)
-            : (nbits.has_value() ? packed_bytes(plan.get_nsamps(), *nbits)
-                                 : plan.get_nsamps());
+        nbits.has_value()
+            ? packed_bytes(time_major ? plan.get_nchans() : plan.get_nsamps(),
+                           *nbits)
+            : plan.get_nsamps();
     auto input = nbits.has_value()
                      ? call.consume<uint8_t>(waterfalls.obj, arg_name, false)
                      : call.consume<float>(waterfalls.obj, arg_name, false);

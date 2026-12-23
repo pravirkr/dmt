@@ -1016,8 +1016,8 @@ load_tile_samples(BoxcarShared<T, kBlockThreads>& shared,
 
 // Exact per-width / across-width / all-above-threshold scoring and peak
 // bookkeeping for one tile whose prefix sums already sit in `ring`.
-// Outlined (__noinline__) so the rare hit path does not bloat register
-// pressure or force local-memory spills in the hot tile loop.
+// Inlined (__forceinline__) so per-width state stays in registers inside the
+// tile loop without spilling across an ABI boundary.
 template <typename T,
           int kBlockThreads,
           bool kBlockNoise,

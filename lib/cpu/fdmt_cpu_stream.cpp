@@ -215,6 +215,21 @@ uint64_t FDMTCpuEngine::beam_state_layout_hash() const noexcept {
 void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
     if (m_skew) {
         m_skew->validate_beam_scalars(sc.words[3]);
+        return;
+    }
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    const uint64_t pos   = sc.words[0];
+    const uint64_t reach = wide_reach();
+    for (const SizeType idx : detail::kFDMTWidthWords) {
+        const uint64_t w = sc.words[idx];
+        if (w > pos && w - pos > reach) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
+                "(max reach {})",
+                w, pos, reach));
+        }
     }
 }
 
@@ -269,7 +284,9 @@ void FDMTCpuEngine::import_beam_state(const void* src,
     }
     m_stream_pos    = static_cast<SizeType>(sc.words[0]);
     m_hist_pos_base = sc.words[1];
-    m_width_until.fill(0);
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        m_width_until[i] = sc.words[detail::kFDMTWidthWords[i]];
+    }
     m_is_initialized = false;
 }
 
@@ -297,6 +314,9 @@ void FDMTCpuEngine::export_beam_state(void* dst,
     }
     sc.words[0] = static_cast<uint64_t>(m_stream_pos);
     sc.words[1] = m_hist_pos_base;
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        sc.words[detail::kFDMTWidthWords[i]] = m_width_until[i];
+    }
 }
 
 void FDMTCpuEngine::start_stepper(const FDMTInput& input,

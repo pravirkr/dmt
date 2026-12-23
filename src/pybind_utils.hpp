@@ -201,7 +201,7 @@ ensure_host_mask_array(const py::object& obj,
         has_non_host_dlpack_device(obj)) {
         throw py::type_error(std::string(device_msg));
     }
-    const auto arr = py::array::ensure(obj);
+    auto arr = py::array::ensure(obj);
     if (!arr) {
         throw py::type_error(std::string(array_msg));
     }

@@ -96,6 +96,9 @@ each beam's streaming history in an external `BeamState`.
   after the first `BeamState` call (call `reset_history()` to switch modes).
   Check `engine.beam_state_bytes`, `state.payload_bytes`, or
   `estimate_memory().beam_state_bytes` to size your pool before allocation.
+  When `FDMTBoxcar` uses per-call kill masks with `BeamState`, each distinct
+  mask caches host noise tables of `rows * widths * 8` bytes (`16` bytes for
+  packed inputs) per state outside `max_memory_bytes`.
 
 ### Python (`BeamState`)
 

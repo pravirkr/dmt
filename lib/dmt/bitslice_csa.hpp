@@ -4,16 +4,18 @@
  * @file bitslice_csa.hpp
  * @brief Shared bit-sliced carry-save adder (Harley-Seal) counters, UB-free
  * funnel shifts, 2-bit plane de-interleavers, and 16x16 delta-swap bit-matrix
- * transposes for 1-bit and 2-bit DDMT on GPU (CUDA/HIP) and CPU (AVX-512,
- * AVX2, portable uint64_t).
+ * transposes for 1-bit and 2-bit DDMT on GPU (CUDA/HIP) and CPU (AVX-512
+ * only on CPU; non-AVX-512 builds use scalar/AVX2 fallback outside this path).
  *
  * All counter primitives are exact (--tol 0):
- *  - reduce16(p0..p3, x[0..15]) uses 15 CSAs and returns the mandatory
+ *  - reduce16_fn(p0..p3, load) uses 15 CSAs and returns the mandatory
  *    weight-16 carry out q in {0, 1} (r' + 16*q = r + s <= 31).
- *  - reduce8(p1..p3, y[0..7]) uses 7 CSAs for weight-2 (2-bit MSB) inputs and
+ *  - reduce8_fn(p1..p3, load) uses 7 CSAs for weight-2 (2-bit MSB) inputs and
  *    returns the mandatory weight-16 carry out.
- *  - 2-bit 16-channel groups emit 3 independent weight-16 carries (q0, q1, q2)
- *    combined via CSA(q0, q1, q2) -> (s4, c5) before rippling into planes 4+.
+ *  - add_1bit_group16_fn(), add_1bit_group32_fn(), and add_2bit_group16_fn()
+ *    accumulate 16/32-channel groups; 2-bit 16-channel groups emit 3
+ *    independent weight-16 carries (q0, q1, q2) combined via
+ *    CSA(q0, q1, q2) -> (s4, c5) before rippling into planes 4+.
  *  - transpose_16x16() transposes two 16x16 halves of every 32-bit lane in
  *    place (32 swaps per 32 samples).
  */

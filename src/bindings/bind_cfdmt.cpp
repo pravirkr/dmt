@@ -895,7 +895,7 @@ void bind_cfdmt(py::module_& mod) {
         --------
         CohFDMTPlan, BasebandFormat, simulate_baseband
         )doc")
-        .def(py::init([](CohFDMTConfig config, int nthreads,
+        .def(py::init([](const CohFDMTConfig& config, int nthreads,
                          std::string_view backend, int device,
                          const py::object& kill_mask) {
                  const auto kill = extract_kill_mask(kill_mask);
@@ -967,8 +967,9 @@ void bind_cfdmt(py::module_& mod) {
             )doc")
         .def_static(
             "estimate_memory",
-            [](CohFDMTConfig config, int nthreads, std::string_view backend,
-               int device, const py::object& kill_mask) {
+            [](const CohFDMTConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const auto kill = extract_kill_mask(kill_mask);
                 const py::gil_scoped_release release;
@@ -981,8 +982,9 @@ void bind_cfdmt(py::module_& mod) {
             "allocating it: equal to that instance's :attr:`memory_usage`.")
         .def_static(
             "estimate_minimum_memory",
-            [](CohFDMTConfig config, int nthreads, std::string_view backend,
-               int device, const py::object& kill_mask) {
+            [](const CohFDMTConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const auto kill = extract_kill_mask(kill_mask);
                 const py::gil_scoped_release release;
@@ -995,8 +997,9 @@ void bind_cfdmt(py::module_& mod) {
             "positive budget >= ``total`` succeeds.")
         .def_static(
             "estimate_plan",
-            [](CohFDMTConfig config, int nthreads, std::string_view backend,
-               int device, const py::object& kill_mask) {
+            [](const CohFDMTConfig& config, int nthreads,
+               std::string_view backend, int device,
+               const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const auto kill = extract_kill_mask(kill_mask);
                 const py::gil_scoped_release release;
@@ -1219,7 +1222,7 @@ void bind_cfdmt(py::module_& mod) {
             For an invalid or unsupported config, or when the instance needs
             more than a nonzero ``config.cfdmt.max_memory_bytes``.
         )doc")
-        .def(py::init([](CohFDMTBoxcarConfig config, int nthreads,
+        .def(py::init([](const CohFDMTBoxcarConfig& config, int nthreads,
                          std::string_view backend, int device,
                          const py::object& kill_mask) {
                  const auto kill = extract_kill_mask(kill_mask);
@@ -1232,7 +1235,7 @@ void bind_cfdmt(py::module_& mod) {
              "device"_a = 0, "kill_mask"_a = py::none())
         .def_static(
             "estimate_memory",
-            [](CohFDMTBoxcarConfig config, int nthreads,
+            [](const CohFDMTBoxcarConfig& config, int nthreads,
                std::string_view backend, int device,
                const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1255,7 +1258,7 @@ void bind_cfdmt(py::module_& mod) {
             )doc")
         .def_static(
             "estimate_minimum_memory",
-            [](CohFDMTBoxcarConfig config, int nthreads,
+            [](const CohFDMTBoxcarConfig& config, int nthreads,
                std::string_view backend, int device,
                const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1271,7 +1274,7 @@ void bind_cfdmt(py::module_& mod) {
             "any positive budget >= ``budgeted`` succeeds.")
         .def_static(
             "estimate_plan",
-            [](CohFDMTBoxcarConfig config, int nthreads,
+            [](const CohFDMTBoxcarConfig& config, int nthreads,
                std::string_view backend, int device,
                const py::object& kill_mask) {
                 const auto exec = make_exec(backend, nthreads, device);
@@ -1535,7 +1538,7 @@ void bind_cfdmt(py::module_& mod) {
         device : int, optional
             Keyword-only. Device ordinal on a GPU backend (default 0).
         )doc")
-        .def(py::init([](BasebandFilterbankConfig config, int nthreads,
+        .def(py::init([](const BasebandFilterbankConfig& config, int nthreads,
                          std::string_view backend, int device) {
                  const auto exec = make_exec(backend, nthreads, device);
                  const py::gil_scoped_release release;
@@ -1545,7 +1548,7 @@ void bind_cfdmt(py::module_& mod) {
              "device"_a = 0)
         .def_static(
             "estimate_memory",
-            [](BasebandFilterbankConfig config, int nthreads,
+            [](const BasebandFilterbankConfig& config, int nthreads,
                std::string_view backend, int device) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const py::gil_scoped_release release;
@@ -1558,7 +1561,7 @@ void bind_cfdmt(py::module_& mod) {
             "equal to its :attr:`memory_usage`.")
         .def_static(
             "estimate_minimum_memory",
-            [](BasebandFilterbankConfig config, int nthreads,
+            [](const BasebandFilterbankConfig& config, int nthreads,
                std::string_view backend, int device) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const py::gil_scoped_release release;
@@ -1752,7 +1755,7 @@ void bind_cfdmt(py::module_& mod) {
         device : int, optional
             Keyword-only. Device ordinal on a GPU backend (default 0).
         )doc")
-        .def(py::init([](BasebandDechirpConfig config, int nthreads,
+        .def(py::init([](const BasebandDechirpConfig& config, int nthreads,
                          std::string_view backend, int device) {
                  const auto exec = make_exec(backend, nthreads, device);
                  const py::gil_scoped_release release;
@@ -1762,7 +1765,7 @@ void bind_cfdmt(py::module_& mod) {
              "device"_a = 0)
         .def_static(
             "estimate_memory",
-            [](BasebandDechirpConfig config, int nthreads,
+            [](const BasebandDechirpConfig& config, int nthreads,
                std::string_view backend, int device) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const py::gil_scoped_release release;
@@ -1775,7 +1778,7 @@ void bind_cfdmt(py::module_& mod) {
             "equal to its :attr:`memory_usage`.")
         .def_static(
             "estimate_minimum_memory",
-            [](BasebandDechirpConfig config, int nthreads,
+            [](const BasebandDechirpConfig& config, int nthreads,
                std::string_view backend, int device) {
                 const auto exec = make_exec(backend, nthreads, device);
                 const py::gil_scoped_release release;

@@ -105,7 +105,7 @@ inline void check_packed(const dmt::Exec& exec) {
             // packed staging is zero and budgeted memory never exceeds float32.
             const SizeType rows = w.beams * plan.get_nchans();
             CHECK(p.get_memory_usage().staging == 0);
-            CHECK(p.get_memory_usage().budgeted() <=
+            CHECK(p.get_memory_usage().budgeted() <
                   f.get_memory_usage().budgeted());
             const auto in =
                 packed_blocks(plan, 4, w.nbits, w.mean, w.sigma, w.beams);

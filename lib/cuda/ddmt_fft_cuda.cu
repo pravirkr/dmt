@@ -1731,7 +1731,7 @@ private:
         }
         return size / rows;
     }
-    // Packed host input of a call: channel-major rows or time-major spectra.
+    // Output float count of a call of `nsamps` input samples.
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
         return m_nbeams * m_ndm * get_output_nsamps(nsamps);
     }

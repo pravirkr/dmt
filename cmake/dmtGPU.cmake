@@ -134,12 +134,16 @@ if(DMT_GPU_BACKEND STREQUAL "CUDA")
   set(DMT_GPU_OPTIONS ${PROJECT_NAME}_gpu_options)
   add_library(${DMT_GPU_OPTIONS} INTERFACE)
   if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(
-      ${DMT_GPU_OPTIONS} INTERFACE $<BUILD_INTERFACE:${CUDAToolkit_INCLUDE_DIRS}/cccl>
-    )
+    foreach(cuda_inc IN LISTS CUDAToolkit_INCLUDE_DIRS)
+      if(EXISTS "${cuda_inc}/cccl")
+        target_include_directories(
+          ${DMT_GPU_OPTIONS} INTERFACE "$<BUILD_INTERFACE:${cuda_inc}/cccl>"
+        )
+      endif()
+    endforeach()
   endif()
   target_include_directories(
-    ${DMT_GPU_OPTIONS} INTERFACE $<BUILD_INTERFACE:${CUDAToolkit_INCLUDE_DIRS}>
+    ${DMT_GPU_OPTIONS} INTERFACE "$<BUILD_INTERFACE:${CUDAToolkit_INCLUDE_DIRS}>"
   )
   # --expt-relaxed-constexpr makes every constexpr function callable on the
   # device, so nvcc flags fmt's host-only long double formatting in each .cu

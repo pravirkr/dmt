@@ -37,8 +37,7 @@ working state is sized by the chunk, not the block.
 
 - **Default chunk.** The longest power of two ≥ 2048 whose state fits in
   2 GiB, capped at `nsamps`, and shorter on a GPU when that keeps the state
-  within the device's queried L2 cache target (`cudaDevAttrL2CacheSize` /
-  `hipDeviceAttributeL2CacheSize`, clamped to 16–128 MiB). For `cryopaf_low`
+  within a fixed 96 MiB cache target. For `cryopaf_low`
   with 32 768-sample blocks: 5.5 GiB for the whole block, 1.4 GiB with the
   automatic 8192-sample chunk.
 - **Output.** Bit-identical for any chunk with packed input (on the GPU
@@ -84,9 +83,10 @@ channel; `DDMTFFT` keeps overlap-save FFT guard segments instead.
   time-major, host and device input share it; you can mix them in one stream.
 - **GPU.** The history stays on the device. Device-memory calls are one
   asynchronous launch sequence with no host sync. For `DDMT` and `SDMT`,
-  host-memory calls stream through the device one beam at a time in
-  `gulp_size` chunks (`set_gulp_size()`), automatically shrinking the gulp to
-  stay within `max_memory_bytes` (default 10 GiB; `0` means unlimited).
+  host-memory calls stream through the device in slabs of up to 64 MiB (at
+  least one beam), outside `max_memory_bytes`; the automatic gulp is shortened
+  to fit `max_memory_bytes` (default 10 GiB; `0` means unlimited) where it can,
+  while an explicit `set_gulp_size()` is used as given.
   `DDMTFFT` transforms each call whole.
 - **Cold and partial-warmup snapshots.** `DDMT`, `SDMT`, `DDMTFFT` and
   `FDMTFFT` history snapshots carry a validated 64-byte (16-float) header

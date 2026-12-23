@@ -472,6 +472,7 @@ private:
     // (ping-pong pair)
     gpu_utils::PlannedVector<float> m_history_a_d;
     gpu_utils::PlannedVector<float> m_history_b_d;
+    thrust::device_vector<int> m_l0_scan_flag;
     float* m_level0_hist_in_ptr{nullptr};
     float* m_level0_hist_out_ptr{nullptr};
     // Tree-level (level >= 1) cross-block history, per beam in the plan's
@@ -678,13 +679,11 @@ private:
     // Levels above k: tree histories lag the stream (top chunks ran).
     mutable bool m_top_stale{false};
     // Auto depth: the deepest fusion whose shared memory at a tile of at
-    // least kMinAutoTile samples fits auto_smem_bytes() (kAutoBlocksPerSM
-    // resident blocks per SM) with a level-0 halo of at most half a tile.
-    // Four blocks (32 warps) hide the fused kernel's global-load latency
-    // better than larger tiles at two blocks save halo work (L40S: 4.9 vs
-    // 5.2 ms at 4096 channels, 16384 samples, 2049 DMs).
+    // least kMinAutoTile samples fits auto_smem_bytes() (fixed 24 KiB
+    // per-block budget) with a level-0 halo of at most half a tile. Smaller
+    // tiles keep occupancy high and hide the fused kernel's global-load
+    // latency better than larger tiles save halo work.
     static constexpr SizeType kDefaultSmemBytes = SizeType{48} * 1024;
-    static constexpr int kAutoBlocksPerSM       = 4;
     static constexpr int kMinAutoTile           = 128;
     static constexpr int kMaxTile               = 1024;
     static constexpr int kFusedThreads          = 256;
@@ -704,6 +703,7 @@ private:
 
     struct StreamCursors {
         bool parity{false};
+        SizeType chunk_pos{0};
         uint64_t next_pos{0};
         SizeType direct_nbits{0};
         uint64_t direct_f32_until{0};
@@ -719,6 +719,7 @@ private:
     [[nodiscard]] StreamCursors save_cursors() const noexcept {
         return {
             .parity                   = m_parity,
+            .chunk_pos                = m_chunk_pos,
             .next_pos                 = m_next_pos,
             .direct_nbits             = m_direct_nbits,
             .direct_f32_until         = m_direct_f32_until,
@@ -734,6 +735,7 @@ private:
 
     void restore_cursors(const StreamCursors& c) noexcept {
         m_parity                   = c.parity;
+        m_chunk_pos                = c.chunk_pos;
         m_next_pos                 = c.next_pos;
         m_direct_nbits             = c.direct_nbits;
         m_direct_f32_until         = c.direct_f32_until;
@@ -1105,9 +1107,8 @@ private:
     /// memory (called once in run_kernel_setup() at allocate()).
     void setup_fused_smem(SizeType smem_bytes) const;
 
-    /// Shared memory per fused block for kAutoBlocksPerSM resident blocks
-    /// (less the ~1 KiB the runtime reserves per block), at most the
-    /// no-opt-in limit.
+    /// Fixed 24 KiB per-block shared-memory budget for automatic fusion
+    /// depth, capped by kDefaultSmemBytes and fused_smem_limit().
     [[nodiscard]] SizeType auto_smem_bytes() const;
 
     /// Runs queued kernel shared-memory opt-ins once the engine allocates.
@@ -1168,9 +1169,6 @@ private:
 
     // Direct low levels (fdmt_direct.hpp) -----------------------------------
 
-    /// Automatic fusion of a float valid-mode engine whose tile fusion stops
-    /// short of kDirectLevels: compute level kDirectLevels from the input
-    /// (replacing the tile fusion), if its shared-memory window fits.
     /// Populates m_direct_packed[nbits] for a direct plan (unskewed or
     /// skewed): true when every leaf box sum and level-K rounded sum fits
     /// uint32_t.
@@ -1178,6 +1176,9 @@ private:
         const std::vector<int32_t>& leaf_off,
         const std::vector<detail::FDMTDirectLeaf>& leaves);
 
+    /// Automatic fusion of a float valid-mode engine whose tile fusion stops
+    /// short of kDirectLevels: compute level kDirectLevels from the input
+    /// (replacing the tile fusion), if its shared-memory window fits.
     void configure_direct(SizeType requested);
 
     /// Whether this chunk computes the direct levels: configured, an input
@@ -1198,11 +1199,60 @@ private:
         }
         if constexpr (detail::kFDMTPackedInput<Input>) {
             const SizeType eff = effective_nbits_at(
-                m_chunk_pos, static_cast<SizeType>(input.nbits));
+                m_next_pos, static_cast<SizeType>(input.nbits));
             return eff >= 32 ? (types[m_direct->levels] == Elem::kF32)
                              : m_direct_packed[eff];
         } else {
             return types[m_direct->levels] == Elem::kF32;
+        }
+    }
+
+    template <typename Input>
+    [[nodiscard]] detail::FDMTBoxMeans level0_box_means(const Input& input,
+                                                        cudaStream_t stream) {
+        if constexpr (!detail::kFDMTPackedInput<Input>) {
+            return box_means(0);
+        } else {
+            const SizeType eff = effective_nbits_at(
+                m_chunk_pos, static_cast<SizeType>(input.nbits));
+            if (eff <= 16) {
+                return box_means(eff);
+            }
+            const SizeType n_l0 = m_exec_beams * m_plan.get_history_size();
+            if (m_use_box_smearing && m_mode == FDMTMode::kValid &&
+                m_level0_hist_in_ptr != nullptr && n_l0 > 0) {
+                int* flag_p = nullptr;
+                if (!m_state_internal_d.empty()) {
+                    flag_p = reinterpret_cast<int*>(
+                        thrust::raw_pointer_cast(m_state_internal_d.data()));
+                } else {
+                    if (m_l0_scan_flag.empty()) {
+                        m_l0_scan_flag.resize(1, 0);
+                    }
+                    flag_p = thrust::raw_pointer_cast(m_l0_scan_flag.data());
+                }
+                gpu_utils::check_gpu_call(
+                    cudaMemsetAsync(flag_p, 0, sizeof(int), stream),
+                    "FDMT (" DMT_GPU_NAME "): reset level-0 scan flag");
+                const unsigned blocks = static_cast<unsigned>(
+                    std::min<SizeType>((n_l0 + 255) / 256, 256));
+                kernel_scan_u16_ring<<<blocks, 256, 0, stream>>>(
+                    m_level0_hist_in_ptr, n_l0, flag_p);
+                int flag = 0;
+                gpu_utils::check_gpu_call(
+                    cudaMemcpyAsync(&flag, flag_p, sizeof(int),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "FDMT (" DMT_GPU_NAME "): read level-0 scan flag");
+                gpu_utils::check_gpu_call(cudaStreamSynchronize(stream),
+                                          "FDMT (" DMT_GPU_NAME
+                                          "): sync level-0 scan flag");
+                if (flag != 0) {
+                    auto bm  = box_means(0);
+                    bm.round = nullptr;
+                    return bm;
+                }
+            }
+            return box_means(16);
         }
     }
 
@@ -1211,7 +1261,7 @@ private:
     launch_skewed_batch_mid(SizeType b, PtrFn&& lvl_ptr, cudaStream_t stream);
 
     /// Checks lazily whether any float sample still in reach of the direct
-    /// window/ring lies outside exact [0, 65535] integers (NC FC-04).
+    /// window/ring lies outside exact [0, 65535] integers.
     bool resolve_direct_nonpacked_f32(cudaStream_t stream);
 
     template <typename Input>

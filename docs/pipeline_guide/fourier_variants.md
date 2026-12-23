@@ -54,11 +54,13 @@ per-sample noise.
   working memory across `FDMTFFT`, `FDMTFFTBoxcar` and `DDMTFFT`, raising
   `MemoryBudgetError` if even the minimum floor cannot fit. Use
   `estimate_memory()` and `estimate_minimum_memory()` to inspect planned
-  usage and `selected_path` before allocating. Under tight budgets, `FDMTFFT`
-  and `FDMTFFTBoxcar` shrink DM batches, bin slabs / workspace threads and
-  FFT strip width before shortening overlap-save segments; `DDMTFFT` slabs
-  channels in the time domain and caps NUFFT sub-runs before shortening
-  segments, keeping commercial 6–10 GiB GPUs and CPU hosts within budget.
+  usage and `selected_path` before allocating. On the CPU, `FDMTFFT` and
+  `FDMTFFTBoxcar` shorten the overlap-save segments first, and cap DM batches
+  and tree threads only if that is not enough. On a GPU they first cap DM
+  batches, bin slabs and FFT strip width, then try shorter segments at full
+  width, and combine both only as a last step. `DDMTFFT` slabs channels in the
+  time domain and caps NUFFT sub-runs before shortening segments, keeping
+  commercial 6–10 GiB GPUs and CPU hosts within budget.
   Packed `DDMTFFT` and `FDMTFFTBoxcar` keep compact 8/16-bit circular history
   rings (`uint8_t` for ≤ 8-bit, `uint16_t` for 16-bit). The `FDMTFFT` stepper's
   state is allocated on its first use, outside the budget.

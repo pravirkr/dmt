@@ -1388,7 +1388,7 @@ void FDMTCudaEngine::launch_fused_kernel(const Input& input,
     const dim3 block_size(kFusedThreads);
     gpu_utils::check_kernel_launch_params(grid_size, block_size);
     auto args   = f.args;
-    args.box    = box_means_for(input);
+    args.box    = level0_box_means(input, stream);
     args.active = valid ? static_cast<int>(m_active) : 0;
     // The FIFO buffers hold the tile's element (integers for the integer
     // search; see init_device_structures()).
@@ -1506,10 +1506,14 @@ void FDMTCudaEngine::start(const Input& input,
             advance_level0_history(input, stream);
         }
         if constexpr (detail::kFDMTPackedInput<Input>) {
-            m_direct_nbits =
-                (m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until)
-                    ? 0
-                    : static_cast<SizeType>(input.nbits);
+            const SizeType eff = effective_nbits_at(
+                m_chunk_pos, static_cast<SizeType>(input.nbits));
+            const SizeType sum_nbits = std::min<SizeType>(eff, 16);
+            m_direct_nbits           = ((m_direct_f32_has_nonpacked &&
+                                         m_chunk_pos < m_direct_f32_until) ||
+                                        !m_direct_packed[sum_nbits])
+                                           ? 0
+                                           : sum_nbits;
         } else {
             m_direct_nbits = 0;
         }
@@ -1759,6 +1763,7 @@ void FDMTCudaEngine::launch_init(const Input& waterfall_d,
                                  dim3 block_size,
                                  cudaStream_t stream) {
     const auto& plan_c = m_plan.get_container();
+    const auto bm      = level0_box_means(waterfall_d, stream);
     if constexpr (Mode == FDMTMode::kValid) {
         if (m_chan_dm) {
             kernel_init_fdmt<Mode, Smear, Input, TOut, true>
@@ -1769,8 +1774,7 @@ void FDMTCudaEngine::launch_init(const Input& waterfall_d,
                     static_cast<int>(plan_c.state_shape[0].nchans),
                     static_cast<int>(m_active), static_cast<int>(m_row_len0),
                     static_cast<int>(plan_c.state_shape[0].dt_max),
-                    level_beam_stride(0), m_level0_hist_in_ptr,
-                    box_means_for(waterfall_d),
+                    level_beam_stride(0), m_level0_hist_in_ptr, bm,
                     thrust::raw_pointer_cast(m_level0_box_d.data()),
                     thrust::raw_pointer_cast(m_level0_order_d.data()));
             return;
@@ -1784,8 +1788,7 @@ void FDMTCudaEngine::launch_init(const Input& waterfall_d,
             static_cast<int>(plan_c.state_shape[0].nchans),
             static_cast<int>(m_active), static_cast<int>(m_row_len0),
             static_cast<int>(plan_c.state_shape[0].dt_max),
-            level_beam_stride(0), m_level0_hist_in_ptr,
-            box_means_for(waterfall_d));
+            level_beam_stride(0), m_level0_hist_in_ptr, bm);
 }
 
 template <typename Input, typename TOut>

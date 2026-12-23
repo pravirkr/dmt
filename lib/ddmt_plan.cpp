@@ -236,7 +236,7 @@ public:
             }
         }
         for (const int c : chans) {
-            if (c < 0 || static_cast<SizeType>(c) >= m_nchans) {
+            if (c < 0 || std::cmp_greater_equal(c, m_nchans)) {
                 throw std::out_of_range(fmt::format(
                     "DDMTPlan::fill_delays_indexed: channel {} out of [0, {})",
                     c, m_nchans));

@@ -1,3 +1,6 @@
+#include <chrono>
+#include <cstdint>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -57,6 +60,48 @@ TEST_CASE("DevBuf replays deferred calls as made at once", "[planned][gpu]") {
         list.materialize();
         CHECK(download(deferred, 3) == host);
     }
+}
+
+namespace {
+
+void CUDART_CB sleep_300ms_cb(void* /*user_data*/) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
+} // namespace
+
+TEST_CASE("DevBuf reserve_zeroed orders with non-blocking streams",
+          "[planned][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    constexpr SizeType kN = SizeType{1} << 20; // 4 MiB
+    fourier_gpu::DevBuf<float> buf;
+    buf.reserve(kN);
+
+    cudaStream_t nb_stream = nullptr;
+    REQUIRE(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking) ==
+            cudaSuccess);
+
+    REQUIRE(cudaLaunchHostFunc(nullptr, sleep_300ms_cb, nullptr) ==
+            cudaSuccess);
+    buf.reserve_zeroed(kN);
+    REQUIRE(cudaMemsetAsync(buf.data(), 0xFF, kN * sizeof(float), nb_stream) ==
+            cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(nb_stream) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
+    cudaStreamDestroy(nb_stream);
+
+    std::vector<uint8_t> bytes(kN * sizeof(float), 0);
+    REQUIRE(cudaMemcpy(bytes.data(), buf.data(), bytes.size(),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    SizeType bad = 0;
+    for (const uint8_t b : bytes) {
+        if (b != 0xFFU) {
+            ++bad;
+        }
+    }
+    REQUIRE(bad == 0);
 }
 
 } // namespace dmt

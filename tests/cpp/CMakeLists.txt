@@ -191,12 +191,26 @@ function(dmt_register_catch_tests target_name)
     catch_discover_tests(
       ${target_name}
       TEST_SPEC
-      "[gpu]"
+      "[gpu]~[oom]"
       TEST_PREFIX
       "${_dmt_gpu_name}:"
       PROPERTIES
       LABELS
       "gpu"
+      ENVIRONMENT
+      "OMP_NUM_THREADS=1"
+    )
+    catch_discover_tests(
+      ${target_name}
+      TEST_SPEC
+      "[gpu][oom]"
+      TEST_PREFIX
+      "${_dmt_gpu_name}:"
+      PROPERTIES
+      LABELS
+      "gpu"
+      RUN_SERIAL
+      TRUE
       ENVIRONMENT
       "OMP_NUM_THREADS=1"
     )

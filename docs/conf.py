@@ -602,10 +602,6 @@ Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``, ``CohFDMTBoxcar``)
    :project: dmt
    :members:
 
-.. doxygenstruct:: dmt::CohFDMTBoxcarPlan
-   :project: dmt
-   :members:
-
 .. doxygenstruct:: dmt::CohFDMTBoxcarPlanEstimate
    :project: dmt
    :members:

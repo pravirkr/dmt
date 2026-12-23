@@ -231,7 +231,7 @@ inline void fdmt_stream_fence() noexcept {
 /// enough beams to split coarsely across threads, else one shared slot.
 [[nodiscard]] inline SizeType fdmt_beam_slots(SizeType nbeams,
                                               int nthreads) noexcept {
-    return (nthreads > 1 && nbeams >= static_cast<SizeType>(nthreads))
+    return (nthreads > 1 && std::cmp_greater_equal(nbeams, nthreads))
                ? static_cast<SizeType>(nthreads)
                : SizeType{1};
 }

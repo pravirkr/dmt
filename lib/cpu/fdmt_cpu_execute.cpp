@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/bit_pack_utils.hpp"
+#include "dmt/dm_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
 #include "dmt/fdmt_chunk.hpp"
 #include "dmt/fdmt_search.hpp"
@@ -1162,7 +1164,8 @@ void fdmt_init_channel_lag(const FDMTInput& input,
                            TOut* __restrict__ buf_base,
                            const FDMTLevel0Channel& ch,
                            const FDMTBoxWeights& weights,
-                           SizeType round_bytes) noexcept {
+                           SizeType round_bytes,
+                           bool use_float_box = false) noexcept {
     const auto ndt    = ch.dt_grid->size();
     const auto nsamps = ch.nsamps;
     const auto finish = [&]([[maybe_unused]] const auto* wf) {
@@ -1171,7 +1174,7 @@ void fdmt_init_channel_lag(const FDMTInput& input,
         }
     };
     if constexpr (UseBoxSmearing) {
-        if (input.packed != nullptr) {
+        if (input.packed != nullptr && !use_float_box) {
             const auto run = [&]<typename P>() {
                 using TS =
                     std::conditional_t<sizeof(P) == 1, uint8_t, uint16_t>;
@@ -1240,7 +1243,8 @@ void fdmt_init_channel(const FDMTInput& input,
                        TOut* __restrict__ buf_base,
                        const FDMTLevel0Channel& ch,
                        const FDMTBoxWeights& weights,
-                       SizeType round_bytes) noexcept {
+                       SizeType round_bytes,
+                       bool use_float_box = false) noexcept {
     const auto& dt_grid = *ch.dt_grid;
     const auto nsamps   = ch.nsamps;
     // Valid mode: advance the channel's raw-input history window by this
@@ -1252,12 +1256,12 @@ void fdmt_init_channel(const FDMTInput& input,
         }
     };
     if (ch.boxes != nullptr) {
-        fdmt_init_channel_lag<Mode, UseBoxSmearing>(input, buf_base, ch,
-                                                    weights, round_bytes);
+        fdmt_init_channel_lag<Mode, UseBoxSmearing>(
+            input, buf_base, ch, weights, round_bytes, use_float_box);
         return;
     }
     if constexpr (UseBoxSmearing) {
-        if (input.packed != nullptr) {
+        if (input.packed != nullptr && !use_float_box) {
             const auto run = [&]<typename P>() {
                 using TS =
                     std::conditional_t<sizeof(P) == 1, uint8_t, uint16_t>;
@@ -1895,16 +1899,33 @@ void FDMTCpuEngine::init_channel(const FDMTInput& input_b,
                         ? nullptr
                         : pc.level0_order.data() + pc.grids[0][c].coord_offset,
     };
-    const SizeType round_bytes =
-        m_box_round_bytes[input_b.packed != nullptr ? input_b.nbits
-                                                    : SizeType{0}];
+    SizeType round_bytes = 0;
+    bool use_float_box   = false;
+    if (input_b.packed != nullptr && m_use_box_smearing) {
+        const SizeType eff = effective_nbits(input_b.nbits);
+        if (eff <= 16) {
+            round_bytes = m_box_round_bytes[eff];
+        } else {
+            if (valid && ch.hist_sub != nullptr) {
+                for (SizeType i = 0; i < ch.hist_len; ++i) {
+                    const float v = ch.hist_sub[i];
+                    if (!utils::is_finite_bits(v) || v < 0.0F || v > 65535.0F ||
+                        v != std::nearbyint(v)) {
+                        use_float_box = true;
+                        break;
+                    }
+                }
+            }
+            round_bytes = use_float_box ? 0 : m_box_round_bytes[16];
+        }
+    }
     const auto go = [&]<FDMTMode Mode>() {
         if (m_use_box_smearing) {
             fdmt_init_channel<Mode, true>(input_b, rows, ch, m_box_weights,
-                                          round_bytes);
+                                          round_bytes, use_float_box);
         } else {
             fdmt_init_channel<Mode, false>(input_b, rows, ch, m_box_weights,
-                                           round_bytes);
+                                           round_bytes, false);
         }
     };
     if (m_mode == FDMTMode::kFull) {

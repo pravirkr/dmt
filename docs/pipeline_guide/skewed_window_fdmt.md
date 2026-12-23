@@ -291,8 +291,9 @@ memory and throughput across backends and time resolutions.
   keeps the history. Rows that straddle the switch are recomputed from the
   raw samples with the new block's box-mean convention. The tree instead keeps
   the previous block's convention for rows it had already stored. So for up to
-  `dt_max` samples after a switch the two differ by at most the packed-input
-  rounding (half an LSB per channel), and every later sample is identical.
+  `dt_max` samples after a switch (and to the end of that chunk), the two
+  differ by at most the packed-input rounding (half an LSB per channel), and
+  every later sample is identical.
 - **Packed input on the GPU skewed path** uses the tree's rounded box means.
   The direct top sums its leaves in a different order than the tree, though,
   so once a level's sums exceed $2^{24}$ units of $2^{-F}$ (as on

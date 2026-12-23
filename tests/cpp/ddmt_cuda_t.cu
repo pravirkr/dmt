@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -504,7 +505,7 @@ TEST_CASE(
 
     SECTION("auto-gulp shrinks to fit tight budget and stays exact") {
         const SizeType nchans = 64;
-        const SizeType nsamps = 4096;
+        const SizeType nsamps = 131072;
         std::vector<float> dms(128);
         for (SizeType i = 0; i < dms.size(); ++i) {
             dms[i] = 0.5F * static_cast<float>(i);
@@ -513,11 +514,11 @@ TEST_CASE(
                             /*nbits=*/8);
         const auto base_est =
             DDMT::estimate_memory(plan, nsamps, exec, /*nbeams=*/2, 0);
-        // Pick a budget strictly above persistent (plan + history) + minimal
-        // 1-beam staging, forcing auto-gulp to shrink below nsamps.
+        // Pick a budget strictly between floor-chunk staging (~18.9 MiB) and
+        // unlimited auto-gulp staging (~50.3 MiB), forcing auto-gulp to shrink.
         const SizeType persistent =
             base_est.usage.plan + base_est.usage.history;
-        const SizeType tight_budget = persistent + (256U * 1024U);
+        const SizeType tight_budget = persistent + (SizeType{24} << 20);
         const auto tight_est        = DDMT::estimate_memory(
             plan, nsamps, exec, /*nbeams=*/2, 0, tight_budget);
         CHECK(tight_est.usage.total() + tight_est.host_staging <= tight_budget);
@@ -757,6 +758,263 @@ TEST_CASE("DDMT GPU bit-sliced 1-bit and 2-bit match CPU bit-for-bit across "
                 d_gpu.execute(wf, ns, got);
                 CHECK(got == ref);
             }
+        }
+    }
+}
+
+TEST_CASE("DDMT GPU host staging checks free memory and recovers after OOM",
+          "[ddmt_gpu][gpu][oom]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const SizeType nchans = 512;
+    const SizeType nsamps = 65536;
+    std::vector<float> dms(128);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.2F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    DDMT ref_eng(plan, exec, /*nbeams=*/1);
+    DDMT eng(plan, exec, /*nbeams=*/1);
+
+    std::vector<uint8_t> wf(nchans * nsamps);
+    for (SizeType i = 0; i < wf.size(); ++i) {
+        wf[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+    const SizeType n_out = ref_eng.get_output_nsamps(nsamps);
+    std::vector<int32_t> ref_out(dms.size() * n_out);
+    std::vector<int32_t> got_out(dms.size() * n_out);
+    ref_eng.execute(wf, nsamps, ref_out);
+
+    struct VramFiller {
+        std::vector<void*> ptrs;
+        ~VramFiller() { free_all(); }
+        void free_all() noexcept {
+            for (void* p : ptrs) {
+                cudaFree(p);
+            }
+            ptrs.clear();
+            (void)cudaGetLastError();
+        }
+    } filler;
+    constexpr SizeType kTargetFree = SizeType{4} << 20;
+    for (SizeType chunk = SizeType{1} << 30; chunk >= (SizeType{4} << 20);
+         chunk /= 2) {
+        for (;;) {
+            std::size_t free_b  = 0;
+            std::size_t total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+                free_b <= kTargetFree + chunk) {
+                break;
+            }
+            void* p = nullptr;
+            if (cudaMalloc(&p, chunk) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            filler.ptrs.push_back(p);
+        }
+    }
+    REQUIRE_THROWS_AS(eng.execute(wf, nsamps, got_out),
+                      gpu_utils::DeviceAllocationError);
+    filler.free_all();
+
+    eng.execute(wf, nsamps, got_out);
+    REQUIRE(got_out == ref_out);
+}
+
+TEST_CASE("DDMT GPU mixed host execute and execute_time_major stay in budget",
+          "[ddmt_gpu][gpu][budget]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const SizeType nchans = 4096;
+    const SizeType nsamps = 131072;
+    std::vector<float> dms(32);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.25F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    const SizeType min_mem =
+        DDMT::estimate_minimum_memory(plan, nsamps, exec, 1).usage.total();
+    const auto unlim_est  = DDMT::estimate_memory(plan, nsamps, exec, 1, 0, 0);
+    const SizeType budget = min_mem + (unlim_est.time_major_staging / 2);
+
+    std::vector<uint8_t> cm(nchans * nsamps);
+    std::vector<uint8_t> tm(nsamps * nchans);
+    for (SizeType c = 0; c < nchans; ++c) {
+        for (SizeType s = 0; s < nsamps; ++s) {
+            const auto v         = static_cast<uint8_t>(((c * 13) + s) & 0xFFU);
+            cm[(c * nsamps) + s] = v;
+            tm[(s * nchans) + c] = v;
+        }
+    }
+    DDMT ref_eng(plan, exec, 1, 0);
+    const SizeType n_out1 = ref_eng.get_output_nsamps(nsamps);
+    std::vector<int32_t> ref1(dms.size() * n_out1);
+    ref_eng.execute(cm, nsamps, ref1);
+    const SizeType n_out2 = ref_eng.get_output_nsamps(nsamps);
+    std::vector<int32_t> ref2(dms.size() * n_out2);
+    ref_eng.execute_time_major(tm, nsamps, ref2);
+
+    // Order A: execute then execute_time_major
+    {
+        DDMT eng(plan, exec, 1, budget);
+        std::vector<int32_t> o1(dms.size() * n_out1);
+        std::vector<int32_t> o2(dms.size() * n_out2);
+        eng.execute(cm, nsamps, o1);
+        CHECK(eng.get_memory_usage().total() <= budget);
+        eng.execute_time_major(tm, nsamps, o2);
+        CHECK(eng.get_memory_usage().total() <= budget);
+        REQUIRE(o1 == ref1);
+        REQUIRE(o2 == ref2);
+    }
+    // Order B: execute_time_major then execute
+    {
+        DDMT eng(plan, exec, 1, budget);
+        std::vector<int32_t> o1(dms.size() * n_out1);
+        std::vector<int32_t> o2(dms.size() * n_out2);
+        eng.execute_time_major(tm, nsamps, o1);
+        CHECK(eng.get_memory_usage().total() <= budget);
+        eng.execute(cm, nsamps, o2);
+        CHECK(eng.get_memory_usage().total() <= budget);
+        REQUIRE(o1 == ref1);
+        REQUIRE(o2 == ref2);
+    }
+}
+
+TEST_CASE("DDMT GPU tight budget keeps auto-chunk floor without reallocating",
+          "[ddmt_gpu][gpu][budget]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const SizeType nchans = 512;
+    const SizeType nsamps = 65536;
+    std::vector<float> dms(64);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.25F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    const SizeType min_mem =
+        DDMT::estimate_minimum_memory(plan, nsamps, exec, 1).usage.total();
+    const SizeType floor_s = std::min<SizeType>(nsamps, 16384);
+    const SizeType min_staging_bytes =
+        2 * ((nchans * floor_s) + (dms.size() * floor_s * sizeof(int32_t)));
+
+    std::vector<uint8_t> wf(nchans * nsamps);
+    for (SizeType i = 0; i < wf.size(); ++i) {
+        wf[i] = static_cast<uint8_t>((i * 19U + 3U) & 0xFFU);
+    }
+    DDMT unlim(plan, exec, 1, 0);
+    const SizeType n_out1 = unlim.get_output_nsamps(nsamps);
+    std::vector<int32_t> ref1(dms.size() * n_out1);
+    unlim.execute(wf, nsamps, ref1);
+    const SizeType n_out2 = unlim.get_output_nsamps(nsamps);
+    std::vector<int32_t> ref2(dms.size() * n_out2);
+    const auto t0 = std::chrono::steady_clock::now();
+    unlim.execute(wf, nsamps, ref2);
+    const double t_unlim = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+
+    for (const SizeType slack : {SizeType{0}, SizeType{1} << 20}) {
+        DYNAMIC_SECTION("slack=" << slack) {
+            DDMT eng(plan, exec, 1, min_mem + slack);
+            std::vector<int32_t> got1(dms.size() * n_out1);
+            std::vector<int32_t> got2(dms.size() * n_out2);
+            eng.execute(wf, nsamps, got1);
+            REQUIRE(got1 == ref1);
+            const auto u1 = eng.get_memory_usage();
+            REQUIRE(u1.staging >= min_staging_bytes);
+
+            const auto s0 = std::chrono::steady_clock::now();
+            eng.execute(wf, nsamps, got2);
+            const double t_bud = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - s0)
+                                     .count();
+            REQUIRE(got2 == ref2);
+            const auto u2 = eng.get_memory_usage();
+            REQUIRE(u2.staging == u1.staging);
+            REQUIRE(u2.total() == u1.total());
+            INFO("t_bud_ms=" << t_bud << " t_unlim_ms=" << t_unlim
+                             << " ratio=" << (t_bud / std::max(t_unlim, 1e-3)));
+            CHECK(t_bud < std::max(t_unlim * 5.0, 20.0));
+        }
+    }
+}
+
+TEST_CASE("DDMT and SDMT GPU device execute_time_major works at minimum budget",
+          "[ddmt_gpu][gpu][budget]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec       = test::gpu_exec();
+    const SizeType nchans = 128;
+    const SizeType nsamps = 2048;
+    std::vector<float> dms(64);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.25F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    for (const SizeType nbeams : {SizeType{1}, SizeType{4}}) {
+        std::vector<uint8_t> h_tm(nbeams * nsamps * nchans);
+        for (SizeType i = 0; i < h_tm.size(); ++i) {
+            h_tm[i] = static_cast<uint8_t>((i * 41U + 5U) & 0xFFU);
+        }
+        const thrust::device_vector<uint8_t> d_tm(h_tm.begin(), h_tm.end());
+        const DeviceSpan<const uint8_t> in_span(
+            thrust::raw_pointer_cast(d_tm.data()), d_tm.size());
+
+        DYNAMIC_SECTION("DDMT nbeams=" << nbeams) {
+            const SizeType min_mem =
+                DDMT::estimate_minimum_memory(plan, nsamps, exec, nbeams)
+                    .usage.total();
+            DDMT ref_eng(plan, exec, nbeams, 0);
+            DDMT min_eng(plan, exec, nbeams, min_mem);
+            const SizeType out_n =
+                nbeams * dms.size() * ref_eng.get_output_nsamps(nsamps);
+            thrust::device_vector<int32_t> d_ref(out_n, 0);
+            thrust::device_vector<int32_t> d_got(out_n, 0);
+            ref_eng.execute_time_major(
+                in_span, nsamps,
+                DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_ref.data()),
+                                    d_ref.size()));
+            REQUIRE_NOTHROW(min_eng.execute_time_major(
+                in_span, nsamps,
+                DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_got.data()),
+                                    d_got.size())));
+            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<int32_t> h_ref(out_n), h_got(out_n);
+            thrust::copy(d_ref.begin(), d_ref.end(), h_ref.begin());
+            thrust::copy(d_got.begin(), d_got.end(), h_got.begin());
+            REQUIRE(h_got == h_ref);
+        }
+        DYNAMIC_SECTION("SDMT nbeams=" << nbeams) {
+            const SizeType min_mem = algorithms::SDMT::estimate_minimum_memory(
+                                         plan, nsamps, exec, nbeams)
+                                         .usage.total();
+            algorithms::SDMT ref_eng(plan, exec, nbeams, 0);
+            algorithms::SDMT min_eng(plan, exec, nbeams, min_mem);
+            const SizeType out_n =
+                nbeams * dms.size() * ref_eng.get_output_nsamps(nsamps);
+            thrust::device_vector<int32_t> d_ref(out_n, 0);
+            thrust::device_vector<int32_t> d_got(out_n, 0);
+            ref_eng.execute_time_major(
+                in_span, nsamps,
+                DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_ref.data()),
+                                    d_ref.size()));
+            REQUIRE_NOTHROW(min_eng.execute_time_major(
+                in_span, nsamps,
+                DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_got.data()),
+                                    d_got.size())));
+            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+            std::vector<int32_t> h_ref(out_n), h_got(out_n);
+            thrust::copy(d_ref.begin(), d_ref.end(), h_ref.begin());
+            thrust::copy(d_got.begin(), d_got.end(), h_got.begin());
+            REQUIRE(h_got == h_ref);
         }
     }
 }

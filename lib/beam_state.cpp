@@ -481,6 +481,7 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
                                const ImportFn& import_fn,
                                const ExecFn& exec_fn,
                                const ExportFn& export_fn) {
+    static_cast<void>(m_impl);
     for (SizeType i = 0; i < states.size(); ++i) {
         auto* impl = BeamStateAccess::get(*states[i]);
         import_fn(impl->data_ptr(), *impl, compute_stream);

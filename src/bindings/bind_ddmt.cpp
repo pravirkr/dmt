@@ -303,8 +303,9 @@ void bind_ddmt(py::module_& mod) {
                                "Memory budget in bytes (0 = unlimited).")
         .def_property_readonly(
             "selected_path", &DDMT::selected_path,
-            "Execution path chosen for this engine ('direct', 'tiled_wide', "
-            "'tiled_narrow', or 'shared_sums').")
+            "Execution path chosen for this engine ('direct', "
+            "'tiled_bitslice', 'tiled_wide', 'tiled_narrow', or "
+            "'shared_sums').")
         .def_property_readonly("nbeams", &DDMT::get_nbeams)
         .def_property_readonly(
             "memory_usage", &DDMT::get_memory_usage,

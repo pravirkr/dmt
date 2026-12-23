@@ -555,7 +555,7 @@ template <typename It, typename Proj = std::identity>
 class BoxcarDriver : public BeamStateEngine {
 public:
     BoxcarDriver()                               = default;
-    virtual ~BoxcarDriver()                      = default;
+    ~BoxcarDriver() override                     = default;
     BoxcarDriver(const BoxcarDriver&)            = delete;
     BoxcarDriver& operator=(const BoxcarDriver&) = delete;
     BoxcarDriver(BoxcarDriver&&)                 = delete;
@@ -584,8 +584,7 @@ public:
     /// FDMTEngine::allocate(): the transform's deferred buffers.
     virtual void allocate() = 0;
     /// GPU: the host-memory search() overloads stage the input inside the
-    /// transform's own (budgeted) memory, chunk by chunk. Otherwise the
-    /// boxcar engine copies the block to the device first.
+    /// transform's own (budgeted) memory, chunk by chunk.
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
@@ -788,9 +787,9 @@ public:
     /// mask: fill S/N from the constructor tables on `stream`.
     virtual void rescore_open_peaks(Stream /*stream*/) {}
     virtual void
-    restore_noise_ring(std::vector<BlockNoise> /*entries*/,
-                       bool /*has_catch_all*/,
-                       std::shared_ptr<const NoiseTables> /*catch_all*/) {}
+    restore_noise_ring(std::vector<BlockNoise> entries,
+                       bool has_catch_all,
+                       std::shared_ptr<const NoiseTables> catch_all) = 0;
 };
 
 /// Hashes the boxcar configuration inputs that determine carries, thresholds,
@@ -859,9 +858,9 @@ resolve_screen_mode(BoxcarScreenMode mode, bool gpu) noexcept {
 }
 
 /// The boxcar engines own `driver`, which calls them back per chunk.
-/// Input rows of the `kill_runs` channels (boxcar_kill_runs()) are zeroed
-/// in a staging copy of each block before the driver reads it (FDMTBoxcar's
-/// kill mask; FDMT-FFT drivers mask inside the transform and pass none).
+/// Drivers read `kill_runs` channels as zero directly inside the transform
+/// without making a staging copy of the block (FDMT-FFT drivers mask inside
+/// the transform and pass none).
 std::unique_ptr<FDMTBoxcarEngine>
 make_fdmt_boxcar_cpu(const plans::FDMTPlan& /*plan*/,
                      const BoxcarConfig& /*config*/,

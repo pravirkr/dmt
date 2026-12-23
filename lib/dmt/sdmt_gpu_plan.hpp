@@ -97,8 +97,10 @@ struct Plan {
  * elements or @p max_nodes nodes is split in halves (down to single
  * channels, whose "program" is a plain delayed read), so coarse channels or
  * wide delay spreads still fit.
- * @param delays (ndm, nchans) integer delay table.
+ * @param ddmt_plan Plan providing lazy per-(DM, channel) delays.
+ * @param dm_order Internal trial-DM ordering.
  * @param active Active (unmasked) channel indices.
+ * @param align_w Alignment multiple (in samples) for arena window lengths.
  * @return The plan; arena > max_arena if even one channel does not fit.
  */
 inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,

@@ -50,7 +50,7 @@ double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
 } // namespace
 
 // GPU vs CPU over a stream of blocks (history, beams, kill mask), both
-// methods. (Segmentation needs spectra beyond the 1 GiB cap: not exercised.)
+// methods. (Segmentation needs spectra beyond the 512 MiB cap: not exercised.)
 TEST_CASE("DDMTFFT GPU matches CPU", "[ddmt_fft_gpu][gpu][parity]") {
     const SizeType nchans = 64;
     const SizeType nsamps = 3000;
@@ -257,6 +257,22 @@ TEST_CASE("DDMTFFT (gpu) estimate_memory equals a warm stream",
                 CHECK(e.device_staging == 0);
             } else {
                 CHECK(e.device_staging > 0);
+                const auto sb = bit_pack_utils::packed_row_bytes(
+                    c.plan.get_nchans(), c.plan.get_nbits());
+                thrust::device_vector<uint8_t> d_tm(c.nbeams * c.nsamps * sb,
+                                                    0);
+                const SizeType out_tm = eng.get_output_nsamps(c.nsamps);
+                thrust::device_vector<float> d_out_tm(
+                    c.nbeams * c.plan.get_dm_arr().size() * out_tm, 0.0F);
+                eng.execute_time_major(
+                    DeviceSpan<const uint8_t>(
+                        thrust::raw_pointer_cast(d_tm.data()), d_tm.size()),
+                    c.nsamps,
+                    DeviceSpan<float>(thrust::raw_pointer_cast(d_out_tm.data()),
+                                      d_out_tm.size()),
+                    Stream{});
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(eng.get_memory_usage().staging == e.device_staging);
             }
         } else {
             const auto e = ddmt_fft_estimate::make_capped_engine(c, exec, true)
@@ -270,13 +286,29 @@ TEST_CASE("DDMTFFT (gpu) estimate_memory equals a warm stream",
                 CHECK(e.device_staging == 0);
             } else {
                 CHECK(e.device_staging > 0);
+                const auto sb = bit_pack_utils::packed_row_bytes(
+                    c.plan.get_nchans(), c.plan.get_nbits());
+                thrust::device_vector<uint8_t> d_tm(c.nbeams * c.nsamps * sb,
+                                                    0);
+                const SizeType out_tm = eng->get_output_nsamps(c.nsamps);
+                thrust::device_vector<float> d_out_tm(
+                    c.nbeams * c.plan.get_dm_arr().size() * out_tm, 0.0F);
+                eng->execute_time_major(
+                    DeviceSpan<const uint8_t>(
+                        thrust::raw_pointer_cast(d_tm.data()), d_tm.size()),
+                    c.nsamps,
+                    DeviceSpan<float>(thrust::raw_pointer_cast(d_out_tm.data()),
+                                      d_out_tm.size()),
+                    Stream{});
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(eng->memory_usage().staging == e.device_staging);
             }
         }
     }
     ddmt_fft_estimate::check_call_lengths(exec);
     // The estimate allocates nothing: a history larger than the device
-    // (2^23 beams: two copies of 32 GiB) is sized; a buffer made outside the
-    // engine's own deferral scope would defer into this outer list instead.
+    // (2^24 beams, one circular ring per beam) is sized; a buffer made outside
+    // the engine's own deferral scope would defer into this outer list instead.
     gpu_utils::PendingList stray;
     algorithms::DDMTFFTMemoryEstimate e{};
     {
@@ -435,7 +467,7 @@ TEST_CASE("DDMTFFT GPU adversarial DC+1e7 tol=1e-7 determinism and parity",
     wf[(17 * nsamps) + 123]  = 1.0e7F;
     wf[(251 * nsamps) + 400] = -5.0e6F;
 
-    DDMTFFT cpu(plan, Exec::cpu(2), 1, opts);
+    DDMTFFT cpu(plan, Exec::cpu(1), 1, opts);
     DDMTFFT gpu1(plan, test::gpu_exec(), 1, opts);
     DDMTFFT gpu2(plan, test::gpu_exec(), 1, opts);
     const SizeType n_out =

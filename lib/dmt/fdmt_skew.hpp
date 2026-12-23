@@ -418,9 +418,7 @@ public:
             std::fill(m_ring.begin(), m_ring.end(), std::byte{0});
         } else {
             const auto need = static_cast<SizeType>(saved_elem);
-            if (m_ring.empty()) {
-                alloc_ring(need);
-            } else if (need != m_ring_elem) {
+            if (m_ring.empty() || need != m_ring_elem) {
                 alloc_ring(need);
             }
             const SizeType copy_bytes = m_chan_ring_off[m_nchans] * need;
@@ -1573,7 +1571,11 @@ private:
     void run(const Input& in, float* dmt) {
         ensure_ring(in.ring_elem);
         if (in.packed != nullptr && m_smear) {
-            m_prod_u32 = m_prod_u32_by_nbits[in.nbits];
+            const SizeType eff_nb =
+                m_ring_elem >= sizeof(float)
+                    ? SizeType{16}
+                    : std::max<SizeType>(in.nbits, 8 * m_ring_elem);
+            m_prod_u32 = m_prod_u32_by_nbits[eff_nb];
         }
         // Float input holding integers (a filterbank) takes the exact
         // integer running sums of the packed path, at half the stripe
@@ -1662,7 +1664,11 @@ private:
     void run_search(const Input& in, FDMTSearchSink& sink) {
         ensure_ring(in.ring_elem);
         if (in.packed != nullptr && m_smear) {
-            m_prod_u32 = m_prod_u32_by_nbits[in.nbits];
+            const SizeType eff_nb =
+                m_ring_elem >= sizeof(float)
+                    ? SizeType{16}
+                    : std::max<SizeType>(in.nbits, 8 * m_ring_elem);
+            m_prod_u32 = m_prod_u32_by_nbits[eff_nb];
         }
         const BlockKind kind = block_kind(in);
         const SizeType pos0  = m_stream_pos;

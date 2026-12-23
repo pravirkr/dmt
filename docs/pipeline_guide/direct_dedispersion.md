@@ -20,8 +20,9 @@ grow with $N_{\text{DM}}$.
      ▼
   Two-segment stream view: [ history tail (<= max_delay) | current block ]
      │
-     ├── GPU host calls: 1 beam at a time, double-buffered auto-gulp
-     │                   (binary-searched to fit max_memory_bytes)
+     ├── GPU host calls: double-buffered slabs of up to 64 MiB (at least 1
+     │                   beam), outside max_memory_bytes; auto-gulp shortened
+     │                   to fit where it can (explicit gulp used as given)
      │
      └── Internal DM sort (restored on output write via dm_order)
             │
@@ -54,10 +55,10 @@ Inspect the chosen path on any engine instance with `engine.selected_path`
 Notes:
 - **Exactness.** All packed widths (`1..16`-bit) accumulate without overflow
   and produce bit-identical `int32` outputs across DDMT, SDMT, CPU, and GPU.
-- **Portability.** GPU tiling queries `MaxSharedMemoryPerMultiprocessor` and
-  `dynamic_smem_limit` at plan time (no hardcoded SMEM caps or chip rate
-  tables). CPU bit-slicing compiles cleanly on non-AVX-512 targets (falling
-  back to AVX2 / portable 64-bit SWAR unpack).
+- **Portability.** GPU tiling uses a fixed 48 KiB preferred shared-memory
+  budget capped by each kernel's `dynamic_smem_limit` (no per-SM shared-memory
+  queries or chip rate tables). CPU bit-slicing compiles cleanly on non-AVX-512
+  targets (falling back to AVX2 / portable 64-bit SWAR unpack).
 - **Custom unsorted DM grids.** Both CPU and GPU sort trials internally for
   delay locality and scatter outputs back into the caller's DM order.
 
@@ -69,8 +70,9 @@ Notes:
 - **`max_memory_bytes` (default 10 GiB; `0` = unlimited).** Enforced at
   construction on both CPU and GPU (raising `MemoryBudgetError` if fixed state
   exceeds the budget). On GPU host-memory calls (`execute()` with NumPy or host
-  spans), the engine stages one beam at a time and automatically shrinks the
-  gulp (binary-searched down to 8-sample multiples) to stay inside the budget.
+  spans), host staging uses double-buffered slabs of up to 64 MiB (at least one
+  beam), outside the budget; the automatic gulp is shortened to fit the budget
+  where it can, while an explicit `set_gulp_size()` is used as given.
   Device-array (`DeviceSpan` / DLPack) calls add no host staging.
 - **Streaming history.** Incomplete cold-start samples are withheld
   (`get_output_nsamps(n) = max(0, hist_len + n - max_delay)`). Once warm, each

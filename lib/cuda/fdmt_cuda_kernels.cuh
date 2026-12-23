@@ -13,11 +13,6 @@
 
 namespace dmt::algorithms::detail::fdmt_cuda {
 
-/**
- * @brief Advances the level-0 FIFO history window (the last `hist_len` =
- * dt0_max raw samples of every channel) by one chunk of `nsamps` samples on
- * the GPU, for any chunk length.
- */
 /// True when `v` is a finite integer in [0, 65535] (safe for unsigned uint32_t
 /// running sums on packed blocks after float history). Uses bit inspection so
 /// NaN/Inf and negative zeros are handled cleanly under -use_fast_math.
@@ -49,6 +44,11 @@ __global__ inline void kernel_scan_u16_ring(const float* __restrict__ data,
     }
 }
 
+/**
+ * @brief Advances the level-0 FIFO history window (the last `hist_len` =
+ * dt0_max raw samples of every channel) by one chunk of `nsamps` samples on
+ * the GPU, for any chunk length.
+ */
 template <typename Input>
 __global__ void kernel_advance_history_window(float* __restrict__ hist_out,
                                               const float* __restrict__ hist_in,

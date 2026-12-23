@@ -397,9 +397,11 @@ public:
         if (m != nullptr) {
             SizeType tables = 0;
             if (noise) {
+                const SizeType cap =
+                    table_sets(ring(*m)) * noise->table_bytes();
                 tables = reserved_tables > 0
                              ? reserved_tables * noise->table_bytes()
-                             : noise->live_table_bytes();
+                             : std::min(noise->live_table_bytes(), cap);
             } else {
                 tables = table_sets(ring(*m)) * m->table_bytes();
             }
@@ -834,7 +836,7 @@ public:
             if (idx == -1 || (allow_none && idx == -2)) {
                 return true;
             }
-            return idx >= 0 && static_cast<uint32_t>(idx) < hdr.num_unique;
+            return idx >= 0 && std::cmp_less(idx, hdr.num_unique);
         };
         if (!valid_idx(hdr.catch_all_idx, /*allow_none=*/true)) {
             throw std::invalid_argument(
@@ -987,7 +989,7 @@ public:
             detail::BlockNoise bn;
             bn.first_sample = rec.first_sample;
             if (rec.steady_idx >= 0 &&
-                static_cast<uint32_t>(rec.steady_idx) < hdr.num_unique) {
+                std::cmp_less(rec.steady_idx, hdr.num_unique)) {
                 bn.steady    = utables[static_cast<SizeType>(rec.steady_idx)];
                 bn.kill_runs = detail::boxcar_kill_runs(
                     umasks[static_cast<SizeType>(rec.steady_idx)]);
@@ -996,7 +998,7 @@ public:
             }
             bn.transition = (rec.transition != 0);
             if (rec.trans_idx >= 0 &&
-                static_cast<uint32_t>(rec.trans_idx) < hdr.num_unique) {
+                std::cmp_less(rec.trans_idx, hdr.num_unique)) {
                 bn.transition_tables =
                     utables[static_cast<SizeType>(rec.trans_idx)];
             }
@@ -1005,7 +1007,7 @@ public:
         const bool has_ca = (hdr.catch_all_idx != -2);
         std::shared_ptr<const detail::NoiseTables> ca;
         if (hdr.catch_all_idx >= 0 &&
-            static_cast<uint32_t>(hdr.catch_all_idx) < hdr.num_unique) {
+            std::cmp_less(hdr.catch_all_idx, hdr.num_unique)) {
             ca = utables[static_cast<SizeType>(hdr.catch_all_idx)];
         }
         engine->restore_noise_ring(std::move(entries), has_ca, std::move(ca));
@@ -1054,11 +1056,26 @@ public:
             });
     }
 
+    template <typename ElemT>
+    void check_input_type(std::string_view what) const {
+        constexpr bool kIsPacked =
+            std::is_same_v<std::remove_cv_t<ElemT>, uint8_t>;
+        const bool expect_packed = config.input_nbits != 32;
+        if (kIsPacked != expect_packed) {
+            throw std::invalid_argument(fmt::format(
+                "FDMTBoxcar::{}: expected {} input (config.input_nbits = {})",
+                what, expect_packed ? "packed uint8" : "float32",
+                config.input_nbits));
+        }
+    }
+
     template <typename SpanT>
     CandidateResultView drain_beam_host(SpanT tail,
                                         SizeType n_tail,
                                         BeamState& state,
                                         std::span<const uint8_t> kill_mask) {
+        using ElemT = std::remove_pointer_t<decltype(tail.data())>;
+        check_input_type<ElemT>("drain");
         check_tail(n_tail);
         BeamState* ptr = &state;
         run_beam_batch(
@@ -1084,6 +1101,8 @@ public:
                                           BeamState& state,
                                           std::span<const uint8_t> kill_mask,
                                           Stream stream) {
+        using ElemT = std::remove_pointer_t<decltype(tail.data())>;
+        check_input_type<ElemT>("drain");
         check_tail(n_tail);
         detail::check_device(tail.device, exec.backend, exec.device,
                              "FDMTBoxcar::drain");
@@ -1133,6 +1152,8 @@ public:
                             std::string_view unit,
                             std::span<BeamState* const> states,
                             std::span<const uint8_t> kill_masks) {
+        using ElemT = std::remove_pointer_t<decltype(waterfalls.data())>;
+        check_input_type<ElemT>("execute_batch");
         if (states.empty()) {
             return;
         }
@@ -1164,6 +1185,8 @@ public:
                               std::span<BeamState* const> states,
                               std::span<const uint8_t> kill_masks,
                               Stream stream) {
+        using ElemT = std::remove_pointer_t<decltype(waterfalls.data())>;
+        check_input_type<ElemT>("execute_batch");
         detail::check_device(waterfalls.device, exec.backend, exec.device,
                              "FDMTBoxcar::execute_batch");
         if (states.empty()) {
@@ -1216,16 +1239,23 @@ public:
         }
         struct ClearRestored {
             decltype(restored_tables)& v;
+            explicit ClearRestored(decltype(restored_tables)& r) noexcept
+                : v(r) {}
             ~ClearRestored() noexcept { v.clear(); }
+            ClearRestored(const ClearRestored&)            = delete;
+            ClearRestored& operator=(const ClearRestored&) = delete;
+            ClearRestored(ClearRestored&&)                 = delete;
+            ClearRestored& operator=(ClearRestored&&)      = delete;
         } clear_restored{restored_tables};
-        if (masked && !noise) {
+        const bool any_aux =
+            std::ranges::any_of(states, [](const BeamState* s) {
+                return !detail::BeamStateAccess::get(*s)->aux_data.empty();
+            });
+        if ((masked || any_aux) && !noise) {
             enable_block_noise();
         }
         auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
                              Stream s) {
-            if (!noise && !st.aux_data.empty()) {
-                enable_block_noise();
-            }
             engine->import_beam_state(src, st.scalars, s);
             restore_boxcar_aux(st);
             if (noise && st.aux_data.empty()) {

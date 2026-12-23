@@ -10,6 +10,7 @@ differently.
 | preset | band | channels | sampling | DM trials (0–3000) | 32K-sample block |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | `meerkat_lband` | 856–1712 MHz | 4096 | 612.48 µs | 9158 | 20.1 s |
+| `dsa_full` | 700–2000 MHz | 10 752 | 1000 µs | 11 852 | 32.8 s |
 | `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 4192 | 14.9 s |
 | `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 2803 | 16.8 s |
 

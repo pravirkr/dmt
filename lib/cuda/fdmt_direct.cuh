@@ -961,11 +961,6 @@ __global__ __launch_bounds__(256) void kernel_direct_top_target(
     }
 }
 
-/**
- * @brief Rebuilds one level's tree history (ring layout) above the direct
- * top from the level-k rings, at stream position `pos` (as
- * kernel_direct_rebuild_history does for the low levels).
- */
 template <typename TRing>
 __global__ void kernel_promote_top_ring(
     const TRing* src, float* dst, int64_t start, int64_t count, float unit) {
@@ -978,6 +973,11 @@ __global__ void kernel_promote_top_ring(
     }
 }
 
+/**
+ * @brief Rebuilds one level's tree history (ring layout) above the direct
+ * top from the level-k rings, at stream position `pos` (as
+ * kernel_direct_rebuild_history does for the low levels).
+ */
 template <typename TRing = float>
 __global__ void kernel_direct_top_rebuild_history(
     const TRing* __restrict__ top_ring,

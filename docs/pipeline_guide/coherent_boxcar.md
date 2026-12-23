@@ -125,7 +125,8 @@ construction.
 ## Memory
 
 `CohFDMTBoxcar.estimate_plan(cfg, backend=...)` resolves the budget-fitted
-plan and memory estimate (`CohFDMTBoxcarPlan`, with `.plan` and `.memory`)
+plan and memory estimate (`CohFDMTBoxcarPlanEstimate`, with `.plan` and
+`.memory`)
 without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
 returns the memory breakdown alone, and `search.memory_usage` reports the same
 right after construction. `CohFDMTBoxcar.estimate_minimum_memory(cfg, ...)`

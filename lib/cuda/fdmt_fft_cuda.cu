@@ -1598,7 +1598,7 @@ private:
     float m_search_mean{0.0F};
     SizeType m_max_segment;      // transform length cap (0: none)
     SizeType m_max_dm_batch{0};  // DM batch cap (0: all ndms)
-    SizeType m_max_slab_bins{0}; // bin slab cap (0: auto L2)
+    SizeType m_max_slab_bins{0}; // bin slab cap (0: auto 48 MiB)
     SizeType m_strip_elems{utils::kTargetFFTStripElems};
     const plans::FDMTPlan* m_plan; // owned by the FDMTFFT facade
 
@@ -1640,7 +1640,7 @@ private:
     StagesD m_stages;
     DevBuf<float> m_win;       // windows, then C2R output
     DevBuf<float2> m_spec;     // [chan][nb] (or [beam][chan][nb] in search)
-    DevBuf<float2> m_mid[2];   // L2-resident bin slab [rows][m_slab_bins]
+    DevBuf<float2> m_mid[2];   // 48 MiB bin slab [rows][m_slab_bins]
     DevBuf<float2> m_out_spec; // [dm_batch][nb] (or [beam][ndm][nb] in search)
 
     uint64_t m_search_pos{0}; // execute_search(): stream position
@@ -1764,7 +1764,6 @@ private:
 
         // Stage node budget from the dynamic shared memory one block can hold,
         // capped at kNodeBudget (64 nodes at 64 KiB, 96 from 96 KiB up).
-        // In odd-N fallback (float2/bin) we target 2 blocks/SM.
         const SizeType node_bytes =
             2 * kTileBins * (m_use_pair ? sizeof(float4) : sizeof(float2));
         SizeType smem_limit = 0;
@@ -1792,18 +1791,8 @@ private:
                              kernel_tree_stage<false>, m_device_id,
                              "FDMTFFT (" DMT_GPU_NAME "): shared memory"));
         }
-        int smem_per_sm      = 0;
-        SizeType smem_target = smem_limit;
-        if (!m_use_pair &&
-            cudaDeviceGetAttribute(&smem_per_sm,
-                                   cudaDevAttrMaxSharedMemoryPerMultiprocessor,
-                                   m_device_id) == cudaSuccess &&
-            smem_per_sm > 0) {
-            smem_target = std::min<SizeType>(
-                smem_limit, static_cast<SizeType>(smem_per_sm) / 2U);
-        }
         const auto budget =
-            std::clamp<SizeType>(smem_target / node_bytes, 16, kNodeBudget);
+            std::clamp<SizeType>(smem_limit / node_bytes, 16, kNodeBudget);
         m_dm_batch = (m_max_dm_batch > 0 && m_max_dm_batch < m_ndms)
                          ? m_max_dm_batch
                          : m_ndms;
@@ -2881,7 +2870,7 @@ private:
         const auto nsv   = view_nsamps();
         const auto batch = std::min(kViewBatch, m_max_coords);
         if (!m_view_c2r) {
-            m_view_c2r = std::make_unique<utils::CUFFTManager>(
+            auto plan = std::make_unique<utils::CUFFTManager>(
                 utils::FFTKind::kC2R, g.n_fft, batch, m_device_id, g.n_fft,
                 g.nb);
             m_view_spec.reserve(batch * g.nb);
@@ -2890,6 +2879,7 @@ private:
             gpu_utils::check_gpu_call(
                 cudaMemsetAsync(m_view_spec.data(), 0, m_view_spec.bytes(), s),
                 "FDMTFFT (" DMT_GPU_NAME "): view");
+            m_view_c2r = std::move(plan);
         }
         m_view_d.reserve(m_max_coords * std::max(nsv, m_nsamps_out));
         const auto skip = m_geom.skip;

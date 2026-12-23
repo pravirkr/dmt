@@ -363,3 +363,17 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     wf16 = rng.standard_normal((nbeams, 16, 512), dtype=np.float32)
     r_fb = fft_box.execute_batch(wf16, sts)
     assert len(r_fb) == nbeams
+    for b in range(nbeams):
+        solo = FDMTFFTBoxcar(
+            FDMTPlan(1200.0, 1500.0, 16, 512, 1e-3, 32, 0, 1, "valid"),
+            BoxcarConfig(max_boxcar=16, detect_thresh=5.5),
+            True,
+            1,
+            1,
+            True,
+            backend=gpu_backend,
+        )
+        r_solo = solo.execute(wf16[b])
+        assert len(r_fb[b].candidates) == len(r_solo.candidates)
+        if len(r_solo.candidates) > 0:
+            np.testing.assert_array_equal(r_fb[b].candidates, r_solo.candidates)

@@ -36,8 +36,7 @@ using Elem =
 
 /// Samples packed per shared-memory word in the SDMT arena:
 ///  - <=4-bit: 4x uint8 packed in uint32_t (SWAR 4-wide add + funnelshift)
-///  - 8-bit:   1x uint16_t (2x smaller SMEM than 16-bit, zero funnelshift)
-///  - 16-bit:  1x uint32_t
+///  - 8/16-bit: 1x uint32_t
 ///  - 32-bit:  1x float
 template <unsigned NBITS> inline constexpr int kArenaW = NBITS <= 4 ? 4 : 1;
 

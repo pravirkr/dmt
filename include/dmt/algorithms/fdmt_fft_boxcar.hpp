@@ -27,10 +27,9 @@ namespace dmt::algorithms {
  * codes (config.input_nbits 1/2/4/8/16, FDMT byte order, independent row
  * padding) with input_mean and noise_sigma in code units: a packed block is
  * searched as the float rows code - input_mean (equal to float input of
- * those values), converted into a float32 block inside the budget: on the
- * CPU a copy the instance adds, on a GPU the device block host input is
- * staged in anyway, plus a device copy of one packed host block. Subband
- * search (plan subband_depth > 0) is
+ * those values), decoded inside each overlap-save segment with no full-block
+ * float32 copy (on a GPU, only one packed host block is staged on the device
+ * inside the budget). Subband search (plan subband_depth > 0) is
  * not supported: the FFT engines inverse-transform only the root rows of
  * each segment, and searching subbands would need every searched level's
  * rows too.

@@ -123,7 +123,7 @@ struct FDMTMemoryEstimate {
     /// Transform path chosen for this configuration (FDMT: "tree",
     /// "fused 0-F", "direct levels ...", or "skewed ..."; FDMTFFT:
     /// "single ..." or "segmented ...").
-    std::string selected_path{};
+    std::string selected_path;
     /// The max_memory_bytes it was made with; from
     /// estimate_minimum_memory(), the smallest that builds (one byte less
     /// throws MemoryBudgetError).
@@ -244,9 +244,9 @@ public:
      *   two buffers fit in max(36 MiB / nthreads, 8 MiB) per thread.
      * - GPU: one thread block per (channel group, time tile) with the
      *   intermediate levels in shared memory; the deepest depth whose tile of
-     *   >= 128 samples fits a quarter of the SM's shared memory (four
-     *   resident blocks, at most 48 KiB) with a level-0 halo of at most half
-     *   a tile. An explicit depth is also
+     *   >= 128 samples fits a fixed 24 KiB per-block shared-memory budget
+     *   (lowered only if the kernel's device limit is smaller) with a level-0
+     *   halo of at most half a tile. An explicit depth is also
      *   clamped to 8 and reduced until a tile fits the device's opt-in shared
      *   memory.
      * - GPU, mode "valid", float or packed input, when that tile depth
@@ -292,10 +292,12 @@ public:
      * tree path on both backends). Throws MemoryBudgetError (derived from
      * std::invalid_argument) when no path fits a positive budget.
      *
-     * All working memory is allocated here (see get_memory_usage()). The
-     * only later allocation is the GPU staging of host-memory calls (the
-     * input block and output plane, on the first host execute() or reset()),
-     * which is outside this budget; device-memory calls never need it.
+     * All working memory is allocated here (see get_memory_usage()). Later
+     * lazy allocations outside this initial allocation are the GPU staging of
+     * host-memory calls (the input block and output plane, on the first host
+     * execute() or reset(), outside the budget), stepper_state (on the first
+     * multi-beam reset() for an unchunked, unskewed plan), and GPU BeamState
+     * swap slots (on the first host/pinned BeamState batch).
      */
     FDMT(float f_min,
          float f_max,

@@ -30,8 +30,8 @@ inline constexpr SizeType kDDMTDefaultMaxMemory = SizeType{10} << 30;
  * and history are made at construction; on a GPU the staging of
  * host-memory and time-major calls is made by the first such call and
  * kept. Not counted: the caller's input and output and per-call
- * temporaries (on the CPU, the transposed copy of a time-major block and
- * the per-thread windows).
+ * temporaries (on the CPU, the transposed copy of a time-major block;
+ * per-thread scratch windows are counted in `plan`).
  */
 struct DDMTMemoryUsage {
     SizeType plan{0};    ///< Delay tables and (SDMT) shared-sum programs
@@ -72,7 +72,7 @@ struct DDMTMemoryEstimate {
     /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
     SizeType beam_swap_slots_bytes{0};
     /// Selected compute path (same string as DDMT::selected_path()).
-    std::string selected_path{};
+    std::string selected_path;
 };
 
 /**
@@ -258,7 +258,7 @@ public:
     /// @brief Memory budget in bytes (0 = unlimited).
     [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
     /// @brief Execution path chosen for this instance (e.g. "direct",
-    /// "tiled_wide", "tiled_narrow", "shared_sums").
+    /// "tiled_bitslice", "tiled_wide", "tiled_narrow", "shared_sums").
     [[nodiscard]] std::string selected_path() const;
     /// @brief Number of beams batched per execute() call
     [[nodiscard]] SizeType get_nbeams() const noexcept;
@@ -370,10 +370,12 @@ public:
     /**
      * @brief Sets the chunk length, in input samples, that host-memory
      * execute() calls on a GPU backend stream through the device (pinned
-     * staging, overlapped copy/kernel/copy). Larger chunks use more pinned
-     * and device memory (about nbeams * ndm * gulp_size output values per
-     * buffer, double buffered). 0 restores the default (65536). Results do
-     * not depend on it. The CPU backend stores it but does not use it.
+     * staging, overlapped copy/kernel/copy). Host staging uses double-buffered
+     * slabs of up to 64 MiB (at least one beam), outside `max_memory_bytes`.
+     * 0 restores the automatic gulp (default 65536, shortened to fit
+     * `max_memory_bytes` where it can); an explicit nonzero value is used as
+     * given. Results do not depend on it. The CPU backend stores it but does
+     * not use it.
      */
     void set_gulp_size(SizeType gulp_size);
     /// @brief Current host-path chunk length in input samples.

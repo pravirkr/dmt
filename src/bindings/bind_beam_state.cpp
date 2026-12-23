@@ -88,8 +88,8 @@ void bind_beam_state(py::module_& mod) {
                                  bytes.size());
             },
             "Serialize this beam's complete streaming state to bytes (valid "
-            "for "
-            "the same dmt version and matching engine configuration).")
+            "for the same checkpoint format version and matching engine "
+            "configuration).")
         .def("__repr__",
              [](const BeamState& s) {
                  return fmt::format(

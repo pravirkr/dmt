@@ -645,8 +645,6 @@ inline bool boxcar_screen_explicit() {
     return env != nullptr && *env != '\0';
 }
 
-/// Boxcar Stage-1 screen modes: DMT_BENCH_SCREEN (comma-separated, or "all"
-/// for the three explicit modes {prefix, kadane, none}).
 /// Split a comma-separated environment-variable string into unique parsed
 /// items.
 template <typename T, typename ParseFn>

@@ -540,7 +540,7 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                     } else {
                         // Packed input keeps the tree's rounded box means
                         // (exact integer sums, see FDMTDirectRound).
-                        const auto bm = box_means_for(input);
+                        const auto bm = box_means(sum_nbits);
                         const detail::FDMTDirectRound rnd{
                             .round = m_use_box_smearing ? bm.round : nullptr,
                             .round_u64 = bm.round_u64,
@@ -595,8 +595,9 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
     if constexpr (detail::kFDMTPackedInput<Input>) {
         const SizeType eff =
             effective_nbits_at(m_chunk_pos, static_cast<SizeType>(input.nbits));
+        const SizeType sum_nbits = std::min<SizeType>(eff, 16);
         if ((m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until) ||
-            eff >= 32 || !m_direct_packed[eff]) {
+            !m_direct_packed[sum_nbits]) {
             auto* prefix = thrust::raw_pointer_cast(d.prefix_ds.data());
             detail::kernel_direct_prefix<Input, detail::DirectFloat2>
                 <<<pgrid, detail::kPrefixThreads, 0, stream>>>(
@@ -621,7 +622,7 @@ void FDMTCudaEngine::launch_direct(const Input& input, cudaStream_t stream) {
                 <<<pgrid, detail::kPrefixThreads, 0, stream>>>(
                     input, m_direct_win_in, d.window, nchans, active, prefix,
                     d.pitch, valid_active);
-            const auto bm = box_means_for(input);
+            const auto bm = box_means(sum_nbits);
             const detail::FDMTDirectRound rnd{
                 .round     = m_use_box_smearing ? bm.round : nullptr,
                 .round_u64 = bm.round_u64,

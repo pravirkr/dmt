@@ -294,7 +294,7 @@ public:
                (m_srcs.capacity() * sizeof(Src)) +
                (m_deferred ? m_scratch_total : m_scratch.capacity());
     }
-    [[nodiscard]] std::string selected_path() const {
+    [[nodiscard]] std::string_view selected_path() const noexcept {
         return m_used_tree ? "shared_sums" : "direct";
     }
 
@@ -700,11 +700,6 @@ private:
 std::unique_ptr<detail::DDMTEngine>
 detail::make_sdmt_cpu(const plans::DDMTPlan& plan,
                       const detail::DDMTEngineConfig& cfg) {
-    if (!cfg.defer_allocation && cfg.max_memory_bytes > 0) {
-        auto probe             = cfg;
-        probe.defer_allocation = true;
-        static_cast<void>(ddmt_cpu::CpuEngine<SharedSumAlgo>(plan, probe));
-    }
     return std::make_unique<ddmt_cpu::CpuEngine<SharedSumAlgo>>(plan, cfg);
 }
 

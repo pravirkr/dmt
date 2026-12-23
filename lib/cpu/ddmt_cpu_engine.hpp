@@ -483,8 +483,8 @@ public:
         m_deferred.assign(m_hist, m_nbeams * pc.nchans * m_hist_row_bytes, 0);
     }
 
-    // Per-call memory is temporary (time-major transpose, per-thread
-    // windows): what an instance holds is independent of the calls.
+    // Per-thread scratch windows are counted in `plan`; only the time-major
+    // transpose copy is per-call temporary, so held memory is call-independent.
     [[nodiscard]] DDMTMemoryUsage memory_usage() const noexcept override {
         return {.plan    = m_tiling.memory_bytes() + m_algo.memory_bytes(),
                 .history = m_deferred.size(m_hist),
@@ -495,7 +495,7 @@ public:
         return {.usage = memory_usage()};
     }
     [[nodiscard]] std::string selected_path() const override {
-        return m_algo.selected_path();
+        return std::string(m_algo.selected_path());
     }
 
     // Number of output samples execute() will produce for a block of

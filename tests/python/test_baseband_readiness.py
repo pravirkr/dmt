@@ -68,9 +68,10 @@ def _check_minimum_memory(backend: str) -> None:
     box_cfg = CohFDMTBoxcarConfig(coh_cfg, BoxcarConfig(16, detect_thresh=6.0))
     assert "CohFDMTBoxcarConfig" in repr(box_cfg)
     min_box = CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
-    assert min_box == CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
-    assert min_box.search == min_box.search
-    assert min_box.transform == min_box.transform
+    min_box2 = CohFDMTBoxcar.estimate_minimum_memory(box_cfg, backend=backend)
+    assert min_box == min_box2
+    assert min_box.search == min_box2.search
+    assert min_box.transform == min_box2.transform
     assert min_box.budgeted > 0
 
     box_ok = CohFDMTBoxcarConfig(
@@ -165,7 +166,7 @@ def test_cfdmt_boxcar_wide_stateless_parity(gpu_backend: str, max_boxcar: int) -
         coh_cfg,
         BoxcarConfig(max_boxcar, wtsp=4.0, detect_thresh=5.0, max_candidates=128),
     )
-    cpu = CohFDMTBoxcar(box_cfg, nthreads=2, backend="cpu")
+    cpu = CohFDMTBoxcar(box_cfg, nthreads=1, backend="cpu")
     gpu = CohFDMTBoxcar(box_cfg, backend=gpu_backend)
     # Stateless scorer skips the per-DM carry ring (which would be >= ndm_fine * max_boxcar * 4).
     assert cpu.memory_usage.search.history < max_boxcar * 4
@@ -210,7 +211,7 @@ def test_cfdmt_boxcar_remove_dc_notch_groups_tail_parity(gpu_backend: str) -> No
         subband_groups=[8, 8],
     )
     box_cfg = CohFDMTBoxcarConfig(coh_cfg, BoxcarConfig(16, detect_thresh=5.0))
-    cpu = CohFDMTBoxcar(box_cfg, nthreads=2, backend="cpu")
+    cpu = CohFDMTBoxcar(box_cfg, nthreads=1, backend="cpu")
     gpu = CohFDMTBoxcar(box_cfg, backend=gpu_backend)
 
     ns = cpu.block_nsamps
@@ -252,7 +253,7 @@ def test_coupled_filterbank_and_dechirp_to_boxcar_parity(gpu_backend: str) -> No
     f_c, bw_sub, nsub = 400.0, 1.0, 16
     coh_cfg = CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0)
     box_cfg = CohFDMTBoxcarConfig(coh_cfg, BoxcarConfig(16, detect_thresh=5.0))
-    cpu_box = CohFDMTBoxcar(box_cfg, nthreads=2, backend="cpu")
+    cpu_box = CohFDMTBoxcar(box_cfg, nthreads=1, backend="cpu")
     gpu_box = CohFDMTBoxcar(box_cfg, backend=gpu_backend)
     ns = cpu_box.block_nsamps
 
@@ -271,7 +272,7 @@ def test_coupled_filterbank_and_dechirp_to_boxcar_parity(gpu_backend: str) -> No
     fb_cfg = BasebandFilterbankConfig(
         f_c, bw_sub, nsub, ns, n_v=cpu_box.plan.n_p, tscrunch=0
     )
-    fb_cpu = BasebandFilterbank(fb_cfg, nthreads=2, backend="cpu")
+    fb_cpu = BasebandFilterbank(fb_cfg, nthreads=1, backend="cpu")
     fb_gpu = BasebandFilterbank(fb_cfg, backend=gpu_backend)
     spec_c = fb_cpu.execute(raw)
     spec_g = fb_gpu.execute(raw)
@@ -298,13 +299,13 @@ def test_coupled_filterbank_and_dechirp_to_boxcar_parity(gpu_backend: str) -> No
         ),
         BoxcarConfig(16, detect_thresh=5.0),
     )
-    s2_cpu = CohFDMTBoxcar(s2_cfg, nthreads=2, backend="cpu")
+    s2_cpu = CohFDMTBoxcar(s2_cfg, nthreads=1, backend="cpu")
     s2_gpu = CohFDMTBoxcar(s2_cfg, backend=gpu_backend)
     dc_in_ns = BasebandDechirp.required_block_nsamps(
         f_c, bw_sub, nsub, 10.0, s2_cpu.block_nsamps
     )
     dc_cfg = BasebandDechirpConfig(f_c, bw_sub, nsub, 10.0, block_nsamps=dc_in_ns)
-    dc_cpu = BasebandDechirp(dc_cfg, nthreads=2, backend="cpu")
+    dc_cpu = BasebandDechirp(dc_cfg, nthreads=1, backend="cpu")
     dc_gpu = BasebandDechirp(dc_cfg, backend=gpu_backend)
 
     offs = dc_cpu.subband_read_offsets
@@ -353,7 +354,7 @@ def test_filterbank_precision_nv1_odd_and_pow2_parity(gpu_backend: str) -> None:
         cfg = BasebandFilterbankConfig(
             f_c, bw_sub, nsub, ns, n_v=n_v, tscrunch=tscrunch, per_pol=per_pol
         )
-        fc = BasebandFilterbank(cfg, nthreads=2, backend="cpu")
+        fc = BasebandFilterbank(cfg, nthreads=1, backend="cpu")
         fg = BasebandFilterbank(cfg, backend=gpu_backend)
         if n_v == 1:
             assert fg.memory_usage.workspace <= 4096
@@ -361,10 +362,10 @@ def test_filterbank_precision_nv1_odd_and_pow2_parity(gpu_backend: str) -> None:
         og = fg.execute(raw)
         np.testing.assert_allclose(og, oc, rtol=1e-5, atol=1e-4)
 
-    # kFrame non-pow2 large tscrunch FP64 accumulator precision check (<= 1.2e-7 rel).
+    # kFrame non-pow2 large tscrunch FP64 accumulator precision check (<= 1e-5 rel).
     fb_kframe = BasebandFilterbankConfig(f_c, bw_sub, 1, 65536, n_v=3000, tscrunch=0)
     raw_kf = rng.integers(0, 256, size=65536 * 4, dtype=np.uint8)
-    oc_kf = BasebandFilterbank(fb_kframe, nthreads=2, backend="cpu").execute(raw_kf)
+    oc_kf = BasebandFilterbank(fb_kframe, nthreads=1, backend="cpu").execute(raw_kf)
     og_kf = BasebandFilterbank(fb_kframe, backend=gpu_backend).execute(raw_kf)
     rel = np.max(np.abs(og_kf - oc_kf)) / np.max(np.abs(oc_kf))
     assert rel <= 1e-5
@@ -397,7 +398,7 @@ def test_cfdmt_boxcar_batch_overflow_replay_parity(
             overflow_policy=policy,
         ),
     )
-    cpu = CohFDMTBoxcar(box_cfg, nthreads=2, backend="cpu")
+    cpu = CohFDMTBoxcar(box_cfg, nthreads=1, backend="cpu")
     gpu = CohFDMTBoxcar(box_cfg, backend=gpu_backend)
     assert cpu.plan.ndm_coh >= 20
 

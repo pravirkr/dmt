@@ -85,9 +85,8 @@ DRAM.
   shared memory. Each fused level is computed over the tile plus a small
   left halo, the sum of the group's merge delays at the fused levels, which
   neighbouring tiles recompute. The automatic depth is the deepest $F$ whose
-  tile of at least 128 samples fits a quarter of the SM's shared memory
-  (four resident blocks; at most 48 KiB), with a level-0 halo of at most
-  half a tile.
+  tile of at least 128 samples fits a fixed 24 KiB per-block shared-memory
+  budget, with a level-0 halo of at most half a tile.
 
 ### Direct levels (CUDA, many delays per channel)
 
@@ -311,9 +310,9 @@ the early levels small. Deeper tiles also cost more there: at depth 4 the
 tile shrinks to 160 samples, and 1-bit input becomes 29% *slower* than at
 depth 3 (float 25–26%). Depth 3 is the best for every input.
 
-Smaller tiles at four resident blocks per SM are preferred over larger
-tiles at two: the fused kernel is bound by load latency and instruction
-issue, not by the halo it recomputes.
+Smaller tiles within the fixed 24 KiB shared-memory budget are preferred over
+larger tiles: the fused kernel is bound by load latency and instruction issue,
+not by the halo it recomputes.
 
 ## Packed low-bit input and the integer tree (`int_tree`)
 
@@ -498,8 +497,9 @@ areas, to know their exact size.
   `gulp_size` and `max_memory_bytes` for `DDMT` and `SDMT`), because some
   buffers are made by the first calls that need them and then kept. `usage` is
   what the instance holds while making calls of that length; the extra buffers
-  of host-memory (`host_staging`, `host_pinned`, staged one beam at a time on
-  the GPU for `DDMT` and `SDMT`), time-major or packed calls are separate
+  of host-memory (`host_staging`, `host_pinned`, staged in slabs of up to
+  64 MiB — at least one beam — outside the budget on the GPU for `DDMT` and
+  `SDMT`), time-major or packed calls are separate
   fields. `DDMTPlan` computes delays lazily (`delay()`, `max_delay`),
   materializing `delay_table` only on demand. `DDMTFFT` counts a stream from a
   cold start: its first calls use a few extra transform lengths.
@@ -540,11 +540,10 @@ history traffic.
 - **Default** (`chunk_nsamps=None` in Python, `0` in C++): the longest power
   of two ≥ 2048 whose two state halves (all beams) fit 2 GiB, capped at
   `nsamps`. On a GPU the engine first tries the longest power of two ≥ 512
-  whose state halves fit the device's queried L2 cache size (clamped to
-  16–128 MiB), so each merge reads the level below from L2 instead of DRAM;
-  it falls back to the 2 GiB rule when even 512 samples do not fit. Read the
-  value used with `fdmt.chunk_nsamps` (C++ `get_chunk_nsamps()`); `nsamps`
-  means whole blocks.
+  whose state halves fit a fixed 96 MiB target, so each merge reads the level
+  below from cache instead of DRAM; it falls back to the 2 GiB rule when even
+  512 samples do not fit. Read the value used with `fdmt.chunk_nsamps` (C++
+  `get_chunk_nsamps()`); `nsamps` means whole blocks.
 - **Explicit** values are rounded up to a multiple of 64 and capped at
   `nsamps`. Pass a longer chunk if memory allows, or a shorter one to save
   more.

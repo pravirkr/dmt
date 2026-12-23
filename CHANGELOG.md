@@ -14,12 +14,12 @@ All notable changes to `dmt` are listed here. The format follows
   and 2-slot async GPU state swapping across all seven intensity engines
   (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
 - **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
-  `estimate_minimum_memory()`, `selected_path` on estimates,
-  `direct_levels()`, `CohFDMTBoxcarPlanEstimate`, `CohFDMT.config`,
-  `BeamState.candidate_frontier`, `DMT_VERSION_*` macros, and plan
-  `memory_usage` across `DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`,
-  `CohFDMT`, `CohFDMTBoxcar`, `BasebandDechirp`, and `BasebandFilterbank`;
-  `MemoryUsage` equality and `buffer_size` in Python.
+  `estimate_minimum_memory()`, `DMT_VERSION_*` macros, `CohFDMT.config`,
+  `BeamState.candidate_frontier`, `stepper_state` on `FDMTMemoryUsage`, plan
+  `memory_usage`, and `MemoryUsage` equality / `buffer_size` in Python.
+- **Intensity path reporting:** `selected_path` on intensity engines and
+  estimates (`DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`, `FDMTBoxcar`,
+  `FDMTFFTBoxcar`), plus `direct_levels()` on `FDMT` and `FDMTBoxcar`.
 - **Benchmarks and docs:** unified 5-preset suite on piecewise
   `generate_dm_grid` (adding `dsa_full`, native 4-bit `FDMTBoxcar`,
   multi-beam `BeamState` scaling, and boxcar screening/trapezoid studies),
@@ -27,6 +27,8 @@ All notable changes to `dmt` are listed here. The format follows
 
 ### Changed
 
+- **Breaking — `CohFDMTBoxcarPlan` renamed to `CohFDMTBoxcarPlanEstimate`:**
+  returned by `CohFDMTBoxcar::estimate_plan()` (C++ and Python).
 - **Breaking — `DDMTPlanContainer::delay_table`:** removed the eager full
   delay table field; use `delay()`, `fill_delays()`, or
   `compute_delay_table()`.
@@ -39,6 +41,9 @@ All notable changes to `dmt` are listed here. The format follows
   (supporting cold and partial-warmup snapshots and compact 8/16-bit
   packed Fourier rings); snapshots saved by 0.9.5 are rejected by
   `load_history()`.
+- **Input validation (Python):** `compute_fdmt`, `compute_fdmt_fft`, and
+  `add_frb_track` reject mismatched shapes, and invalid notch inputs now
+  raise `ValueError`.
 - **Multi-beam intensity slabbing:** GPU intensity engines slab transient
   buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
   `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines

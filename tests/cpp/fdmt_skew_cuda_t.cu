@@ -295,7 +295,7 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
         }
     }
 
-    SECTION("P0-7: skewed direct shared-memory channel capacity with rem=1") {
+    SECTION("skewed direct shared-memory channel capacity with rem=1") {
         // Large max_span (704-4032 MHz, 1024 ch, nsamps=1025, chunk=1024 ->
         // last tile active n=1) where naive smem_elems/width overruns shared
         // memory by >500 elements and triggers cudaErrorIllegalAddress.
@@ -313,13 +313,20 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
         cfg.path             = algorithms::detail::FDMTPath::kSkewed;
         auto eng             = algorithms::detail::make_fdmt_gpu(big_plan, cfg);
         REQUIRE(eng != nullptr);
+        auto cpu_cfg = cfg;
+        cpu_cfg.exec = Exec::cpu(1);
+        auto cpu_eng = algorithms::detail::make_fdmt_cpu(big_plan, cpu_cfg);
+        REQUIRE(cpu_eng != nullptr);
         std::vector<float> wf(1024 * 1025, 1.0F);
         std::vector<float> out(big_plan.get_dmt_size(), 0.0F);
+        std::vector<float> ref(big_plan.get_dmt_size(), 0.0F);
         eng->execute(std::span<const float>(wf), std::span<float>(out));
+        cpu_eng->execute(std::span<const float>(wf), std::span<float>(ref));
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-        REQUIRE((std::bit_cast<uint32_t>(out.front()) & 0x7F800000U) !=
-                0x7F800000U);
-        REQUIRE(out.front() >= 0.0F);
+        for (SizeType i = 0; i < out.size(); ++i) {
+            REQUIRE(test::finite_bits(out[i]));
+            REQUIRE(std::abs(out[i] - ref[i]) <= 1e-2F);
+        }
     }
 }
 

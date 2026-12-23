@@ -35,9 +35,15 @@ enum class BeamEngineKind : std::uint32_t {
 
 inline constexpr std::array<char, 8> kBeamStateMagic = {'D', 'M', 'T', 'B',
                                                         'E', 'A', 'M', '\0'};
-inline constexpr std::uint32_t kBeamStateVersion     = 1;
+inline constexpr std::uint32_t kBeamStateVersion     = 2;
 inline constexpr SizeType kBeamStateHeaderBytes      = 64;
 inline constexpr SizeType kBeamScalarCount           = 24;
+
+// Scalar word indices reserved for FDMT input-width tracking (words 16, 17,
+// 18 and 20 are owned by FDMTBoxcar, which shares the 24 scalar words).
+inline constexpr std::array<SizeType, 6> kFDMTWidthWords = {13, 14, 15,
+                                                            19, 21, 22};
+inline constexpr SizeType kFDMTDirectNbitsWord           = 23;
 
 struct BeamScalars {
     std::array<std::uint64_t, kBeamScalarCount> words{};
@@ -96,7 +102,7 @@ void beam_copy_d2h_sync(void* dst,
                         int device_id);
 
 struct BeamStateImpl {
-    BeamEngineKind engine_kind{};
+    BeamEngineKind engine_kind{BeamEngineKind::kDDMT};
     std::uint64_t layout_id{0};
     BeamStorage storage{BeamStorage::kHost};
     int device_id{-1};
@@ -131,6 +137,8 @@ struct BeamStateImpl {
     BeamStateImpl()                                = default;
     BeamStateImpl(const BeamStateImpl&)            = delete;
     BeamStateImpl& operator=(const BeamStateImpl&) = delete;
+    BeamStateImpl(BeamStateImpl&&)                 = delete;
+    BeamStateImpl& operator=(BeamStateImpl&&)      = delete;
 
     [[nodiscard]] void* data_ptr() noexcept {
         if (payload_bytes == 0) {
@@ -184,7 +192,12 @@ BeamStorage resolve_beam_storage(std::optional<BeamStorage> requested,
 
 /// Base interface for engines that support swappable per-beam streaming state.
 struct BeamStateEngine {
-    virtual ~BeamStateEngine() = default;
+    BeamStateEngine()                                  = default;
+    virtual ~BeamStateEngine()                         = default;
+    BeamStateEngine(const BeamStateEngine&)            = delete;
+    BeamStateEngine& operator=(const BeamStateEngine&) = delete;
+    BeamStateEngine(BeamStateEngine&&)                 = delete;
+    BeamStateEngine& operator=(BeamStateEngine&&)      = delete;
 
     [[nodiscard]] virtual SizeType beam_state_bytes() const noexcept {
         return 0;
@@ -255,6 +268,8 @@ public:
 
     BeamBatchGuard(const BeamBatchGuard&)            = delete;
     BeamBatchGuard& operator=(const BeamBatchGuard&) = delete;
+    BeamBatchGuard(BeamBatchGuard&&)                 = delete;
+    BeamBatchGuard& operator=(BeamBatchGuard&&)      = delete;
 
 private:
     std::vector<BeamStateImpl*> m_locked;
@@ -270,6 +285,8 @@ public:
 
     GpuBeamSwapper(const GpuBeamSwapper&)            = delete;
     GpuBeamSwapper& operator=(const GpuBeamSwapper&) = delete;
+    GpuBeamSwapper(GpuBeamSwapper&&)                 = delete;
+    GpuBeamSwapper& operator=(GpuBeamSwapper&&)      = delete;
 
     using ImportFn = std::function<void(
         const void* dev_src, const BeamStateImpl& st, Stream s)>;

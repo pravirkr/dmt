@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -1972,6 +1973,41 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
         REQUIRE(got512 == ref512);
 #endif
     }
+}
+
+TEST_CASE("SDMT CPU construction with budget matches unlimited time",
+          "[sdmt][cpu][budget]") {
+    const SizeType nchans = 1024;
+    std::vector<float> dms(1024);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.5F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(856.0F, 1712.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    const SizeType min_mem =
+        algorithms::SDMT::estimate_minimum_memory(plan, 1024, Exec::cpu(1), 1)
+            .usage.total();
+    REQUIRE(min_mem > 1);
+    REQUIRE_THROWS_AS(algorithms::SDMT(plan, Exec::cpu(1), 1, min_mem - 1),
+                      MemoryBudgetError);
+
+    auto time_ctor = [&](SizeType budget) {
+        std::vector<double> ms;
+        for (int r = 0; r < 3; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const algorithms::SDMT eng(plan, Exec::cpu(1), 1, budget);
+            const auto t1 = std::chrono::steady_clock::now();
+            ms.push_back(
+                std::chrono::duration<double, std::milli>(t1 - t0).count());
+            REQUIRE(eng.get_memory_usage().total() >= min_mem);
+        }
+        std::sort(ms.begin(), ms.end());
+        return ms[1];
+    };
+    const double t_unlim = time_ctor(0);
+    const double t_bud   = time_ctor(algorithms::kDDMTDefaultMaxMemory);
+    INFO("t_unlim_ms=" << t_unlim << " t_bud_ms=" << t_bud
+                       << " ratio=" << (t_bud / std::max(t_unlim, 1e-3)));
+    REQUIRE(t_bud < t_unlim * 1.45);
 }
 
 } // namespace dmt

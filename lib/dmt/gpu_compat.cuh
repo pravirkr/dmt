@@ -74,7 +74,6 @@ namespace cuda = ::thrust::hip;
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrMaxSharedMemoryPerBlock                                     \
     hipDeviceAttributeMaxSharedMemoryPerBlock
-#define cudaDevAttrL2CacheSize hipDeviceAttributeL2CacheSize
 
 // Runtime: functions
 #define cudaGetErrorString hipGetErrorString
@@ -95,7 +94,6 @@ namespace cuda = ::thrust::hip;
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-#define cudaMemset2DAsync hipMemset2DAsync
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemcpy2D hipMemcpy2D
 #define cudaStreamCreate hipStreamCreate
@@ -142,7 +140,6 @@ inline hipError_t func_get_attributes(hipFuncAttributes* attr, Kernel kernel) {
 #define cufftCreate hipfftCreate
 #define cufftDestroy hipfftDestroy
 #define cufftMakePlanMany hipfftMakePlanMany
-#define cufftMakePlanMany64 hipfftMakePlanMany64
 #define cufftSetAutoAllocation hipfftSetAutoAllocation
 #define cufftSetWorkArea hipfftSetWorkArea
 #define cufftSetStream hipfftSetStream
