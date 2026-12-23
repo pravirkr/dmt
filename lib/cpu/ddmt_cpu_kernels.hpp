@@ -109,34 +109,7 @@ inline void sum_k(T* __restrict__ dst, const T* const* p, int n) {
         for (int k = 0; k < K; ++k) {
             q[k] = p[k];
         }
-        int s = 0;
-        for (; s + kLn < n; s += 2 * kLn) {
-            typename V::R x0 = V::load(q[0] + s);
-            typename V::R y0 = V::load(q[0] + s + kLn);
-            typename V::R x1 = K > 1 ? V::load(q[1] + s) : V::zero();
-            typename V::R y1 = K > 1 ? V::load(q[1] + s + kLn) : V::zero();
-#pragma GCC unroll 16
-            for (int k = 2; k < K; ++k) {
-                if (k % 2 == 0) {
-                    x0 = V::add(x0, V::load(q[k] + s));
-                    y0 = V::add(y0, V::load(q[k] + s + kLn));
-                } else {
-                    x1 = V::add(x1, V::load(q[k] + s));
-                    y1 = V::add(y1, V::load(q[k] + s + kLn));
-                }
-            }
-            if constexpr (K > 1) {
-                x0 = V::add(x0, x1);
-                y0 = V::add(y0, y1);
-            }
-            if constexpr (ACC) {
-                x0 = V::add(V::load(dst + s), x0);
-                y0 = V::add(V::load(dst + s + kLn), y0);
-            }
-            V::store(dst + s, x0);
-            V::store(dst + s + kLn, y0);
-        }
-        for (; s < n; s += kLn) {
+        for (int s = 0; s < n; s += kLn) {
             typename V::R x0 = V::load(q[0] + s);
             typename V::R x1 = K > 1 ? V::load(q[1] + s) : V::zero();
 #pragma GCC unroll 16
@@ -273,34 +246,7 @@ sum_k_widen_u8_u16(uint16_t* __restrict__ dst, const uint8_t* const* p, int n) {
         return _mm512_cvtepu8_epi16(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
     };
-    int s = 0;
-    for (; s + 32 < n; s += 64) {
-        __m512i x0 = ld(q[0] + s);
-        __m512i y0 = ld(q[0] + s + 32);
-        __m512i x1 = K > 1 ? ld(q[1] + s) : _mm512_setzero_si512();
-        __m512i y1 = K > 1 ? ld(q[1] + s + 32) : _mm512_setzero_si512();
-#pragma GCC unroll 16
-        for (int k = 2; k < K; ++k) {
-            if (k % 2 == 0) {
-                x0 = _mm512_add_epi16(x0, ld(q[k] + s));
-                y0 = _mm512_add_epi16(y0, ld(q[k] + s + 32));
-            } else {
-                x1 = _mm512_add_epi16(x1, ld(q[k] + s));
-                y1 = _mm512_add_epi16(y1, ld(q[k] + s + 32));
-            }
-        }
-        if constexpr (K > 1) {
-            x0 = _mm512_add_epi16(x0, x1);
-            y0 = _mm512_add_epi16(y0, y1);
-        }
-        if constexpr (ACC) {
-            x0 = _mm512_add_epi16(_mm512_loadu_si512(dst + s), x0);
-            y0 = _mm512_add_epi16(_mm512_loadu_si512(dst + s + 32), y0);
-        }
-        _mm512_storeu_si512(dst + s, x0);
-        _mm512_storeu_si512(dst + s + 32, y0);
-    }
-    for (; s < n; s += 32) {
+    for (int s = 0; s < n; s += 32) {
         __m512i x0 = ld(q[0] + s);
         __m512i x1 = K > 1 ? ld(q[1] + s) : _mm512_setzero_si512();
 #pragma GCC unroll 16
@@ -324,39 +270,7 @@ sum_k_widen_u8_u16(uint16_t* __restrict__ dst, const uint8_t* const* p, int n) {
         return _mm256_cvtepu8_epi16(
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
     };
-    int s = 0;
-    for (; s + 16 < n; s += 32) {
-        __m256i x0 = ld(q[0] + s);
-        __m256i y0 = ld(q[0] + s + 16);
-        __m256i x1 = K > 1 ? ld(q[1] + s) : _mm256_setzero_si256();
-        __m256i y1 = K > 1 ? ld(q[1] + s + 16) : _mm256_setzero_si256();
-#pragma GCC unroll 16
-        for (int k = 2; k < K; ++k) {
-            if (k % 2 == 0) {
-                x0 = _mm256_add_epi16(x0, ld(q[k] + s));
-                y0 = _mm256_add_epi16(y0, ld(q[k] + s + 16));
-            } else {
-                x1 = _mm256_add_epi16(x1, ld(q[k] + s));
-                y1 = _mm256_add_epi16(y1, ld(q[k] + s + 16));
-            }
-        }
-        if constexpr (K > 1) {
-            x0 = _mm256_add_epi16(x0, x1);
-            y0 = _mm256_add_epi16(y0, y1);
-        }
-        if constexpr (ACC) {
-            x0 = _mm256_add_epi16(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + s)),
-                x0);
-            y0 = _mm256_add_epi16(
-                _mm256_loadu_si256(
-                    reinterpret_cast<const __m256i*>(dst + s + 16)),
-                y0);
-        }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + s), x0);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + s + 16), y0);
-    }
-    for (; s < n; s += 16) {
+    for (int s = 0; s < n; s += 16) {
         __m256i x0 = ld(q[0] + s);
         __m256i x1 = K > 1 ? ld(q[1] + s) : _mm256_setzero_si256();
 #pragma GCC unroll 16
@@ -661,27 +575,12 @@ inline void sum_into(T* dst, const T* const* p, int k, int n, bool accumulate) {
 }
 
 /**
- * @brief Widening uint8 -> uint16 variant of sum_into() for SDMT group
- * combines (each uint8 leaf holds <= 240, so up to 8 leaves sum carry-free
- * into uint16).
+ * @brief Widening uint8 -> uint16 variant of sum_into() for 8-bit DDMT windows
+ * and SDMT group combines. The caller keeps the running sum within uint16: at
+ * most 257 full-range uint8 sources between flushes.
  */
 template <int KMax>
 inline void sum_into_widen(
-    uint16_t* dst, const uint8_t* const* p, int k, int n, bool accumulate) {
-    static_assert(KMax >= 1 && KMax <= 8);
-    if (accumulate) {
-        detail::sum_widen_dispatch<true, KMax>(dst, p, k, n);
-    } else {
-        detail::sum_widen_dispatch<false, KMax>(dst, p, k, n);
-    }
-}
-
-/**
- * @brief dst[s] = (accumulate ? dst[s] : 0) + sum_k uint16_t(p[k][s]) for
- * s < n, widening 8-bit staged channel windows directly into uint16 lanes.
- */
-template <int KMax>
-inline void sum_into_u8(
     uint16_t* dst, const uint8_t* const* p, int k, int n, bool accumulate) {
     static_assert(KMax >= 1 && KMax <= kMaxSources);
     if (accumulate) {

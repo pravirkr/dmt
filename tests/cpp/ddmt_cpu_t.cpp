@@ -12,6 +12,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_all.hpp>
 
 #include "dmt/algorithms/ddmt.hpp"
@@ -272,6 +273,48 @@ TEST_CASE("DDMT packed-integer execute matches the float path", "[ddmt][cpu]") {
     for (SizeType i = 0; i < dmt_f.size(); ++i) {
         CHECK(static_cast<float>(dmt_i[i]) == dmt_f[i]);
     }
+}
+
+TEST_CASE("DDMT 8-bit sums are exact across channel groups and flushes",
+          "[ddmt][cpu]") {
+    // Channels are summed 16 at a time into uint16, which holds at most 257
+    // full-range channels before it is flushed to int32. nsamps leaves more
+    // than one 512-sample time tile, the last one partial.
+    const SizeType nchans =
+        GENERATE(15, 16, 17, 64, 256, 257, 258, 512, 513, 1024);
+    const bool saturated = GENERATE(false, true);
+    CAPTURE(nchans, saturated);
+    const SizeType nsamps        = 700;
+    const std::vector<float> dms = {0.0F, 5.0F, 12.0F, 40.0F};
+
+    std::vector<uint8_t> waterfall(nchans * nsamps, 255);
+    if (!saturated) {
+        std::mt19937 rng(42);
+        for (auto& x : waterfall) {
+            x = static_cast<uint8_t>(rng() & 0xFFU);
+        }
+    }
+
+    const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    const auto delays         = plan.compute_delay_table();
+    const auto nsamps_reduced = nsamps - plan.get_max_delay();
+    REQUIRE(nsamps_reduced > 512);
+
+    std::vector<int32_t> expected(dms.size() * nsamps_reduced, 0);
+    for (SizeType idm = 0; idm < dms.size(); ++idm) {
+        for (SizeType ichan = 0; ichan < nchans; ++ichan) {
+            const auto* row = waterfall.data() + (ichan * nsamps) +
+                              delays[(idm * nchans) + ichan];
+            for (SizeType i = 0; i < nsamps_reduced; ++i) {
+                expected[(idm * nsamps_reduced) + i] += row[i];
+            }
+        }
+    }
+
+    DDMT ddmt(plan, Exec::cpu(1));
+    std::vector<int32_t> dmt(expected.size(), -1);
+    ddmt.execute(waterfall, nsamps, dmt);
+    CHECK(std::ranges::equal(dmt, expected));
 }
 
 TEST_CASE("DDMT wrong execute overload for the configured nbits throws",

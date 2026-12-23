@@ -30,6 +30,11 @@ using ddmt_cpu::stage_window;
 using ddmt_cpu::Tiling;
 using ddmt_cpu::Win;
 
+// Staged window lane type of the direct path: 8-bit windows stay uint8 and are
+// widened to uint16 in the kernel, which halves the staged bytes.
+template <unsigned NBITS>
+using DirectWin = std::conditional_t<NBITS == 8, uint8_t, Win<NBITS>>;
+
 // Channels summed per staged pass: 16 for <=8-bit (16*15 = 240 <= 255 in
 // uint8 SIMD lanes), 10 for 16-bit and float32 to keep staged windows compact
 // and avoid GPR pointer spill.
@@ -249,9 +254,8 @@ public:
                     Acc<NBITS>* out,
                     SizeType nb) {
         using A           = Acc<NBITS>;
-        using W           = Win<NBITS>;
+        using W           = DirectWin<NBITS>;
         using P           = Part<NBITS>;
-        using S           = std::conditional_t<NBITS == 8, uint8_t, W>;
         constexpr bool kU = NBITS <= 8;
         const auto nchans = m_plan.get_nchans();
         const auto nact   = static_cast<int>(m_t.active.size());
@@ -281,14 +285,14 @@ public:
         const auto ndm     = m_t.ndm;
         const auto nacts   = static_cast<SizeType>(nact);
 
-#pragma omp parallel if (m_nthreads > 1) num_threads(m_nthreads)
+#pragma omp parallel num_threads(m_nthreads)
         {
             const auto tid  = static_cast<SizeType>(omp_get_thread_num());
             uint8_t* base_s = m_scratch.data() + (tid * m_thread_stride);
-            auto* win       = reinterpret_cast<S*>(base_s + m_off_win);
+            auto* win       = reinterpret_cast<W*>(base_s + m_off_win);
             auto* part      = reinterpret_cast<P*>(base_s + m_off_part);
             auto* acc       = reinterpret_cast<A*>(base_s + m_off_acc);
-            const S* ptr[kChanGroup<W>];
+            const W* ptr[kChanGroup<W>];
 
             const auto run_unit = [&](SizeType u) {
                 const auto beam = u / (ntt * ntd);
@@ -304,11 +308,11 @@ public:
                 const int* spread    = m_t.spreads.data() + (td * nacts);
                 const uint16_t* offs = m_offs.data() + (td * tdm * nacts);
 
-                if constexpr (NBITS == 32 || NBITS <= 4) {
-                    std::fill_n(part, nd * kTimeTile, P{0});
+                std::fill_n(part, nd * kTimeTile, P{0});
+                if (need_acc) {
+                    std::fill_n(acc, nd * kTimeTile, A{0});
                 }
-                int since_flush  = 0;
-                bool first_flush = true;
+                int since_flush = 0;
                 for (int k0 = 0; k0 < nact; k0 += kChanGroup<W>) {
                     const int ng = std::min(kChanGroup<W>, nact - k0);
                     for (int j = 0; j < ng; ++j) {
@@ -319,9 +323,6 @@ public:
                         stage_window<NBITS>(seg, r, g0, len,
                                             win + (j * wstride));
                     }
-                    const bool accumulate =
-                        (NBITS == 32) ? true
-                                      : (kU ? (since_flush > 0) : (k0 > 0));
                     const uint16_t* goffs =
                         offs + (static_cast<SizeType>(k0) * nd);
                     for (SizeType d = 0; d < nd; ++d) {
@@ -334,13 +335,13 @@ public:
                             ddmt_cpu::sum_u8_into_u16<kChanGroup<W>>(
                                 part + (d * kTimeTile), ptr, ng, cnt);
                         } else if constexpr (NBITS == 8) {
-                            ddmt_cpu::sum_into_u8<kChanGroup<W>>(
+                            ddmt_cpu::sum_into_widen<kChanGroup<W>>(
                                 part + (d * kTimeTile), ptr, ng, cnt,
-                                accumulate);
+                                /*accumulate=*/true);
                         } else {
                             ddmt_cpu::sum_into<kChanGroup<W>>(
                                 part + (d * kTimeTile), ptr, ng, cnt,
-                                accumulate);
+                                /*accumulate=*/true);
                         }
                     }
                     if constexpr (kU) {
@@ -349,15 +350,7 @@ public:
                             if (k0 + kChanGroup<W> >= nact ||
                                 since_flush + kChanGroup<W> >
                                     kU16FlushChans<NBITS>) {
-                                if constexpr (NBITS <= 4) {
-                                    ddmt_cpu::flush(part, acc, nd, cnt,
-                                                    kTimeTile);
-                                } else {
-                                    ddmt_cpu::flush_no_zero(part, acc, nd, cnt,
-                                                            kTimeTile,
-                                                            first_flush);
-                                    first_flush = false;
-                                }
+                                ddmt_cpu::flush(part, acc, nd, cnt, kTimeTile);
                                 since_flush = 0;
                             }
                         }
@@ -577,19 +570,18 @@ private:
         }
 #endif
         ddmt_cpu::dispatch_nbits(m_plan.get_nbits(), [&]<unsigned NBITS>() {
-            using W           = Win<NBITS>;
+            using W           = DirectWin<NBITS>;
             using P           = Part<NBITS>;
             using A           = Acc<NBITS>;
-            using S           = std::conditional_t<NBITS == 8, uint8_t, W>;
             constexpr bool kU = NBITS <= 8;
             const bool need_acc =
                 kU && (m_t.active.size() >
                        static_cast<SizeType>(kU16FlushChans<NBITS>));
-            constexpr SizeType kLine = 64 / sizeof(S);
+            constexpr SizeType kLine = 64 / sizeof(W);
             const auto wlen =
                 static_cast<SizeType>(kTimeTile + m_t.spread + kPad);
             m_wstride = (((wlen + kLine - 1) / kLine) | 1) * kLine;
-            const SizeType win_bytes  = kChanGroup<W> * m_wstride * sizeof(S);
+            const SizeType win_bytes  = kChanGroup<W> * m_wstride * sizeof(W);
             const SizeType part_bytes = ((tdm * kTimeTile) + kPad) * sizeof(P);
             const SizeType acc_bytes =
                 need_acc ? (tdm * kTimeTile * sizeof(A)) : 0;
