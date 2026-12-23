@@ -402,13 +402,7 @@ private:
         bool used_tree{false};
 
         void append(const std::vector<Op>& o, const std::vector<Src>& s) {
-            constexpr auto kU32Max =
-                static_cast<SizeType>(std::numeric_limits<uint32_t>::max());
-            if (srcs.size() + s.size() > kU32Max ||
-                ops.size() + o.size() > kU32Max) {
-                throw std::overflow_error(
-                    "SDMT (cpu): tile program exceeds 32-bit index limit");
-            }
+            // build_programs() checks the sizes when it joins the tiles.
             const auto s0 = static_cast<uint32_t>(srcs.size());
             for (auto op : o) {
                 op.src += s0;

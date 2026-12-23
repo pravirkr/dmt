@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <map>
 #include <memory>
 #include <span>
@@ -172,12 +171,8 @@ copy_to_int(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
     if constexpr (sizeof(T) == 2) {
         std::memcpy(out, r + (s0 * 2), n * sizeof(uint16_t));
     } else {
-        bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
-            if constexpr (NB <= 8) {
-                unpack_range_u8<NB>(r, s0, n, out);
-            } else {
-                std::abort();
-            }
+        fft_cpu::dispatch_upto8(src.nbits, [&]<unsigned NB>() {
+            unpack_range_u8<NB>(r, s0, n, out);
         });
     }
 }
@@ -689,8 +684,7 @@ private:
         return n_tiles * kBins;
     }
 
-    // Per-thread scratch of fixed size, made up front for every thread (in
-    // a static loop: each thread touches its own first).
+    // Per-thread scratch of fixed size, made up front for every thread.
     void size_thread_scratch() {
         const bool pure_brute = m_runs.empty() && !m_brute_dms.empty();
         const SizeType acc    = pure_brute ? kDmBlock * kBinsFl : 0;
@@ -700,29 +694,8 @@ private:
         for (const auto& r : m_runs) {
             nu = std::max(nu, r.plan->scratch_size());
         }
-        const auto nws = static_cast<std::int64_t>(m_ws.size());
-        if (m_deferred.deferring()) {
-            for (auto& w : m_ws) {
-                size_scratch(w, acc, nph, nu);
-            }
-            return;
-        }
-        std::exception_ptr err;
-#pragma omp parallel for schedule(static, 1) num_threads(m_nthreads)
-        for (std::int64_t i = 0; i < nws; ++i) {
-            try {
-                size_scratch(m_ws[static_cast<SizeType>(i)], acc, nph, nu);
-            } catch (...) {
-#pragma omp critical
-                {
-                    if (!err) {
-                        err = std::current_exception();
-                    }
-                }
-            }
-        }
-        if (err) {
-            std::rethrow_exception(err);
+        for (auto& w : m_ws) {
+            size_scratch(w, acc, nph, nu);
         }
     }
     void size_scratch(Workspace& w, SizeType acc, SizeType nph, SizeType nu) {
@@ -1017,29 +990,8 @@ private:
             grow(w.nu_ai, l0n);
             grow(w.nu_ybuf, ybn);
         };
-        if (m_deferred.deferring()) {
-            for (auto& w : m_ws) {
-                grow_ws(w);
-            }
-        } else {
-            const auto nws = static_cast<std::int64_t>(m_ws.size());
-            std::exception_ptr err;
-#pragma omp parallel for schedule(static, 1) num_threads(m_nthreads)
-            for (std::int64_t i = 0; i < nws; ++i) {
-                try {
-                    grow_ws(m_ws[static_cast<SizeType>(i)]);
-                } catch (...) {
-#pragma omp critical
-                    {
-                        if (!err) {
-                            err = std::current_exception();
-                        }
-                    }
-                }
-            }
-            if (err) {
-                std::rethrow_exception(err);
-            }
+        for (auto& w : m_ws) {
+            grow_ws(w);
         }
         m_last_seg_n   = n;
         m_last_ch_slab = ch_slab;

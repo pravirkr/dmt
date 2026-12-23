@@ -238,6 +238,14 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
     for (const SizeType nbits : {1, 2, 4, 8, 16}) {
         m_int_levels[nbits] =
             detail::int_tree_level_types(m_plan, m_use_box_smearing, nbits);
+        // execute_iter_beam() only widens from one level to the next.
+        if (!std::ranges::is_sorted(m_int_levels[nbits])) {
+            throw std::logic_error("FDMT: invalid narrowing level transition");
+        }
+    }
+    if (m_search_nbits != 32 && m_mode != FDMTMode::kValid) {
+        throw std::invalid_argument(
+            "FDMT integer search: requires mode 'valid'");
     }
     m_levels.resize(niters + 1);
 

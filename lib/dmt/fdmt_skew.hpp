@@ -1355,8 +1355,12 @@ private:
         // a packed ring widened to float by non-integer input switches
         // level K to double sums (level_k_for) without reallocating.
         constexpr SizeType kStripeElem = sizeof(double);
+        // write_ring() also unpacks one chunk of a channel into it.
         m_stripe_bytes =
-            ((m_stripe_subs * m_sub_stripe_elems * kStripeElem) + 63) / 64 * 64;
+            (std::max(m_stripe_subs * m_sub_stripe_elems * kStripeElem,
+                      m_chunk * sizeof(float)) +
+             63) /
+            64 * 64;
         const SizeType group_bytes = m_group_a_bytes + m_group_b_bytes;
         const SizeType nt          = static_cast<SizeType>(m_nthreads);
         if (m_shared_group || m_group_in_idle) {
@@ -1636,8 +1640,10 @@ private:
                      SizeType stream_pos,
                      int inner_threads,
                      int scratch_slot) {
-        if (m_ring_elem == sizeof(float)) {
-            if constexpr (std::is_same_v<StateT, float>) {
+        // Integer state means an engine built for packed input, whose ring is
+        // never float.
+        if constexpr (std::is_same_v<StateT, float>) {
+            if (m_ring_elem == sizeof(float)) {
                 if (in.packed != nullptr && stream_pos >= m_nonpacked_until) {
                     level_k<float, uint32_t, true, float>(
                         beam, slot, n, stream_pos, inner_threads, scratch_slot);
@@ -1648,11 +1654,10 @@ private:
                     level_k<float, double, false, float>(
                         beam, slot, n, stream_pos, inner_threads, scratch_slot);
                 }
-            } else {
-                throw std::logic_error(
-                    "FDMT skew: integer search needs a packed ring");
+                return;
             }
-        } else if (m_ring_elem == 2) {
+        }
+        if (m_ring_elem == 2) {
             level_k<uint16_t, uint32_t, true, StateT>(
                 beam, slot, n, stream_pos, inner_threads, scratch_slot);
         } else {
@@ -1846,10 +1851,7 @@ private:
                     int inner_threads,
                     int scratch_slot) {
         ring_dispatch(m_ring_elem, [&](auto tag) {
-            using T = decltype(tag);
-            if (in.f32 == nullptr && n * sizeof(T) > m_thread_scratch_bytes) {
-                throw std::logic_error("FDMT skew: unpack scratch too small");
-            }
+            using T    = decltype(tag);
             auto* ring = reinterpret_cast<T*>(m_ring.data()) +
                          (beam * m_chan_ring_off[m_nchans]);
             const SizeType valid =

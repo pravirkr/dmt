@@ -1511,7 +1511,6 @@ private:
     }
 
     template <typename T>
-    // NOLINTNEXTLINE(bugprone-exception-escape): nbits is already validated
     void write_compact_span(const Source& src,
                             SizeType src_row,
                             SizeType s0,
@@ -1533,16 +1532,14 @@ private:
         if constexpr (sizeof(T) == 2) {
             std::memcpy(dst, r + (s0 * 2), keep * sizeof(uint16_t));
         } else {
-            bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
+            fft_cpu::dispatch_upto8(src.nbits, [&]<unsigned NB>() {
                 if constexpr (NB == 8) {
                     std::memcpy(dst, r + s0, keep);
-                } else if constexpr (NB < 8) {
+                } else {
                     for (SizeType i = 0; i < keep; ++i) {
                         dst[i] = static_cast<uint8_t>(
                             bit_pack_utils::read_packed_sample<NB>(r, s0 + i));
                     }
-                } else {
-                    std::abort();
                 }
             });
         }

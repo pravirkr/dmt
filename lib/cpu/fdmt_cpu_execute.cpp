@@ -2282,9 +2282,6 @@ void FDMTCpuEngine::initialise_fused_search_beam(SizeType fuse,
                                                  SizeType slot,
                                                  SizeType tid,
                                                  int inner_threads) {
-    if (m_fuse_tile == 0) {
-        throw std::logic_error("FDMT integer search: fusion needs time tiles");
-    }
     const auto& pc              = m_plan.get_container();
     const SizeType ngroups      = pc.state_shape[fuse].nchans;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
@@ -2388,6 +2385,7 @@ void FDMTCpuEngine::execute_iter_beam(SizeType i_iter,
                                       SizeType b,
                                       SizeType slot,
                                       int inner_threads) {
+    // Levels never narrow: checked at construction.
     with_elem(m_levels[i_iter - 1].type, [&]<typename TIn>() {
         with_elem(m_levels[i_iter].type, [&]<typename TOut>() {
             if constexpr (sizeof(TIn) <= sizeof(TOut) &&
@@ -2403,9 +2401,6 @@ void FDMTCpuEngine::execute_iter_beam(SizeType i_iter,
                     execute_iter_typed_beam<FDMTMode::kValid, TIn, TOut>(
                         i_iter, regular_only, b, slot, inner_threads);
                 }
-            } else {
-                throw std::logic_error(
-                    "FDMT: invalid narrowing level transition");
             }
         });
     });
