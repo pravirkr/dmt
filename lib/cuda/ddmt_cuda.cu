@@ -333,6 +333,8 @@ public:
         check_size(d_in.size(), history_state_size(), "load_history");
         const auto s = to_cuda(stream);
         const gpu_utils::ScopedDevice dev(m_device_id);
+        // The snapshot may still be being written by a save on another stream.
+        gpu_utils::check_gpu_call(cudaStreamWaitEvent(s, m_hist_ready, 0));
         std::array<T, kHdr> hdr{};
         gpu_utils::check_gpu_call(
             cudaMemcpyAsync(hdr.data(), d_in.data(), sizeof(hdr),
@@ -1266,10 +1268,9 @@ private:
         return spread;
     }
 
-    /// Picks the tiled kernel for this plan using queried device shared-memory
-    /// limits (no hardcoded GPU caps). Prefers 2-block-per-SM residency and
-    /// adapts channel chunk size down to 1 before falling back to 1-block/SM
-    /// or the direct kernel.
+    /// Picks the tiled kernel for this plan. Tries the preferred 48 KiB
+    /// per-block shared-memory budget first, shrinking the channel chunk down
+    /// to 1, then the device's per-block limit, then the direct kernel.
     template <unsigned NBITS>
     void select_kernel(const std::vector<int>& active) {
         m_kind      = KernelKind::kDirect;

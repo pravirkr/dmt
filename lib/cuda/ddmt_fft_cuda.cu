@@ -1190,6 +1190,9 @@ public:
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto st = to_cuda(stream);
+        // Ordered before the header is read: the snapshot may still be being
+        // written by a save on another stream.
+        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         std::array<float, detail::kFourierHistHeaderFloats> hdr{};
         gpu_utils::check_gpu_call(cudaMemcpyAsync(hdr.data(), in.data(),
                                                   sizeof(hdr),
@@ -1208,7 +1211,6 @@ public:
                 loaded_len, m_model.guard));
         }
         const SizeType payload = in.size() - detail::kFourierHistHeaderFloats;
-        gpu_utils::ScopedDeviceWork work(m_device_work, st);
         if (payload > 0) {
             const float* src_p = in.data() + detail::kFourierHistHeaderFloats;
             with_hist([&](auto* hptr) {

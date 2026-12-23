@@ -1474,6 +1474,9 @@ public:
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto s = to_cuda(stream);
+        // Ordered before the header is read: the snapshot may still be being
+        // written by a save on another stream.
+        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         std::array<float, detail::kFourierHistHeaderFloats> hdr{};
         gpu_utils::check_gpu_call(cudaMemcpyAsync(hdr.data(), in.data(),
                                                   sizeof(hdr),
@@ -1484,7 +1487,6 @@ public:
         static_cast<void>(detail::check_fourier_history_header(
             hdr, detail::kFDMTFFTHistMagic, m_hist_hash, 0, true, "FDMTFFT"));
         const SizeType payload = in.size() - detail::kFourierHistHeaderFloats;
-        gpu_utils::ScopedDeviceWork work(m_device_work, s);
         if (payload > 0) {
             gpu_utils::check_gpu_call(
                 cudaMemcpyAsync(

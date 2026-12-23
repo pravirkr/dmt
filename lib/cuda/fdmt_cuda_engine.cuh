@@ -49,6 +49,9 @@
 
 namespace dmt::algorithms::detail::fdmt_cuda {
 
+/// Top-level ring limit every budget may use; larger budgets allow more.
+inline constexpr SizeType kMinTopRingBytes = SizeType{2} << 30;
+
 template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
     return {span.data(), span.size()};
 }
@@ -441,14 +444,6 @@ private:
         };
     }
 
-    template <typename Input>
-    [[nodiscard]] detail::FDMTBoxMeans box_means_for(const Input& in) const {
-        if constexpr (detail::kFDMTPackedInput<Input>) {
-            return box_means(static_cast<SizeType>(in.nbits));
-        } else {
-            return box_means(0);
-        }
-    }
     FDMTMode m_mode;
     SizeType m_nbeams{1};
     const plans::FDMTPlan& m_plan; // owned by the FDMT facade
@@ -663,6 +658,7 @@ private:
     // strictly below the lowest searched/direct-top level.
     std::vector<SizeType> m_search_level_bytes;
     SizeType m_max_memory{kFDMTDefaultMaxMemory}; // FDMTEngineConfig
+    SizeType m_max_top_ring{0}; // FDMTEngineConfig::max_top_ring_bytes
     // FDMTEngineConfig::path
     detail::FDMTPath m_path{detail::FDMTPath::kAuto};
     bool m_search_only{false}; // FDMTEngineConfig::search_only

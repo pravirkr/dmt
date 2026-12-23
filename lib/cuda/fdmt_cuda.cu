@@ -26,6 +26,7 @@ FDMTCudaEngine::FDMTCudaEngine(const plans::FDMTPlan& plan,
         std::min(cfg.max_fuse_levels, m_plan.get_max_fuse_levels());
     m_search_upper = cfg.search_upper_levels;
     m_max_memory   = cfg.max_memory_bytes;
+    m_max_top_ring = cfg.max_top_ring_bytes;
     m_path         = cfg.path;
     m_search_only  = cfg.search_only;
     // Automatic chunk: state within the fixed cache target when it fits,
@@ -1135,13 +1136,14 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
         fallback_skewed_direct();
         return;
     }
-    const SizeType orig_level        = level;
-    constexpr SizeType kMinRingBytes = SizeType{2} << 30;
-    const SizeType max_ring_bytes =
+    const SizeType orig_level = level;
+    const SizeType budget_ring_bytes =
         m_max_memory > 0 ? std::min(m_max_memory / 2, SizeType{4} << 30)
                          : (SizeType{4} << 30);
-    const SizeType kMaxRingBytes = std::max(kMinRingBytes, max_ring_bytes);
-    const SizeType step          = target < root ? 2 : 1;
+    const SizeType max_ring_bytes =
+        m_max_top_ring > 0 ? m_max_top_ring
+                           : std::max(kMinTopRingBytes, budget_ring_bytes);
+    const SizeType step = target < root ? 2 : 1;
     detail::FDMTDirectTopPlan plan;
     // Ordinary non-skewed FDMT allocates the full tree ring at construction
     // (32-bit offsets); if the full tree exceeds UINT32_MAX under kAuto,
@@ -1156,7 +1158,7 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
         plan = detail::build_fdmt_direct_top(m_plan, level, target, false);
         while (m_nbeams * static_cast<SizeType>(plan.ring_size) *
                    sizeof(float) * top_words() >
-               kMaxRingBytes) {
+               max_ring_bytes) {
             if (level + step + 1 >= target) {
                 use_skewed = true;
                 break;
@@ -1178,11 +1180,11 @@ void FDMTCudaEngine::configure_top(plans::FDMTPlanContainer& relaid) {
                                              m_chunk, true);
         if (m_nbeams * static_cast<SizeType>(plan.ring_size) * sizeof(float) *
                 top_words() >
-            kMaxRingBytes) {
+            max_ring_bytes) {
             plan = detail::build_fdmt_direct_top(m_plan, level, target, true);
             while (m_nbeams * static_cast<SizeType>(plan.ring_size) *
                        sizeof(float) * top_words() >
-                   kMaxRingBytes) {
+                   max_ring_bytes) {
                 if (level + step + 1 >= target) {
                     logging::debug("FDMT (" DMT_GPU_NAME
                                    "): skewed direct top rings over budget "
@@ -1370,11 +1372,10 @@ GpuPathAttempt try_fdmt_gpu_path(const plans::FDMTPlan& plan,
             static_cast<double>(cfg.max_memory_bytes) / (1 << 30)),
     };
 }
-} // namespace
 
 detail::FDMTEngineAttempt
-detail::try_make_fdmt_gpu(const plans::FDMTPlan& plan,
-                          const detail::FDMTEngineConfig& cfg) {
+try_fdmt_gpu_paths(const plans::FDMTPlan& plan,
+                   const detail::FDMTEngineConfig& cfg) {
     auto first = try_fdmt_gpu_path(plan, cfg);
     if (first.engine) {
         if (!cfg.defer_allocation) {
@@ -1388,9 +1389,10 @@ detail::try_make_fdmt_gpu(const plans::FDMTPlan& plan,
     // path is over the budget at every chunk, the skewed direct levels
     // (windowed top for a subband search) may still fit. A path the caller
     // fixed is not changed.
-    if (cfg.path == FDMTPath::kAuto && !is_skewed_path(first.built_path)) {
+    if (cfg.path == detail::FDMTPath::kAuto &&
+        !detail::is_skewed_path(first.built_path)) {
         auto skewed = cfg;
-        skewed.path = FDMTPath::kSkewed;
+        skewed.path = detail::FDMTPath::kSkewed;
         auto second = try_fdmt_gpu_path(plan, skewed);
         if (second.engine) {
             if (!cfg.defer_allocation) {
@@ -1409,6 +1411,25 @@ detail::try_make_fdmt_gpu(const plans::FDMTPlan& plan,
     return {.engine = nullptr,
             .needed = first.needed,
             .error  = std::move(first.error)};
+}
+} // namespace
+
+detail::FDMTEngineAttempt
+detail::try_make_fdmt_gpu(const plans::FDMTPlan& plan,
+                          const detail::FDMTEngineConfig& cfg) {
+    auto res = try_fdmt_gpu_paths(plan, cfg);
+    if (res.engine || cfg.max_top_ring_bytes != 0 ||
+        cfg.max_memory_bytes / 2 <= fdmt_cuda::kMinTopRingBytes) {
+        return res;
+    }
+    // The top level's rings may grow with the budget. When nothing fits that
+    // way, take the limit of a small budget, so that a larger budget never
+    // fails where a smaller one builds.
+    auto small               = cfg;
+    small.max_top_ring_bytes = fdmt_cuda::kMinTopRingBytes;
+    auto retry               = try_fdmt_gpu_paths(plan, small);
+    return retry.engine || retry.needed < res.needed ? std::move(retry)
+                                                     : std::move(res);
 }
 
 std::unique_ptr<detail::FDMTEngine>

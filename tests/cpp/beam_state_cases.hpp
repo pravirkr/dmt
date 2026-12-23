@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -21,6 +22,21 @@ inline std::vector<float> make_noise(SizeType n, uint32_t seed) {
         v = dist(rng);
     }
     return out;
+}
+
+/// Rewrites the trailing checksum of an edited checkpoint, so that a test
+/// reaches the check behind it.
+inline void reseal(std::vector<std::byte>& blob) {
+    std::uint64_t h       = 0xcbf29ce484222325ULL;
+    const SizeType body   = blob.size() - sizeof(h);
+    const auto word_bytes = static_cast<SizeType>(sizeof(std::uint64_t));
+    for (SizeType off = 0; off < body; off += word_bytes) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, blob.data() + off, std::min(word_bytes, body - off));
+        h = (h ^ w) * 0x100000001b3ULL;
+        h ^= h >> 32U;
+    }
+    std::memcpy(blob.data() + body, &h, sizeof(h));
 }
 
 template <typename T>

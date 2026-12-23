@@ -10,13 +10,15 @@ All notable changes to `dmt` are listed here. The format follows
 
 - **Multi-beam `BeamState`:** swappable per-beam streaming state
   (`BeamState`, `BeamStorage::kHost` / `kPinnedHost` / `kDevice`) with
-  `create_beam_state(s)`, `execute_batch()`, `save()` / `load_beam_state()`,
-  and 2-slot async GPU state swapping across all seven intensity engines
-  (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
+  `create_beam_state(s)`, `execute_batch()`, checksummed `save()` /
+  `load_beam_state()`, and 2-slot async GPU state swapping across all seven
+  intensity engines (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
 - **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
   `estimate_minimum_memory()`, `DMT_VERSION_*` macros, `CohFDMT.config`,
   `BeamState.candidate_frontier`, `stepper_state` on `FDMTMemoryUsage`, plan
-  `memory_usage`, and `MemoryUsage` equality / `buffer_size` in Python.
+  `memory_usage`, `buffer_size` in Python, and equality for
+  `FDMTBoxcarMemoryUsage`, `CohFDMTBoxcarMemoryUsage`,
+  `BasebandFilterbankMemoryUsage` and `BasebandDechirpMemoryUsage`.
 - **Intensity path reporting:** `selected_path` on intensity engines and
   estimates (`DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`, `FDMTBoxcar`,
   `FDMTFFTBoxcar`), plus `direct_levels()` on `FDMT` and `FDMTBoxcar`.
@@ -42,8 +44,9 @@ All notable changes to `dmt` are listed here. The format follows
   packed Fourier rings); snapshots saved by 0.9.5 are rejected by
   `load_history()`.
 - **Input validation (Python):** `compute_fdmt`, `compute_fdmt_fft`, and
-  `add_frb_track` reject mismatched shapes, and invalid notch inputs now
-  raise `ValueError`.
+  `add_frb_track` reject mismatched shapes; invalid notch inputs,
+  non-numeric `dt_grid` / `dm_grid` items and a negative or overflowing
+  `stream` now raise `ValueError`.
 - **Multi-beam intensity slabbing:** GPU intensity engines slab transient
   buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
   `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines
@@ -52,7 +55,8 @@ All notable changes to `dmt` are listed here. The format follows
   delays; faster low-bit `DDMT`/`SDMT` kernels on CPU and GPU; faster
   Fourier-domain transforms in `FDMTFFT` and `DDMTFFT` (real-FFT folding,
   near 5-smooth length selection, deterministic fixed-point GPU NUFFT
-  spreading, and vectorized CPU `DDMTFFT`).
+  spreading, and vectorized CPU `DDMTFFT`), which change their float output
+  at rounding level.
 - **FDMT, boxcar and baseband performance:** narrower integer GPU
   `FDMTBoxcar` intermediates, faster CPU packed-input unpacking and
   zero-copy kill-mask staging, faster GPU/CPU boxcar screening and

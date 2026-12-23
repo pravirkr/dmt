@@ -6,6 +6,7 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -37,6 +38,7 @@ using dmt::plans::DDMTPlan;
 using dmt::plans::FDMTPlan;
 
 using dmt::test::beam_state_cases::make_noise;
+using dmt::test::beam_state_cases::reseal;
 using dmt::test::beam_state_cases::same_candidates;
 using dmt::test::beam_state_cases::slice_beam;
 
@@ -521,12 +523,13 @@ TEST_CASE("BeamState validation guards, mode latch and error rejection",
     auto bad_flags       = good;
     std::uint64_t f_bits = 0x2ULL;
     std::memcpy(bad_flags.data() + 40, &f_bits, sizeof(f_bits));
+    reseal(bad_flags);
     REQUIRE_THROWS_AS(eng1.load_beam_state(bad_flags), std::invalid_argument);
 
     // 64-bit aux_bytes overflow wrap on truncated buffer must throw cleanly
     // without reading out of bounds (B1).
     if (st1.payload_bytes() > 8) {
-        constexpr SizeType kMinBytes = 64 + (24 * sizeof(std::uint64_t));
+        constexpr SizeType kMinBytes = 64 + (25 * sizeof(std::uint64_t));
         std::vector<std::byte> wrapped(
             good.begin(),
             good.begin() + static_cast<std::ptrdiff_t>(kMinBytes + 1));
@@ -536,6 +539,91 @@ TEST_CASE("BeamState validation guards, mode latch and error rejection",
         std::memcpy(wrapped.data() + 48, &wrap_aux, sizeof(wrap_aux));
         REQUIRE_THROWS_AS(eng1.load_beam_state(wrapped), std::invalid_argument);
     }
+}
+
+TEST_CASE("BeamState checkpoints reject damaged data",
+          "[beam_state][fdmt_boxcar]") {
+    constexpr SizeType kNchans = 128;
+    constexpr SizeType kNsamps = 1024;
+    const FDMTPlan plan(700.0F, 1500.0F, kNchans, kNsamps, 1e-4F, 512, 0, 1,
+                        "valid", 2);
+    BoxcarConfig cfg{};
+    cfg.max_boxcar     = 8;
+    cfg.detect_thresh  = 6.0F;
+    cfg.per_call_masks = true;
+    // A subband search on the skewed path has a search latency, so its mask
+    // history keeps more than one block.
+    const auto least =
+        FDMTBoxcar::estimate_minimum_memory(plan, cfg, true, Exec::cpu(1), 1);
+    FDMTBoxcar eng(plan, cfg, true, Exec::cpu(1), 1,
+                   dmt::algorithms::kFDMTAutoFuse, 0, least.max_memory_bytes);
+    REQUIRE(eng.get_search_latency() > 0);
+    auto state = eng.create_beam_state();
+    for (uint32_t blk = 0; blk < 3; ++blk) {
+        std::vector<uint8_t> mask(kNchans, 1);
+        mask[blk]     = 0;
+        const auto wf = make_noise(kNchans * kNsamps, 40 + blk);
+        (void)eng.execute(std::span<const float>(wf), state, mask);
+    }
+    const auto good = state.save();
+    REQUIRE(good.size() == state.serialized_bytes());
+    REQUIRE_NOTHROW(eng.load_beam_state(good));
+    const auto rejects = [&](const std::vector<std::byte>& blob) {
+        REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
+    };
+
+    // One flipped bit: scalars, payload, mask history.
+    const SizeType stride = (good.size() / 512) | 1;
+    for (SizeType i = 64; i < good.size(); i += stride) {
+        auto bad = good;
+        bad[i] ^= std::byte{0x10};
+        rejects(bad);
+    }
+    // Sign bits of two neighbouring words.
+    auto signs = good;
+    signs[64 + 192 + 7] ^= std::byte{0x80};
+    signs[64 + 192 + 15] ^= std::byte{0x80};
+    rejects(signs);
+
+    // Mask history that a valid checksum covers but no engine writes. It is
+    // the last aux_bytes (header word at 48) before the checksum: a 24-byte
+    // header (entry count at 16), then masks, then 24-byte entries that begin
+    // with their first sample.
+    constexpr SizeType kEntry = 24;
+    std::uint64_t aux_bytes   = 0;
+    std::memcpy(&aux_bytes, good.data() + 48, sizeof(aux_bytes));
+    REQUIRE(aux_bytes > 0);
+    const SizeType aux_end = good.size() - sizeof(std::uint64_t);
+    const SizeType count_at =
+        aux_end - static_cast<SizeType>(aux_bytes) + (4 * sizeof(uint32_t));
+    std::uint32_t count = 0;
+    std::memcpy(&count, good.data() + count_at, sizeof(count));
+    REQUIRE(count >= 2);
+
+    auto unordered = good;
+    reseal(unordered);
+    REQUIRE(unordered == good);
+    const std::uint64_t late = 1ULL << 40U;
+    std::memcpy(unordered.data() + aux_end - (2 * kEntry), &late, sizeof(late));
+    reseal(unordered);
+    rejects(unordered);
+
+    auto oversized            = good;
+    constexpr SizeType kExtra = 64;
+    const std::vector<std::byte> last(
+        good.begin() + static_cast<std::ptrdiff_t>(aux_end - kEntry),
+        good.begin() + static_cast<std::ptrdiff_t>(aux_end));
+    for (SizeType k = 0; k < kExtra; ++k) {
+        oversized.insert(oversized.begin() +
+                             static_cast<std::ptrdiff_t>(aux_end),
+                         last.begin(), last.end());
+    }
+    count += static_cast<std::uint32_t>(kExtra);
+    aux_bytes += kExtra * kEntry;
+    std::memcpy(oversized.data() + count_at, &count, sizeof(count));
+    std::memcpy(oversized.data() + 48, &aux_bytes, sizeof(aux_bytes));
+    reseal(oversized);
+    rejects(oversized);
 }
 
 TEST_CASE("Multibeam and boxcar scorer regressions",
@@ -1042,18 +1130,16 @@ TEST_CASE("BeamState and streaming regressions (CPU)",
             std::vector<std::vector<RawCandidate>> ref_all(kBeams);
             for (SizeType b = 0; b < kBeams; ++b) {
                 FDMTBoxcar solo(plan, cfg, true, Exec::cpu(1), 1);
-                auto r0 = solo.execute(std::span<const uint8_t>(b0_beams[b]));
-                auto r1 =
-                    solo.execute(std::span<const uint8_t>(b1_beams[b]),
-                                 std::span<const uint8_t>(
-                                     masks.data() + (b * kNchans), kNchans));
-                auto rd = solo.drain();
-                ref_all[b].insert(ref_all[b].end(), r0.candidates.begin(),
-                                  r0.candidates.end());
-                ref_all[b].insert(ref_all[b].end(), r1.candidates.begin(),
-                                  r1.candidates.end());
-                ref_all[b].insert(ref_all[b].end(), rd.candidates.begin(),
-                                  rd.candidates.end());
+                // A result view lasts until the next call: copy each one.
+                const auto keep = [&](const dmt::CandidateResultView& r) {
+                    ref_all[b].insert(ref_all[b].end(), r.candidates.begin(),
+                                      r.candidates.end());
+                };
+                keep(solo.execute(std::span<const uint8_t>(b0_beams[b])));
+                keep(solo.execute(std::span<const uint8_t>(b1_beams[b]),
+                                  std::span<const uint8_t>(
+                                      masks.data() + (b * kNchans), kNchans)));
+                keep(solo.drain());
             }
 
             FDMTBoxcar shared(plan, cfg, true, Exec::cpu(1), 1);
@@ -1270,6 +1356,7 @@ TEST_CASE("BeamState and streaming regressions (CPU)",
                 const uint64_t bogus = uint64_t{1} << 40U;
                 std::memcpy(bad_blob.data() + 64 + (13 * sizeof(uint64_t)),
                             &bogus, sizeof(bogus));
+                reseal(bad_blob);
                 REQUIRE_THROWS_AS(
                     fresh.load_beam_state(bad_blob, BeamStorage::kHost),
                     std::invalid_argument);
@@ -1412,15 +1499,18 @@ TEST_CASE("BeamState and streaming regressions (CPU)",
             DDMT eng(dplan, Exec::cpu(1), 1);
             auto blob = eng.create_beam_state().save();
             std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            reseal(blob);
             REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
         }
         {
             DDMTFFT eng(dplan, Exec::cpu(1), 1);
             auto blob = eng.create_beam_state().save();
             std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            reseal(blob);
             REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
             auto blob2 = eng.create_beam_state().save();
             std::memcpy(blob2.data() + 72, &kHuge, sizeof(kHuge)); // words[1]
+            reseal(blob2);
             REQUIRE_THROWS_AS(eng.load_beam_state(blob2),
                               std::invalid_argument);
         }
@@ -1428,6 +1518,7 @@ TEST_CASE("BeamState and streaming regressions (CPU)",
             FDMTFFT eng(plan, true, Exec::cpu(1), 1);
             auto blob = eng.create_beam_state().save();
             std::memcpy(blob.data() + 64, &kHuge, sizeof(kHuge)); // words[0]
+            reseal(blob);
             REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
         }
         {
@@ -1442,6 +1533,7 @@ TEST_CASE("BeamState and streaming regressions (CPU)",
             REQUIRE(eng.selected_path().find("skewed") != std::string::npos);
             auto blob = eng.create_beam_state().save();
             std::memcpy(blob.data() + 64 + (3 * 8), &kHuge, sizeof(kHuge));
+            reseal(blob);
             REQUIRE_THROWS_AS(eng.load_beam_state(blob), std::invalid_argument);
         }
     }

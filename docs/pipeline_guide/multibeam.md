@@ -84,13 +84,15 @@ each beam's streaming history in an external `BeamState`.
   `BeamState` call) synchronizes before returning. On CPU, `execute_batch`
   processes states sequentially using the engine's `nthreads` (use inline
   `nbeams > 1` for coarse beam-parallel CPU execution when per-beam isolation
-  is not required).
+  is not required). A `DEVICE` state carries no ordering of its own: before
+  another engine uses it on a different stream, synchronize the first stream.
 - **Per-beam candidate caps and checkpoints:** Because the shared engine runs
   with `nbeams=1`, `FDMTBoxcar` and `FDMTFFTBoxcar` automatically enforce
   `max_candidates` and `max_cands_per_dm` independently per beam, attaching
   each beam's owned `BoxcarResult` to `state.result`. Binary checkpoints from
   `state.save()` require the same checkpoint format version and matching
-  engine configuration (`layout_id`).
+  engine configuration (`layout_id`), and carry a checksum:
+  `load_beam_state()` rejects a damaged checkpoint.
 - **Mode discipline:** External `BeamState` requires an `nbeams == 1` engine
   and cannot be mixed with implicit-state calls on the same engine instance
   after the first `BeamState` call (call `reset_history()` to switch modes).

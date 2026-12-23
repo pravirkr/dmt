@@ -1238,18 +1238,16 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             std::vector<std::vector<RawCandidate>> ref_all(kBeams);
             for (SizeType b = 0; b < kBeams; ++b) {
                 FDMTBoxcar solo(plan, cfg, true, gexec, 1);
-                auto r0 = solo.execute(std::span<const uint8_t>(b0_b[b]));
-                auto r1 =
-                    solo.execute(std::span<const uint8_t>(b1_b[b]),
-                                 std::span<const uint8_t>(
-                                     masks.data() + (b * kNchans), kNchans));
-                auto rd = solo.drain();
-                ref_all[b].insert(ref_all[b].end(), r0.candidates.begin(),
-                                  r0.candidates.end());
-                ref_all[b].insert(ref_all[b].end(), r1.candidates.begin(),
-                                  r1.candidates.end());
-                ref_all[b].insert(ref_all[b].end(), rd.candidates.begin(),
-                                  rd.candidates.end());
+                // A result view lasts until the next call: copy each one.
+                const auto keep = [&](const dmt::CandidateResultView& r) {
+                    ref_all[b].insert(ref_all[b].end(), r.candidates.begin(),
+                                      r.candidates.end());
+                };
+                keep(solo.execute(std::span<const uint8_t>(b0_b[b])));
+                keep(solo.execute(std::span<const uint8_t>(b1_b[b]),
+                                  std::span<const uint8_t>(
+                                      masks.data() + (b * kNchans), kNchans)));
+                keep(solo.drain());
             }
             for (const auto stor :
                  {BeamStorage::kDevice, BeamStorage::kPinnedHost}) {
@@ -1472,6 +1470,7 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
                     std::memcpy(bad_blob.data() + 64 +
                                     (word_idx * sizeof(uint64_t)),
                                 &bogus, sizeof(bogus));
+                    dmt::test::beam_state_cases::reseal(bad_blob);
                     REQUIRE_THROWS_AS(
                         fresh.load_beam_state(bad_blob, BeamStorage::kDevice),
                         std::invalid_argument);

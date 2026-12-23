@@ -965,6 +965,70 @@ TEST_CASE("FDMT estimate_minimum_memory and path observability on CPU and GPU",
     }
 }
 
+TEST_CASE("FDMT GPU load_history forgets earlier non-integer float input",
+          "[fdmt_gpu][gpu]") {
+    // Integer-valued float blocks followed by packed ones must round their
+    // box means as in a fresh engine, whatever ran before load_history().
+    const SizeType nchans = 64;
+    const SizeType block  = 256;
+    const auto make       = [&] {
+        return FDMT(kFMin, kFMax, nchans, block, kTsamp, 1200, 0, 1, true,
+                    "valid", test::gpu_exec());
+    };
+    for (const bool device : {false, true}) {
+        CAPTURE(device);
+        FDMT used  = make();
+        FDMT fresh = make();
+        REQUIRE(used.direct_levels() > 0);
+        std::vector<float> hist(fresh.history_state_size(), 0.0F);
+        fresh.save_history(std::span<float>(hist));
+        (void)run(used, random_floats(nchans * block, 5));
+        const thrust::device_vector<float> d_hist(hist.begin(), hist.end());
+        for (FDMT* f : {&used, &fresh}) {
+            if (device) {
+                f->load_history(DeviceSpan<const float>(
+                    thrust::raw_pointer_cast(d_hist.data()), d_hist.size()));
+            } else {
+                f->load_history(std::span<const float>(hist));
+            }
+        }
+        for (unsigned b = 0; b < 16; ++b) {
+            CAPTURE(b);
+            const auto wf     = test::random_packed(nchans, block, 2, 300 + b);
+            const bool packed = b >= 10;
+            const auto got =
+                packed ? run_2bit(used, wf.packed) : run(used, wf.values);
+            const auto want =
+                packed ? run_2bit(fresh, wf.packed) : run(fresh, wf.values);
+            REQUIRE_THAT(got, Catch::Matchers::Equals(want));
+        }
+    }
+}
+
+TEST_CASE("FDMT GPU larger budgets build wherever a smaller one does",
+          "[fdmt_gpu][gpu][budget]") {
+    // A sparse, long delay grid over few channels: the per-trial top ring is
+    // between 2 and 4 GiB, and the engine that uses it needs over 10 GiB.
+    std::vector<IndexType> dt_grid;
+    for (IndexType dt = 0; dt <= 100000; dt += 50) {
+        dt_grid.push_back(dt);
+    }
+    constexpr SizeType kNsamps = 16384;
+    const plans::FDMTPlan plan(300.0F, 600.0F, 256, kNsamps, 0.001F, dt_grid,
+                               "valid");
+    for (const SizeType gib :
+         {SizeType{8}, SizeType{9}, SizeType{10}, SizeType{12}}) {
+        CAPTURE(gib);
+        const SizeType budget = gib << 30;
+        algorithms::FDMTMemoryEstimate est;
+        REQUIRE_NOTHROW(
+            est = FDMT::estimate_memory(plan, true, test::gpu_exec(), 8,
+                                        kFDMTAutoFuse, true, kNsamps, budget));
+        CHECK(est.usage.total() <= budget);
+        CHECK(est.chunk_nsamps == kNsamps);
+    }
+}
+
 TEST_CASE("FDMT stepper_state matches total growth on multi-beam device reset",
           "[fdmt_gpu][gpu]") {
     const plans::FDMTPlan plan(1000.0F, 1500.0F, 64, 512, 0.001F, 64, 0, 1,

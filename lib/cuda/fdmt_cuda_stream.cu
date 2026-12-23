@@ -715,6 +715,14 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
     m_hist_pos_base = pos_base;
+    if (m_direct && !m_direct->nonpacked_flag.empty()) {
+        const int flag_val = 0;
+        gpu_utils::check_gpu_call(
+            cudaMemcpy(
+                thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()),
+                &flag_val, sizeof(int), cudaMemcpyHostToDevice),
+            "FDMT::load_history");
+    }
     m_width_until.fill(0);
     if (!in.empty()) {
         m_width_until[5] = wide_reach();
@@ -995,6 +1003,13 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
         src += detail::kFDMTHistHeader;
     }
     m_hist_pos_base = pos_base;
+    if (m_direct && !m_direct->nonpacked_flag.empty()) {
+        gpu_utils::check_gpu_call(
+            cudaMemsetAsync(
+                thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()), 0,
+                sizeof(int), stream),
+            "FDMT::load_history");
+    }
     m_width_until.fill(0);
     if (history_state_size() != 0) {
         m_width_until[5] = wide_reach();

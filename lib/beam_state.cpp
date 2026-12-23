@@ -20,11 +20,13 @@
 
 namespace dmt {
 
+using algorithms::detail::beam_state_checksum;
 using algorithms::detail::BeamEngineKind;
 using algorithms::detail::BeamStateAccess;
 using algorithms::detail::BeamStateHeader;
 using algorithms::detail::BeamStateImpl;
 using algorithms::detail::kBeamFlagEnded;
+using algorithms::detail::kBeamStateChecksumBytes;
 using algorithms::detail::kBeamStateHeaderBytes;
 using algorithms::detail::kBeamStateMagic;
 using algorithms::detail::kBeamStateVersion;
@@ -66,7 +68,8 @@ SizeType BeamState::serialized_bytes() const noexcept {
         return 0;
     }
     return kBeamStateHeaderBytes + sizeof(algorithms::detail::BeamScalars) +
-           m_impl->payload_bytes + m_impl->aux_data.size();
+           m_impl->payload_bytes + m_impl->aux_data.size() +
+           kBeamStateChecksumBytes;
 }
 
 SizeType BeamState::save(std::span<std::byte> out) const {
@@ -108,7 +111,9 @@ SizeType BeamState::save(std::span<std::byte> out) const {
                     m_impl->aux_data.size());
         off += m_impl->aux_data.size();
     }
-    return off;
+    const std::uint64_t sum = beam_state_checksum(out.first(off));
+    std::memcpy(out.data() + off, &sum, sizeof(sum));
+    return off + sizeof(sum);
 }
 
 std::vector<std::byte> BeamState::save() const {
@@ -132,6 +137,27 @@ std::uint64_t BeamState::candidate_frontier() const noexcept {
 }
 
 namespace algorithms::detail {
+
+std::uint64_t beam_state_checksum(std::span<const std::byte> bytes) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    const auto mix  = [&h](std::uint64_t w) {
+        h = (h ^ w) * 0x100000001b3ULL;
+        h ^= h >> 32U;
+    };
+    const SizeType n = bytes.size() / sizeof(std::uint64_t);
+    std::uint64_t w  = 0;
+    for (SizeType i = 0; i < n; ++i) {
+        std::memcpy(&w, bytes.data() + (i * sizeof(w)), sizeof(w));
+        mix(w);
+    }
+    const auto rest = bytes.subspan(n * sizeof(w));
+    if (!rest.empty()) {
+        w = 0;
+        std::memcpy(&w, rest.data(), rest.size());
+        mix(w);
+    }
+    return h;
+}
 
 BeamStateImpl::~BeamStateImpl() noexcept {
     if (pinned_ptr != nullptr) {
@@ -281,7 +307,8 @@ BeamState load_beam_state_impl(std::span<const std::byte> serialized,
                                BeamStorage storage,
                                int device_id,
                                std::string_view engine_name) {
-    const SizeType min_bytes = kBeamStateHeaderBytes + sizeof(BeamScalars);
+    const SizeType min_bytes =
+        kBeamStateHeaderBytes + sizeof(BeamScalars) + kBeamStateChecksumBytes;
     if (serialized.size() < min_bytes) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: truncated checkpoint ({} bytes, need at "
@@ -325,6 +352,15 @@ BeamState load_beam_state_impl(std::span<const std::byte> serialized,
             engine_name, serialized.size(), expected_payload_bytes,
             hdr.aux_bytes));
     }
+    const auto body =
+        serialized.first(serialized.size() - kBeamStateChecksumBytes);
+    std::uint64_t sum = 0;
+    std::memcpy(&sum, serialized.data() + body.size(), sizeof(sum));
+    if (sum != beam_state_checksum(body)) {
+        throw std::invalid_argument(fmt::format(
+            "{}::load_beam_state: checkpoint checksum mismatch (damaged data)",
+            engine_name));
+    }
     auto impl             = std::make_unique<BeamStateImpl>();
     impl->engine_kind     = expected_kind;
     impl->layout_id       = expected_layout_id;
@@ -345,9 +381,8 @@ BeamState load_beam_state_impl(std::span<const std::byte> serialized,
         off += expected_payload_bytes;
     }
     if (hdr.aux_bytes > 0) {
-        impl->aux_data.assign(serialized.begin() +
-                                  static_cast<std::ptrdiff_t>(off),
-                              serialized.end());
+        const auto aux = body.subspan(off);
+        impl->aux_data.assign(aux.begin(), aux.end());
     }
     return BeamStateAccess::make(std::move(impl));
 }
@@ -476,12 +511,13 @@ struct GpuBeamSwapper::Impl {};
 GpuBeamSwapper::GpuBeamSwapper(int /*device_id*/,
                                SizeType /*payload_bytes*/) noexcept {}
 GpuBeamSwapper::~GpuBeamSwapper() noexcept = default;
+// The GPU build's version uses m_impl, so this one cannot be static.
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static)
 void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
                                Stream compute_stream,
                                const ImportFn& import_fn,
                                const ExecFn& exec_fn,
                                const ExportFn& export_fn) {
-    static_cast<void>(m_impl);
     for (SizeType i = 0; i < states.size(); ++i) {
         auto* impl = BeamStateAccess::get(*states[i]);
         import_fn(impl->data_ptr(), *impl, compute_stream);

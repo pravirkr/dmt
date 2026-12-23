@@ -931,6 +931,8 @@ def test_api_and_validation_regressions() -> None:
     )
     coh = dmtlib.CohFDMT(coh_cfg, nthreads=1)
     assert coh.config.nsub == 4
+    assert coh_cfg.max_memory_bytes > 0
+    assert coh.config.max_memory_bytes == coh_cfg.max_memory_bytes
     raw = np.zeros(coh.input_size(), dtype=np.uint8)
     with pytest.raises(ValueError, match="CohFDMT\\.execute_tail"):
         coh.execute_tail(raw, 64, out=np.zeros(3, dtype=np.float32))
@@ -938,3 +940,4 @@ def test_api_and_validation_regressions() -> None:
         dmtlib.CohFDMTBoxcarConfig(coh_cfg, dmtlib.BoxcarConfig(8))
     )
     assert isinstance(box_est, dmtlib.CohFDMTBoxcarPlanEstimate)
+    assert box_est.plan.config.max_memory_bytes == coh_cfg.max_memory_bytes

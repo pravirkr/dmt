@@ -807,8 +807,16 @@ public:
     static_assert(sizeof(EntryRec) == 24 &&
                   std::is_trivially_copyable_v<EntryRec>);
 
+    /// Most block entries a saved mask history can hold: the engine's ring
+    /// (before the noise model exists, its bound from the latency alone).
+    [[nodiscard]] SizeType max_ring_entries() const {
+        return noise ? ring(*noise).first
+                     : ring(engine->search_latency(), 1, exec).first;
+    }
+
     static void validate_boxcar_aux(std::span<const std::byte> aux,
-                                    SizeType nchans) {
+                                    SizeType nchans,
+                                    SizeType max_ring) {
         if (aux.empty()) {
             return;
         }
@@ -819,7 +827,8 @@ public:
         AuxHdr hdr{};
         std::memcpy(&hdr, aux.data(), sizeof(hdr));
         if (hdr.magic != kBoxcarAuxMagic || hdr.version != kBoxcarAuxVersion ||
-            hdr.nchans != nchans || hdr.num_ring == 0) {
+            hdr.nchans != nchans || hdr.num_ring == 0 ||
+            hdr.num_ring > max_ring) {
             throw std::invalid_argument(
                 "FDMTBoxcar::load_beam_state: invalid mask history metadata");
         }
@@ -845,6 +854,7 @@ public:
         const SizeType recs_off =
             sizeof(AuxHdr) + mbytes + (nchans * sizeof(uint64_t)) +
             (static_cast<SizeType>(hdr.num_unique) * mbytes);
+        uint64_t prev_first = 0;
         for (uint32_t r = 0; r < hdr.num_ring; ++r) {
             EntryRec rec{};
             std::memcpy(&rec, aux.data() + recs_off + (r * sizeof(EntryRec)),
@@ -854,6 +864,11 @@ public:
                 throw std::invalid_argument(
                     "FDMTBoxcar::load_beam_state: invalid ring mask index");
             }
+            if (rec.first_sample < prev_first) {
+                throw std::invalid_argument(
+                    "FDMTBoxcar::load_beam_state: mask history out of order");
+            }
+            prev_first = rec.first_sample;
         }
     }
 
@@ -947,7 +962,7 @@ public:
             return;
         }
         const SizeType nchans = plan.get_nchans();
-        validate_boxcar_aux(st.aux_data, nchans);
+        validate_boxcar_aux(st.aux_data, nchans, max_ring_entries());
         const std::byte* p = st.aux_data.data();
         AuxHdr hdr{};
         std::memcpy(&hdr, p, sizeof(hdr));
@@ -1606,7 +1621,8 @@ FDMTBoxcar::load_beam_state(std::span<const std::byte> data,
         m_impl->engine->beam_state_bytes(), st, device(), "FDMTBoxcar");
     const auto* impl = detail::BeamStateAccess::get(state);
     m_impl->engine->validate_beam_scalars(impl->scalars);
-    Impl::validate_boxcar_aux(impl->aux_data, m_impl->plan.get_nchans());
+    Impl::validate_boxcar_aux(impl->aux_data, m_impl->plan.get_nchans(),
+                              m_impl->max_ring_entries());
     return state;
 }
 

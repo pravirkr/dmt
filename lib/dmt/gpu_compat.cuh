@@ -67,8 +67,6 @@ namespace cuda = ::thrust::hip;
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin                                \
     hipDeviceAttributeSharedMemPerBlockOptin
-#define cudaDevAttrMaxSharedMemoryPerMultiprocessor                            \
-    hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaFuncAttributeMaxDynamicSharedMemorySize                            \
     hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
@@ -109,6 +107,8 @@ namespace cuda = ::thrust::hip;
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEventElapsedTime hipEventElapsedTime
+#define cudaLaunchHostFunc hipLaunchHostFunc
+#define CUDART_CB // calling convention of a host callback: none on HIP
 // HIP's C++ overload takes the kernel itself, as CUDA's does.
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor                          \
     hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -139,7 +139,7 @@ inline hipError_t func_get_attributes(hipFuncAttributes* attr, Kernel kernel) {
 #define cufftComplex hipfftComplex
 #define cufftCreate hipfftCreate
 #define cufftDestroy hipfftDestroy
-#define cufftMakePlanMany hipfftMakePlanMany
+#define cufftMakePlanMany64 hipfftMakePlanMany64
 #define cufftSetAutoAllocation hipfftSetAutoAllocation
 #define cufftSetWorkArea hipfftSetWorkArea
 #define cufftSetStream hipfftSetStream

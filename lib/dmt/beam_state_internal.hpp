@@ -35,9 +35,11 @@ enum class BeamEngineKind : std::uint32_t {
 
 inline constexpr std::array<char, 8> kBeamStateMagic = {'D', 'M', 'T', 'B',
                                                         'E', 'A', 'M', '\0'};
-inline constexpr std::uint32_t kBeamStateVersion     = 2;
+inline constexpr std::uint32_t kBeamStateVersion     = 3;
 inline constexpr SizeType kBeamStateHeaderBytes      = 64;
 inline constexpr SizeType kBeamScalarCount           = 24;
+/// Trailing beam_state_checksum() of every byte before it.
+inline constexpr SizeType kBeamStateChecksumBytes = 8;
 
 // Scalar word indices reserved for FDMT input-width tracking (words 16, 17,
 // 18 and 20 are owned by FDMTBoxcar, which shares the 24 scalar words).
@@ -85,6 +87,12 @@ struct BeamLayoutHasher {
         }
     }
 };
+
+/// Checksum of a serialized checkpoint, eight bytes at a time (a short last
+/// word is zero-padded). Every step is a bijection of the running value, so
+/// damage confined to one word is always detected.
+[[nodiscard]] std::uint64_t
+beam_state_checksum(std::span<const std::byte> bytes) noexcept;
 
 // GPU memory helpers implemented in lib/cuda/beam_state_gpu.cu (or CPU stubs).
 void* beam_alloc_pinned(SizeType bytes, int device_id);

@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -12,6 +14,7 @@
 #include <thrust/copy.h>
 #include <thrust/device_vector.h>
 
+#include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
@@ -30,6 +33,7 @@
 
 namespace dmt {
 
+using algorithms::DDMT;
 using algorithms::DDMTFFT;
 using algorithms::DDMTFFTMethod;
 using algorithms::DDMTFFTOptions;
@@ -93,7 +97,58 @@ struct NonBlockingStream {
     [[nodiscard]] Stream stream() const { return Stream{s}; }
 };
 
+void CUDART_CB hold_stream_cb(void* /*user_data*/) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
+// Saves on one stream, held back by a host callback, and loads the same
+// buffer on another without a synchronisation in between.
+template <typename Engine> void check_save_then_load_streams(Engine& eng) {
+    const NonBlockingStream s1;
+    const NonBlockingStream s2;
+    std::vector<float> want(eng.history_state_size());
+    eng.save_history(std::span<float>(want));
+    thrust::device_vector<float> hist(eng.history_state_size(), 0.0F);
+    REQUIRE(cudaLaunchHostFunc(s1.s, hold_stream_cb, nullptr) == cudaSuccess);
+    eng.save_history(dspan(hist), s1.stream());
+    REQUIRE_NOTHROW(eng.load_history(dcspan(hist), s2.stream()));
+    REQUIRE(cudaStreamSynchronize(s2.s) == cudaSuccess);
+    std::vector<float> got(eng.history_state_size());
+    eng.save_history(std::span<float>(got));
+    CHECK(got == want);
+}
+
 } // namespace
+
+TEST_CASE("GPU load_history on one stream waits for a save on another",
+          "[ddmt_gpu][ddmt_fft_gpu][fdmt_fft_gpu][gpu]") {
+    const SizeType nch = 32;
+    const SizeType ns  = 512;
+    const auto wf      = noise(nch * ns, 77);
+    SECTION("DDMT") {
+        DDMT eng(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
+                 test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dm_arr().size() *
+                               eng.get_output_nsamps(ns));
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+    SECTION("DDMTFFT") {
+        DDMTFFT eng(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
+                    test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dm_arr().size() *
+                               eng.get_output_nsamps(ns));
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+    SECTION("FDMTFFT") {
+        FDMTFFT eng(kFMin, kFMax, nch, ns, kTsamp, 40, 0, 1, true, "valid",
+                    test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dmt_size());
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // FDMTFFT

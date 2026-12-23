@@ -136,6 +136,9 @@ struct FDMTEngineConfig {
     SizeType max_memory_bytes{algorithms::kFDMTDefaultMaxMemory};
     /// Private: requested transform path (kAuto selects by budget).
     FDMTPath path{FDMTPath::kAuto};
+    /// Private (GPU): largest top-level ring in bytes (0: from the budget).
+    /// try_make_fdmt_gpu() lowers it when the larger ring does not fit.
+    SizeType max_top_ring_bytes{0};
     /// Private (CPU, tests): leaf level of a skewed engine when path ==
     /// kSkewed with an explicit chunk (0: automatic / fastest fitting leaf).
     SizeType skew_leaf{0};

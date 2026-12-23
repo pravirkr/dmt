@@ -286,6 +286,10 @@ public:
 
     // --- getters ---
     const CohFDMTConfig& config() const noexcept { return m_cfg; }
+    /// The budget config() reports; the plan itself is unchanged.
+    void set_max_memory_bytes(SizeType bytes) noexcept {
+        m_cfg.max_memory_bytes = bytes;
+    }
     float f_min() const noexcept { return m_f_min; }
     float f_max() const noexcept { return m_f_max; }
     double tbin() const noexcept { return m_tbin; }
@@ -1695,6 +1699,17 @@ CohFDMTPlan detail::CohFDMTPlanAccess::make(const CohFDMTConfig& config,
                                             SizeType max_base_nfft,
                                             bool allow_prefer_short) {
     return CohFDMTPlan(config, lead_nsamps, max_base_nfft, allow_prefer_short);
+}
+CohFDMTPlan
+detail::CohFDMTPlanAccess::make_unchecked(const CohFDMTConfig& config,
+                                          SizeType lead_nsamps,
+                                          SizeType max_base_nfft,
+                                          bool allow_prefer_short) {
+    CohFDMTConfig unbounded    = config;
+    unbounded.max_memory_bytes = 0;
+    auto plan = make(unbounded, lead_nsamps, max_base_nfft, allow_prefer_short);
+    plan.m_impl->set_max_memory_bytes(config.max_memory_bytes);
+    return plan;
 }
 SizeType
 detail::CohFDMTPlanAccess::lead_nsamps(const CohFDMTPlan& plan) noexcept {

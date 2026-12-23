@@ -49,6 +49,14 @@ struct CohFDMTPlanAccess {
          SizeType lead_nsamps,
          SizeType max_base_nfft  = std::numeric_limits<SizeType>::max(),
          bool allow_prefer_short = true);
+    /// make() without the plan's own memory check: the caller compares the
+    /// engine's real bytes with the budget. get_config() still reports
+    /// config.max_memory_bytes.
+    static CohFDMTPlan make_unchecked(
+        const CohFDMTConfig& config,
+        SizeType lead_nsamps,
+        SizeType max_base_nfft  = std::numeric_limits<SizeType>::max(),
+        bool allow_prefer_short = true);
     [[nodiscard]] static SizeType lead_nsamps(const CohFDMTPlan& plan) noexcept;
     [[nodiscard]] static SizeType base_nfft(const CohFDMTPlan& plan) noexcept;
     [[nodiscard]] static SizeType
@@ -584,15 +592,12 @@ auto fit_auto_block(const CohFDMTConfig& config,
     const auto gib        = [](SizeType bytes) {
         return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
     };
+    constexpr SizeType kDefaultWorkCap = SizeType{1} << 30U;
+
     // Build plans budget-blind inside fit_auto_block() so CohFDMTPlan's rough
     // lower-bound loop never prematurely rejects or alters an admissible mbin
     // family; exact deferred engine accounting decides feasibility below.
-    CohFDMTConfig cfg0    = config;
-    cfg0.max_memory_bytes = 0;
-
-    constexpr SizeType kDefaultWorkCap = SizeType{1} << 30U;
-
-    auto first        = build(Access::make(cfg0, lead_nsamps), nullptr, 0);
+    auto first = build(Access::make_unchecked(config, lead_nsamps), nullptr, 0);
     using State       = decltype(first);
     const auto needed = budgeted(first);
     if (budget == 0 || needed <= budget) {
@@ -674,9 +679,9 @@ auto fit_auto_block(const CohFDMTConfig& config,
             note_fail(initial, full_min);
             return std::nullopt;
         }
-        auto best_lo =
-            build(Access::make(cfg0, lead_nsamps, lo, allow_prefer_short),
-                  &initial, 0);
+        auto best_lo = build(
+            Access::make_unchecked(config, lead_nsamps, lo, allow_prefer_short),
+            &initial, 0);
         SizeType lo_min_b = budgeted(best_lo);
         bool lo_fits      = lo_min_b <= budget;
         if (!lo_fits) {
@@ -692,9 +697,9 @@ auto fit_auto_block(const CohFDMTConfig& config,
         State best = std::move(best_lo);
         while (lo + 1 < hi) {
             const SizeType mid = lo + ((hi - lo) / 2);
-            auto cand =
-                build(Access::make(cfg0, lead_nsamps, mid, allow_prefer_short),
-                      &best, 0);
+            auto cand = build(Access::make_unchecked(config, lead_nsamps, mid,
+                                                     allow_prefer_short),
+                              &best, 0);
             if (budgeted(cand) <= budget) {
                 lo   = mid;
                 best = std::move(cand);
@@ -716,10 +721,10 @@ auto fit_auto_block(const CohFDMTConfig& config,
     }
     if (Access::used_mbin_preference(plan_of(first))) {
         try {
-            auto alt =
-                build(Access::make(cfg0, lead_nsamps,
-                                   std::numeric_limits<SizeType>::max(), false),
-                      nullptr, 0);
+            auto alt = build(Access::make_unchecked(
+                                 config, lead_nsamps,
+                                 std::numeric_limits<SizeType>::max(), false),
+                             nullptr, 0);
             const SizeType alt_need = budgeted(alt);
             if (alt_need <= budget) {
                 return alt;
@@ -762,19 +767,18 @@ auto fit_minimum_block(const CohFDMTConfig& config,
                        Build&& build,
                        Budgeted&& budgeted,
                        PlanOf&& plan_of) {
-    using Access          = plans::detail::CohFDMTPlanAccess;
-    CohFDMTConfig cfg0    = config;
-    cfg0.max_memory_bytes = 0;
+    using Access = plans::detail::CohFDMTPlanAccess;
 
     const auto min_for = [&](bool allow_prefer_short) {
-        auto p_def        = Access::make(cfg0, lead_nsamps,
-                                         std::numeric_limits<SizeType>::max(),
-                                         allow_prefer_short);
+        auto p_def = Access::make_unchecked(
+            config, lead_nsamps, std::numeric_limits<SizeType>::max(),
+            allow_prefer_short);
         const SizeType lo = config.block_nsamps == 0
                                 ? Access::floor_base_nfft(p_def)
                                 : Access::base_nfft(p_def);
         if (lo < Access::base_nfft(p_def)) {
-            p_def = Access::make(cfg0, lead_nsamps, lo, allow_prefer_short);
+            p_def = Access::make_unchecked(config, lead_nsamps, lo,
+                                           allow_prefer_short);
         }
         return build(std::move(p_def), nullptr, SizeType{1});
     };
