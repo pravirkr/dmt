@@ -16,12 +16,12 @@
 
 #include "bench_gpu_utils.cuh"
 
-// CohFDMT GPU benchmarks: the device twin of cfdmt_cpu_b.cpp. Reference
+// CohFDMT GPU benchmarks. Reference
 // search: one GUPPI node (64 x 2.9296875 MHz at 1312.5-1500 MHz, int8
 // FTPRI), t_p = 10 us, dt_step 16, DM 50-60 (one coarse trial) or 50-250
 // (four). All device-resident, timed with events.
 //   execute: end to end, fused (path 0) or cuFFT (path 1) coherent stage;
-//   stage_*: unpack, forward FFT (whole block or L2-sized chunks as the
+//   stage_*: unpack, forward FFT (whole block or fixed 24 MiB chunks as the
 //     engine runs it), the fused coherent kernel of one trial against the
 //     device copy bandwidth ("roofline" = its achieved bytes/s over a
 //     device-to-device copy's), and the fine FDMT of one trial.
@@ -40,13 +40,6 @@ CohFDMTConfig guppi_config(SizeType dm_width) {
             .dm_max   = 50.0F + static_cast<float>(dm_width),
             .dt_step  = 16,
             .format   = BasebandFormat{.order = "FTPRI"}};
-}
-
-// Times body() on the legacy default stream: warm-up, then the median of
-// three timed calls (bench_gpu_utils.cuh).
-template <typename Body>
-void run_timed(benchmark::State& state, const Body& body) {
-    gpu_timed_loop(state, body);
 }
 
 void set_counters(benchmark::State& state, const plans::CohFDMTPlan& plan) {
@@ -83,7 +76,7 @@ void BM_cfdmt_cuda_execute(benchmark::State& state) {
                                         d_in.size());
     const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_out.data()),
                                  d_out.size());
-    run_timed(state, [&] {
+    gpu_timed_loop(state, [&] {
         engine->execute(std::span(&din, 1), dout, CohFDMTMask{}, {}, Stream{});
     });
     set_counters(state, plan);
@@ -101,7 +94,7 @@ void BM_cfdmt_cuda_stage_unpack(benchmark::State& state) {
         thrust::raw_pointer_cast(d_in.data()), d_in.size());
     const cuda::std::span<ComplexTypeGPU> out(
         thrust::raw_pointer_cast(d_out.data()), d_out.size());
-    run_timed(state, [&] { unpacker.execute(std::span(&group, 1), out); });
+    gpu_timed_loop(state, [&] { unpacker.execute(std::span(&group, 1), out); });
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                             static_cast<int64_t>(d_in.size()));
 }
@@ -119,7 +112,7 @@ void BM_cfdmt_cuda_stage_forward_fft(benchmark::State& state) {
     thrust::device_vector<ComplexTypeGPU> data(nsub * rows);
     const cuda::std::span<ComplexTypeGPU> all(
         thrust::raw_pointer_cast(data.data()), data.size());
-    run_timed(state, [&] {
+    gpu_timed_loop(state, [&] {
         for (SizeType s0 = 0; s0 + per <= nsub; s0 += per) {
             fwd.execute(all.subspan(s0 * rows, per * rows));
         }
@@ -196,8 +189,8 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
     BENCH_GPU_TRY(cudaFuncSetAttribute(
         reinterpret_cast<const void*>(kernel),
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-    run_timed(state,
-              [&] { kernel<<<grid, cfdmt_gpu::kFusedThreads, smem>>>(a); });
+    const auto threads = static_cast<unsigned>(cfdmt_gpu::fused_threads(log2n));
+    gpu_timed_loop(state, [&] { kernel<<<grid, threads, smem>>>(a); });
     // Traffic: each channel's bins of its window blocks (both pols) in,
     // the aligned window out.
     const double bytes =
@@ -235,7 +228,7 @@ void BM_cfdmt_cuda_stage_coherent_fused(benchmark::State& state) {
                                       src.size(), cudaMemcpyDeviceToDevice));
     });
     const double t_kernel =
-        seconds([&] { kernel<<<grid, cfdmt_gpu::kFusedThreads, smem>>>(a); });
+        seconds([&] { kernel<<<grid, threads, smem>>>(a); });
     state.counters["copy_bytes_per_s"] = bytes / t_copy;
     state.counters["roofline"]         = t_copy / t_kernel;
     state.counters["mbin"]             = static_cast<double>(mbin);
@@ -258,7 +251,7 @@ void BM_cfdmt_cuda_stage_fdmt_per_trial(benchmark::State& state) {
                                       wf.size());
     const DeviceSpan<float> dout(thrust::raw_pointer_cast(out.data()),
                                  out.size());
-    run_timed(state, [&] { fdmt.execute(din, dout, Stream{}); });
+    gpu_timed_loop(state, [&] { fdmt.execute(din, dout, Stream{}); });
     state.counters["ndm_coh"] = static_cast<double>(plan.get_ndm_coh());
 }
 

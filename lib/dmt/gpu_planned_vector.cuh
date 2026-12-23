@@ -17,6 +17,8 @@ template <typename T> struct ZeroBytes<thrust::device_vector<T>> {
                 cudaMemset(thrust::raw_pointer_cast(v.data()), 0,
                            v.size() * sizeof(T)),
                 "Planned: zero fill");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "Planned: zero fill sync");
         }
     }
 };

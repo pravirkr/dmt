@@ -23,10 +23,6 @@
 
 #include <fmt/format.h>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
-
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
@@ -97,7 +93,6 @@ struct FDMTWorkspace {
     SizeType stride{0};
     SizeType row_bytes{0};   ///< one row of nsamps samples, <= 8 bytes each
     SizeType fused_bytes{0}; ///< one fusion ping-pong buffer
-    int nthreads{1};
 
     [[nodiscard]] std::byte* slice(SizeType tid) const noexcept {
         return base + (tid * stride);
@@ -136,6 +131,9 @@ struct FDMTInput {
     SizeType row_samps{0}; ///< float samples per channel row of the block
     SizeType t0{0};        ///< first sample of the current chunk (packed:
                            ///< a whole number of bytes into the row)
+    const uint8_t* keep{
+        nullptr};     ///< optional per-channel flag: 0=zero, 1=read, 2=fill
+    float fill{0.0F}; ///< packed fill code when keep[c] == 2
 
     // Samples [t0, t0 + nsamps) of row `i_sub` as type TS: the float
     // waterfall row itself, or the packed row unpacked into `scratch`
@@ -145,6 +143,17 @@ struct FDMTInput {
     [[nodiscard]] const TS* row(SizeType i_sub,
                                 SizeType nsamps,
                                 TS* __restrict__ scratch) const noexcept {
+        if (keep != nullptr) {
+            const uint8_t k = keep[i_sub];
+            if (k == 0) {
+                std::fill_n(scratch, nsamps, TS{0});
+                return scratch;
+            }
+            if (k == 2) {
+                std::fill_n(scratch, nsamps, static_cast<TS>(fill));
+                return scratch;
+            }
+        }
         if (packed == nullptr) {
             if constexpr (std::is_same_v<TS, float>) {
                 return f32 + (i_sub * row_samps) + t0;
@@ -171,28 +180,15 @@ public:
 
     /**
      * (chunk, leaf level) candidates of the skewed-window engine, fastest
-     * first. Measured on parkes_uwl (6656 channels, 8 threads one per CCD
-     * on an EPYC 9654, s per 2.1 s block): float ring K=1 4.96 at chunk
-     * 4096, 7.4 at 2048, 13.6 at 1024 (levels 1..K-1 of a direct leaf cost
-     * double running-sum gathers, the binary merges above them are cheap);
-     * 8-bit ring K=2 4.08 and K=4 4.69 at 4096, K=4 5.99 at 2048. Leaf 0:
-     * the automatic level (<= 4).
+     * first. Leaf 0 selects the automatic level (<= 4).
      */
     static std::vector<std::pair<SizeType, SizeType>>
     skew_candidates(SizeType ring_elem);
 
     /**
      * Shortest skewed chunk that packed (integer search) input takes before
-     * the tree path; a skewed chunk also goes first only when it is no
-     * shorter than the automatic chunk of a 4-byte-state tree. EPYC 9654,
-     * 8 threads, fused integer tree (2026-11-28, ms per block, skewed vs
-     * tree): meerkat 8-bit 286 vs 231 (2-bit 281 vs 243), cryopaf_lband
-     * 165 vs 106 (subband depth 1: 198 vs 128), cryopaf_low 201 vs 198,
-     * parkes_uwl 512 us 102 vs 90 (skewed 2048, tree 4096); 16-bit (uint64
-     * state, tree chunk 4096) meerkat 610 vs 449, cryopaf_low 782 vs 383.
-     * parkes_uwl 256 us (skewed 4096 352 vs tree 4096 404; tree chunk 2048)
-     * and 64 us (the tree does not fit 10 GiB) keep the skewed path. Float
-     * keeps the tree first. Chunks below 2048 come after the tree.
+     * the tree path (and only when no shorter than the 4-byte-state tree's
+     * automatic chunk). Float keeps the tree first; shorter chunks follow it.
      */
     static constexpr SizeType kSkewFirstMinChunk = 2048;
 
@@ -214,6 +210,15 @@ public:
     void execute_search(std::span<const uint8_t> waterfall,
                         SizeType nbits,
                         detail::FDMTSearchSink& sink) override;
+
+    bool set_search_keep(const uint8_t* keep, float fill) override {
+        m_search_keep = keep;
+        m_search_fill = fill;
+        if (m_skew) {
+            m_skew->set_search_keep(keep, fill);
+        }
+        return true;
+    }
 
     template <typename TInt>
     void execute_search_typed(std::span<const uint8_t> waterfall,
@@ -264,6 +269,9 @@ public:
                 m_skew->get_leaf_level(), m_skew->get_fuse_level());
         }
         return {};
+    }
+    [[nodiscard]] SizeType direct_levels() const noexcept override {
+        return m_skew ? m_skew->get_leaf_level() : 0;
     }
 
     [[nodiscard]] std::string summary() const override;
@@ -349,6 +357,28 @@ public:
 
     void load_history(std::span<const float> in) override;
 
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] SizeType stepper_state_bytes() const noexcept override {
+        if (m_skew || m_chunk < m_plan.get_nsamps()) {
+            return 0;
+        }
+        const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
+        return need > m_planned.state ? need - m_planned.state : SizeType{0};
+    }
+    [[nodiscard]] detail::BeamScalars
+    default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void validate_beam_scalars(const detail::BeamScalars& sc) const override;
+    void import_beam_state(const void* src,
+                           const detail::BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst,
+                           detail::BeamScalars& sc,
+                           Stream s) const override;
+
+    [[nodiscard]] std::span<std::byte> tree_ring_bytes() noexcept;
+    [[nodiscard]] std::span<const std::byte> tree_ring_bytes() const noexcept;
+
 protected:
     [[nodiscard]] Backend backend() const noexcept override {
         return Backend::kCPU;
@@ -411,6 +441,9 @@ private:
     /// Stream position of the last loaded history (0 after reset_history());
     /// the saved position is this plus m_stream_pos.
     uint64_t m_hist_pos_base{0};
+    /// Stream position until which earlier input of each width {1,2,4,8,16,32}
+    /// may still be read from valid-mode tree history.
+    std::array<uint64_t, 6> m_width_until{};
     FDMTLargeArray<uint64_t> m_integer_history;
     FDMTLargeArray<uint32_t> m_integer32_history;
 
@@ -432,8 +465,11 @@ private:
     // (0: one tile per chunk, the whole-chunk fused path).
     SizeType m_fuse_tile{0};
     // Time-tiled fusion: ring position of every fused merge (levels
-    // 1..fuse, by op index), advanced tile by tile.
+    // 1..fuse, by slot * op_count + op_index), advanced tile by tile.
     std::vector<std::vector<SizeType>> m_tile_ring_pos;
+    // Ping-pong state slots in m_state_internal (1 when serial across beams,
+    // m_nthreads when coarse beam-parallel; stepper grows lazily to m_nbeams).
+    SizeType m_state_slots{1};
     // Per-level storage types: all float, and per nbits for int_tree.
     std::vector<Elem> m_float_levels;
     std::array<std::vector<Elem>, 17> m_int_levels; // indexed by nbits
@@ -449,10 +485,13 @@ private:
         SizeType workspace{0};    ///< m_workspace bytes
     } m_planned;
     bool m_allocated{false};
+    SizeType m_max_memory{0};
 
     // Current block / chunk.
     std::vector<LevelBuf> m_levels;
     FDMTInput m_input{};
+    const uint8_t* m_search_keep{nullptr};
+    float m_search_fill{0.0F};
     SizeType m_input_beam_stride{0};
     SizeType m_active{0}; // samples of the current chunk (valid mode)
     SizeType m_current_level{0};
@@ -498,9 +537,67 @@ private:
     [[nodiscard]] FDMTInput packed_input(std::span<const uint8_t> packed,
                                          SizeType nbits);
 
+    static constexpr SizeType width_slot(SizeType nbits) noexcept {
+        switch (nbits) {
+        case 1:
+            return 0;
+        case 2:
+            return 1;
+        case 4:
+            return 2;
+        case 8:
+            return 3;
+        case 16:
+            return 4;
+        default:
+            return 5;
+        }
+    }
+
+    static constexpr SizeType slot_nbits(SizeType slot) noexcept {
+        constexpr SizeType kWidths[6] = {1, 2, 4, 8, 16, 32};
+        return kWidths[slot];
+    }
+
+    [[nodiscard]] uint64_t wide_reach() const noexcept {
+        const auto dmax = static_cast<uint64_t>(std::max<int64_t>(
+            std::abs(static_cast<int64_t>(m_plan.get_dt_max())),
+            std::abs(static_cast<int64_t>(m_plan.get_dt_min()))));
+        const uint64_t sm =
+            m_plan.get_nchans() > 0
+                ? static_cast<uint64_t>(m_plan.get_history_size() /
+                                        m_plan.get_nchans())
+                : 0ULL;
+        return dmax + sm + 1ULL;
+    }
+
+    [[nodiscard]] SizeType effective_nbits(SizeType nbits) const noexcept {
+        SizeType eff = nbits;
+        if (m_mode == FDMTMode::kValid) {
+            const auto pos = static_cast<uint64_t>(m_stream_pos);
+            for (SizeType s = 0; s < m_width_until.size(); ++s) {
+                if (pos < m_width_until[s]) {
+                    eff = std::max(eff, slot_nbits(s));
+                }
+            }
+        }
+        return eff;
+    }
+
+    void note_input_width(SizeType nbits, uint64_t block_end) noexcept {
+        if (m_mode == FDMTMode::kValid) {
+            auto& u = m_width_until[width_slot(nbits)];
+            u       = std::max(u, block_end + wide_reach());
+        }
+    }
+
     [[nodiscard]] const std::vector<Elem>&
     packed_levels(SizeType nbits) const noexcept {
-        return m_int_tree ? m_int_levels[nbits] : m_float_levels;
+        if (!m_int_tree) {
+            return m_float_levels;
+        }
+        const SizeType eff = effective_nbits(nbits);
+        return eff >= 32 ? m_float_levels : m_int_levels[eff];
     }
 
     void check_dmt_size(std::span<float> dmt) const;
@@ -518,14 +615,16 @@ private:
      */
     void layout_levels(const std::vector<Elem>& types,
                        std::span<float> dmt,
-                       SizeType t0);
+                       SizeType t0,
+                       SizeType state_slots = 0);
 
     // One chunk [t0, t0 + n) of the block: input view, level layout, length.
     void start_chunk(const FDMTInput& input,
                      const std::vector<Elem>& types,
                      std::span<float> dmt,
                      SizeType t0,
-                     SizeType n);
+                     SizeType n,
+                     SizeType state_slots = 0);
 
     // execute(): the block's chunks, each from level 0 (fused when
     // fuse_levels > 0) to the root.
@@ -551,29 +650,12 @@ private:
 
     // Automatic fusion depth (kFDMTAutoFuse): the deepest depth whose two
     // per-thread scratch buffers fit max(kFuseBudgetTotal / nthreads,
-    // kFuseBudgetPerThread) -- a rule on the plan and thread count only, no
-    // hardware detection. Fitted on an ARM64 (NEON) laptop and a Xeon Gold
-    // 6348H (4096 channels, dt_max 2048, 4K-64K samples, 1-8 threads): within
-    // 5% of the best fixed depth except 4K-sample blocks on the Xeon (6-8.5%).
-    // The per-thread floor of 8 MB keeps the same choices there and lets a
-    // high-DM plan (1024 channels at 512 us, DM 2000: ~22 rows per channel,
-    // 2-8K-sample chunks) fuse at 8 threads, within 1% of its best depth
-    // on the ARM64 laptop, where 5 MB fell back to no fusion (+18%).
-    //
-    // Valid mode fuses in time tiles instead (initialise_fused_tiled): the
+    // kFuseBudgetPerThread) -- determined by plan and thread count only.
+    // Valid mode fuses in time tiles instead (initialise_fused_tiled_beam): the
     // deepest depth whose mean per-group working set (fused_tile_working_set)
-    // over kFuseDepthTile samples is at most kFuseTileBudget, with at least
-    // kFuseGroupsPerThread groups per thread for load balance -- again from
-    // the plan and thread count only. The depth was fitted on a Xeon Gold
-    // 6348H at 8 threads (1 MiB L2 per core): float input, 512 us, 1024
-    // channels to DM 2000 (F=4, -31% against the untiled F=1) and 4096
-    // channels to DM 1000 (F=7, -27%). The tile is always kFuseTile samples
-    // (capped at the chunk): on an EPYC 9654 at 4 and 8 threads, at the
-    // automatic depth of every benchmark plan where a working-set rule
-    // picked 256-sample tiles, 512 samples were 1.10-1.47x faster (float and
-    // 4-bit; meerkat_lband, cryopaf_lband, cryopaf_low), and shorter tiles
-    // lose more to per-merge overhead than they gain in locality.
-    // (Constants defined in the public section above.)
+    // over kFuseDepthTile samples fits kFuseTileBudget with at least
+    // kFuseGroupsPerThread groups per thread; tile length stays kFuseTile
+    // (capped at the chunk). (Constants defined in the public section above.)
 
     static constexpr SizeType round_up_64(SizeType n) noexcept {
         return ((n + 63) / 64) * 64;
@@ -617,6 +699,8 @@ private:
     // coordinate offsets are beam-agnostic and apply identically within each
     // slice), so the beams run one after the other.
     void initialise();
+    void
+    initialise_beam(SizeType b, SizeType slot, SizeType tid, int inner_threads);
 
     // Level-0 rows of channel `c` of beam `beam` into `rows`, plus its
     // valid-mode input history, using thread `tid`'s scratch: the current
@@ -696,9 +780,6 @@ private:
     [[nodiscard]] double fused_tile_working_set(SizeType fuse,
                                                 SizeType tile) const noexcept;
 
-    // Tile length for valid-mode fusion: kFuseTile, capped at the chunk.
-    [[nodiscard]] SizeType fuse_tile_for(SizeType fuse) const noexcept;
-
     // kFDMTAutoFuse (see kFuseBudgetTotal and kFuseTileBudget).
     [[nodiscard]] SizeType auto_fuse_levels() const noexcept;
 
@@ -711,15 +792,12 @@ private:
      * group's rows (a few rows per channel) stay cache-resident, removing
      * the main-memory write + read of every intermediate level.
      */
-    void initialise_fused(SizeType fuse);
+    void initialise_fused_beam(SizeType fuse,
+                               SizeType b,
+                               SizeType slot,
+                               SizeType tid,
+                               int inner_threads);
 
-    // Merges level-l coordinates [c_begin, c_end) of one fused group over the
-    // time tile [ts, ts + n) of the chunk. `in` / `out` are scratch rows of
-    // m_fuse_tile samples starting at coordinates in_base / out_base, or
-    // (`to_level`) `out` is the level's own state buffer (rows of the chunk
-    // length, written at column ts). Valid mode only: each merge is the
-    // unmodified offset_add, whose tree-history ring carries the head
-    // samples across tiles exactly as it does across chunks.
     template <typename TIn, typename TOut>
     void fused_merge_tile(const TIn* __restrict__ in,
                           SizeType in_base,
@@ -731,7 +809,8 @@ private:
                           SizeType c_begin,
                           SizeType c_end,
                           SizeType ts,
-                          SizeType n) noexcept;
+                          SizeType n,
+                          SizeType slot) noexcept;
 
     // fused_merge_tile for the storage types of levels l - 1 and l.
     void fused_tile_dispatch(const std::byte* in,
@@ -743,34 +822,23 @@ private:
                              SizeType c_begin,
                              SizeType c_end,
                              SizeType ts,
-                             SizeType n) noexcept;
+                             SizeType n,
+                             SizeType slot) noexcept;
 
-    /**
-     * Time-tiled level fusion (valid mode, m_fuse_tile > 0). Like
-     * initialise_fused(), one thread owns one level-F channel group at a
-     * time, but walks the chunk in tiles of m_fuse_tile samples: level 0 and
-     * levels 1..F of the tile live in two scratch buffers of group rows x
-     * tile, and level F is written to its state buffer. A merge whose delay
-     * exceeds the tile reads its head samples from its tree-history ring,
-     * which the previous tile of the same group has just written, so a
-     * group's rings stay cache-resident while it walks the chunk. The
-     * results equal the untiled path bit for bit (valid mode is independent
-     * of the block length).
-     */
-    void initialise_fused_tiled(SizeType fuse);
+    void initialise_fused_tiled_beam(SizeType fuse,
+                                     SizeType b,
+                                     SizeType slot,
+                                     SizeType tid,
+                                     int inner_threads);
 
-    // Exact integer search (FDMTBoxcar, packed input): the time-tiled fused
-    // levels 1..fuse on TInt (uint32_t / uint64_t) state, with the search's
-    // own integer tree-history rings (`history`, same layout and slots as
-    // the unfused search's), so the fused search equals the unfused one bit
-    // for bit and streams across blocks unchanged.
     template <typename TInt>
-    void initialise_fused_search(SizeType fuse, TInt* history);
+    void initialise_fused_search_beam(SizeType fuse,
+                                      TInt* history,
+                                      SizeType b,
+                                      SizeType slot,
+                                      SizeType tid,
+                                      int inner_threads);
 
-    // fused_merge_tile for the integer search: plain integer adds, the ring
-    // in raw integer units (no float canonical scale). Level l - 1 is TIn
-    // and level l TOut (uint16_t below m_search_narrow, else TInt); the
-    // rings stay TInt.
     template <typename TIn, typename TOut, typename TInt>
     void fused_merge_tile_search(const TIn* __restrict__ in,
                                  SizeType in_base,
@@ -781,16 +849,27 @@ private:
                                  SizeType c_begin,
                                  SizeType c_end,
                                  SizeType ts,
-                                 SizeType n) noexcept;
+                                 SizeType n,
+                                 SizeType slot) noexcept;
 
     // ---------------------------------------------------------------------
     // Tree levels
     // ---------------------------------------------------------------------
 
     template <FDMTMode Mode, typename TIn, typename TOut>
-    void execute_iter_typed(SizeType i_iter, bool regular_only = false);
+    void execute_iter_typed_beam(SizeType i_iter,
+                                 bool regular_only,
+                                 SizeType b,
+                                 SizeType slot,
+                                 int inner_threads);
 
-    void execute_iter(SizeType i_iter, bool regular_only = false);
+    void execute_iter_beam(SizeType i_iter,
+                           bool regular_only,
+                           SizeType b,
+                           SizeType slot,
+                           int inner_threads);
+
+    void execute_iter(SizeType i_iter);
 
 }; // End FDMTCpuEngine definition
 

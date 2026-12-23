@@ -1140,3 +1140,90 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
         }
     }
 }
+
+TEST_CASE("GPU FDMTBoxcar 1-bit and 4-bit kill-mask, screen-mode, subband "
+          "and tail parity",
+          "[gpu][boxcar][kill][mask][packed]") {
+    const auto plan   = gpu_mask_plan(2);
+    const auto masks  = packed_masks();
+    const auto stream = waterfalls(plan, 1, masks.size());
+    std::vector<uint8_t> ctor_m(32, 1);
+    ctor_m[2]               = 0;
+    ctor_m[3]               = 0;
+    ctor_m[19]              = 0;
+    const SizeType tail_len = 137;
+    for (const SizeType nbits : {SizeType{1}, SizeType{4}}) {
+        const uint32_t maxv = (1U << nbits) - 1U;
+        const float mean    = nbits == 1 ? 0.0F : static_cast<float>(maxv / 2);
+        const float sigma   = nbits == 1 ? 0.5F : 1.0F;
+        // Pack stream deterministically into [0, maxv] integer codes.
+        std::vector<std::vector<uint8_t>> packed;
+        packed.reserve(stream.size());
+        const SizeType rb =
+            bit_pack_utils::packed_row_bytes(plan.get_nsamps(), nbits);
+        for (const auto& blk : stream) {
+            std::vector<uint8_t> dst(plan.get_nchans() * rb, 0);
+            for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+                uint8_t* row = dst.data() + (c * rb);
+                for (SizeType t = 0; t < plan.get_nsamps(); ++t) {
+                    const float x = blk[(c * plan.get_nsamps()) + t];
+                    uint32_t code = 0;
+                    if (nbits == 1) {
+                        code = x > 0.0F ? 1U : 0U;
+                    } else {
+                        const int v =
+                            static_cast<int>(std::lround(mean + (x * 1.5F)));
+                        code = static_cast<uint32_t>(
+                            std::clamp(v, 0, static_cast<int>(maxv)));
+                    }
+                    if (nbits == 1) {
+                        bit_pack_utils::write_packed_sample<1>(row, t, code);
+                    } else {
+                        bit_pack_utils::write_packed_sample<4>(row, t, code);
+                    }
+                }
+            }
+            packed.push_back(std::move(dst));
+        }
+        for (const BoxcarScreenMode screen :
+             {BoxcarScreenMode::kPrefix, BoxcarScreenMode::kKadane}) {
+            DYNAMIC_SECTION(
+                "nbits=" << nbits << " screen=" << static_cast<int>(screen)) {
+                auto cfg = packed_cfg(PeakFindingMode::kContiguousPeakPerWidth);
+                cfg.input_nbits    = nbits;
+                cfg.input_mean     = mean;
+                cfg.noise_sigma    = sigma;
+                cfg.detect_thresh  = 4.0F;
+                cfg.screen_mode    = screen;
+                cfg.per_call_masks = true;
+                FDMTBoxcar cpu(plan, cfg, true, Exec::cpu(1), 1,
+                               algorithms::kFDMTAutoFuse, 0,
+                               algorithms::kFDMTDefaultMaxMemory, ctor_m);
+                FDMTBoxcar gpu(plan, cfg, true, kGpu, 1,
+                               algorithms::kFDMTAutoFuse, 0,
+                               algorithms::kFDMTDefaultMaxMemory, ctor_m);
+                CHECK_FALSE(cpu.selected_path().empty());
+                CHECK_FALSE(gpu.selected_path().empty());
+                CHECK(cpu.get_max_memory_bytes() ==
+                      algorithms::kFDMTDefaultMaxMemory);
+                CHECK(gpu.get_max_memory_bytes() ==
+                      algorithms::kFDMTDefaultMaxMemory);
+                std::vector<RawCandidate> want;
+                std::vector<RawCandidate> got;
+                for (SizeType k = 0; k + 1 < packed.size(); ++k) {
+                    const std::span<const uint8_t> in(packed[k]);
+                    const std::span<const uint8_t> m(masks[k]);
+                    append(want, cpu.execute(in, m));
+                    append(got, gpu.execute(in, m));
+                }
+                append(want, cpu.drain(std::span<const uint8_t>(packed.back()),
+                                       tail_len,
+                                       std::span<const uint8_t>(masks.back())));
+                append(got, gpu.drain(std::span<const uint8_t>(packed.back()),
+                                      tail_len,
+                                      std::span<const uint8_t>(masks.back())));
+                compare_exact(got, want);
+            }
+        }
+    }
+}

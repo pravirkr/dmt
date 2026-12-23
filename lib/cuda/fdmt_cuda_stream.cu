@@ -77,17 +77,21 @@ void FDMTCudaEngine::zero_history(cudaStream_t stream, bool throw_on_error) {
         m_direct_filled = static_cast<SizeType>(m_direct->window);
     }
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
+    m_width_until.fill(0);
     if (m_top) {
         zero_vec(m_top->ring);
         // The windowed top's carried spreads start the next chunk's merges.
         zero_vec(m_top->win_top);
         m_top_filled = static_cast<SizeType>(m_top->max_ring);
     }
-    m_top_stale = false;
-    m_parity    = false;
+    m_top_ring_elem  = Elem::kF32;
+    m_top_ring_empty = true;
+    m_top_stale      = false;
+    m_parity         = false;
     // Abandons any unfinished stepper block along with its stream.
     m_is_initialized = false;
     m_chunk_pos      = 0;
@@ -148,11 +152,8 @@ DeviceSpan<const float> FDMTCudaEngine::view_level_data_device() const {
             "): Stepper is not initialized. Call reset() first.");
     }
     const auto& shape = m_plan.get_container().state_shape[m_current_level];
-    // The span covers through the last beam's valid elements.
-    return {current_level_f32(),
-            ((m_nbeams - 1) * level_beam_stride(m_current_level)) +
-                shape.nelements,
-            device()};
+    // Beam 0's state at the current level, matching view_level_data().
+    return {current_level_f32(), shape.nelements, device()};
 }
 
 std::span<const float> FDMTCudaEngine::view_level_data() const {
@@ -277,6 +278,234 @@ void FDMTCudaEngine::reset_history() noexcept {
     (void)cudaStreamSynchronize(s);
 }
 
+SizeType FDMTCudaEngine::beam_state_bytes() const noexcept {
+    if (m_mode != FDMTMode::kValid) {
+        return 0;
+    }
+    SizeType bytes     = 0;
+    const auto add_vec = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        bytes += (v.size() / m_nbeams) * sizeof(ElemT);
+    };
+    // Active side only of ping-pong pairs (m_history_a_d/b_d, tree_fifo[0/1],
+    // direct->win[0/1]); single copy of all ring buffers.
+    add_vec(m_history_a_d);
+    add_vec(m_tree_fifo_d[0]);
+    add_vec(m_tree_ring_d);
+    add_vec(m_integer_ring);
+    add_vec(m_integer32_ring);
+    if (m_direct) {
+        add_vec(m_direct->win[0]);
+        add_vec(m_direct->win_ring);
+        add_vec(m_direct->win_ring_u8);
+        add_vec(m_direct->win_ring_u16);
+        add_vec(m_direct->nonpacked_flag);
+    }
+    if (m_top) {
+        add_vec(m_top->ring);
+        add_vec(m_top->win_top);
+    }
+    return bytes;
+}
+
+detail::BeamScalars FDMTCudaEngine::default_beam_scalars() const noexcept {
+    detail::BeamScalars sc{};
+    sc.words[0]  = 0; // m_parity
+    sc.words[1]  = 0; // m_chunk_pos
+    sc.words[2]  = 0; // m_next_pos
+    sc.words[3]  = 0; // m_hist_pos_base
+    sc.words[4]  = m_direct ? static_cast<uint64_t>(m_direct->window) : 0ULL;
+    sc.words[5]  = 0; // m_direct_stale
+    sc.words[6]  = 0; // m_direct_f32_until
+    sc.words[7]  = 0; // m_direct_f32_dirty
+    sc.words[8]  = 0; // m_direct_f32_has_nonpacked
+    sc.words[9]  = m_top ? static_cast<uint64_t>(m_top->max_ring) : 0ULL;
+    sc.words[10] = static_cast<uint64_t>(Elem::kF32); // m_top_ring_elem
+    sc.words[11] = 1ULL;                              // m_top_ring_empty
+    sc.words[12] = 0;                                 // m_top_stale
+    return sc;
+}
+
+uint64_t FDMTCudaEngine::beam_state_layout_hash() const noexcept {
+    detail::BeamLayoutHasher h;
+    h.mix_u64(0x46444D54475055ULL); // GPU layout tag
+    h.mix_u64(m_hist_hash);
+    h.mix_u64(static_cast<uint64_t>(m_mode));
+    h.mix_u64(m_use_box_smearing ? 1ULL : 0ULL);
+    h.mix_u64(m_search_nbits);
+    h.mix_u64(m_search_u32 ? 1ULL : 0ULL);
+    h.mix_u64(direct_levels());
+    h.mix_u64(m_top ? static_cast<uint64_t>(m_top->level) : 0ULL);
+    h.mix_u64(m_top && m_top->windowed ? 1ULL : 0ULL);
+    h.mix_u64(skew_history() ? 1ULL : 0ULL);
+    h.mix_u64(m_fifo_levels);
+    if (m_direct && m_direct->skewed) {
+        h.mix_u64(skew_layout_hash());
+    }
+    if (m_top) {
+        h.mix_u64(m_top->target);
+        h.mix_u64(m_top->ring_len_hash);
+        h.mix_u64(m_top->target_ring ? 1ULL : 0ULL);
+    }
+    h.mix_u64(beam_state_bytes());
+    return h.h;
+}
+
+void FDMTCudaEngine::validate_beam_scalars(
+    const detail::BeamScalars& sc) const {
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    const uint64_t max_direct =
+        m_direct ? static_cast<uint64_t>(m_direct->window) : 0ULL;
+    const uint64_t max_top =
+        m_top ? static_cast<uint64_t>(m_top->max_ring) : 0ULL;
+    if (sc.words[0] > 1ULL || sc.words[4] > max_direct ||
+        sc.words[9] > max_top || sc.words[10] > 2ULL) {
+        throw std::invalid_argument(fmt::format(
+            "FDMT::load_beam_state: invalid engine scalars (parity={}, "
+            "direct_filled={}/{}, top_filled={}/{}, top_elem={})",
+            sc.words[0], sc.words[4], max_direct, sc.words[9], max_top,
+            sc.words[10]));
+    }
+    const uint64_t pos   = sc.words[2];
+    const uint64_t reach = wide_reach();
+    for (const SizeType idx : detail::kFDMTWidthWords) {
+        const uint64_t w = sc.words[idx];
+        if (w > pos && w - pos > reach) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
+                "(max reach {})",
+                w, pos, reach));
+        }
+    }
+    const uint64_t dnb = sc.words[detail::kFDMTDirectNbitsWord];
+    if (dnb != 0ULL && dnb != 1ULL && dnb != 2ULL && dnb != 4ULL &&
+        dnb != 8ULL && dnb != 16ULL) {
+        throw std::invalid_argument(fmt::format(
+            "FDMT::load_beam_state: invalid direct_nbits scalar {}", dnb));
+    }
+}
+
+void FDMTCudaEngine::import_beam_state(const void* src,
+                                       const detail::BeamScalars& sc,
+                                       Stream s_in) {
+    if (m_mode != FDMTMode::kValid) {
+        m_is_initialized = false;
+        return;
+    }
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto stream = to_cuda(s_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
+    const auto* p      = static_cast<const uint8_t*>(src);
+    m_parity           = (sc.words[0] != 0ULL);
+    const int in_half  = m_parity ? 1 : 0;
+    const auto copy_in = [&](auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(thrust::raw_pointer_cast(v.data()), p, b,
+                                cudaMemcpyDeviceToDevice, stream));
+            p += b;
+        }
+    };
+    copy_in(m_parity ? m_history_b_d : m_history_a_d);
+    copy_in(m_tree_fifo_d[in_half]);
+    copy_in(m_tree_ring_d);
+    copy_in(m_integer_ring);
+    copy_in(m_integer32_ring);
+    if (m_direct) {
+        copy_in(m_direct->win[in_half]);
+        copy_in(m_direct->win_ring);
+        copy_in(m_direct->win_ring_u8);
+        copy_in(m_direct->win_ring_u16);
+        copy_in(m_direct->nonpacked_flag);
+    }
+    if (m_top) {
+        copy_in(m_top->ring);
+        copy_in(m_top->win_top);
+    }
+    work.mark();
+    m_chunk_pos                = static_cast<SizeType>(sc.words[1]);
+    m_next_pos                 = static_cast<SizeType>(sc.words[2]);
+    m_hist_pos_base            = sc.words[3];
+    m_direct_filled            = static_cast<SizeType>(sc.words[4]);
+    m_direct_stale             = (sc.words[5] != 0ULL);
+    m_direct_f32_until         = sc.words[6];
+    m_direct_f32_dirty         = (sc.words[7] != 0ULL);
+    m_direct_f32_has_nonpacked = (sc.words[8] != 0ULL);
+    m_top_filled               = static_cast<SizeType>(sc.words[9]);
+    m_top_ring_elem            = static_cast<Elem>(sc.words[10]);
+    m_top_ring_empty           = (sc.words[11] != 0ULL);
+    m_top_stale                = (sc.words[12] != 0ULL);
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        m_width_until[i] = sc.words[detail::kFDMTWidthWords[i]];
+    }
+    m_direct_nbits =
+        static_cast<SizeType>(sc.words[detail::kFDMTDirectNbitsWord]);
+    m_is_initialized = false;
+}
+
+void FDMTCudaEngine::export_beam_state(void* dst,
+                                       detail::BeamScalars& sc,
+                                       Stream s_in) const {
+    sc = {};
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    const gpu_utils::ScopedDevice dev(m_device_id);
+    const auto stream = to_cuda(s_in);
+    gpu_utils::ScopedDeviceWork work(m_device_work, stream);
+    auto* p             = static_cast<uint8_t*>(dst);
+    const int in_half   = m_parity ? 1 : 0;
+    const auto copy_out = [&](const auto& v) {
+        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
+        const SizeType b = v.size() * sizeof(ElemT);
+        if (b > 0) {
+            gpu_utils::check_gpu_call(
+                cudaMemcpyAsync(p, thrust::raw_pointer_cast(v.data()), b,
+                                cudaMemcpyDeviceToDevice, stream));
+            p += b;
+        }
+    };
+    copy_out(m_parity ? m_history_b_d : m_history_a_d);
+    copy_out(m_tree_fifo_d[in_half]);
+    copy_out(m_tree_ring_d);
+    copy_out(m_integer_ring);
+    copy_out(m_integer32_ring);
+    if (m_direct) {
+        copy_out(m_direct->win[in_half]);
+        copy_out(m_direct->win_ring);
+        copy_out(m_direct->win_ring_u8);
+        copy_out(m_direct->win_ring_u16);
+        copy_out(m_direct->nonpacked_flag);
+    }
+    if (m_top) {
+        copy_out(m_top->ring);
+        copy_out(m_top->win_top);
+    }
+    work.mark();
+    sc.words[0]  = m_parity ? 1ULL : 0ULL;
+    sc.words[1]  = static_cast<uint64_t>(m_chunk_pos);
+    sc.words[2]  = static_cast<uint64_t>(m_next_pos);
+    sc.words[3]  = m_hist_pos_base;
+    sc.words[4]  = static_cast<uint64_t>(m_direct_filled);
+    sc.words[5]  = m_direct_stale ? 1ULL : 0ULL;
+    sc.words[6]  = m_direct_f32_until;
+    sc.words[7]  = m_direct_f32_dirty ? 1ULL : 0ULL;
+    sc.words[8]  = m_direct_f32_has_nonpacked ? 1ULL : 0ULL;
+    sc.words[9]  = static_cast<uint64_t>(m_top_filled);
+    sc.words[10] = static_cast<uint64_t>(m_top_ring_elem);
+    sc.words[11] = m_top_ring_empty ? 1ULL : 0ULL;
+    sc.words[12] = m_top_stale ? 1ULL : 0ULL;
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        sc.words[detail::kFDMTWidthWords[i]] = m_width_until[i];
+    }
+    sc.words[detail::kFDMTDirectNbitsWord] =
+        static_cast<uint64_t>(m_direct_nbits);
+}
+
 SizeType FDMTCudaEngine::history_state_size() const noexcept {
     if (skew_history()) {
         SizeType n = kSkewHistHeader;
@@ -359,8 +588,10 @@ void FDMTCudaEngine::save_history(std::span<float> out) const {
     }
     detail::write_fdmt_tree_history_header(out, m_hist_hash,
                                            m_hist_pos_base + m_next_pos);
-    rebuild_direct_history(nullptr);
-    rebuild_top_history(nullptr);
+    rebuild_direct_history(m_host.stream());
+    rebuild_top_history(m_host.stream());
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
+                              "FDMT::save_history");
     float* dst         = out.data() + detail::kFDMTHistHeader;
     const auto& level0 = next_level0_history();
     if (!level0.empty()) {
@@ -440,8 +671,10 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                                       "FDMT::load_history");
             off += b.size;
         }
-        m_chunk_pos       = pos;
-        m_next_pos        = pos;
+        m_chunk_pos = pos;
+        m_next_pos  = pos;
+        m_width_until.fill(0);
+        m_width_until[5]  = pos + wide_reach();
         m_is_initialized  = false;
         m_direct_stale    = false;
         m_top_stale       = false;
@@ -471,7 +704,9 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
                     : (pos + static_cast<uint64_t>(m_direct->window) +
                        static_cast<uint64_t>(m_chunk));
         if (m_top) {
-            m_top_filled = static_cast<SizeType>(m_top->max_ring);
+            m_top_filled     = static_cast<SizeType>(m_top->max_ring);
+            m_top_ring_elem  = Elem::kF32;
+            m_top_ring_empty = false;
         }
         return;
     }
@@ -479,7 +714,19 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
         detail::check_fdmt_tree_history_header(in, m_hist_hash);
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
-    m_hist_pos_base  = pos_base;
+    m_hist_pos_base = pos_base;
+    if (m_direct && !m_direct->nonpacked_flag.empty()) {
+        const int flag_val = 0;
+        gpu_utils::check_gpu_call(
+            cudaMemcpy(
+                thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()),
+                &flag_val, sizeof(int), cudaMemcpyHostToDevice),
+            "FDMT::load_history");
+    }
+    m_width_until.fill(0);
+    if (!in.empty()) {
+        m_width_until[5] = wide_reach();
+    }
     const float* src = in.data() + detail::kFDMTHistHeader;
     auto& level0     = next_level0_history();
     if (!level0.empty()) {
@@ -511,10 +758,13 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     m_is_initialized           = false;
     m_direct_filled            = 0;
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
     m_top_filled               = 0;
+    m_top_ring_elem            = Elem::kF32;
+    m_top_ring_empty           = true;
     m_top_stale                = false;
 }
 
@@ -572,31 +822,26 @@ FDMTCudaEngine::skew_hist_buffers() const {
 }
 
 uint64_t FDMTCudaEngine::skew_layout_hash() const {
-    uint64_t h     = 1469598103934665603ULL;
-    const auto mix = [&](uint64_t x) {
-        for (int i = 0; i < 8; ++i) {
-            h = (h ^ ((x >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-        }
-    };
-    mix(m_hist_hash);
-    mix(m_plan.get_nchans());
+    detail::BeamLayoutHasher h{1469598103934665603ULL};
+    h.mix_u64(m_hist_hash);
+    h.mix_u64(m_plan.get_nchans());
     if (const double cd = m_plan.get_chan_dm(); cd != 0.0) {
-        mix(std::bit_cast<uint64_t>(cd));
+        h.mix_u64(std::bit_cast<uint64_t>(cd));
     }
-    mix(m_use_box_smearing ? 1ULL : 0ULL);
-    mix(m_nbeams);
-    mix(m_chunk);
-    mix(m_direct->levels);
-    mix(static_cast<uint64_t>(m_direct->win_ring_size));
-    mix(m_direct->chan_ring_hash);
-    mix(m_top ? m_top->level : 0);
-    mix((m_top && m_top->windowed) ? 1ULL : 0ULL);
-    mix(m_top ? static_cast<uint64_t>(m_top->ring_size) : 0);
-    mix(m_top ? m_top->ring_len_hash : 0);
+    h.mix_u64(m_use_box_smearing ? 1ULL : 0ULL);
+    h.mix_u64(m_nbeams);
+    h.mix_u64(m_chunk);
+    h.mix_u64(m_direct->levels);
+    h.mix_u64(static_cast<uint64_t>(m_direct->win_ring_size));
+    h.mix_u64(m_direct->chan_ring_hash);
+    h.mix_u64(m_top ? m_top->level : 0);
+    h.mix_u64((m_top && m_top->windowed) ? 1ULL : 0ULL);
+    h.mix_u64(m_top ? static_cast<uint64_t>(m_top->ring_size) : 0);
+    h.mix_u64(m_top ? m_top->ring_len_hash : 0);
     for (const auto& b : skew_hist_buffers()) {
-        mix(b.size);
+        h.mix_u64(b.size);
     }
-    return h;
+    return h.h;
 }
 
 void FDMTCudaEngine::save_skew_history_d(float* dst,
@@ -656,8 +901,10 @@ void FDMTCudaEngine::load_skew_history_d(const float* src,
             "FDMT::load_history");
         off += b.size;
     }
-    m_chunk_pos      = pos;
-    m_next_pos       = pos;
+    m_chunk_pos = pos;
+    m_next_pos  = pos;
+    m_width_until.fill(0);
+    m_width_until[5] = pos + wide_reach();
     m_is_initialized = false;
     m_direct_stale   = false;
     m_top_stale      = false;
@@ -756,7 +1003,18 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
         src += detail::kFDMTHistHeader;
     }
     m_hist_pos_base = pos_base;
-    auto& level0    = next_level0_history();
+    if (m_direct && !m_direct->nonpacked_flag.empty()) {
+        gpu_utils::check_gpu_call(
+            cudaMemsetAsync(
+                thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()), 0,
+                sizeof(int), stream),
+            "FDMT::load_history");
+    }
+    m_width_until.fill(0);
+    if (history_state_size() != 0) {
+        m_width_until[5] = wide_reach();
+    }
+    auto& level0 = next_level0_history();
     if (!level0.empty()) {
         gpu_utils::check_gpu_call(
             cudaMemcpyAsync(thrust::raw_pointer_cast(level0.data()), src,
@@ -789,10 +1047,13 @@ void FDMTCudaEngine::load_history_d(const float* src, cudaStream_t stream) {
     // (from the loaded histories) until the window has refilled.
     m_direct_filled            = 0;
     m_direct_stale             = false;
+    m_direct_nbits             = 0;
     m_direct_f32_until         = 0;
     m_direct_f32_dirty         = false;
     m_direct_f32_has_nonpacked = false;
     m_top_filled               = 0;
+    m_top_ring_elem            = Elem::kF32;
+    m_top_ring_empty           = true;
     m_top_stale                = false;
 }
 

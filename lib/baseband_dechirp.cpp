@@ -1,15 +1,12 @@
 #include "dmt/algorithms/baseband_dechirp.hpp"
 
 #include <algorithm>
-#include <complex>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -36,33 +33,6 @@ make_dechirp_engine(const detail::BasebandDechirpGeometry& geom,
     }
 #endif
     detail::throw_unavailable("BasebandDechirp", cfg.exec.backend);
-}
-
-template <typename DataType>
-std::span<const uint8_t> as_bytes_view(std::span<const DataType> s) {
-    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
-}
-
-template <typename DataType>
-DeviceSpan<const uint8_t> as_bytes_view(DeviceSpan<const DataType> s) {
-    DeviceSpan<const uint8_t> out;
-    out.handle      = s.handle;
-    out.byte_offset = s.byte_offset;
-    out.count       = s.count * sizeof(DataType);
-    out.device      = s.device;
-    return out;
-}
-
-template <typename DataType>
-void check_input_type(const BasebandFormat& format) {
-    constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
-    const bool want_float   = format.nbits == 32;
-    if (kIsFloat != want_float) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandDechirp: BasebandFormat nbits={} takes {} input",
-            format.nbits,
-            want_float ? "std::complex<float>" : "byte (char, int8, uint8)"));
-    }
 }
 
 } // namespace
@@ -208,6 +178,12 @@ BasebandDechirp::estimate_memory(const BasebandDechirpConfig& config,
     return probe.m_engine->memory_usage();
 }
 
+BasebandDechirpMemoryUsage
+BasebandDechirp::estimate_minimum_memory(const BasebandDechirpConfig& config,
+                                         Exec exec) {
+    return estimate_memory(config, exec);
+}
+
 std::string BasebandDechirp::summary() const {
     const auto& g         = m_impl->m_geom;
     const auto m          = get_memory_usage();
@@ -227,8 +203,9 @@ std::string BasebandDechirp::summary() const {
 template <BasebandDataType DataType>
 void BasebandDechirp::execute(std::span<const DataType> data_in,
                               std::span<ComplexType> out) const {
-    check_input_type<DataType>(m_impl->m_geom.config.format);
-    const std::span<const uint8_t> one = as_bytes_view(data_in);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandDechirp");
+    const std::span<const uint8_t> one = utils::as_baseband_bytes(data_in);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&one, 1), out);
 }
@@ -236,11 +213,12 @@ void BasebandDechirp::execute(std::span<const DataType> data_in,
 template <BasebandDataType DataType>
 void BasebandDechirp::execute(std::span<const std::span<const DataType>> groups,
                               std::span<ComplexType> out) const {
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandDechirp");
     std::vector<std::span<const uint8_t>> raw;
     raw.reserve(groups.size());
     for (const auto& s : groups) {
-        raw.push_back(as_bytes_view(s));
+        raw.push_back(utils::as_baseband_bytes(s));
     }
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(raw, out);
@@ -250,12 +228,14 @@ template <BasebandDataType DataType>
 void BasebandDechirp::execute(DeviceSpan<const DataType> d_data_in,
                               DeviceSpan<ComplexType> d_out,
                               Stream stream) const {
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandDechirp");
     detail::check_device(d_data_in.device, backend(), device(),
                          "BasebandDechirp::execute input");
     detail::check_device(d_out.device, backend(), device(),
                          "BasebandDechirp::execute output");
-    const DeviceSpan<const uint8_t> one = as_bytes_view(d_data_in);
+    const DeviceSpan<const uint8_t> one =
+        utils::as_baseband_bytes(d_data_in, "BasebandDechirp");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(std::span(&one, 1), d_out, stream);
 }
@@ -265,7 +245,8 @@ void BasebandDechirp::execute(
     std::span<const DeviceSpan<const DataType>> d_groups,
     DeviceSpan<ComplexType> d_out,
     Stream stream) const {
-    check_input_type<DataType>(m_impl->m_geom.config.format);
+    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
+                                               "BasebandDechirp");
     detail::check_device(d_out.device, backend(), device(),
                          "BasebandDechirp::execute output");
     std::vector<DeviceSpan<const uint8_t>> raw;
@@ -273,7 +254,7 @@ void BasebandDechirp::execute(
     for (const auto& s : d_groups) {
         detail::check_device(s.device, backend(), device(),
                              "BasebandDechirp::execute input");
-        raw.push_back(as_bytes_view(s));
+        raw.push_back(utils::as_baseband_bytes(s, "BasebandDechirp"));
     }
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(raw, d_out, stream);

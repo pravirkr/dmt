@@ -37,6 +37,11 @@ struct FDMTSearchInput {
     /// state + b * beam_stride (beam_stride 0 for a single-beam buffer).
     SizeType beam_begin = 0;
     SizeType beam_count = SIZE_MAX;
+    /// Rows [row_begin, row_begin + row_count) of the level are present when
+    /// materialized_root is set; row r is at state + (r - row_begin) *
+    /// row_stride.
+    SizeType row_begin = 0;
+    SizeType row_count = SIZE_MAX;
     Stream stream;
     const uint64_t* integer_state        = nullptr;
     const uint64_t* integer_prev_state   = nullptr;
@@ -58,6 +63,9 @@ struct FDMTSearchInput {
     /// Lead-in filter (CohFDMTBoxcar): candidates with peak_sample < emit_from
     /// are ignored before per-DM and block quotas and detection counts.
     uint64_t emit_from = 0;
+    /// When >= 0, caller already runs a coarse beam-parallel OpenMP loop on
+    /// CPU; the sink runs serially using this preallocated scratch slot.
+    int scratch_slot = -1;
 };
 
 /// Clamps `in` (one row's or every row's samples, after lagged_row_input) to

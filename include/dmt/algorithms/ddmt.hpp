@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -19,18 +20,22 @@
 
 namespace dmt::algorithms {
 
+/// Default memory budget for DDMT and SDMT (10 GiB; 0 = unlimited), matching
+/// kFDMTDefaultMaxMemory across all budgeted engines.
+inline constexpr SizeType kDDMTDefaultMaxMemory = SizeType{10} << 30;
+
 /**
  * @brief Memory a DDMT or SDMT instance holds, in bytes: host memory on the
  * CPU backend, device memory on a GPU backend (`pinned` apart). Plan tables
  * and history are made at construction; on a GPU the staging of
  * host-memory and time-major calls is made by the first such call and
  * kept. Not counted: the caller's input and output and per-call
- * temporaries (on the CPU, the transposed copy of a time-major block and
- * the per-thread windows).
+ * temporaries (on the CPU, the transposed copy of a time-major block;
+ * per-thread scratch windows are counted in `plan`).
  */
 struct DDMTMemoryUsage {
     SizeType plan{0};    ///< Delay tables and (SDMT) shared-sum programs
-    SizeType history{0}; ///< Streaming history (two copies)
+    SizeType history{0}; ///< Streaming history
     SizeType staging{0}; ///< GPU: device buffers of the calls made (host-call
                          ///< input/output double buffers, time-major transpose)
     SizeType pinned{0};  ///< GPU: pinned host buffers of host-memory calls
@@ -61,6 +66,13 @@ struct DDMTMemoryEstimate {
     /// GPU, packed plans: staging that device-memory execute_time_major()
     /// calls of that length add.
     SizeType device_time_major_staging{0};
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU: device bytes lazily allocated on first host/pinned BeamState swap
+    /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
+    SizeType beam_swap_slots_bytes{0};
+    /// Selected compute path (same string as DDMT::selected_path()).
+    std::string selected_path;
 };
 
 /**
@@ -128,7 +140,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine with an explicit DM trial array.
@@ -154,7 +167,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine with an optimal Lina Levin DM grid.
@@ -181,7 +195,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Constructs a DDMT engine directly from a pre-configured
@@ -191,8 +206,9 @@ public:
      * @param nbeams Number of batched beams.
      */
     explicit DDMT(const plans::DDMTPlan& plan,
-                  Exec exec       = {},
-                  SizeType nbeams = 1);
+                  Exec exec                 = {},
+                  SizeType nbeams           = 1,
+                  SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
     /**
      * @brief Memory a DDMT built from @p plan with these arguments holds,
@@ -204,14 +220,27 @@ public:
      * kind; the host paths share their input and output buffers). It does
      * not depend on how warm the stream is. On the CPU it does not depend
      * on @p nsamps either. A GPU backend reads the device's limits but
-     * allocates nothing.
+     * allocates nothing. Throws MemoryBudgetError when @p max_memory_bytes
+     * is positive and exceeded.
      */
     [[nodiscard]] static DDMTMemoryEstimate
     estimate_memory(const plans::DDMTPlan& plan,
                     SizeType nsamps,
-                    Exec exec          = {},
-                    SizeType nbeams    = 1,
-                    SizeType gulp_size = 0);
+                    Exec exec                 = {},
+                    SizeType nbeams           = 1,
+                    SizeType gulp_size        = 0,
+                    SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
+
+    /**
+     * @brief Memory of the smallest DDMT configuration that builds for these
+     * arguments (`usage.total()` is the minimum `max_memory_bytes` that
+     * succeeds; one byte less throws MemoryBudgetError).
+     */
+    [[nodiscard]] static DDMTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec       = {},
+                            SizeType nbeams = 1);
 
     virtual ~DDMT();
     DDMT(DDMT&&) noexcept;
@@ -221,6 +250,16 @@ public:
 
     /// @brief Read-only reference to underlying DDMT execution plan
     [[nodiscard]] const plans::DDMTPlan& get_plan() const noexcept;
+    /// @brief Largest integer sample delay of the plan (streaming warm-up
+    /// length)
+    [[nodiscard]] SizeType get_max_delay() const noexcept;
+    /// @brief Trial DM grid in pc/cm^3 (same as get_plan().get_dm_arr()).
+    [[nodiscard]] std::vector<float> get_dm_grid_final() const;
+    /// @brief Memory budget in bytes (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Execution path chosen for this instance (e.g. "direct",
+    /// "tiled_bitslice", "tiled_wide", "tiled_narrow", "shared_sums").
+    [[nodiscard]] std::string selected_path() const;
     /// @brief Number of beams batched per execute() call
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
@@ -331,24 +370,27 @@ public:
     /**
      * @brief Sets the chunk length, in input samples, that host-memory
      * execute() calls on a GPU backend stream through the device (pinned
-     * staging, overlapped copy/kernel/copy). Larger chunks use more pinned
-     * and device memory (about nbeams * ndm * gulp_size output values per
-     * buffer, double buffered). 0 restores the default (65536). Results do
-     * not depend on it. The CPU backend stores it but does not use it.
+     * staging, overlapped copy/kernel/copy). Host staging uses double-buffered
+     * slabs of up to 64 MiB (at least one beam), outside `max_memory_bytes`.
+     * 0 restores the automatic gulp (default 65536, shortened to fit
+     * `max_memory_bytes` where it can); an explicit nonzero value is used as
+     * given. Results do not depend on it. The CPU backend stores it but does
+     * not use it.
      */
     void set_gulp_size(SizeType gulp_size);
     /// @brief Current host-path chunk length in input samples.
     [[nodiscard]] SizeType get_gulp_size() const noexcept;
 
-    /// @brief Size of a fully-warmed-up history state: in floats (nbeams *
-    /// nchans * max_delay) when nbits == 32, or in bytes (nbeams * nchans *
-    /// packed_row_bytes(max_delay, nbits)) when nbits is a packed width.
+    /// @brief Size of a saved history snapshot (header + payload): in floats
+    /// (16 + nbeams * nchans * max_delay) when nbits == 32, or in bytes
+    /// (64 + nbeams * nchans * padded_row_bytes) when nbits is a packed width.
     [[nodiscard]] SizeType history_state_size() const noexcept;
 
     // Errors: every execute()/save_history()/load_history() overload throws
-    // std::invalid_argument for the wrong overload (float vs packed nbits) or
-    // a buffer size mismatch; save_history() throws std::logic_error before
-    // the stream holds a full history (fewer than max-delay samples seen).
+    // std::invalid_argument for the wrong overload (float vs packed nbits),
+    // a buffer size mismatch, or an invalid/incompatible history header.
+    // save_history() works at any stream state (cold, partial warm-up, or
+    // warm).
 
     /// @brief Saves current float history state to caller-owned storage (nbits
     /// == 32)
@@ -371,6 +413,90 @@ public:
     void save_history(DeviceSpan<uint8_t> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
     void load_history(DeviceSpan<const uint8_t> d_in, Stream stream = {});
+
+    // ---- Swappable per-beam streaming state API (requires nbeams == 1) ----
+
+    /// @brief Persistent numeric payload bytes of one BeamState for this
+    /// engine.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// @brief Allocates a fresh zeroed BeamState (default: kHost on CPU,
+    /// kDevice on GPU). Requires get_nbeams() == 1.
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Allocates @p n distinct fresh BeamStates. Requires nbeams == 1.
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Restores a BeamState previously written by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// @brief Resets @p state to cold start (position 0, zero history).
+    void reset_history(BeamState& state);
+
+    /// @brief Output samples produced for @p state given @p input_nsamps.
+    [[nodiscard]] SizeType get_output_nsamps(const BeamState& state,
+                                             SizeType input_nsamps) const;
+
+    // Single-beam swappable execution (nbeams == 1).
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nsamps,
+                 std::span<int32_t> dmt,
+                 BeamState& state);
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nsamps,
+                            std::span<int32_t> dmt,
+                            BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nsamps,
+                 DeviceSpan<int32_t> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<int32_t> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    // Batched swappable execution over N independent BeamStates (async 2-slot
+    // H2D/D2H overlap on GPU for kPinnedHost/kHost states).
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nsamps,
+                       std::span<int32_t> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nsamps,
+                                  std::span<int32_t> dmts,
+                                  std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nsamps,
+                       DeviceSpan<int32_t> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nsamps,
+                             DeviceSpan<int32_t> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
     template <typename Alloc1 = std::allocator<float>,
               typename Alloc2 = std::allocator<float>>
@@ -425,14 +551,16 @@ protected:
     DDMT(const plans::DDMTPlan& plan,
          Exec exec,
          SizeType nbeams,
-         EngineKind kind);
+         EngineKind kind,
+         SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
     [[nodiscard]] static DDMTMemoryEstimate
     estimate_memory(const plans::DDMTPlan& plan,
                     SizeType nsamps,
                     Exec exec,
                     SizeType nbeams,
                     SizeType gulp_size,
-                    EngineKind kind);
+                    EngineKind kind,
+                    SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
 private:
     class Impl;

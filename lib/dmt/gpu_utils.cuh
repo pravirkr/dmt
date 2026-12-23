@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <source_location>
@@ -12,7 +14,6 @@
 #include <utility>
 
 #include <fmt/format.h>
-#include <thrust/complex.h>
 #include <thrust/device_vector.h>
 
 #include "dmt/gpu_compat.cuh"
@@ -62,55 +63,15 @@ public:
         cudaError_t code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_runtime_error(code, user_msg, loc)),
-          m_code(static_cast<int>(code)),
-          m_is_runtime(true),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
+        : std::runtime_error(format_runtime_error(code, user_msg, loc)) {}
 
     explicit GPUException(
         cufftResult code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_fft_error(code, user_msg, loc)),
-          m_code(static_cast<int>(code)),
-          m_is_runtime(false),
-          m_file(loc.file_name()),
-          m_line(loc.line()),
-          m_func(loc.function_name()),
-          m_user_msg(user_msg) {}
-
-    [[nodiscard]] constexpr int code() const noexcept { return m_code; }
-    [[nodiscard]] constexpr bool is_runtime_error() const noexcept {
-        return m_is_runtime;
-    }
-    [[nodiscard]] constexpr const char* file() const noexcept { return m_file; }
-    [[nodiscard]] constexpr uint32_t line() const noexcept { return m_line; }
-    [[nodiscard]] constexpr const char* function() const noexcept {
-        return m_func;
-    }
-    // Not constexpr: libstdc++ 11 (the GCC 11 floor) has no constexpr
-    // std::string, and nvcc host builds with it reject the conversion.
-    [[nodiscard]] std::string_view user_message() const noexcept {
-        return m_user_msg;
-    }
-    [[nodiscard]] std::string error_string() const {
-        return m_is_runtime
-                   ? cudaGetErrorString(static_cast<cudaError_t>(m_code))
-                   : std::string(
-                         fft_error_string(static_cast<cufftResult>(m_code)));
-    }
+        : std::runtime_error(format_fft_error(code, user_msg, loc)) {}
 
 private:
-    int m_code;
-    bool m_is_runtime;
-    const char* m_file;
-    uint32_t m_line;
-    const char* m_func;
-    std::string m_user_msg;
-
     static std::string format_runtime_error(cudaError_t code,
                                             std::string_view user_msg,
                                             const std::source_location& loc) {
@@ -399,52 +360,6 @@ inline void check_kernel_launch_params(
     check_limit(grid.z, props.maxGridSize[2], "Grid Z");
 }
 
-class DeviceWorkFence {
-public:
-    DeviceWorkFence() = default;
-    ~DeviceWorkFence() {
-        if (m_event != nullptr) {
-            cudaEventDestroy(m_event);
-        }
-    }
-    DeviceWorkFence(const DeviceWorkFence&)            = delete;
-    DeviceWorkFence& operator=(const DeviceWorkFence&) = delete;
-    DeviceWorkFence(DeviceWorkFence&&)                 = delete;
-    DeviceWorkFence& operator=(DeviceWorkFence&&)      = delete;
-
-    void mark(cudaStream_t stream) {
-        if (m_event == nullptr) {
-            check_gpu_call(
-                cudaEventCreateWithFlags(&m_event, cudaEventDisableTiming),
-                "DeviceWorkFence: event creation failed");
-        }
-        check_gpu_call(cudaEventRecord(m_event, stream),
-                       "DeviceWorkFence: event record failed");
-        m_pending = true;
-    }
-
-    /// Makes later work on @p stream wait for the marked work (no host
-    /// blocking).
-    void order(cudaStream_t stream) const {
-        if (m_pending) {
-            check_gpu_call(cudaStreamWaitEvent(stream, m_event, 0),
-                           "DeviceWorkFence: stream wait failed");
-        }
-    }
-
-    void wait() {
-        if (m_pending) {
-            check_gpu_call(cudaEventSynchronize(m_event),
-                           "DeviceWorkFence: waiting for device work failed");
-            m_pending = false;
-        }
-    }
-
-private:
-    cudaEvent_t m_event{nullptr};
-    bool m_pending{false};
-};
-
 inline void set_device(int device_id) {
     int device_count;
     check_gpu_call(cudaGetDeviceCount(&device_count),
@@ -475,7 +390,7 @@ public:
     }
 
     ScopedDevice(int device_id, NoThrowTag) noexcept {
-        if (cudaGetDevice(&m_previous) == cudaSuccess &&
+        if (device_id >= 0 && cudaGetDevice(&m_previous) == cudaSuccess &&
             device_id != m_previous &&
             cudaSetDevice(device_id) == cudaSuccess) {
             m_changed = true;
@@ -496,6 +411,55 @@ public:
 private:
     int m_previous{0};
     bool m_changed{false};
+};
+
+class DeviceWorkFence {
+public:
+    DeviceWorkFence() = default;
+    ~DeviceWorkFence() {
+        if (m_event != nullptr) {
+            const ScopedDevice dev(m_device_id, ScopedDevice::kNoThrow);
+            (void)cudaEventDestroy(m_event);
+        }
+    }
+    DeviceWorkFence(const DeviceWorkFence&)            = delete;
+    DeviceWorkFence& operator=(const DeviceWorkFence&) = delete;
+    DeviceWorkFence(DeviceWorkFence&&)                 = delete;
+    DeviceWorkFence& operator=(DeviceWorkFence&&)      = delete;
+
+    void mark(cudaStream_t stream) {
+        if (m_event == nullptr) {
+            (void)cudaGetDevice(&m_device_id);
+            check_gpu_call(
+                cudaEventCreateWithFlags(&m_event, cudaEventDisableTiming),
+                "DeviceWorkFence: event creation failed");
+        }
+        check_gpu_call(cudaEventRecord(m_event, stream),
+                       "DeviceWorkFence: event record failed");
+        m_pending = true;
+    }
+
+    /// Makes later work on @p stream wait for the marked work (no host
+    /// blocking).
+    void order(cudaStream_t stream) const {
+        if (m_pending) {
+            check_gpu_call(cudaStreamWaitEvent(stream, m_event, 0),
+                           "DeviceWorkFence: stream wait failed");
+        }
+    }
+
+    void wait() {
+        if (m_pending) {
+            check_gpu_call(cudaEventSynchronize(m_event),
+                           "DeviceWorkFence: waiting for device work failed");
+            m_pending = false;
+        }
+    }
+
+private:
+    cudaEvent_t m_event{nullptr};
+    int m_device_id{-1};
+    bool m_pending{false};
 };
 
 /// RAII guard around DeviceWorkFence: orders @p stream after prior marked work
@@ -532,5 +496,115 @@ private:
     DeviceWorkFence& m_fence;
     cudaStream_t m_stream;
     bool m_marked{false};
+};
+
+/// 4-slot event-ordered pinned-host ring for small asynchronous H2D metadata
+/// uploads (subband descriptors, masks, valid counts). Avoids implicit stream
+/// synchronization of pageable cudaMemcpyAsync without risking slot overwrite
+/// when callers queue several back-to-back device calls.
+template <typename T> class PinnedStage {
+public:
+    static constexpr std::size_t kSlots = 4;
+
+    explicit PinnedStage(int device_id = 0) noexcept : m_device_id(device_id) {}
+    ~PinnedStage() { release(); }
+    PinnedStage(const PinnedStage&)            = delete;
+    PinnedStage& operator=(const PinnedStage&) = delete;
+    PinnedStage(PinnedStage&&)                 = delete;
+    PinnedStage& operator=(PinnedStage&&)      = delete;
+
+    void upload(T* dst_device,
+                const T* src_host,
+                std::size_t count,
+                cudaStream_t stream,
+                std::string_view msg = "PinnedStage: upload failed") {
+        if (count == 0) {
+            return;
+        }
+        const ScopedDevice dev(m_device_id);
+        ensure_slot(count);
+        const std::size_t idx = m_next;
+        m_next                = (m_next + 1) % kSlots;
+        if (m_in_flight[idx]) {
+            check_gpu_call(cudaEventSynchronize(m_events[idx]), msg);
+            m_in_flight[idx] = false;
+        }
+        T* slot_ptr = m_ptr + (idx * m_slot_cap);
+        std::memcpy(slot_ptr, src_host, count * sizeof(T));
+        check_gpu_call(cudaMemcpyAsync(dst_device, slot_ptr, count * sizeof(T),
+                                       cudaMemcpyHostToDevice, stream),
+                       msg);
+        check_gpu_call(cudaEventRecord(m_events[idx], stream), msg);
+        m_in_flight[idx] = true;
+    }
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return m_ptr != nullptr ? kSlots * m_slot_cap * sizeof(T) : 0;
+    }
+
+private:
+    void ensure_slot(std::size_t count) {
+        if (m_ptr != nullptr && count <= m_slot_cap) {
+            return;
+        }
+        // Drain any in-flight copies before reallocating the ring.
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (m_in_flight[i]) {
+                check_gpu_call(cudaEventSynchronize(m_events[i]),
+                               "PinnedStage: sync failed");
+                m_in_flight[i] = false;
+            }
+        }
+        if (m_ptr != nullptr) {
+            (void)cudaFreeHost(m_ptr);
+            m_ptr      = nullptr;
+            m_slot_cap = 0;
+        }
+        const std::size_t cap   = std::max<std::size_t>(count, 1);
+        const std::size_t bytes = kSlots * cap * sizeof(T);
+        check_allocation(cudaHostAlloc(reinterpret_cast<void**>(&m_ptr), bytes,
+                                       cudaHostAllocDefault),
+                         bytes, "PinnedStage: host allocation");
+        m_slot_cap = cap;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (m_events[i] == nullptr) {
+                check_gpu_call(cudaEventCreateWithFlags(&m_events[i],
+                                                        cudaEventDisableTiming),
+                               "PinnedStage: event creation failed");
+            }
+        }
+    }
+
+    void release() noexcept {
+        bool has_events = false;
+        for (const auto e : m_events) {
+            has_events = has_events || (e != nullptr);
+        }
+        if (has_events || m_ptr != nullptr) {
+            const ScopedDevice dev(m_device_id, ScopedDevice::kNoThrow);
+            for (std::size_t i = 0; i < kSlots; ++i) {
+                if (m_in_flight[i] && m_events[i] != nullptr) {
+                    (void)cudaEventSynchronize(m_events[i]);
+                    m_in_flight[i] = false;
+                }
+                if (m_events[i] != nullptr) {
+                    (void)cudaEventDestroy(m_events[i]);
+                    m_events[i] = nullptr;
+                }
+            }
+            if (m_ptr != nullptr) {
+                (void)cudaFreeHost(m_ptr);
+                m_ptr      = nullptr;
+                m_slot_cap = 0;
+            }
+        }
+    }
+
+    int m_device_id{0};
+    T* m_ptr{nullptr};
+    std::size_t m_slot_cap{0};
+    std::size_t m_next{0};
+    std::array<cudaEvent_t, kSlots> m_events{};
+    std::array<bool, kSlots> m_in_flight{};
 };
 } // namespace dmt::gpu_utils

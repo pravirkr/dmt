@@ -29,8 +29,9 @@ The planner sorts custom grids and drops duplicates.
 ## Pass contiguous arrays with exact dtype
 
 The Python bindings require C-contiguous memory and exact dtype (`float32`,
-`uint8` for packed input, `complex64` for `pack_baseband`), raising `ValueError`
-rather than silently copying or casting (including `load_history()` and
+`uint8` for packed input, `complex64` for `pack_baseband`), raising `TypeError`
+for a wrong dtype and `ValueError` for a non-contiguous layout rather than
+silently copying or casting (including `load_history()` and
 in-place `dmt=` / `out=` buffers). Wrap strided slices such as
 `waterfall[:, :nsamps]` or `waterfall[::2, :]` in `.copy()` or
 `np.ascontiguousarray(...)` before `execute()`.
@@ -162,11 +163,16 @@ frequency, then `2**k - 1` staggered ones if `subband_depth >= k`.
   increase within a block and step back at the next one. This rectangular
   layout is deliberate; sort the rows, or search each block, where a single
   increasing DM axis is needed.
-- **Packed cold start with `skip_cold_prefix=False`.** Before the first
-  sample of a stream, packed input is padded with code 0 while float input
-  is padded with 0.0, so on packed input the cold windows (those reaching
-  before the stream's start) carry a bias of `-input_mean` per missing
-  sample. The default `skip_cold_prefix=True` never searches those windows.
+- **Packed cold start with `skip_cold_prefix=False`.** In `FDMTBoxcar`,
+  before the first sample of a stream, packed input is padded with code 0
+  while float input is padded with 0.0, so on packed input the cold windows
+  (those reaching before the stream's start) carry a bias of `-input_mean`
+  per missing sample. `FDMTFFTBoxcar` pads with 0.0 for packed input too.
+  The default `skip_cold_prefix=True` never searches those windows.
+- **`DDMTPlan` delays are lazy.** `DDMTPlan` evaluates delays on the fly
+  (`delay()`, `max_delay`) and only materializes `delay_table` on demand; both
+  `DDMT` and `SDMT` accept unsorted custom DM grids on CPU and GPU. See
+  [direct dedispersion](direct_dedispersion.md).
 - **32-bit indices on GPUs.** The GPU engines index a beam's waterfall,
   the search's tree history and a standalone FDMT's output with 32-bit
   offsets: blocks of more than about 2^31 / nchans samples per beam (about

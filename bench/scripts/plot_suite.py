@@ -66,29 +66,29 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "F_MAX": 1216.0,
         "TSAMP": 5.12e-4,
         "NCHANS": 512,
-        "LEVIN_TOL": 1.1,
-        "DM_MAX_REF": 2000.0,
-        "NDMS_REF": 1545,
-        "DM_MAX_SWEEP": [125.0, 250.0, 500.0, 1000.0, 2000.0],
+        "MAX_SNR_LOSS": 0.05,
+        "DM_MAX_REF": 3000.0,
+        "NDMS_REF": 2803,
+        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
     "cryopaf_lband": {
         "F_MIN": 1100.0,
         "F_MAX": 1714.0,
         "TSAMP": 455.6e-6,
         "NCHANS": 1152,
-        "LEVIN_TOL": 1.1,
-        "DM_MAX_REF": 2000.0,
-        "NDMS_REF": 1941,
-        "DM_MAX_SWEEP": [125.0, 250.0, 500.0, 1000.0, 2000.0],
+        "MAX_SNR_LOSS": 0.05,
+        "DM_MAX_REF": 3000.0,
+        "NDMS_REF": 4192,
+        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
     "parkes_uwl": {
         "F_MIN": 704.0,
         "F_MAX": 4032.0,
         "TSAMP": 64e-6,
         "NCHANS": 6656,
-        "LEVIN_TOL": 1.6,
+        "MAX_SNR_LOSS": 0.10,
         "DM_MAX_REF": 2000.0,
-        "NDMS_REF": 4749,
+        "NDMS_REF": 12002,
         "DM_MAX_SWEEP": [125.0, 250.0, 500.0, 1000.0, 2000.0],
     },
     "meerkat_lband": {
@@ -96,10 +96,20 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "F_MAX": 1712.0,
         "TSAMP": 612.48e-6,
         "NCHANS": 4096,
-        "LEVIN_TOL": 1.1,
-        "DM_MAX_REF": 2000.0,
-        "NDMS_REF": 4057,
-        "DM_MAX_SWEEP": [125.0, 250.0, 500.0, 1000.0, 2000.0],
+        "MAX_SNR_LOSS": 0.05,
+        "DM_MAX_REF": 3000.0,
+        "NDMS_REF": 9158,
+        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
+    },
+    "dsa_full": {
+        "F_MIN": 700.0,
+        "F_MAX": 2000.0,
+        "TSAMP": 1.0e-3,
+        "NCHANS": 10752,
+        "MAX_SNR_LOSS": 0.05,
+        "DM_MAX_REF": 3000.0,
+        "NDMS_REF": 11852,
+        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
 }
 F_MIN: float = CONFIGS["meerkat_lband"]["F_MIN"]
@@ -108,7 +118,7 @@ TSAMP: float = CONFIGS["meerkat_lband"]["TSAMP"]
 NSAMPS_REF = 32768
 NSAMPS_TICKS = [8192, 16384, 32768, 65536]
 NCHANS: int = CONFIGS["meerkat_lband"]["NCHANS"]
-LEVIN_TOL: float = CONFIGS["meerkat_lband"]["LEVIN_TOL"]
+MAX_SNR_LOSS: float = CONFIGS["meerkat_lband"]["MAX_SNR_LOSS"]
 DM_MAX_REF: float = CONFIGS["meerkat_lband"]["DM_MAX_REF"]
 NDMS_REF: int = CONFIGS["meerkat_lband"]["NDMS_REF"]
 DM_MAX_SWEEP: list[float] = CONFIGS["meerkat_lband"]["DM_MAX_SWEEP"]
@@ -255,7 +265,7 @@ def validate_geometry(path: Path, benchmark: dict[str, Any]) -> None:
         "f_min": F_MIN,
         "f_max": F_MAX,
         "tsamp": TSAMP,
-        "levin_tol": LEVIN_TOL,
+        "max_snr_loss": MAX_SNR_LOSS,
     }
     for field_name, expected in geometry.items():
         if field_name in benchmark and not np.isclose(
@@ -690,10 +700,19 @@ def throughput_figure(
 
 def ops_model(dm_max: float, nchans: int, nsamps: int = NSAMPS_REF) -> dict[str, float]:
     """Operations per output time sample (summed over DM trials)."""
-    from dmtlib import DDMTPlan, FDMTPlan  # noqa: PLC0415 - optional dependency
+    from dmtlib import FDMTPlan, generate_dm_grid  # noqa: PLC0415 - optional dependency
 
-    grid = DDMTPlan.generate_levin_dm_grid_piecewise(
-        0.0, dm_max, TSAMP, TSAMP, F_MIN, F_MAX, nchans, LEVIN_TOL
+    grid = generate_dm_grid(
+        F_MIN,
+        F_MAX,
+        nchans,
+        TSAMP,
+        0.0,
+        dm_max,
+        pulse_width=TSAMP,
+        max_snr_loss=MAX_SNR_LOSS,
+        piecewise=True,
+        box_smearing=True,
     )
     plan = FDMTPlan(F_MIN, F_MAX, nchans, nsamps, TSAMP, dm_grid=np.asarray(grid))
     ndms = plan.dmt_ndms
@@ -729,7 +748,9 @@ def ops_figure(theme: Theme) -> Figure:
         pow2_axis(ax, xs, xlabel)
         ax.set_yscale("log")
         ax.margins(x=0.3)
-    ax1.set_title(f"{NCHANS} channels, DM 0-{DM_MAX_SWEEP[0]:g} to 0-{DM_MAX_REF:g}")
+    ax1.set_title(
+        f"{NCHANS} channels, DM 0-{DM_MAX_SWEEP[0]:g} to 0-{DM_MAX_SWEEP[-1]:g}"
+    )
     ax2.set_title(f"DM 0-{DM_MAX_REF:g}, vary channels")
     ax1.set_ylabel("operations per output time sample")
     finish(
@@ -1232,11 +1253,12 @@ def main() -> None:
                 title="Time per block vs number of DM trials",
                 subtitle=f"{NCHANS} channels, {NSAMPS_REF} samples "
                 f"({NSAMPS_REF * TSAMP:.1f} s), DM 0-{DM_MAX_SWEEP[0]:g} to "
-                f"0-{DM_MAX_REF:g}, float32; {rt_note}",
+                f"0-{DM_MAX_SWEEP[-1]:g}, float32; {rt_note}",
             ),
             "throughput_nbits": throughput_figure(results, machines, theme),
-            "readme_highlight": highlight_figure(results, machines, theme),
         }
+        if args.config == "meerkat_lband":
+            figs["readme_highlight"] = highlight_figure(results, machines, theme)
         if not args.no_ops:
             try:
                 figs["ops_theory"] = ops_figure(theme)

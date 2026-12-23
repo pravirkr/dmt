@@ -67,8 +67,6 @@ namespace cuda = ::thrust::hip;
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin                                \
     hipDeviceAttributeSharedMemPerBlockOptin
-#define cudaDevAttrMaxSharedMemoryPerMultiprocessor                            \
-    hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
 #define cudaFuncAttributeMaxDynamicSharedMemorySize                            \
     hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
@@ -94,7 +92,6 @@ namespace cuda = ::thrust::hip;
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-#define cudaMemset2DAsync hipMemset2DAsync
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemcpy2D hipMemcpy2D
 #define cudaStreamCreate hipStreamCreate
@@ -110,6 +107,8 @@ namespace cuda = ::thrust::hip;
 #define cudaEventRecord hipEventRecord
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEventElapsedTime hipEventElapsedTime
+#define cudaLaunchHostFunc hipLaunchHostFunc
+#define CUDART_CB // calling convention of a host callback: none on HIP
 // HIP's C++ overload takes the kernel itself, as CUDA's does.
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor                          \
     hipOccupancyMaxActiveBlocksPerMultiprocessor
@@ -140,7 +139,6 @@ inline hipError_t func_get_attributes(hipFuncAttributes* attr, Kernel kernel) {
 #define cufftComplex hipfftComplex
 #define cufftCreate hipfftCreate
 #define cufftDestroy hipfftDestroy
-#define cufftMakePlanMany hipfftMakePlanMany
 #define cufftMakePlanMany64 hipfftMakePlanMany64
 #define cufftSetAutoAllocation hipfftSetAutoAllocation
 #define cufftSetWorkArea hipfftSetWorkArea
@@ -189,6 +187,8 @@ inline hipError_t func_get_attributes(hipFuncAttributes* attr, Kernel kernel) {
 // width argument keeps every shuffle inside its own 32-lane half; the
 // _sync forms are not used (older ROCm lacks them). Callers keep all lanes of
 // a logical warp converged at the shuffle.
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -197,6 +197,20 @@ inline constexpr int kLogicalWarp = 32;
 
 // Device code only: the header also reaches host translation units.
 #if defined(__CUDACC__) || defined(__HIPCC__)
+/// Bitwise IEEE-754 representation of a device double via volatile read,
+/// preventing -ffast-math / -ffinite-math-only folding of NaN/Inf checks.
+__device__ __forceinline__ uint64_t double_bits(double x) {
+    const volatile uint64_t bits = std::bit_cast<uint64_t>(x);
+    return bits;
+}
+
+/// Bitwise IEEE-754 float construction via volatile read (HIP -ffast-math
+/// sentinel safety).
+__device__ __forceinline__ float float_from_bits(uint32_t x) {
+    const volatile uint32_t bits = x;
+    return std::bit_cast<float>(static_cast<uint32_t>(bits));
+}
+
 /// Value of lane (lane - delta) of this logical warp (own value below delta).
 /// On HIP, 8-byte values move as two 32-bit shuffles: hip-clang's
 /// 64-bit __shfl overloads are ambiguous for `unsigned long` (LP64
@@ -234,6 +248,91 @@ template <typename T> __device__ __forceinline__ T shfl(T value, int src) {
     }
 #else
     return __shfl_sync(0xFFFFFFFFU, value, src);
+#endif
+}
+
+/// Value of lane (lane + delta) of this logical warp (own value above
+/// kLogicalWarp - 1 - delta).
+template <typename T>
+__device__ __forceinline__ T shfl_down(T value, unsigned delta) {
+#if defined(DMT_ENABLE_HIP)
+    if constexpr (sizeof(T) == 8 && std::is_integral_v<T>) {
+        const auto u  = static_cast<uint64_t>(value);
+        const auto lo = static_cast<uint64_t>(static_cast<uint32_t>(
+            __shfl_down(static_cast<uint32_t>(u), delta, kLogicalWarp)));
+        const auto hi = static_cast<uint64_t>(static_cast<uint32_t>(
+            __shfl_down(static_cast<uint32_t>(u >> 32U), delta, kLogicalWarp)));
+        return static_cast<T>((hi << 32U) | lo);
+    } else {
+        return __shfl_down(value, delta, kLogicalWarp);
+    }
+#else
+    return __shfl_down_sync(0xFFFFFFFFU, value, delta);
+#endif
+}
+
+/// Right funnel shift of (hi << 32 | lo) by `shift` bits (0 <= shift < 32).
+__device__ __forceinline__ uint32_t funnelshift_r(uint32_t lo,
+                                                  uint32_t hi,
+                                                  unsigned shift) {
+#if defined(__CUDA_ARCH__)
+    return __funnelshift_r(lo, hi, shift);
+#else
+    return shift == 0U ? lo : ((lo >> shift) | (hi << (32U - shift)));
+#endif
+}
+
+/// IEEE round-to-nearest-even float32 add/sub guarded against -use_fast_math
+/// and -ffast-math reassociation/contraction (required by Knuth TwoSum).
+__device__ __forceinline__ float fadd_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fadd_rn(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp reassociate(off) contract(off)
+    return a + b;
+#else
+    return a + b;
+#endif
+}
+
+__device__ __forceinline__ float fsub_rn(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fsub_rn(a, b);
+#elif defined(__HIP_DEVICE_COMPILE__)
+#pragma clang fp reassociate(off) contract(off)
+    return a - b;
+#else
+    return a - b;
+#endif
+}
+
+/// Directed-rounding device conversions (CUDA intrinsics with portable HIP
+/// fallbacks).
+__device__ __forceinline__ float ull2float_rn(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __ull2float_rn(x);
+#else
+    return static_cast<float>(x);
+#endif
+}
+
+__device__ __forceinline__ float ull2float_ru(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return __ull2float_ru(x);
+#else
+    const float f = static_cast<float>(x);
+    return (f < 18446744073709551616.0F && static_cast<uint64_t>(f) < x)
+               ? nextafterf(f, 3.402823466e38F)
+               : f;
+#endif
+}
+
+__device__ __forceinline__ float double2float_rd(double x) {
+#if defined(__CUDA_ARCH__)
+    return __double2float_rd(x);
+#else
+    const float f = static_cast<float>(x);
+    return (static_cast<double>(f) > x) ? nextafterf(f, -3.402823466e38F) : f;
 #endif
 }
 

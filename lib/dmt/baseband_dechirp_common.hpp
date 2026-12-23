@@ -207,6 +207,7 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
                                 ? std::vector<SizeType>{config.nsub}
                                 : config.subband_groups;
     SizeType sum          = 0;
+    SizeType total_in     = 0;
     for (const SizeType cnt : g.groups) {
         if (cnt == 0 || cnt > config.nsub - sum) {
             throw std::invalid_argument(
@@ -219,8 +220,14 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
         g.group_offset.push_back(sum);
         g.strides.push_back(
             utils::baseband_strides(config.format, block_nsamps, cnt));
-        g.input_bytes.push_back(
-            utils::baseband_block_bytes(config.format, block_nsamps, cnt));
+        const SizeType grp_bytes =
+            utils::baseband_block_bytes(config.format, block_nsamps, cnt);
+        if (grp_bytes > std::numeric_limits<SizeType>::max() - total_in) {
+            throw std::invalid_argument(
+                "BasebandDechirp: total input bytes overflow SizeType");
+        }
+        total_in += grp_bytes;
+        g.input_bytes.push_back(grp_bytes);
         sum += cnt;
     }
     if (sum != config.nsub) {
@@ -249,6 +256,8 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
     g.output_size   = dc_checked_mul(
         dc_checked_mul(config.nsub, output_nsamps, "output samples"), 2,
         "output polarisations");
+    static_cast<void>(
+        dc_checked_mul(g.output_size, sizeof(ComplexType), "output bytes"));
 
     // Per-subband centres (ascending), chirp coefficients, integer read offsets
     // and sub-sample alignment remainders r_s in [-0.5, 0.5] raw samples.

@@ -100,18 +100,13 @@ inline void check_packed(const dmt::Exec& exec) {
             FDMTFFTBoxcar p(plan, pcfg, true, exec, w.beams, true,
                             algorithms::kFDMTDefaultMaxMemory, mask);
             CHECK(p.get_config().input_nbits == w.nbits);
-            // Packed blocks are unpacked into a float block: on a GPU the
-            // search's own (its host-input staging) plus a packed copy, on
-            // the CPU (where the transform zeroes killed rows) a new one.
+            // Packed blocks are fused directly (`code - mean`) into the FFT
+            // fill without allocating an unpacked float32 copy of the block:
+            // packed staging is zero and budgeted memory never exceeds float32.
             const SizeType rows = w.beams * plan.get_nchans();
-            const SizeType row_bytes =
-                test::packed_row_bytes(plan.get_nsamps(), w.nbits);
-            const SizeType extra =
-                exec.backend != Backend::kCPU
-                    ? rows * row_bytes
-                    : rows * plan.get_nsamps() * sizeof(float);
-            CHECK(p.get_memory_usage().staging ==
-                  f.get_memory_usage().staging + extra);
+            CHECK(p.get_memory_usage().staging == 0);
+            CHECK(p.get_memory_usage().budgeted() <
+                  f.get_memory_usage().budgeted());
             const auto in =
                 packed_blocks(plan, 4, w.nbits, w.mean, w.sigma, w.beams);
             std::vector<RawCandidate> a;

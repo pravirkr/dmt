@@ -107,6 +107,8 @@ public:
         } else if (n > 0) {
             gpu_utils::check_gpu_call(cudaMemset(m_ptr, 0, n * sizeof(T)),
                                       "device memset failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device memset sync failed");
         }
     }
     /// Synchronous upload (set-up only).
@@ -121,6 +123,8 @@ public:
                                                  h.size_bytes(),
                                                  cudaMemcpyHostToDevice),
                                       "device upload failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device upload sync failed");
         }
     }
     /// Asynchronous upload on @p s (non-deferred scratch only).
@@ -168,9 +172,13 @@ public:
                                                  host.size() * sizeof(T),
                                                  cudaMemcpyHostToDevice),
                                       "device upload failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device upload sync failed");
         } else if (zero && n > 0) {
             gpu_utils::check_gpu_call(cudaMemset(m_ptr, 0, n * sizeof(T)),
                                       "device memset failed");
+            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
+                                      "device memset sync failed");
         }
     }
     void detach() noexcept override {
@@ -260,13 +268,39 @@ __device__ __forceinline__ float fixed_turn(unsigned long long s,
            2.3283064365386963e-10F;
 }
 
-/// exp(2 pi i frac(s * k / 2^64)), accurate (sincospi).
+/// exp(2 pi i frac(s * k / 2^64)) via exact integer quadrant peel + degree-7/8
+/// explicit-fmaf minimax polynomials on [-pi/4, pi/4]. Max complex error
+/// <= 1.34e-7, mean(|w|-1) <= 1e-9 across all 2^32 reduced phases (~4x better
+/// angle precision than int32->float sincospif and ~2.5x fewer instructions).
 __device__ __forceinline__ float2 phasor(unsigned long long s,
                                          unsigned long long k) {
-    float sn = 0.0F;
-    float cs = 0.0F;
-    sincospif(2.0F * fixed_turn(s, k), &sn, &cs);
-    return {cs, sn};
+    const unsigned long long p     = s * k;
+    const unsigned u               = static_cast<unsigned>(p >> 32U);
+    const unsigned q               = (u + 0x20000000U) >> 30U;
+    const int rem                  = static_cast<int>(u - (q << 30U));
+    constexpr float kTwoPiOver2_32 = 1.4629180792671596e-9F; // 2*pi / 2^32
+    const float x                  = static_cast<float>(rem) * kTwoPiOver2_32;
+    const float x2                 = x * x;
+    constexpr float s3             = -1.950727e-4F;
+    constexpr float s2             = 8.332161e-3F;
+    constexpr float s1             = -1.66666546e-1F;
+    const float sn     = fmaf(x * x2, fmaf(x2, fmaf(x2, s3, s2), s1), x);
+    constexpr float c4 = 2.4433157e-5F;
+    constexpr float c3 = -1.3887316e-3F;
+    constexpr float c2 = 4.16666457e-2F;
+    constexpr float c1 = -0.5F;
+    const float cs =
+        fmaf(x2, fmaf(x2, fmaf(x2, fmaf(x2, c4, c3), c2), c1), 1.0F);
+    const bool swap = (q & 1U) != 0U;
+    float re        = swap ? sn : cs;
+    float im        = swap ? cs : sn;
+    if (((q + 1U) & 2U) != 0U) {
+        re = -re;
+    }
+    if ((q & 2U) != 0U) {
+        im = -im;
+    }
+    return {re, im};
 }
 
 /// As phasor(), through the special-function unit (~4e-7 absolute on the
@@ -324,31 +358,42 @@ void hermitian_edges(T* spec,
 template <int NB>
 __global__ void kernel_unpack_time_major(const uint8_t* __restrict__ packed,
                                          float* __restrict__ out,
+                                         int nbeams,
                                          int nchans,
                                          int64_t nsamps,
                                          int64_t samp_bytes) {
     __shared__ float tile[32][33];
-    const auto beam = static_cast<int64_t>(blockIdx.z);
-    const auto t0   = static_cast<int64_t>(blockIdx.x) * 32;
-    const int c0    = static_cast<int>(blockIdx.y) * 32;
-    for (auto r = static_cast<int>(threadIdx.y); r < 32;
-         r += static_cast<int>(blockDim.y)) {
-        const auto t = t0 + r;
-        const int c  = c0 + static_cast<int>(threadIdx.x);
-        if (t < nsamps && c < nchans) {
-            const auto* row = packed + (((beam * nsamps) + t) * samp_bytes);
-            tile[r][threadIdx.x] =
-                static_cast<float>(bit_pack_utils::read_packed_sample<NB>(
-                    row, static_cast<SizeType>(c)));
-        }
-    }
-    __syncthreads();
-    for (auto r = static_cast<int>(threadIdx.y); r < 32;
-         r += static_cast<int>(blockDim.y)) {
-        const int c  = c0 + r;
-        const auto t = t0 + static_cast<int64_t>(threadIdx.x);
-        if (t < nsamps && c < nchans) {
-            out[(((beam * nchans) + c) * nsamps) + t] = tile[threadIdx.x][r];
+    const auto t0      = static_cast<int64_t>(blockIdx.x) * 32;
+    const int nc_tiles = (nchans + 31) / 32;
+    for (int beam = static_cast<int>(blockIdx.z); beam < nbeams;
+         beam += static_cast<int>(gridDim.z)) {
+        for (int cy = static_cast<int>(blockIdx.y); cy < nc_tiles;
+             cy += static_cast<int>(gridDim.y)) {
+            const int c0 = cy * 32;
+            __syncthreads();
+            for (auto r = static_cast<int>(threadIdx.y); r < 32;
+                 r += static_cast<int>(blockDim.y)) {
+                const auto t = t0 + r;
+                const int c  = c0 + static_cast<int>(threadIdx.x);
+                if (t < nsamps && c < nchans) {
+                    const auto* row =
+                        packed + (((static_cast<int64_t>(beam) * nsamps) + t) *
+                                  samp_bytes);
+                    tile[r][threadIdx.x] = static_cast<float>(
+                        bit_pack_utils::read_packed_sample<NB>(
+                            row, static_cast<SizeType>(c)));
+                }
+            }
+            __syncthreads();
+            for (auto r = static_cast<int>(threadIdx.y); r < 32;
+                 r += static_cast<int>(blockDim.y)) {
+                const int c  = c0 + r;
+                const auto t = t0 + static_cast<int64_t>(threadIdx.x);
+                if (t < nsamps && c < nchans) {
+                    out[(((static_cast<int64_t>(beam) * nchans) + c) * nsamps) +
+                        t] = tile[threadIdx.x][r];
+                }
+            }
         }
     }
 }
@@ -364,16 +409,16 @@ void launch_unpack_time_major(const uint8_t* packed,
         bit_pack_utils::packed_row_bytes(nchans, static_cast<SizeType>(NB)));
     const dim3 block(32, 8);
     const dim3 grid(static_cast<unsigned>((nsamps + 31) / 32),
-                    static_cast<unsigned>((nchans + 31) / 32),
-                    static_cast<unsigned>(nbeams));
+                    grid_y(static_cast<int64_t>((nchans + 31) / 32)),
+                    grid_y(static_cast<int64_t>(nbeams)));
     gpu_utils::check_kernel_launch_params(grid, block);
-    kernel_unpack_time_major<NB>
-        <<<grid, block, 0, s>>>(packed, out, static_cast<int>(nchans),
-                                static_cast<int64_t>(nsamps), samp_bytes);
+    kernel_unpack_time_major<NB><<<grid, block, 0, s>>>(
+        packed, out, static_cast<int>(nbeams), static_cast<int>(nchans),
+        static_cast<int64_t>(nsamps), samp_bytes);
 }
 
 /// dst row r, samples [o0, o0 + cnt) = time row r from sample skip (zero
-/// past n_fft for stepper views).
+/// past n_fft for stepper views); when `accumulate` is true, adds into dst.
 __global__ inline void kernel_trim(const float* __restrict__ time,
                                    float* __restrict__ dst,
                                    int64_t nrows,
@@ -381,16 +426,58 @@ __global__ inline void kernel_trim(const float* __restrict__ time,
                                    int64_t dst_len,
                                    int64_t o0,
                                    int64_t cnt,
-                                   int64_t skip) {
+                                   int64_t skip,
+                                   bool accumulate = false) {
     const auto t =
         (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
     if (t >= cnt) {
         return;
     }
     for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
-        const auto s = skip + t;
-        dst[(row * dst_len) + o0 + t] =
-            s < n_fft ? time[(row * n_fft) + s] : 0.0F;
+        const auto s    = skip + t;
+        const float val = s < n_fft ? time[(row * n_fft) + s] : 0.0F;
+        float& cell     = dst[(row * dst_len) + o0 + t];
+        cell            = accumulate ? (cell + val) : val;
+    }
+}
+
+/// Unwraps a circular ring history [nrows][ring_len] starting at `head` into
+/// chronological float32 order [nrows][ring_len], zeroing samples >= valid_len
+/// and killed channels (keep[row % nchans] == 0 when keep != nullptr).
+template <typename HistT = float>
+__global__ inline void kernel_unwrap_history(const HistT* __restrict__ ring,
+                                             const uint8_t* __restrict__ keep,
+                                             float* __restrict__ out,
+                                             int64_t nrows,
+                                             int64_t nchans,
+                                             int64_t ring_len,
+                                             int64_t head,
+                                             int64_t valid_len) {
+    const auto t =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (t >= ring_len) {
+        return;
+    }
+    const int64_t idx =
+        (t + head < ring_len) ? (t + head) : (t + head - ring_len);
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const bool alive = (keep == nullptr) || (keep[row % nchans] != 0);
+        out[(row * ring_len) + t] =
+            (alive && t < valid_len)
+                ? static_cast<float>(ring[(row * ring_len) + idx])
+                : 0.0F;
+    }
+}
+
+/// Converts chronological float32 history payload into compact HistT ring.
+template <typename HistT>
+__global__ inline void kernel_pack_history(const float* __restrict__ in,
+                                           HistT* __restrict__ out,
+                                           int64_t n) {
+    const auto i =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (i < n) {
+        out[i] = static_cast<HistT>(in[i]);
     }
 }
 

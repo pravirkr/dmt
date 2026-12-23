@@ -10,12 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cfloat>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
-#include <string_view>
 #include <type_traits>
 
 #include "dmt/common/types.hpp"
@@ -179,15 +176,6 @@ struct ScalarBackend {
     cmpge_mask_i32(VecI a, VecI b) noexcept {
         return a >= b ? 1U : 0U;
     }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF
-    cvt_u32_to_f32(VecI v) noexcept {
-        return static_cast<float>(static_cast<uint32_t>(v));
-    }
-
-    static DMT_KADANE_INLINE void
-    transpose_f32(std::array<VecF, kSimdLanes>& /*r*/) noexcept {}
-    static DMT_KADANE_INLINE void
-    transpose_i32(std::array<VecI, kSimdLanes>& /*r*/) noexcept {}
 
     [[nodiscard]] static DMT_KADANE_INLINE std::array<VecF, kSimdLanes>
     load_transpose_f32(const float* const* row_ptrs,
@@ -470,19 +458,6 @@ struct Avx512fBackend {
     cmpge_mask_i32(VecI a, VecI b) noexcept {
         return static_cast<uint32_t>(_mm512_cmpge_epi32_mask(a, b));
     }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF
-    cvt_u32_to_f32(VecI v) noexcept {
-        return _mm512_cvtepu32_ps(v);
-    }
-
-    static DMT_KADANE_INLINE void
-    transpose_f32(std::array<VecF, kSimdLanes>& r) noexcept {
-        transpose_16x16_f32(r);
-    }
-    static DMT_KADANE_INLINE void
-    transpose_i32(std::array<VecI, kSimdLanes>& r) noexcept {
-        transpose_16x16_i32(r);
-    }
 
     [[nodiscard]] static DMT_KADANE_INLINE std::array<VecF, kSimdLanes>
     load_transpose_f32(const float* const* row_ptrs,
@@ -721,24 +696,6 @@ struct Avx2Backend {
         const __m256i ge = _mm256_cmpeq_epi32(_mm256_max_epi32(a, b), a);
         return static_cast<uint32_t>(
             _mm256_movemask_ps(_mm256_castsi256_ps(ge)));
-    }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF
-    cvt_u32_to_f32(VecI v) noexcept {
-        const __m256 pos = _mm256_cvtepi32_ps(v);
-        const __m256i q  = _mm256_or_si256(
-            _mm256_srli_epi32(v, 1), _mm256_and_si256(v, _mm256_set1_epi32(1)));
-        const __m256 half = _mm256_cvtepi32_ps(q);
-        const __m256 neg  = _mm256_add_ps(half, half);
-        return _mm256_blendv_ps(pos, neg, _mm256_castsi256_ps(v));
-    }
-
-    static DMT_KADANE_INLINE void
-    transpose_f32(std::array<VecF, kSimdLanes>& r) noexcept {
-        transpose_8x8_f32(r);
-    }
-    static DMT_KADANE_INLINE void
-    transpose_i32(std::array<VecI, kSimdLanes>& r) noexcept {
-        transpose_8x8_i32(r);
     }
 
     [[nodiscard]] static DMT_KADANE_INLINE std::array<VecF, kSimdLanes>
@@ -1006,19 +963,6 @@ struct NeonBackend {
     cmpge_mask_i32(VecI a, VecI b) noexcept {
         return detail::neon_movemask_u32(vcgeq_s32(a, b));
     }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF
-    cvt_u32_to_f32(VecI v) noexcept {
-        return vcvtq_f32_u32(vreinterpretq_u32_s32(v));
-    }
-
-    static DMT_KADANE_INLINE void
-    transpose_f32(std::array<VecF, kSimdLanes>& r) noexcept {
-        transpose_4x4_f32(r);
-    }
-    static DMT_KADANE_INLINE void
-    transpose_i32(std::array<VecI, kSimdLanes>& r) noexcept {
-        transpose_4x4_i32(r);
-    }
 
     [[nodiscard]] static DMT_KADANE_INLINE std::array<VecF, kSimdLanes>
     load_transpose_f32(const float* const* row_ptrs,
@@ -1118,26 +1062,6 @@ DMT_KADANE_INLINE void transpose_block_i32(const int32_t* const* row_ptrs,
             : Backend::load_transpose_tail_i32(row_ptrs, t_offset, valid_cols);
     for (SizeType s = 0; s < kLanes; ++s) {
         Backend::storeu_i32(dst_sample_major + (s * kLanes), cols[s]);
-    }
-}
-
-/// Vectorized unsigned 32-bit integer to IEEE-754 float32 conversion.
-template <typename Backend = NativeBackend>
-inline void convert_u32_to_f32(const uint32_t* __restrict__ src,
-                               float* __restrict__ dst,
-                               SizeType count) noexcept {
-    constexpr SizeType kLanes = Backend::kSimdLanes;
-    SizeType i                = 0;
-    for (; i + kLanes <= count; i += kLanes) {
-        const auto vi =
-            Backend::loadu_i32(reinterpret_cast<const int32_t*>(src + i));
-        Backend::storeu_f32(dst + i, Backend::cvt_u32_to_f32(vi));
-    }
-    // Tail as an offset count: GCC 12 otherwise derives a bogus 2^62 trip
-    // count once `count` is a known multiple of kLanes.
-    const SizeType rem = count - i;
-    for (SizeType j = 0; j < rem; ++j) {
-        dst[i + j] = static_cast<float>(src[i + j]);
     }
 }
 
@@ -1345,24 +1269,49 @@ scan_gate_batch_f32(SizeType n_rows,
     }
 
     // Zero-overhead unmasked fast loop across full `L x L` blocks.
-    for (; t + kLanes <= tile_len; t += kLanes) {
+    // For K >= 2 with multiple row groups, run `g` outer to halve persistent
+    // SIMD state registers (18 -> 9 at K=3) and prevent AVX2/AVX-512 spills.
+    if constexpr (K >= 2 && kGroups > 1) {
+        const SizeType t_start = t;
         for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols =
-                Backend::load_transpose_f32(ptrs.data() + (g * kLanes), t);
-            for (SizeType s = 0; s < kLanes; ++s) {
-                step_unmasked(g, cols[s]);
+            SizeType tg = t_start;
+            for (; tg + kLanes <= tile_len; tg += kLanes) {
+                const auto cols =
+                    Backend::load_transpose_f32(ptrs.data() + (g * kLanes), tg);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+            if (tg < tile_len) {
+                const SizeType t_rem = tile_len - tg;
+                const auto cols      = Backend::load_transpose_tail_f32(
+                    ptrs.data() + (g * kLanes), tg, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
-    }
+        t = tile_len;
+    } else {
+        for (; t + kLanes <= tile_len; t += kLanes) {
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols =
+                    Backend::load_transpose_f32(ptrs.data() + (g * kLanes), t);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+        }
 
-    // Safe masked tail (`1 <= t_rem < L`).
-    if (t < tile_len) {
-        const SizeType t_rem = tile_len - t;
-        for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols = Backend::load_transpose_tail_f32(
-                ptrs.data() + (g * kLanes), t, t_rem);
-            for (SizeType s = 0; s < t_rem; ++s) {
-                step_unmasked(g, cols[s]);
+        // Safe masked tail (`1 <= t_rem < L`).
+        if (t < tile_len) {
+            const SizeType t_rem = tile_len - t;
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols = Backend::load_transpose_tail_f32(
+                    ptrs.data() + (g * kLanes), t, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
     }
@@ -1535,23 +1484,46 @@ scan_gate_batch_i32(SizeType n_rows,
         }
     }
 
-    for (; t + kLanes <= tile_len; t += kLanes) {
+    if constexpr (K >= 2 && kGroups > 1) {
+        const SizeType t_start = t;
         for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols =
-                Backend::load_transpose_i32(ptrs.data() + (g * kLanes), t);
-            for (SizeType s = 0; s < kLanes; ++s) {
-                step_unmasked(g, cols[s]);
+            SizeType tg = t_start;
+            for (; tg + kLanes <= tile_len; tg += kLanes) {
+                const auto cols =
+                    Backend::load_transpose_i32(ptrs.data() + (g * kLanes), tg);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+            if (tg < tile_len) {
+                const SizeType t_rem = tile_len - tg;
+                const auto cols      = Backend::load_transpose_tail_i32(
+                    ptrs.data() + (g * kLanes), tg, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
-    }
+        t = tile_len;
+    } else {
+        for (; t + kLanes <= tile_len; t += kLanes) {
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols =
+                    Backend::load_transpose_i32(ptrs.data() + (g * kLanes), t);
+                for (SizeType s = 0; s < kLanes; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
+            }
+        }
 
-    if (t < tile_len) {
-        const SizeType t_rem = tile_len - t;
-        for (SizeType g = 0; g < kGroups; ++g) {
-            const auto cols = Backend::load_transpose_tail_i32(
-                ptrs.data() + (g * kLanes), t, t_rem);
-            for (SizeType s = 0; s < t_rem; ++s) {
-                step_unmasked(g, cols[s]);
+        if (t < tile_len) {
+            const SizeType t_rem = tile_len - t;
+            for (SizeType g = 0; g < kGroups; ++g) {
+                const auto cols = Backend::load_transpose_tail_i32(
+                    ptrs.data() + (g * kLanes), t, t_rem);
+                for (SizeType s = 0; s < t_rem; ++s) {
+                    step_unmasked(g, cols[s]);
+                }
             }
         }
     }
@@ -1822,100 +1794,6 @@ scan_gate_tile_i32(const KadaneGatePlan& plan,
         plan.icut.data() + row_offset, plan.row_stride, state_c, state_stride,
         first_valid_t, lag_max_in, lag_stride, tile_max_out, max_out_stride);
 }
-
-namespace scalar {
-
-template <SizeType K>
-[[nodiscard]] inline uint32_t
-scan_gate_tile_f32(SizeType n_rows,
-                   SizeType tile_len,
-                   const float* const* row_ptrs,
-                   const float* bias,
-                   SizeType bias_stride,
-                   const float* cut,
-                   SizeType cut_stride,
-                   float* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const float* lag_max_in       = nullptr,
-                   SizeType lag_stride           = 0,
-                   float* tile_max_out           = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    return dmt::kadane::scan_gate_tile_f32<K, ScalarBackend>(
-        n_rows, tile_len, row_ptrs, bias, bias_stride, cut, cut_stride, state_c,
-        state_stride, first_valid_t, lag_max_in, lag_stride, tile_max_out,
-        max_out_stride);
-}
-
-[[nodiscard]] inline uint32_t
-scan_gate_tile_f32(SizeType num_buckets,
-                   SizeType n_rows,
-                   SizeType tile_len,
-                   const float* const* row_ptrs,
-                   const float* bias,
-                   SizeType bias_stride,
-                   const float* cut,
-                   SizeType cut_stride,
-                   float* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const float* lag_max_in       = nullptr,
-                   SizeType lag_stride           = 0,
-                   float* tile_max_out           = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    return dmt::kadane::scan_gate_tile_f32<ScalarBackend>(
-        num_buckets, n_rows, tile_len, row_ptrs, bias, bias_stride, cut,
-        cut_stride, state_c, state_stride, first_valid_t, lag_max_in,
-        lag_stride, tile_max_out, max_out_stride);
-}
-
-template <SizeType K>
-[[nodiscard]] inline uint32_t
-scan_gate_tile_i32(SizeType n_rows,
-                   SizeType tile_len,
-                   const uint32_t* const* row_ptrs,
-                   uint8_t int_shift,
-                   const int32_t* ibias,
-                   SizeType ibias_stride,
-                   const int32_t* icut,
-                   SizeType icut_stride,
-                   int32_t* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const int32_t* lag_max_in     = nullptr,
-                   SizeType lag_stride           = 0,
-                   int32_t* tile_max_out         = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    return dmt::kadane::scan_gate_tile_i32<K, ScalarBackend>(
-        n_rows, tile_len, row_ptrs, int_shift, ibias, ibias_stride, icut,
-        icut_stride, state_c, state_stride, first_valid_t, lag_max_in,
-        lag_stride, tile_max_out, max_out_stride);
-}
-
-[[nodiscard]] inline uint32_t
-scan_gate_tile_i32(SizeType num_buckets,
-                   SizeType n_rows,
-                   SizeType tile_len,
-                   const uint32_t* const* row_ptrs,
-                   uint8_t int_shift,
-                   const int32_t* ibias,
-                   SizeType ibias_stride,
-                   const int32_t* icut,
-                   SizeType icut_stride,
-                   int32_t* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const int32_t* lag_max_in     = nullptr,
-                   SizeType lag_stride           = 0,
-                   int32_t* tile_max_out         = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    return dmt::kadane::scan_gate_tile_i32<ScalarBackend>(
-        num_buckets, n_rows, tile_len, row_ptrs, int_shift, ibias, ibias_stride,
-        icut, icut_stride, state_c, state_stride, first_valid_t, lag_max_in,
-        lag_stride, tile_max_out, max_out_stride);
-}
-
-} // namespace scalar
 
 } // namespace dmt::kadane
 

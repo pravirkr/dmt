@@ -1,7 +1,6 @@
 #include "dmt/common/boxcar_plans.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -133,6 +132,8 @@ void sum_level(const plans::FDMTPlanContainer& pc,
     const auto& coords = pc.coordinates[level];
     const auto nsamps  = pc.state_shape[level - 1].nsamps;
     out.reach.resize(coords.size(), 0);
+    out.first.reserve(coords.size() + 1);
+    out.entries.reserve(std::max(prev.entries.size(), coords.size() * 2));
     for (SizeType idx = 0; idx < coords.size(); ++idx) {
         const auto& c  = coords[idx];
         const auto a   = prev.hist(c.tail_buf_offset / nsamps);
@@ -160,7 +161,8 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                   const BoxcarConfig& config,
                   bool smear,
                   std::span<const uint8_t> kill_mask,
-                  uint64_t extra_warmup) {
+                  uint64_t extra_warmup,
+                  int nthreads) {
     if (plan.get_mode() != "valid" ||
         !utils::is_finite_bits(config.detect_thresh) ||
         config.detect_thresh <= 0 ||
@@ -292,6 +294,17 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                 out.integer_mean_lut.resize(nsel * widths.size());
                 out.integer_thresh_lut.resize(nsel * widths.size());
             }
+            const double f0 = out.f_low_mhz;
+            const double f1 = out.f_high_mhz;
+            const double delay_per_dm =
+                kDispConst * (1.0 / (f0 * f0) - 1.0 / (f1 * f1));
+            const auto box_bits   = plan.get_box_fraction_bits();
+            bool err_float        = false;
+            bool err_int          = false;
+            const int omp_threads = std::max(1, nthreads);
+#pragma omp parallel for num_threads(omp_threads)                              \
+    schedule(static) if (omp_threads > 1 && nsel >= 512)                       \
+    reduction(|| : err_float, err_int)
             for (SizeType k = 0; k < nsel; ++k) {
                 const SizeType d = out.coord_indices[k];
                 // Leaf lengths of the row, as a histogram: a row has one
@@ -302,33 +315,25 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                 uint64_t support         = cur.reach[node];
                 support = std::max<uint64_t>(support, pc.level0_causal_delay);
                 out.warmup_samples[k] = support + extra_warmup;
-                const double f0       = out.f_low_mhz;
-                const double f1       = out.f_high_mhz;
-                const double delay_per_dm =
-                    kDispConst * (1.0 / (f0 * f0) - 1.0 / (f1 * f1));
-                out.dm_grid[k] =
-                    static_cast<float>(static_cast<float>(grid.dt_grid[d]) *
-                                       plan.get_tsamp() / delay_per_dm);
-                if (l == root) {
-                    // Preserve the exact DM values of custom physical grids.
-                    out.dm_grid[k] = root_dm[d];
-                }
-                const double mw =
-                    packed ? row_mean_weight(length_counts, smear,
-                                             plan.get_box_fraction_bits(), unit)
-                           : 0.0;
+                out.dm_grid[k] = (l == root)
+                                     ? root_dm[d]
+                                     : static_cast<float>(
+                                           static_cast<float>(grid.dt_grid[d]) *
+                                           plan.get_tsamp() / delay_per_dm);
+                const double mw = packed ? row_mean_weight(length_counts, smear,
+                                                           box_bits, unit)
+                                         : 0.0;
                 for (SizeType f = 0; f < widths.size(); ++f) {
-                    const auto r = row_width_noise(
-                        length_counts, widths[f], config, smear,
-                        plan.get_box_fraction_bits(), unit, packed, mw);
+                    const auto r =
+                        row_width_noise(length_counts, widths[f], config, smear,
+                                        box_bits, unit, packed, mw);
                     if (!r.ok_float) {
-                        throw std::invalid_argument(
-                            "FDMTBoxcar: sigma/threshold is outside float32 "
-                            "range");
+                        err_float = true;
+                        continue;
                     }
                     if (!r.ok_int) {
-                        throw std::invalid_argument(
-                            "FDMTBoxcar: integer threshold exceeds uint64");
+                        err_int = true;
+                        continue;
                     }
                     out.inv_sigma_lut[(k * widths.size()) + f]  = r.inv_sigma;
                     out.raw_thresh_lut[(k * widths.size()) + f] = r.thresh;
@@ -339,6 +344,14 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                             r.integer_thresh;
                     }
                 }
+            }
+            if (err_float) {
+                throw std::invalid_argument(
+                    "FDMTBoxcar: sigma/threshold is outside float32 range");
+            }
+            if (err_int) {
+                throw std::invalid_argument(
+                    "FDMTBoxcar: integer threshold exceeds uint64");
             }
             planes.push_back(std::move(out));
         }

@@ -24,7 +24,31 @@ struct Source {
     /// Samples from n_valid on read as zero (the padding of a stream's short
     /// last block).
     SizeType n_valid{std::numeric_limits<SizeType>::max()};
+    /// Optional mean subtracted from valid packed samples (`code - bias`).
+    float bias{0.0F};
 };
+
+// Calls f.operator()<NB>() for an integer width of up to 8 bits. The engines
+// validate nbits with the input, before any parallel loop.
+template <typename F>
+inline void dispatch_upto8(SizeType nbits, const F& f) noexcept {
+    switch (nbits) {
+    case 1:
+        f.template operator()<1>();
+        break;
+    case 2:
+        f.template operator()<2>();
+        break;
+    case 4:
+        f.template operator()<4>();
+        break;
+    case 8:
+        f.template operator()<8>();
+        break;
+    default:
+        std::abort();
+    }
+}
 
 // Samples [s0, s0 + n) of packed row @p row as float.
 template <unsigned NB>
@@ -77,6 +101,13 @@ inline void copy_samples(
         break;
     default:
         std::abort();
+    }
+    if (src.bias != 0.0F) {
+        const float b = src.bias;
+#pragma omp simd
+        for (SizeType i = 0; i < n; ++i) {
+            out[i] -= b;
+        }
     }
 }
 

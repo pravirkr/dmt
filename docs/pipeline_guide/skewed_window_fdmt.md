@@ -17,10 +17,11 @@ input (see below), and it supports the subband search
 The streaming tree ([streaming and history](streaming_and_history.md))
 keeps, at every merge, the last `delay` samples of its head input, so the
 tree history is the sum of all merge delays (`plan.tree_history_size`). On a
-dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on the
-Levin grids as trials $\times \Delta t_{\max}$: 9.4 GiB for the
-`parkes_uwl` preset ($\Delta t_{\max} = 253\,891$, 4749 trials), doubled on
-a GPU. The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
+dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on
+piecewise grids as trials $\times \Delta t_{\max}$ (e.g. 9.4 GiB on an
+earlier Levin `parkes_uwl` grid with $\Delta t_{\max} = 253\,891$, 4749
+trials, and even larger on the current 12 002-trial `parkes_uwl` preset with
+$\Delta t_{\max} = 253\,706$, doubled on a GPU). The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
 chunk 1024 and 8.0 GiB at 4096 (CPU, 8 threads; `FDMT.estimate_memory`).
 The standard streaming tree therefore does not fit a 10 GiB budget on
 `parkes_uwl` at any chunk length.
@@ -112,8 +113,8 @@ rounding (measured: within $1.5 \times 10^{-7}$ of the output scale on the
 
 ## Window spreads
 
-Largest and mean spread per level, in samples, for the benchmark presets
-(DM 0–2000 on the piecewise Levin grid):
+Largest and mean spread per level, in samples, for an earlier Levin grid
+(DM 0–2000):
 
 | level | `cryopaf_lband` (Δt 8877) | `meerkat_lband` (Δt 13 876) | `parkes_uwl` (Δt 253 891) |
 | ---: | ---: | ---: | ---: |
@@ -184,8 +185,8 @@ depend on the padding it pushes through).
   windowed top runs best at long chunks.
   The skewed level-3 kernel stages each slice's channels once for up to 16
   rows; a slice groups rows whose shifts lie within 1024 samples. Under the
-  default 10 GiB budget, float32 input on `parkes_uwl` runs at chunk 1024
-  and 8-bit input at 4096 (boxcar suite).
+  default 10 GiB budget, the depth-4 search at 64 µs on `parkes_uwl` runs at
+  chunk 512 for float32 input and chunk 2048 for 8-bit input (boxcar suite).
 
 Both are tested against the tree path (`tests/cpp/fdmt_skew_cpu_t.cpp`,
 `[skew][boxcar]`): identical candidates and S/N at depths 1, 3 and 5,
@@ -227,65 +228,46 @@ float and packed, CPU and GPU.
   one engine rejects a run whose shortest chunk does not fit, else a
   bisection finds its longest fitting chunk (one to about five engines in
   all). Full-band searches and plain `FDMT` keep the automatic chunk
-  (96 MiB cache target, else 1024) and halve it while over budget.
+  (fixed 96 MiB cache-target chunk, else 1024) and halve it while over budget.
 - **FDMTBoxcar** gives the FDMT the budget minus its own carry, peak,
   candidate and threshold buffers, and halves an automatic chunk again if
   the measured total is still over.
 
-## Memory
+```text
+  FDMT / FDMTBoxcar (mode="valid", max_memory_bytes)
+     │
+     ├── Tree path (default when state + tree history fit budget)
+     │     ├── GPU: cache-target chunk -> narrow u8/u16 tree intermediates
+     │     │        + direct low levels (DirectFloat2 / u32) + direct top
+     │     └── CPU: fused time-tiled tree + SIMD/SWAR sub-byte unpack
+     │
+     └── Skewed-window path (fallback when tree exceeds budget, or packed
+                             CPU when chunk >= 2048)
+           ├── Raw channel ring (narrow u8/u16 for packed; DirectFloat2/f32)
+           ├── Per-batch tight SMEM / per-subband cpass (GPU)
+           │   or smooth fused levels up to 8 with hugepage rings (CPU)
+           └── Zero-copy kill mask via set_search_keep (nbeams * nchans B)
+```
 
-`parkes_uwl` (32768-sample blocks, DM 0–2000, 4749 trials), FDMTBoxcar with
-boxcars to 100 ms at wtsp 1.5, default budget (10 GiB); working memory is
-`get_memory_usage().total()` plus the input block (GiB = $2^{30}$ bytes), from
-`estimate_memory()`:
+## Memory and throughput
 
-| search | backend | chunk | path | search latency | working memory |
-| :--- | :--- | ---: | :--- | ---: | ---: |
-| full band, uint8 | CPU, 8 threads | 4096 | skewed | 0 | 5.2 GiB |
-| full band, float32 | CPU, 8 threads | 4096 | skewed | 0 | 9.9 GiB |
-| depth 4, uint8 | CPU, 8 threads | 4096 | skewed | 252888 | 6.6 GiB |
-| depth 4, float32 | CPU, 8 threads | 2048 | skewed | 252888 | 9.7 GiB |
-| full band, uint8 | GPU | 1024 | skewed, direct top | 0 | 2.1 GiB |
-| full band, float32 | GPU | 1024 | skewed, direct top | 0 | 2.8 GiB |
-| depth 4, uint8 | GPU | 4096 | skewed, windowed top | 252888 | 9.8 GiB |
-| depth 4, float32 | GPU | 1024 | skewed, windowed top | 252888 | 9.6 GiB |
-| depth 5, uint8 | GPU | 2048 | skewed, windowed top | 253132 | 8.5 GiB |
-
-The GPU direct path for the depth-4 searches needs more than the default
-budget here: with 64 GiB they take it at chunk 4096 (17.7 GiB uint8,
-18.4 GiB float32, no search latency), and the CPU float32 depth-4 search
-takes the tree path (16.6 GiB). `estimate_memory()` shows the parts: the
-streaming history (`usage.history`) is the largest, 7.4 of the GPU float32
-depth-4 search's 8.8 GiB.
-
-## Throughput
-
-`parkes_uwl`, FDMTBoxcar, steady-state streaming after warm-up (AMD EPYC
-9654 with 8 threads one per CCD; NVIDIA RTX 6000 Ada, device-resident), from
-the boxcar suite (`bench/results/parkes_uwl/plots/summary.md`):
-
-| search | GPU | CPU, 8 threads |
-| :--- | ---: | ---: |
-| full band, uint8 | 0.31 s per block (6.9× real time) | – |
-| full band, float32 | 0.34 s (6.2×) | – |
-| depth 4, uint8 | 1.02 s (2.06×) | 4.06 s (0.52×) |
-| depth 4, float32 | 2.05 s (1.02×) | 6.42 s (0.33×) |
-
-(The suite does not time the CPU full-band search.)
-
-The GPU searches depth 4 at the native 64 µs faster than real time within
-10 GiB on 8-bit input; float32 input runs at about real time. The CPU
-does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
-[Benchmarks](../benchmarks.md#parkes-uwl-search) page).
+When the GPU direct path or CPU tree path exceeds the default 10 GiB budget
+(for example on the `parkes_uwl` depth-4 search), both backends automatically
+select the skewed-window path; raising `max_memory_bytes` switches back to the
+zero-latency direct / tree paths when enough memory is available.
+`estimate_memory()` reports the full breakdown, with streaming history
+(`usage.history`) dominating the footprint. See
+[Benchmarks](../benchmarks.md#parkes-uwl-search) for measured `parkes_uwl`
+memory and throughput across backends and time resolutions.
 
 ## Scope and current limits
 
-- **Automatic selection:** valid mode, one beam, automatic fusion (CPU:
+- **Automatic selection:** valid mode, automatic fusion (CPU:
   `fuse_levels != 0`), and for a subband search a depth that leaves the
   leaf and fused levels below the searched ones (CPU: `niters >= depth +
   5`; GPU: `niters >= depth + 5` with the direct levels at 3). Otherwise
   the tree path is taken, and construction throws if it does not fit the
-  budget (for example `nbeams > 1` on `parkes_uwl`).
+  budget.
 - **Stepper:** `reset()` / `advance()` need whole-block chunks, so they are
   not available on the skewed path.
 - **History serialization:** `save_history()` / `load_history()` work on both
@@ -309,8 +291,9 @@ does not keep up at 64 µs but does from 256 µs (the real-time sweep on the
   keeps the history. Rows that straddle the switch are recomputed from the
   raw samples with the new block's box-mean convention. The tree instead keeps
   the previous block's convention for rows it had already stored. So for up to
-  `dt_max` samples after a switch the two differ by at most the packed-input
-  rounding (half an LSB per channel), and every later sample is identical.
+  `dt_max` samples after a switch (and to the end of that chunk), the two
+  differ by at most the packed-input rounding (half an LSB per channel), and
+  every later sample is identical.
 - **Packed input on the GPU skewed path** uses the tree's rounded box means.
   The direct top sums its leaves in a different order than the tree, though,
   so once a level's sums exceed $2^{24}$ units of $2^{-F}$ (as on

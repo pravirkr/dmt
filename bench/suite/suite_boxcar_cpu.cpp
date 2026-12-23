@@ -53,9 +53,9 @@ std::shared_ptr<CpuContext> cpu_context(const std::string& key,
     return cached_context<CpuContext>(key, [&] {
         auto ctx = std::make_shared<CpuContext>();
         ctx->mem.begin();
-        const bool packed    = config.input_nbits != 32;
-        const SizeType n     = plan.get_nchans() * plan.get_nsamps();
-        const SizeType block = plan.get_nsamps();
+        const bool packed     = config.input_nbits != 32;
+        const SizeType nchans = plan.get_nchans();
+        const SizeType block  = plan.get_nsamps();
         // FDMTBoxcar holds itself to the suite budget (engine_budget(),
         // 10 GiB by default): a configuration it rejects is reported as
         // skipped.
@@ -71,26 +71,20 @@ std::shared_ptr<CpuContext> cpu_context(const std::string& key,
             ctx->error = e.what();
             return ctx;
         }
-        std::mt19937 random(42);
-        std::normal_distribution<float> noise;
         if (packed) {
-            ctx->packed_input.resize(n);
-            for (auto& x : ctx->packed_input) {
-                x = static_cast<uint8_t>(std::clamp(
-                    std::round(127.0F + 12.0F * noise(random)), 0.0F, 255.0F));
-            }
+            const SizeType row_bytes = ((block * config.input_nbits) + 7) / 8;
+            ctx->packed_input =
+                make_cpu_packed_noise(nchans * row_bytes, config.input_nbits);
         } else {
-            ctx->input.resize(n);
+            std::mt19937 random(42);
+            std::normal_distribution<float> noise;
+            ctx->input.resize(nchans * block);
             for (auto& x : ctx->input) {
                 x = noise(random);
             }
         }
-        uint64_t warmup = 1;
-        for (const auto& plane : ctx->search->get_search_plans()) {
-            for (const auto support : plane.warmup_samples) {
-                warmup = std::max(warmup, support + plane.widths.back() - 1);
-            }
-        }
+        const uint64_t warmup =
+            boxcar_warmup_samples(ctx->search->get_search_plans());
         // Every selected DM/width window valid (parkes_uwl: ~8 blocks).
         for (uint64_t filled = 0; filled < warmup; filled += block) {
             (void)ctx->run();
@@ -104,34 +98,23 @@ void bench_fdmt_boxcar_stream(
     int threads,
     float wtsp,
     SizeType subband_depth,
-    bool packed                  = false,
+    SizeType input_nbits         = 32,
     BoxcarScreenMode screen_mode = BoxcarScreenMode::kAuto,
-    bool trapezoid               = false) {
+    bool trapezoid               = false,
+    float detect_thresh          = 6.0F) {
     const auto& cfg = suite_config();
-    const Point point{Sweep::kNdms, cfg.nsamps_ref, cfg.dm_max_ref,
-                      packed ? SizeType{8} : SizeType{32}};
+    const Point point{Sweep::kNdms, cfg.nsamps_ref, kDmMaxRef, input_nbits};
     auto plan = make_plan(point, subband_depth);
-    // The GPU benchmark's width sets (boxcars up to 100 ms), threshold 6,
-    // per-width peaks. Input preparation and construction are not timed.
-    const BoxcarConfig boxcar{
-        .max_boxcar       = max_boxcar_100ms(),
-        .wtsp             = wtsp,
-        .detect_thresh    = 6.0F,
-        .noise_sigma      = packed ? 12.0F : 1.0F,
-        .peak_mode        = PeakFindingMode::kContiguousPeakPerWidth,
-        .max_candidates   = 131072,
-        .max_cands_per_dm = 4096,
-        .skip_cold_prefix = true,
-        .input_nbits      = packed ? SizeType{8} : SizeType{32},
-        .input_mean       = packed ? 127.0F : 0.0F,
-        .use_trapezoid    = trapezoid,
-        .overflow_policy  = OverflowPolicy::kDropNew,
-        .screen_mode      = screen_mode};
+    // The GPU benchmark's width sets (boxcars up to 100 ms), default threshold
+    // 6, per-width peaks. Input preparation and construction are not timed.
+    const BoxcarConfig boxcar = make_suite_boxcar_config(
+        wtsp, input_nbits, 4096, screen_mode, trapezoid, detect_thresh);
     const auto input_size = cfg.nchans * cfg.nsamps_ref;
-    auto ctx              = cpu_context(
-        fmt::format("stream/{}/{}/{}/{}/{}/{}", wtsp, subband_depth, threads,
-                    packed, screen_mode_name(screen_mode), trapezoid),
-        std::move(plan), boxcar, threads);
+    auto ctx = cpu_context(fmt::format("stream/{}/{}/{}/{}/{}/{}/{}/{}", wtsp,
+                                       subband_depth, threads, input_nbits,
+                                       screen_mode_name(screen_mode), trapezoid,
+                                       detect_thresh, kDmMaxRef),
+                           std::move(plan), boxcar, threads);
     if (!ctx->error.empty()) {
         state.SkipWithError(ctx->error);
         return;
@@ -142,7 +125,7 @@ void bench_fdmt_boxcar_stream(
         result = ctx->run();
         benchmark::DoNotOptimize(result.candidates.data());
         benchmark::DoNotOptimize(result.total_detected);
-        if (result.overflowed()) {
+        if (detect_thresh >= 6.0F && result.overflowed()) {
             state.SkipWithError("FDMTBoxcar candidate capacity exhausted");
             break;
         }
@@ -151,12 +134,15 @@ void bench_fdmt_boxcar_stream(
     const auto memory = search.get_memory_usage();
     const double block_seconds =
         static_cast<double>(cfg.nsamps_ref) * cfg.tsamp;
+    const SizeType input_bytes        = input_nbits != 32
+                                            ? ctx->packed_input.size()
+                                            : ctx->input.size() * sizeof(float);
     state.counters["realtime_factor"] = benchmark::Counter(
         block_seconds, benchmark::Counter::kIsIterationInvariantRate);
-    state.counters["working_bytes"] = static_cast<double>(
-        memory.total() +
-        input_size * (packed ? sizeof(uint8_t) : sizeof(float)));
-    state.counters["input_nbits"] = packed ? 8 : 32;
+    state.counters["working_bytes"] =
+        static_cast<double>(memory.total() + input_bytes);
+    state.counters["engine_bytes"] = static_cast<double>(memory.total());
+    state.counters["input_nbits"]  = static_cast<double>(input_nbits);
     state.counters["root_output_bytes_avoided"] =
         static_cast<double>(search.get_plan().get_dmt_size() * sizeof(float));
     state.counters["max_boxcar"] = static_cast<double>(boxcar.max_boxcar);
@@ -169,8 +155,18 @@ void bench_fdmt_boxcar_stream(
         static_cast<double>(search.get_chunk_nsamps());
     state.counters["fuse_levels"] =
         static_cast<double>(search.get_fuse_levels());
+    state.counters["search_latency"] =
+        static_cast<double>(search.get_search_latency());
+    SizeType rows = 0;
+    for (const auto& plane : search.get_search_plans()) {
+        rows += plane.dm_grid.size();
+    }
+    state.counters["search_rows"]   = static_cast<double>(rows);
+    state.counters["detect_thresh"] = static_cast<double>(detect_thresh);
     state.counters["candidates_per_block"] =
         static_cast<double>(result.emitted_count);
+    state.counters["total_detected"] =
+        static_cast<double>(result.total_detected);
     ctx->mem.report(state);
     state.SetItemsProcessed(state.iterations() *
                             static_cast<int64_t>(input_size));
@@ -255,36 +251,49 @@ void bench_rt_cpu(benchmark::State& state,
     const int threads                           = cpu_threads();
     const std::vector<BoxcarScreenMode> screens = boxcar_screen_modes();
     const std::vector<bool> trapezoids          = boxcar_trapezoid_modes();
-    std::vector<SizeType> depths{suite_config().subband_depth};
-    if (const char* env = std::getenv("DMT_BENCH_SB")) { // NOLINT
-        const auto sb = static_cast<SizeType>(std::stoul(env));
-        if (std::find(depths.begin(), depths.end(), sb) == depths.end()) {
-            depths.push_back(sb);
-        }
-    }
+    const std::vector<float> thresholds         = boxcar_thresh_modes();
     for (const float wtsp : wtsp_sweep()) {
+        // Sweep subband depths 0..subband_depth at wtsp=1.5; keep wtsp=1.0 at
+        // full band (sb=0) only so the suite stays fast.
+        std::vector<SizeType> depths{0};
+        if (wtsp == kRtWtsp) {
+            for (SizeType d = 1; d <= suite_config().subband_depth; ++d) {
+                depths.push_back(d);
+            }
+        }
+        if (const char* env = std::getenv("DMT_BENCH_SB")) { // NOLINT
+            const auto sb = static_cast<SizeType>(std::stoul(env));
+            if (std::find(depths.begin(), depths.end(), sb) == depths.end()) {
+                depths.push_back(sb);
+            }
+        }
+        const std::vector<SizeType> bit_widths =
+            wtsp == kRtWtsp ? std::vector<SizeType>{32, 8, 4}
+                            : std::vector<SizeType>{32, 8};
         for (const auto sb : depths) {
-            const std::string sb_tag = sb == suite_config().subband_depth
-                                           ? std::string{}
-                                           : fmt::format("/sb:{}", sb);
-            for (const bool packed : {false, true}) {
-                for (const bool trap : trapezoids) {
-                    for (const auto screen : screens) {
-                        benchmark::RegisterBenchmark(
-                            fmt::format(
-                                "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
-                                "cpu{}{}",
-                                suite_config().name, packed ? "uint8/" : "",
-                                wtsp, sb_tag, threads,
-                                boxcar_mode_suffix(screen, trap)),
-                            [threads, wtsp, sb, packed, screen,
-                             trap](benchmark::State& state) {
-                                bench_fdmt_boxcar_stream(state, threads, wtsp,
-                                                         sb, packed, screen,
-                                                         trap);
-                            })
-                            ->UseRealTime()
-                            ->Unit(benchmark::kMillisecond);
+            const std::string sb_tag = fmt::format("/sb:{}", sb);
+            for (const SizeType nbits : bit_widths) {
+                const std::string bit_tag =
+                    nbits == 32 ? std::string{} : fmt::format("uint{}/", nbits);
+                for (const float thresh : thresholds) {
+                    for (const bool trap : trapezoids) {
+                        for (const auto screen : screens) {
+                            benchmark::RegisterBenchmark(
+                                fmt::format(
+                                    "BM_fdmt_boxcar_stream/{}/{}wtsp:{:g}{}/"
+                                    "cpu{}{}",
+                                    suite_config().name, bit_tag, wtsp, sb_tag,
+                                    threads,
+                                    boxcar_mode_suffix(screen, trap, thresh)),
+                                [threads, wtsp, sb, nbits, screen, trap,
+                                 thresh](benchmark::State& state) {
+                                    bench_fdmt_boxcar_stream(
+                                        state, threads, wtsp, sb, nbits, screen,
+                                        trap, thresh);
+                                })
+                                ->UseRealTime()
+                                ->Unit(benchmark::kMillisecond);
+                        }
                     }
                 }
             }

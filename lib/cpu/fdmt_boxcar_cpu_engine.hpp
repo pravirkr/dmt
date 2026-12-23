@@ -78,6 +78,7 @@ public:
     [[nodiscard]] SizeType block_noise_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
+    void rescore_open_peaks(Stream stream) override;
     void push_block_noise(BlockNoise entry) override;
     void drop_block_noise() noexcept override;
     [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
@@ -89,7 +90,27 @@ public:
     [[nodiscard]] SizeType chunk_nsamps() const noexcept override;
     [[nodiscard]] FDMTPath path() const noexcept override;
     [[nodiscard]] std::string search_path() const override;
+    [[nodiscard]] std::string selected_path() const override;
+    [[nodiscard]] SizeType direct_levels() const noexcept override;
     [[nodiscard]] SizeType fuse_levels() const noexcept override;
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
+    [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
+    void validate_beam_scalars(const BeamScalars& sc) const override;
+    void import_beam_state(const void* src,
+                           const BeamScalars& sc,
+                           Stream s) override;
+    void export_beam_state(void* dst, BeamScalars& sc, Stream s) const override;
+    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept override {
+        return &m_noise_ring;
+    }
+    void
+    restore_noise_ring(std::vector<BlockNoise> entries,
+                       bool has_catch_all,
+                       std::shared_ptr<const NoiseTables> catch_all) override {
+        m_noise_ring.restore(std::move(entries), has_catch_all,
+                             std::move(catch_all));
+    }
 
 private:
     /// Thresholds and inverse sigmas of a float row's tile: one table
@@ -168,6 +189,8 @@ private:
                                            uint64_t support) const noexcept;
     template <typename T>
     std::span<const T> masked(std::span<const T> block, std::vector<T>& buffer);
+    void set_keep(const std::vector<std::pair<SizeType, SizeType>>& runs,
+                  bool call_fill);
     void update_open_begin();
 
     // Prefix-sum screen & exact tile scorer (fdmt_boxcar_cpu_prefix.cpp)
@@ -224,7 +247,8 @@ private:
                     SizeType n,
                     BoxcarPeak* peaks,
                     SizeType row_idx,
-                    const TileTables& tables);
+                    const TileTables& tables,
+                    SizeType tid);
 
     // Kadane gate & shared row staging (fdmt_boxcar_cpu_kadane.cpp)
     void init_kadane(bool use_box_smearing);
@@ -248,6 +272,20 @@ private:
                                             SizeType t0,
                                             SizeType n,
                                             float* dst) const noexcept;
+    template <typename T, typename C> C* carry_of(SizeType index) noexcept {
+        if constexpr (std::is_same_v<C, uint32_t>) {
+            return m_integer_carry32.empty()
+                       ? nullptr
+                       : m_integer_carry32.data() + (index * m_width);
+        } else if constexpr (std::is_integral_v<T>) {
+            return m_integer_carry.empty()
+                       ? nullptr
+                       : m_integer_carry.data() + (index * m_width);
+        } else {
+            return m_carry.empty() ? nullptr
+                                   : m_carry.data() + (index * m_width);
+        }
+    }
     template <typename T, typename C>
     void save_row_carry(SizeType row_idx,
                         SizeType beam,
@@ -285,6 +323,10 @@ private:
     /// The driver reads rows it keeps itself (no waterfall): per-call
     /// masks need no staging block.
     bool m_rows_kept = false;
+    std::vector<uint8_t> m_keep_flags;
+    std::vector<std::pair<SizeType, SizeType>> m_keep_runs;
+    bool m_keep_fill  = false;
+    bool m_keep_valid = false;
     std::vector<uint8_t> m_masked_packed;
     std::vector<uint8_t> m_fill_row;
     std::vector<SizeType> m_offsets;
@@ -325,6 +367,7 @@ private:
     std::vector<uint64_t> m_integer_prefix, m_integer_carry;
     std::vector<uint32_t> m_integer_carry32;
     bool m_carry32{false};
+    bool m_stateless_scorer{false};
     std::vector<double> m_integer_means, m_integer_scales;
     double m_integer_unit = 1;
     std::vector<float> m_best;
@@ -359,6 +402,8 @@ private:
     std::vector<double> m_row_int_m1;
     std::vector<float> m_tile_f32;
     std::vector<uint32_t> m_tile_u32;
+    SizeType m_hit_stride = 0;
+    std::vector<uint32_t> m_hit_masks;
     std::vector<float> m_thread_cuts;
     /// Packed per-call masks: per-thread int32 gate cuts and the float
     /// gate's centred cutoffs of a row.

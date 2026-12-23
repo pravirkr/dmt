@@ -78,45 +78,18 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
                                double f_ref);
 
 /**
- * @brief Delay table for brute-force dedispersion, referenced to @p f_ref.
- *
- * Row-major (ndm x nchans): entry (d, c) = offset + round(dm[d] * K
- * (f_c^-2 - f_ref^-2) / tsamp) with offset = generate_delay_offset(), so
- * out[k] = sum_c in_c[k + delay(d, c)] is the sum for f_ref arrival at input
- * sample k + offset. Entries are >= 0.
- *
- * @param dm_arr DM values (pc cm^-3).
- * @param nchans Number of channels.
- * @param f_min Bottom band edge (MHz).
- * @param df Channel width (MHz), > 0.
- * @param tsamp Sampling time (s).
- * @param f_ref Reference frequency (MHz), finite and > 0 (DDMTPlan allows
- *        only f_min or f_max).
+ * @brief Exact binary64 per-channel delay rates d(delay)/d(DM) in samples per
+ * pc cm^-3: K (f_c^-2 - f_ref^-2) / tsamp.
  */
-std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
-                                           SizeType nchans,
-                                           float f_min,
-                                           double df,
-                                           float tsamp,
-                                           double f_ref);
+std::vector<double> generate_delay_rates(
+    SizeType nchans, float f_min, double df, float tsamp, double f_ref);
 
 /**
- * @brief Per-channel derivative of the delay table with respect to DM, in
- * bins / (pc cm^-3): K (f_c^-2 - f_ref^-2) / tsamp, with channel c centred
- * at f_min + (c + 1/2) df. Negative for channels above f_ref.
- *
- * delay(d, c) = offset + nearbyint(dm[d] * fractional_delay_table[c]) (up to
- * the float rounding of the rate).
- *
- * @param nchans Number of channels.
- * @param f_min Bottom band edge (MHz).
- * @param df Channel width (MHz), > 0.
- * @param tsamp Sampling time (s).
- * @param f_ref Reference frequency (MHz), finite and > 0 (DDMTPlan allows
- *        only f_min or f_max).
+ * @brief Computes and validates a single non-negative integer delay
+ * offset + nearbyint(dm * rate). Throws std::invalid_argument if not
+ * representable as a non-negative SizeType.
  */
-std::vector<float> generate_fractional_delay_table(
-    SizeType nchans, float f_min, double df, float tsamp, double f_ref);
+SizeType compute_delay_checked(double dm, double rate, SizeType offset);
 
 /**
  * @brief Generate an optimal DM trial grid using Lina Levin's pulse-broadening

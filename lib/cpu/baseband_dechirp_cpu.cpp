@@ -2,9 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <complex>
 #include <cstdint>
-#include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -15,6 +14,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/baseband_dechirp_common.hpp"
+#include "dmt/baseband_decode.hpp"
 #include "dmt/baseband_layout.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/fft.hpp"
@@ -24,14 +24,6 @@
 namespace dmt::algorithms {
 
 namespace {
-
-template <bool Signed> inline float decode8(uint8_t b) noexcept {
-    if constexpr (Signed) {
-        return static_cast<float>(static_cast<int8_t>(b));
-    } else {
-        return static_cast<float>(b) - 128.0F;
-    }
-}
 
 class BasebandDechirpCpuEngine final : public detail::BasebandDechirpEngine {
 public:
@@ -48,6 +40,7 @@ public:
         m_deferred.defer(cfg.defer_allocation);
         const auto nt = static_cast<SizeType>(m_nthreads);
         m_deferred.resize(m_scratch, nt * 2 * m_stride);
+        m_deferred.resize(m_chirp_buf, nt * m_stride);
     }
 
     void allocate() override {
@@ -87,6 +80,7 @@ public:
         const SizeType total_tasks        = nsub * nfft;
 
         ComplexType* scratch_all = m_scratch.data();
+        ComplexType* chirp_all   = m_chirp_buf.data();
         ComplexType* out_ptr     = out.data();
 
 #pragma omp parallel num_threads(m_nthreads)
@@ -95,6 +89,8 @@ public:
             ComplexType* scratch = scratch_all + (tid * scratch_per_thread);
             ComplexType* pol0    = scratch;
             ComplexType* pol1    = scratch + m_stride;
+            ComplexType* chirp   = chirp_all + (tid * m_stride);
+            SizeType cached_sub  = std::numeric_limits<SizeType>::max();
 
 #pragma omp for schedule(static)
             for (SizeType task = 0; task < total_tasks; ++task) {
@@ -115,26 +111,35 @@ public:
                 const SizeType keep_offset =
                     last ? (nbin - noverlap - keep) : noverlap;
 
-                decode_block(data, sub_base + (in_start * st.time), st, pol0,
-                             pol1);
+                utils::decode_baseband_block(m_geom.config.format, m_table,
+                                             data,
+                                             sub_base + (in_start * st.time),
+                                             st, nbin, m_im_sign, pol0, pol1);
                 m_fwd.c2c(scratch);
 
-                const double fc    = m_geom.f_sub[s];
-                const double coeff = m_geom.chirp_coeff[s];
-                const double r_s   = m_geom.r_sub[s];
-                apply_chirp(pol0, pol1, nbin, half, bw_bin, inv_bw_sub, fc,
-                            coeff, r_s, inv_nbin);
+                if (s != cached_sub) {
+                    build_chirp(chirp, nbin, half, bw_bin, inv_bw_sub,
+                                m_geom.f_sub[s], m_geom.chirp_coeff[s],
+                                m_geom.r_sub[s], inv_nbin);
+                    cached_sub = s;
+                }
+                multiply_chirp(pol0, pol1, chirp, nbin);
 
                 m_inv.c2c(scratch);
 
                 // Write contiguous FTPRI complex64: (s, out_start + t, pol).
-                ComplexType* dst =
-                    out_ptr + (((s * output_nsamps) + out_start) * 2);
-                const ComplexType* src0 = pol0 + keep_offset;
-                const ComplexType* src1 = pol1 + keep_offset;
+                auto* dst = reinterpret_cast<float*>(
+                    out_ptr + (((s * output_nsamps) + out_start) * 2));
+                const auto* src0 =
+                    reinterpret_cast<const float*>(pol0 + keep_offset);
+                const auto* src1 =
+                    reinterpret_cast<const float*>(pol1 + keep_offset);
+#pragma omp simd
                 for (SizeType t = 0; t < keep; ++t) {
-                    dst[2 * t]       = src0[t];
-                    dst[(2 * t) + 1] = src1[t];
+                    dst[4 * t]       = src0[2 * t];
+                    dst[(4 * t) + 1] = src0[(2 * t) + 1];
+                    dst[(4 * t) + 2] = src1[2 * t];
+                    dst[(4 * t) + 3] = src1[(2 * t) + 1];
                 }
             }
         }
@@ -143,7 +148,8 @@ public:
     [[nodiscard]] BasebandDechirpMemoryUsage
     memory_usage() const noexcept override {
         const SizeType scratch_bytes =
-            m_deferred.size(m_scratch) * sizeof(ComplexType);
+            (m_deferred.size(m_scratch) + m_deferred.size(m_chirp_buf)) *
+            sizeof(ComplexType);
         const SizeType table_bytes = sizeof(utils::BasebandDecodeTable);
         return {.workspace = scratch_bytes + table_bytes,
                 .output    = m_geom.output_size * sizeof(ComplexType)};
@@ -155,8 +161,7 @@ protected:
     }
 
 private:
-    static void apply_chirp(ComplexType* __restrict__ pol0,
-                            ComplexType* __restrict__ pol1,
+    static void build_chirp(ComplexType* __restrict__ chirp,
                             SizeType nbin,
                             SizeType half,
                             double bw_bin,
@@ -165,7 +170,9 @@ private:
                             double coeff,
                             double r_s,
                             float inv_nbin) noexcept {
+        auto* out         = reinterpret_cast<float*>(chirp);
         const auto nbin_d = static_cast<double>(nbin);
+#pragma omp simd
         for (SizeType b = 0; b < nbin; ++b) {
             const double kk = b < half ? static_cast<double>(b)
                                        : static_cast<double>(b) - nbin_d;
@@ -176,91 +183,30 @@ private:
             float sn        = 0.0F;
             float cs        = 0.0F;
             simd::sincos_turns(turn, sn, cs);
-            const float hr = cs * inv_nbin;
-            const float hi = sn * inv_nbin;
-
-            const float a0 = pol0[b].real();
-            const float b0 = pol0[b].imag();
-            pol0[b]        = {(a0 * hr) - (b0 * hi), (a0 * hi) + (b0 * hr)};
-
-            const float a1 = pol1[b].real();
-            const float b1 = pol1[b].imag();
-            pol1[b]        = {(a1 * hr) - (b1 * hi), (a1 * hi) + (b1 * hr)};
+            out[2 * b]       = cs * inv_nbin;
+            out[(2 * b) + 1] = sn * inv_nbin;
         }
     }
 
-    void decode_block(const uint8_t* data,
-                      SizeType base,
-                      const utils::BasebandStrides& st,
-                      ComplexType* pol0,
-                      ComplexType* pol1) const noexcept {
-        const auto nbin  = m_geom.nbin;
-        const auto nbits = m_geom.config.format.nbits;
-        const bool sign  = m_geom.config.format.is_signed;
-        const float ims  = m_im_sign;
-
-        if (nbits == 32) {
-            const auto* f = reinterpret_cast<const float*>(data);
-            for (SizeType i = 0; i < nbin; ++i) {
-                const SizeType e0 = base + (i * st.time);
-                const SizeType e1 = e0 + st.pol;
-                pol0[i]           = {f[e0], ims * f[e0 + st.ri]};
-                pol1[i]           = {f[e1], ims * f[e1 + st.ri]};
-            }
-            return;
-        }
-        if (nbits == 8) {
-            if (st.ri == 1 && st.pol == 2 && st.time == 4) {
-                const uint8_t* p = data + base;
-                if (sign) {
-                    for (SizeType i = 0; i < nbin; ++i) {
-                        pol0[i] = {decode8<true>(p[4 * i]),
-                                   ims * decode8<true>(p[(4 * i) + 1])};
-                        pol1[i] = {decode8<true>(p[(4 * i) + 2]),
-                                   ims * decode8<true>(p[(4 * i) + 3])};
-                    }
-                } else {
-                    for (SizeType i = 0; i < nbin; ++i) {
-                        pol0[i] = {decode8<false>(p[4 * i]),
-                                   ims * decode8<false>(p[(4 * i) + 1])};
-                        pol1[i] = {decode8<false>(p[(4 * i) + 2]),
-                                   ims * decode8<false>(p[(4 * i) + 3])};
-                    }
-                }
-                return;
-            }
-            if (sign) {
-                for (SizeType i = 0; i < nbin; ++i) {
-                    const SizeType e0 = base + (i * st.time);
-                    const SizeType e1 = e0 + st.pol;
-                    pol0[i]           = {decode8<true>(data[e0]),
-                                         ims * decode8<true>(data[e0 + st.ri])};
-                    pol1[i]           = {decode8<true>(data[e1]),
-                                         ims * decode8<true>(data[e1 + st.ri])};
-                }
-            } else {
-                for (SizeType i = 0; i < nbin; ++i) {
-                    const SizeType e0 = base + (i * st.time);
-                    const SizeType e1 = e0 + st.pol;
-                    pol0[i] = {decode8<false>(data[e0]),
-                               ims * decode8<false>(data[e0 + st.ri])};
-                    pol1[i] = {decode8<false>(data[e1]),
-                               ims * decode8<false>(data[e1 + st.ri])};
-                }
-            }
-            return;
-        }
-
-        // Sub-byte packed 2-bit or 4-bit via LUT.
-        const SizeType per = 8 / nbits;
-        const auto lut     = [&](SizeType e) noexcept -> float {
-            return m_table.value[data[e / per]][e % per];
-        };
-        for (SizeType i = 0; i < nbin; ++i) {
-            const SizeType e0 = base + (i * st.time);
-            const SizeType e1 = e0 + st.pol;
-            pol0[i]           = {lut(e0), ims * lut(e0 + st.ri)};
-            pol1[i]           = {lut(e1), ims * lut(e1 + st.ri)};
+    static void multiply_chirp(ComplexType* __restrict__ pol0,
+                               ComplexType* __restrict__ pol1,
+                               const ComplexType* __restrict__ chirp,
+                               SizeType nbin) noexcept {
+        auto* p0      = reinterpret_cast<float*>(pol0);
+        auto* p1      = reinterpret_cast<float*>(pol1);
+        const auto* h = reinterpret_cast<const float*>(chirp);
+#pragma omp simd
+        for (SizeType b = 0; b < nbin; ++b) {
+            const float hr  = h[2 * b];
+            const float hi  = h[(2 * b) + 1];
+            const float a0  = p0[2 * b];
+            const float b0  = p0[(2 * b) + 1];
+            const float a1  = p1[2 * b];
+            const float b1  = p1[(2 * b) + 1];
+            p0[2 * b]       = (a0 * hr) - (b0 * hi);
+            p0[(2 * b) + 1] = (a0 * hi) + (b0 * hr);
+            p1[2 * b]       = (a1 * hr) - (b1 * hi);
+            p1[(2 * b) + 1] = (a1 * hi) + (b1 * hr);
         }
     }
 
@@ -272,6 +218,7 @@ private:
     utils::FFTWRowPlan m_fwd;
     utils::FFTWRowPlan m_inv;
     utils::FFTVector<ComplexType> m_scratch;
+    utils::FFTVector<ComplexType> m_chirp_buf;
     planned::HostPlan m_deferred;
     bool m_allocated{false};
 };

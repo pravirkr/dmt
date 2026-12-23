@@ -32,13 +32,14 @@ template <typename T,
           int kBlockThreads,
           bool kFull,
           bool kCold,
-          bool kTrapezoid>
+          bool kTrapezoid,
+          typename ThrTable>
 DMT_D bool detect_tile(const T* ring,
                        uint32_t mask,
                        uint32_t position,
                        int n,
                        const uint32_t* widths,
-                       const T* thresholds,
+                       const ThrTable& thresholds,
                        SizeType nfilters,
                        uint64_t start,
                        uint64_t warmup) {
@@ -90,45 +91,136 @@ DMT_D bool detect_tile(const T* ring,
 // satisfy S_w - m1 * w = c(t) - c(t - w); a margin of 2^-20 of the tile's
 // magnitude keeps the float screen conservative, and passing groups are
 // checked width by width in exact integers from the ring.
-template <typename T, int kBlockThreads, bool kFull, bool kCold>
-DMT_D bool detect_tile_grouped(const T* ring,
+template <typename T,
+          int kBlockThreads,
+          bool kFull,
+          bool kCold,
+          typename ThrTable>
+DMT_D bool detect_tile_grouped(BoxcarShared<T, kBlockThreads>& shared,
+                               const T* ring,
                                uint32_t mask,
                                uint32_t position,
                                uint32_t lookback,
                                int n,
                                const uint32_t* widths,
-                               const T* thresholds,
+                               const ThrTable& thresholds,
                                const BoxcarScreenGroup* groups,
                                int ngroups,
                                const float* group_thresholds,
                                float m1,
                                float* mn,
                                uint64_t start,
-                               uint64_t warmup) {
+                               uint64_t warmup,
+                               bool ring_may_wrap) {
     const int tid       = static_cast<int>(threadIdx.x);
     const int len       = static_cast<int>(lookback) + n + 1;
     const uint32_t lin0 = position - lookback;
     float margin        = 0.0F;
-    if constexpr (std::is_integral_v<T>) {
+    if constexpr (std::is_same_v<T, uint32_t>) {
+        const uint32_t p0 = ring[lin0 & mask];
+        if (!ring_may_wrap) {
+            for (int j = tid; j < len; j += kBlockThreads) {
+                const uint32_t e =
+                    ring[(lin0 + static_cast<uint32_t>(j)) & mask] - p0;
+                mn[j] = static_cast<float>(e) - (m1 * static_cast<float>(j));
+            }
+            const uint32_t span =
+                ring[(lin0 + static_cast<uint32_t>(len - 1)) & mask] - p0;
+            const float extent =
+                gpu_compat::ull2float_ru(static_cast<uint64_t>(span)) +
+                (fabsf(m1) * static_cast<float>(len));
+            margin = (extent * 0x1p-20F) + 1.0F;
+        } else {
+            // Exact modular-wrap reconstruction: every sample x_j < 2^32, so
+            // step j wrapped uint32_t iff ring[lin0 + j] < ring[lin0 + j - 1].
+            constexpr int kBlockWarps = kBlockThreads / kWarp;
+            const int lane            = tid % kWarp;
+            const int warp            = tid / kWarp;
+            uint32_t carry_wraps      = 0U;
+            for (int b0 = 0; b0 < len; b0 += kBlockThreads) {
+                const int j  = b0 + tid;
+                uint32_t cur = 0U;
+                uint32_t w   = 0U;
+                if (j < len) {
+                    cur = ring[(lin0 + static_cast<uint32_t>(j)) & mask];
+                    if (j > 0) {
+                        const uint32_t prev =
+                            ring[(lin0 + static_cast<uint32_t>(j - 1)) & mask];
+                        w = cur < prev ? 1U : 0U;
+                    }
+                }
+#pragma unroll
+                for (int o = 1; o < kWarp; o *= 2) {
+                    const uint32_t left = shfl_up(w, o);
+                    if (lane >= o) {
+                        w += left;
+                    }
+                }
+                if (lane == kWarp - 1) {
+                    shared.warp_totals[warp] = w;
+                }
+                __syncthreads();
+                if (warp == 0) {
+                    uint32_t wt =
+                        lane < kBlockWarps ? shared.warp_totals[lane] : 0U;
+#pragma unroll
+                    for (int o = 1; o < kBlockWarps; o *= 2) {
+                        const uint32_t left = shfl_up(wt, o);
+                        if (lane >= o) {
+                            wt += left;
+                        }
+                    }
+                    if (lane < kBlockWarps) {
+                        shared.warp_totals[lane] = wt;
+                    }
+                }
+                __syncthreads();
+                const uint32_t wraps_j =
+                    carry_wraps + w +
+                    (warp > 0 ? shared.warp_totals[warp - 1] : 0U);
+                carry_wraps += shared.warp_totals[kBlockWarps - 1];
+                if (j < len) {
+                    const uint64_t e = ((static_cast<uint64_t>(wraps_j) << 32) +
+                                        static_cast<uint64_t>(cur)) -
+                                       static_cast<uint64_t>(p0);
+                    mn[j]            = gpu_compat::ull2float_rn(e) -
+                                       (m1 * static_cast<float>(j));
+                }
+                __syncthreads();
+            }
+            const uint64_t total_span =
+                ((static_cast<uint64_t>(carry_wraps) << 32) +
+                 static_cast<uint64_t>(
+                     ring[(lin0 + static_cast<uint32_t>(len - 1)) & mask])) -
+                static_cast<uint64_t>(p0);
+            const float extent = gpu_compat::ull2float_ru(total_span) +
+                                 (fabsf(m1) * static_cast<float>(len));
+            margin             = (extent * 0x1p-20F) + 1.0F;
+        }
+    } else if constexpr (std::is_integral_v<T>) {
+        (void)shared;
+        (void)ring_may_wrap;
         const uint64_t p0 = ring[lin0 & mask];
         for (int j = tid; j < len; j += kBlockThreads) {
             const uint64_t e =
                 ring[(lin0 + static_cast<uint32_t>(j)) & mask] - p0;
-            mn[j] = __ull2float_rn(e) - (m1 * static_cast<float>(j));
+            mn[j] = gpu_compat::ull2float_rn(e) - (m1 * static_cast<float>(j));
         }
         const float extent =
-            __ull2float_ru(
+            gpu_compat::ull2float_ru(
                 ring[(lin0 + static_cast<uint32_t>(len - 1)) & mask] - p0) +
             (fabsf(m1) * static_cast<float>(len));
         margin = (extent * 0x1p-20F) + 1.0F;
     } else {
+        (void)shared;
+        (void)ring_may_wrap;
         for (int j = tid; j < len; j += kBlockThreads) {
             mn[j] = ring[(lin0 + static_cast<uint32_t>(j)) & mask];
         }
     }
     __syncthreads();
     struct RawTile {
-        uint64_t v[kItems];
+        T v[kItems];
     };
     float current[kItems];
     std::conditional_t<std::is_integral_v<T>, RawTile, NoKeep> current_raw{};
@@ -253,7 +345,7 @@ template <typename T,
           typename C       = T,
           bool kKeep       = false,
           bool kGlobalRing = false>
-__global__ void __launch_bounds__(kBlockThreads, 4)
+__global__ void __launch_bounds__(kBlockThreads, 2)
     kernel_fdmt_boxcar(FDMTSearchInput input,
                        const BoxcarRow* rows,
                        SizeType row_base,
@@ -295,7 +387,8 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                        SizeType plane_cap,
                        T* ring_global,
                        SizeType task_base,
-                       bool bypass_screen) {
+                       bool bypass_screen,
+                       bool ring_may_wrap) {
     constexpr int kBlockTile = kBlockThreads * kItems;
     const SizeType task =
         kGlobalRing ? task_base + blockIdx.x : SizeType{blockIdx.x};
@@ -312,20 +405,16 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     const SizeType row_index = row_base + d;
     const SizeType index     = (beam * total_rows) + row_index;
     const BoxcarRow row      = rows[row_index];
-    C* carry                 = carry_all + (index * max_width);
-    BoxcarPeak* peaks        = peaks_all + (index * peak_count);
-    std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
-    const auto out = make_row_writer<T, kBlockNoise, kKeep>(
-        row, beam, row_index, index, nfilters, widths, inv_sigma, means, unit,
-        mode, candidates, counts, slots, per_dm_all, capacity, dm_cap, keep,
-        plane_slots, plane_cap, use_trapezoid, input.emit_from, pending);
+    const SizeType ring0     = boxcar_ring0(input, row);
+    C* carry = carry_all != nullptr ? carry_all + (index * max_width) : nullptr;
+    BoxcarPeak* peaks   = peaks_all + (index * peak_count);
     const int tid       = static_cast<int>(threadIdx.x);
     const auto lookback = static_cast<uint32_t>(max_width - 1);
     const auto noise    = resolve_row_noise<T, kBlockNoise>(
         input, row_index, nfilters, max_width, widths, thresholds, inv_sigma,
         integer_thresholds, block_tables);
     const uint32_t* wtab = widths;
-    const T* ttab        = noise.thr_row();
+    ThrView<T> ttab      = noise.thr_view(nullptr);
     if (shared_tables) {
         T* s_thr       = ring + mask + 1;
         auto* s_widths = reinterpret_cast<uint32_t*>(s_thr + nfilters);
@@ -333,7 +422,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
             s_thr, s_widths, widths, nfilters, noise, block_tables,
             row_index * nfilters);
         wtab = s_widths;
-        ttab = s_thr;
+        ttab = noise.thr_view(s_thr);
     }
     // Mixed tables without the shared row, or kNone: every tile takes the
     // exact bookkeeping (no screen bound is stored / evaluated).
@@ -361,7 +450,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                                          means[row_index * nfilters + f];
                         th             = th < c ? th : c;
                     }
-                    s_grp[g] = __double2float_rd(th);
+                    s_grp[g] = gpu_compat::double2float_rd(th);
                 } else {
                     float th = 3.402823466e38F;
                     for (uint32_t f = screen_groups[g].f_lo;
@@ -385,7 +474,13 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
         const auto position = static_cast<uint32_t>(lookback + t0);
         const T base        = ring[position & mask];
         T x[kItems];
-        load_tile_samples<T, kBlockThreads>(input, row, beam, t0, n, root, x);
+        if (n == kBlockTile) {
+            load_tile_samples<T, kBlockThreads, true>(shared, input, row, beam,
+                                                      t0, n, root, ring0, x);
+        } else {
+            load_tile_samples<T, kBlockThreads, false>(shared, input, row, beam,
+                                                       t0, n, root, ring0, x);
+        }
         prefix_tile<T, kBlockThreads>(shared, ring, mask, x, position, base);
         const uint64_t start = input.sample_begin + t0;
         // Tiles past the warm-up of every width skip the per-width check.
@@ -395,11 +490,11 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
             constexpr bool kCold = decltype(cold_tag)::value;
             if constexpr (kScreen) {
                 return detect_tile_grouped<T, kBlockThreads, kFull, kCold>(
-                    ring, mask, position, lookback, n, wtab, ttab,
+                    shared, ring, mask, position, lookback, n, wtab, ttab,
                     screen_groups, screen_ngroups, group_thr,
                     std::is_integral_v<T> ? screen_m1[row_index] : 0.0F,
                     reinterpret_cast<float*>(storage + screen_offset), start,
-                    row.warmup);
+                    row.warmup, ring_may_wrap);
             }
             return use_trapezoid
                        ? detect_tile<T, kBlockThreads, kFull, kCold, true>(
@@ -410,22 +505,24 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
                              start, row.warmup);
         };
         bool hit;
-        if (force_bookkeeping) {
+        if (force_bookkeeping || open) {
             hit = true;
         } else if (n == kBlockTile) {
-            hit = cold ? run_detect(cuda::std::true_type{},
-                                    cuda::std::true_type{})
-                       : run_detect(cuda::std::true_type{},
-                                    cuda::std::false_type{});
+            hit = cold ? run_detect(std::true_type{}, std::true_type{})
+                       : run_detect(std::true_type{}, std::false_type{});
         } else {
-            hit = cold ? run_detect(cuda::std::false_type{},
-                                    cuda::std::true_type{})
-                       : run_detect(cuda::std::false_type{},
-                                    cuda::std::false_type{});
+            hit = cold ? run_detect(std::false_type{}, std::true_type{})
+                       : run_detect(std::false_type{}, std::false_type{});
         }
         if (__syncthreads_or(hit || open) != 0) {
             // Rare path: exact run bookkeeping in each thread's four
             // consecutive samples.
+            std::conditional_t<kKeep, KeepPending, NoKeep> pending{};
+            const auto out = make_row_writer<T, kBlockNoise, kKeep>(
+                row, beam, row_index, index, nfilters, widths, inv_sigma, means,
+                unit, mode, candidates, counts, slots, per_dm_all, capacity,
+                dm_cap, keep, plane_slots, plane_cap, use_trapezoid,
+                input.emit_from, pending);
             score_tile_bookkeeping<T, kBlockThreads, kBlockNoise, kKeep>(
                 shared, ring, mask, position, n, start, row, row_index, wtab,
                 ttab, nfilters, noise, block_tables, means, unit, mode,
@@ -443,8 +540,13 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
         open_all[index] = open ? 1 : 0;
     }
     // The root's old FDMT history remains available until this kernel ends.
-    save_row_carry<T, C, kBlockThreads>(input, row, beam, root, max_width,
-                                        carry);
+    if constexpr (std::is_integral_v<T>) {
+        save_row_carry_from_ring<T, C, kBlockThreads>(
+            ring, mask, input.sample_begin, input.nsamps, max_width, carry);
+    } else {
+        save_row_carry<T, C, kBlockThreads>(input, row, beam, root, max_width,
+                                            ring0, carry);
+    }
 }
 
 } // namespace
@@ -528,7 +630,7 @@ void FDMTBoxcarCudaEngine::configure_shared_block(SizeType limit) {
         configure_variants<T, kBlockThreads, true, false, T>();
         configure_variants<T, kBlockThreads, true, true, T>();
     }
-    if constexpr (std::is_integral_v<T>) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
         if (m_screen_groups_d.empty()) {
             configure_variants<T, kBlockThreads, false, false, uint32_t>();
             configure_variants<T, kBlockThreads, false, true, uint32_t>();
@@ -579,14 +681,47 @@ void FDMTBoxcarCudaEngine::configure_global(SizeType limit) {
                    m_width, m_ring_batch, m_ring_d.size() * sizeof(uint64_t));
     configure_variants<T, kGlobalBlock, false, false, T, true>();
     configure_variants<T, kGlobalBlock, false, true, T, true>();
-    if constexpr (std::is_integral_v<T>) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
         configure_variants<T, kGlobalBlock, false, false, uint32_t, true>();
         configure_variants<T, kGlobalBlock, false, true, uint32_t, true>();
     }
 }
 
 template <typename T> void FDMTBoxcarCudaEngine::configure_shared() {
-    const SizeType limit = shared_mem_limit();
+    constexpr std::string_view kLimMsg = "FDMTBoxcar: shared memory limit";
+    const auto real_limit              = [&]() -> SizeType {
+        SizeType lim = gpu_utils::max_shared_mem_per_block(m_device, kLimMsg);
+        const auto query_block = [&]<int K>(std::integral_constant<int, K>) {
+            const auto q = [&](auto kernel) {
+                lim = std::min(lim, gpu_utils::dynamic_smem_limit(
+                                        kernel, m_device, kLimMsg));
+            };
+            q(kernel_fdmt_boxcar<T, K, false, false, T, false, false>);
+            q(kernel_fdmt_boxcar<T, K, false, true, T, false, false>);
+            q(kernel_fdmt_boxcar<T, K, true, false, T, false, false>);
+            q(kernel_fdmt_boxcar<T, K, true, true, T, false, false>);
+            if (m_bright_q != 0) {
+                q(kernel_fdmt_boxcar<T, K, false, false, T, true, false>);
+                q(kernel_fdmt_boxcar<T, K, false, true, T, true, false>);
+                q(kernel_fdmt_boxcar<T, K, true, false, T, true, false>);
+                q(kernel_fdmt_boxcar<T, K, true, true, T, true, false>);
+            }
+            if constexpr (std::is_same_v<T, uint64_t>) {
+                q(kernel_fdmt_boxcar<T, K, false, false, uint32_t, false,
+                                     false>);
+                q(kernel_fdmt_boxcar<T, K, true, true, uint32_t, false, false>);
+                if (m_bright_q != 0) {
+                    q(kernel_fdmt_boxcar<T, K, true, true, uint32_t, true,
+                                         false>);
+                }
+            }
+        };
+        query_block(std::integral_constant<int, 64>{});
+        query_block(std::integral_constant<int, 128>{});
+        query_block(std::integral_constant<int, 256>{});
+        return lim;
+    };
+    const SizeType limit = real_limit();
     if (m_width > kFastMaxWidth) {
         configure_global<T>(limit);
         return;
@@ -658,7 +793,8 @@ void FDMTBoxcarCudaEngine::launch_score_args(const FDMTSearchInput& stopped,
             kBlockNoise ? m_block_tables : BlockTables{}, m_group_offset,
             make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
             kGlobalRing ? reinterpret_cast<T*>(raw(m_ring_d)) : nullptr,
-            task_base, m_config.screen_mode == BoxcarScreenMode::kNone);
+            task_base, m_config.screen_mode == BoxcarScreenMode::kNone,
+            g.ring_may_wrap);
 }
 
 template <typename T,
@@ -760,9 +896,12 @@ void FDMTBoxcarCudaEngine::launch_score(const FDMTSearchInput& input,
 }
 
 template void FDMTBoxcarCudaEngine::configure_shared<float>();
+template void FDMTBoxcarCudaEngine::configure_shared<uint32_t>();
 template void FDMTBoxcarCudaEngine::configure_shared<uint64_t>();
 template void FDMTBoxcarCudaEngine::launch_score<float, float>(
     const FDMTSearchInput&, const LevelGroup&, dim3, dim3, float*);
+template void FDMTBoxcarCudaEngine::launch_score<uint32_t, uint32_t>(
+    const FDMTSearchInput&, const LevelGroup&, dim3, dim3, uint32_t*);
 template void FDMTBoxcarCudaEngine::launch_score<uint64_t, uint64_t>(
     const FDMTSearchInput&, const LevelGroup&, dim3, dim3, uint64_t*);
 template void FDMTBoxcarCudaEngine::launch_score<uint64_t, uint32_t>(

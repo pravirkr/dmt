@@ -15,10 +15,15 @@
 #include <vector>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
 namespace dmt::algorithms {
+
+/// Default memory budget for DDMTFFT (10 GiB; 0 = unlimited), matching
+/// kFDMTDefaultMaxMemory and kDDMTDefaultMaxMemory across all budgeted engines.
+inline constexpr SizeType kDDMTFFTDefaultMaxMemory = SizeType{10} << 30;
 
 /// @brief Algorithm used by DDMTFFT for the per-bin channel sum.
 enum class DDMTFFTMethod : std::uint8_t {
@@ -48,6 +53,10 @@ struct DDMTFFTOptions {
     /// truncation error to roughly 1 / (pi * sqrt(guard)) of the per-sample
     /// noise at the edges and much less inside. 0 is allowed.
     SizeType guard{64};
+    /// Memory budget in bytes (0 = unlimited; default 10 GiB). Bounds
+    /// get_memory_usage().total() minus staging (device memory on GPU, host
+    /// RAM on CPU).
+    SizeType max_memory_bytes{kDDMTFFTDefaultMaxMemory};
 };
 
 /**
@@ -60,7 +69,7 @@ struct DDMTFFTOptions {
  */
 struct DDMTFFTMemoryUsage {
     SizeType plan{0};      ///< Delay and method tables (NUFFT plans)
-    SizeType history{0};   ///< Streaming history (two copies)
+    SizeType history{0};   ///< Streaming history ring
     SizeType transform{0}; ///< Per transform length: channel and DM spectra
                            ///< (GPU: also rows, NUFFT grids, phase tables and
                            ///< cuFFT work areas)
@@ -96,9 +105,18 @@ struct DDMTFFTMemoryEstimate {
     /// Staging such a stream of execute_time_major() calls adds (packed
     /// plans; 0 for float plans).
     SizeType time_major_staging{0};
-    /// Staging such a stream of device-memory execute() calls on packed
-    /// input adds (GPU packed plans; 0 otherwise).
+    /// Staging such a stream of device-memory execute_time_major() calls on
+    /// packed input adds (GPU packed plans; 0 otherwise).
     SizeType device_staging{0};
+    /// Budget in bytes used to produce this estimate (0 = unlimited).
+    SizeType max_memory_bytes{0};
+    /// Human-readable transform path selected for this configuration.
+    std::string selected_path;
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU: device bytes lazily allocated on first host/pinned BeamState swap
+    /// (2 * beam_state_bytes); 0 on CPU or when only kDevice states are used.
+    SizeType beam_swap_slots_bytes{0};
 };
 
 /// @brief Parses "auto", "brute" or "nufft".
@@ -211,6 +229,19 @@ public:
                     SizeType nbeams        = 1,
                     DDMTFFTOptions options = {});
 
+    /**
+     * @brief Minimum feasible memory estimate for streaming calls of @p nsamps
+     * samples: estimate_memory() at the smallest max_memory_bytes that builds
+     * (reported in the returned max_memory_bytes; one byte less throws
+     * MemoryBudgetError).
+     */
+    [[nodiscard]] static DDMTFFTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec              = {},
+                            SizeType nbeams        = 1,
+                            DDMTFFTOptions options = {});
+
     ~DDMTFFT();
     DDMTFFT(DDMTFFT&&) noexcept;
     DDMTFFT& operator=(DDMTFFT&&) noexcept;
@@ -235,6 +266,10 @@ public:
     [[nodiscard]] std::string summary() const;
     /// @brief Options in effect (method resolved: never kAuto).
     [[nodiscard]] DDMTFFTOptions get_options() const noexcept;
+    /// @brief Memory budget in bytes (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Human-readable transform path chosen for this engine.
+    [[nodiscard]] std::string selected_path() const;
     /// @brief How the channel sum runs: "nufft" (one uniform grid),
     /// "piecewise_nufft" (one NUFFT per uniform run of the grid, trials
     /// outside such runs by brute force) or "brute".
@@ -295,16 +330,84 @@ public:
     /// @brief Discards the retained history (cold start).
     void reset_history() noexcept;
 
-    /// @brief Floats in a fully warmed-up history: nbeams * nchans *
-    /// (get_max_delay() + guard).
+    /// @brief Floats in a saved history snapshot: 0 when context is 0, else
+    /// 16-float validated header + nbeams * nchans * (get_max_delay() + guard).
     [[nodiscard]] SizeType history_state_size() const noexcept;
-    /// @brief Saves the history (throws std::logic_error before warm-up).
+    /// @brief Saves the streaming history (works cold, partial, or warm).
     void save_history(std::span<float> out) const;
-    /// @brief Restores a history saved by save_history().
+    /// @brief Restores a history saved by save_history() (validates header).
     void load_history(std::span<const float> in);
     /// @brief Device-memory analogues (GPU backends).
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
+
+    // ---- Swappable per-beam streaming state API (requires nbeams == 1) ----
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+    void reset_history(BeamState& state);
+    [[nodiscard]] SizeType get_output_nsamps(const BeamState& state,
+                                             SizeType input_nsamps) const;
+
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nsamps,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nsamps,
+                            std::span<float> dmt,
+                            BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nsamps,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nsamps,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nsamps,
+                                  std::span<float> dmts,
+                                  std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nsamps,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nsamps,
+                             DeviceSpan<float> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
 private:
     class Impl;

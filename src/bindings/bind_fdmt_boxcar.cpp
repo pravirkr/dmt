@@ -1,10 +1,11 @@
-#include <algorithm>
-#include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
+#include <string_view>
+#include <utility>
 
+#include <fmt/format.h>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -12,6 +13,7 @@
 #include "dmt/dmt.hpp"
 
 #include "bindings/bind.hpp"
+#include "bindings/bind_beam_state.hpp"
 #include "bindings/boxcar_result.hpp"
 #include "dlpack_utils.hpp"
 #include "pybind_utils.hpp"
@@ -56,23 +58,138 @@ BoxcarResult boxcar_execute_device(Search& search,
     CandidateResultView view;
     {
         const py::gil_scoped_release release;
-        // `run` returns a device result (copied to the host here) or a
-        // host one (drain()).
-        const auto finish = [&](auto&& result) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(result)>,
-                                         CandidateResultView>) {
-                view = result;
-            } else {
-                view = search.copy_result(call.native_stream());
-            }
-        };
         if (packed) {
-            finish(run(call.span<const uint8_t>(input), call.native_stream()));
+            view = run(call.span<const uint8_t>(input), call.native_stream());
         } else {
-            finish(run(call.span<const float>(input), call.native_stream()));
+            view = run(call.span<const float>(input), call.native_stream());
         }
     }
     return own_result(view);
+}
+
+// Host packed/float span dispatch with GIL release for FDMTBoxcar /
+// FDMTFFTBoxcar execute() and drain(). Caller validates state, mask, and input
+// first.
+template <typename Search, typename Run>
+BoxcarResult
+boxcar_host_call(const Search& search, const py::array& arr, Run&& run) {
+    const bool packed = search.get_config().input_nbits != 32;
+    CandidateResultView view;
+    {
+        const py::gil_scoped_release release;
+        if (packed) {
+            view = run(std::span(static_cast<const uint8_t*>(arr.data()),
+                                 static_cast<SizeType>(arr.size())));
+        } else {
+            view = run(std::span(static_cast<const float*>(arr.data()),
+                                 static_cast<SizeType>(arr.size())));
+        }
+    }
+    return own_result(view);
+}
+
+template <typename Search>
+bool check_boxcar_batch_host_input(const Search& search,
+                                   std::string_view what,
+                                   const py::array& waterfalls,
+                                   SizeType n) {
+    const auto& plan   = search.get_plan();
+    const auto& cfg    = search.get_config();
+    const bool packed  = cfg.input_nbits != 32;
+    const SizeType row = packed
+                             ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                             : plan.get_nsamps();
+    if (packed) {
+        static_cast<void>(
+            require_contiguous_array<uint8_t>(waterfalls, what, "uint8"));
+    } else {
+        static_cast<void>(
+            require_contiguous_array<float>(waterfalls, what, "float32"));
+    }
+    if (waterfalls.ndim() != 3 || std::cmp_not_equal(waterfalls.shape(0), n) ||
+        std::cmp_not_equal(waterfalls.shape(1), plan.get_nchans()) ||
+        std::cmp_not_equal(waterfalls.shape(2), row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})", what, n,
+                        plan.get_nchans(), row));
+    }
+    return packed;
+}
+
+template <typename Search>
+DeviceTensor consume_boxcar_batch_device_input(const Search& search,
+                                               const DeviceCall& call,
+                                               const DeviceArray& waterfalls,
+                                               SizeType n) {
+    const auto& plan   = search.get_plan();
+    const auto& cfg    = search.get_config();
+    const bool packed  = cfg.input_nbits != 32;
+    const SizeType row = packed
+                             ? packed_bytes(plan.get_nsamps(), cfg.input_nbits)
+                             : plan.get_nsamps();
+    auto input = packed ? call.consume<uint8_t>(waterfalls.obj, "waterfalls",
+                                                /*writable=*/false)
+                        : call.consume<float>(waterfalls.obj, "waterfalls",
+                                              /*writable=*/false);
+    const auto& dl = input.tensor();
+    if (dl.ndim != 3 || std::cmp_not_equal(dl.shape[0], n) ||
+        std::cmp_not_equal(dl.shape[1], plan.get_nchans()) ||
+        std::cmp_not_equal(dl.shape[2], row)) {
+        throw std::invalid_argument(
+            fmt::format("{}: waterfalls must have shape ({}, {}, {})",
+                        call.what, n, plan.get_nchans(), row));
+    }
+    return input;
+}
+
+py::list collect_boxcar_batch_results(std::span<BeamState* const> ptrs) {
+    py::list results;
+    for (auto* st : ptrs) {
+        results.append(py::cast(own_result(*st->result())));
+    }
+    return results;
+}
+
+template <typename Search, typename Run>
+py::list boxcar_batch_host_call(Search& search,
+                                std::string_view what,
+                                const py::array& waterfalls,
+                                const py::sequence& states_seq,
+                                Run&& run) {
+    auto ex = extract_beam_states(states_seq, what);
+    const bool packed =
+        check_boxcar_batch_host_input(search, what, waterfalls, ex.ptrs.size());
+    if (packed) {
+        run(std::span(static_cast<const uint8_t*>(waterfalls.data()),
+                      static_cast<SizeType>(waterfalls.size())),
+            ex.ptrs);
+    } else {
+        run(std::span(static_cast<const float*>(waterfalls.data()),
+                      static_cast<SizeType>(waterfalls.size())),
+            ex.ptrs);
+    }
+    return collect_boxcar_batch_results(ex.ptrs);
+}
+
+template <typename Search, typename Run>
+py::list boxcar_batch_device_call(Search& search,
+                                  std::string_view what,
+                                  const DeviceArray& waterfalls,
+                                  const py::sequence& states_seq,
+                                  const py::object& stream,
+                                  Run&& run) {
+    const DeviceCall call = device_call(what, search.backend(), search.device(),
+                                        waterfalls, stream);
+    auto ex               = extract_beam_states(states_seq, what);
+    const auto input      = consume_boxcar_batch_device_input(
+        search, call, waterfalls, ex.ptrs.size());
+    const bool packed = search.get_config().input_nbits != 32;
+    if (packed) {
+        run(call.span<const uint8_t>(input), ex.ptrs, call.native_stream());
+    } else {
+        run(call.span<const float>(input), ex.ptrs, call.native_stream());
+    }
+    return collect_boxcar_batch_results(ex.ptrs);
 }
 
 // Host input validation shared by FDMTBoxcar and FDMTFFTBoxcar execute() and
@@ -101,26 +218,34 @@ void check_boxcar_host_input(const Search& search,
 
 template <typename Search>
 void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
-    cls.def("flush",
-            [](Search& search) {
-                CandidateResultView view;
-                {
-                    py::gil_scoped_release release;
-                    view = search.flush();
-                }
-                return own_result(view);
-            })
+    cls.def(
+           "flush",
+           [](Search& search, const py::object& state_obj) {
+               BeamState* state =
+                   extract_optional_beam_state(state_obj, "flush");
+               CandidateResultView view;
+               {
+                   py::gil_scoped_release release;
+                   view =
+                       state != nullptr ? search.flush(*state) : search.flush();
+               }
+               return own_result(view);
+           },
+           "state"_a = py::none())
         .def(
             "drain",
-            [](Search& search) {
+            [](Search& search, const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "drain");
                 CandidateResultView view;
                 {
                     py::gil_scoped_release release;
-                    view = search.drain();
+                    view = state != nullptr ? search.drain(*state)
+                                            : search.drain();
                 }
                 return own_result(view);
             },
-            drain_doc)
+            "state"_a = py::none(), drain_doc)
         .def("get_candidate_frontier", &Search::get_candidate_frontier,
              R"doc(
             The oldest sample a later candidate can still have: every
@@ -135,6 +260,9 @@ void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
             for releasing candidate groups, whatever the length of an
             excursion.
             )doc")
+        .def_property_readonly(
+            "candidate_frontier", &Search::get_candidate_frontier,
+            "Read-only property alias for :meth:`get_candidate_frontier`.")
         .def_property_readonly(
             "searched_nsamps", &Search::get_searched_nsamps,
             "FDMT output samples [0, n) searched by every row so far (after "
@@ -174,6 +302,7 @@ void bind_boxcar_common(py::class_<Search>& cls, const char* drain_doc) {
         .def_property_readonly("memory_usage", &Search::get_memory_usage)
         .def("summary", &Search::summary)
         .def("__repr__", &Search::summary);
+    bind_beam_state_factory<Search>(cls);
 }
 } // namespace
 
@@ -367,7 +496,13 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def_property_readonly(
             "budgeted", &FDMTBoxcarMemoryUsage::budgeted,
             "The part of total that max_memory_bytes bounds: device memory "
-            "on a GPU, everything on the CPU.");
+            "on a GPU, everything on the CPU.")
+        .def(
+            "__eq__",
+            [](const FDMTBoxcarMemoryUsage& a, const FDMTBoxcarMemoryUsage& b) {
+                return a == b;
+            },
+            py::is_operator());
     py::class_<FDMTBoxcarMemoryEstimate>(mod, "FDMTBoxcarMemoryEstimate", R"doc(
         What an instance built with the same arguments would allocate, from
         :meth:`FDMTBoxcar.estimate_memory` (computed without allocating it).
@@ -384,16 +519,21 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def_readonly("usage", &FDMTBoxcarMemoryEstimate::usage)
         .def_readonly("chunk_nsamps", &FDMTBoxcarMemoryEstimate::chunk_nsamps)
         .def_readonly("search_path", &FDMTBoxcarMemoryEstimate::search_path)
+        .def_readonly("selected_path", &FDMTBoxcarMemoryEstimate::selected_path)
         .def_readonly("search_latency",
                       &FDMTBoxcarMemoryEstimate::search_latency)
         .def_readonly("max_memory_bytes",
                       &FDMTBoxcarMemoryEstimate::max_memory_bytes)
+        .def_readonly("beam_state_bytes",
+                      &FDMTBoxcarMemoryEstimate::beam_state_bytes)
+        .def_readonly("beam_swap_slots_bytes",
+                      &FDMTBoxcarMemoryEstimate::beam_swap_slots_bytes)
         .def("__repr__", [](const FDMTBoxcarMemoryEstimate& e) {
             return fmt::format(
                 "FDMTBoxcarMemoryEstimate(total={}, chunk_nsamps={}, "
-                "search_latency={}, search_path='{}', max_memory_bytes={})",
+                "search_latency={}, selected_path='{}', max_memory_bytes={})",
                 e.usage.total(), e.chunk_nsamps, e.search_latency,
-                e.search_path, e.max_memory_bytes);
+                e.selected_path, e.max_memory_bytes);
         });
     mod.def("generate_box_width_trials", &plans::generate_box_width_trials,
             "max_width"_a, "wtsp"_a = 2.0F, R"doc(
@@ -449,11 +589,10 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``kill_mask`` (keyword-only): ``None`` or one host bool/integer per
         channel, low frequency first. Channels with 0 read as zero (code 0
         for packed input) and are left out of every row's noise model, so
-        S/N stays calibrated on the remaining channels. On the CPU each
-        block is copied once to zero them; on a GPU the transform reads them
-        as zero, without a copy. :meth:`execute` and :meth:`drain` (with a
-        ``tail`` block) also take a host mask per block (float or packed
-        input), ANDed with this one.
+        S/N stays calibrated on the remaining channels. Both CPU and GPU
+        transforms read killed channels as zero without making a block copy.
+        :meth:`execute` and :meth:`drain` (with a ``tail`` block) also take a
+        host mask per block (float or packed input), ANDed with this one.
 
         ``config.screen_mode`` (:class:`BoxcarScreenMode`, default ``AUTO``)
         chooses the Stage-1 tile screening mode on both CPU and GPU:
@@ -544,137 +683,166 @@ void bind_fdmt_boxcar(py::module_& mod) {
         .def(
             "execute",
             [](FDMTBoxcar& search, const py::array& input,
-               const py::object& kill) {
-                const auto mask   = extract_kill_mask(kill);
-                const bool packed = search.get_config().input_nbits != 32;
+               const py::object& kill, const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTBoxcar.execute");
+                const auto mask = extract_kill_mask(kill);
                 check_boxcar_host_input(search, "FDMTBoxcar.execute",
                                         "waterfall", input);
-                CandidateResultView view;
-                {
-                    py::gil_scoped_release release;
-                    if (packed) {
-                        view = search.execute(
-                            std::span(static_cast<const uint8_t*>(input.data()),
-                                      static_cast<SizeType>(input.size())),
-                            std::span<const uint8_t>(mask));
-                    } else {
-                        view = search.execute(
-                            std::span(static_cast<const float*>(input.data()),
-                                      static_cast<SizeType>(input.size())),
-                            std::span<const uint8_t>(mask));
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, input, [&](auto sp) {
+                    return state != nullptr
+                               ? search.execute(sp, *state,
+                                                std::span<const uint8_t>(mask))
+                               : search.execute(sp,
+                                                std::span<const uint8_t>(mask));
+                });
             },
             "waterfall"_a.noconvert(), "kill_mask"_a = py::none(),
+            py::kw_only(), "state"_a                 = py::none(),
             R"doc(
-            Search one block and return its candidates.
+            Search one block and return its candidates (:class:`BoxcarResult`).
 
-            ``waterfall``: C-contiguous float32 ``(nchans, nsamps)`` or
-            ``(nbeams, nchans, nsamps)`` (packed uint8 ``row_bytes`` per
-            row when ``config.input_nbits`` < 32), as a NumPy array or, on a
-            GPU backend, a device array (PyTorch, CuPy, Numba or any
-            ``__dlpack__`` / ``__cuda_array_interface__`` array on this
-            instance's device; read in place, never copied or converted:
-            another dtype or layout raises ``TypeError``). A device block is
-            searched on ``stream`` (keyword-only; ``None``: the array
-            library's current stream), and the call returns once the
-            candidates are copied back to the host.
-
-            ``kill_mask``: ``None`` or a host 1-D bool/integer sequence or
-            NumPy array of ``nchans`` entries, low frequency first (0 =
-            killed; passing a device array raises ``TypeError``), for this
-            block only (both NumPy and device ``waterfall`` overloads). It is
-            ANDed with the constructor's mask; ``None`` means the
-            constructor's mask alone. On packed input, channels it kills (and
-            the
-            constructor's mask keeps) read the code ``input_mean``, which
-            must then be a whole number (else ``ValueError``): the expected
-            sums stay the constructor's, and only the thresholds and S/N
-            scales follow the mask. When the mask changes, the
-            endpoints whose input reaches back before the block are scored
-            with the variance of every channel live in their reach (no
-            extra false alarms, S/N there slightly low); any block length
-            works. The first mask needs its noise tables within
-            ``max_memory_bytes``; otherwise ``ValueError``, with the stream
-            unchanged.
+            ``waterfall`` is a C-contiguous NumPy or device array (GPU
+            backends, read on keyword-only ``stream``): float32
+            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, or packed
+            uint8 ``(nchans, ceil(nsamps * nbits / 8))`` when
+            ``config.input_nbits != 32``. Optional ``kill_mask`` (host 1-D
+            bool/integer of ``nchans``, 0 = killed) is ANDed with the
+            constructor mask for this block. On GPU backends this blocks
+            until candidates are copied to the host. Pass keyword-only
+            ``state`` (:class:`BeamState`, requires ``nbeams=1``) to run
+            against external per-beam state.
             )doc")
         .def(
             "drain",
             [](FDMTBoxcar& search, const py::array& tail, SizeType n_tail,
-               const py::object& kill) {
-                const auto mask   = extract_kill_mask(kill);
-                const bool packed = search.get_config().input_nbits != 32;
+               const py::object& kill, const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTBoxcar.drain");
+                const auto mask = extract_kill_mask(kill);
                 check_boxcar_host_input(search, "FDMTBoxcar.drain", "tail",
                                         tail);
-                CandidateResultView view;
-                {
-                    const py::gil_scoped_release release;
-                    if (packed) {
-                        view = search.drain(
-                            std::span(static_cast<const uint8_t*>(tail.data()),
-                                      static_cast<SizeType>(tail.size())),
-                            n_tail, std::span<const uint8_t>(mask));
-                    } else {
-                        view = search.drain(
-                            std::span(static_cast<const float*>(tail.data()),
-                                      static_cast<SizeType>(tail.size())),
-                            n_tail, std::span<const uint8_t>(mask));
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, tail, [&](auto sp) {
+                    return state != nullptr
+                               ? search.drain(sp, n_tail, *state,
+                                              std::span<const uint8_t>(mask))
+                               : search.drain(sp, n_tail,
+                                              std::span<const uint8_t>(mask));
+                });
             },
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
-            "kill_mask"_a = py::none(),
+            "kill_mask"_a = py::none(), "state"_a = py::none(),
             R"doc(
             End of stream with a short last block: ``tail`` is a whole block
             (as :meth:`execute`, NumPy or device array) whose first
-            ``n_tail`` samples per channel are data and the rest padding,
-            never searched. Searches them, then drains as :meth:`drain`:
-            :attr:`searched_nsamps` ends at the tail's ``n_tail``-th sample
-            and no candidate reaches past it. Keyword-only ``kill_mask`` (a
-            host 1-D bool/integer sequence or NumPy array, as in
-            :meth:`execute`) is ANDed with the constructor's mask for
-            ``tail``. Device tails are read on keyword-only ``stream``; the
-            result is on the host.
+            ``n_tail`` samples per channel are data; the rest is padding,
+            read as zero signal and never searched. Searches them and drains
+            as :meth:`drain`: :attr:`searched_nsamps` ends at the tail's
+            ``n_tail``-th sample and no candidate reaches past it. Optional
+            ``kill_mask`` applies to this block; keyword-only ``state``
+            drains an external :class:`BeamState`.
             )doc")
         .def(
             "drain",
             [](FDMTBoxcar& search, const DeviceArray& tail, SizeType n_tail,
-               const py::object& kill, const py::object& stream) {
+               const py::object& kill, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state =
+                    extract_optional_beam_state(state_obj, "FDMTBoxcar.drain");
                 const auto mask = extract_kill_mask(kill);
                 return boxcar_execute_device(
                     search, "FDMTBoxcar.drain", tail, stream,
                     [&](auto in, Stream s) {
+                        if (state != nullptr) {
+                            return search.drain(in, n_tail, *state,
+                                                std::span<const uint8_t>(mask),
+                                                s);
+                        }
                         return search.drain(in, n_tail,
                                             std::span<const uint8_t>(mask), s);
                     });
             },
             "tail"_a, py::kw_only(), "n_tail"_a, "kill_mask"_a = py::none(),
-            "stream"_a = py::none(),
+            "stream"_a = py::none(), "state"_a = py::none(),
             "Device-memory overload of :meth:`drain` with a tail block.")
         .def(
             "execute",
             [](FDMTBoxcar& search, const DeviceArray& waterfall,
-               const py::object& kill, const py::object& stream) {
+               const py::object& kill, const py::object& stream,
+               const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTBoxcar.execute");
                 const auto mask = extract_kill_mask(kill);
                 return boxcar_execute_device(
                     search, "FDMTBoxcar.execute", waterfall, stream,
-                    [&](auto in, Stream s) {
-                        return search.execute(
-                            in, std::span<const uint8_t>(mask), s);
+                    [&](auto in, Stream s) -> decltype(auto) {
+                        if (state != nullptr) {
+                            return search.execute(
+                                in, *state, std::span<const uint8_t>(mask), s);
+                        }
+                        static_cast<void>(search.execute(
+                            in, std::span<const uint8_t>(mask), s));
+                        return search.copy_result(s);
                     });
             },
             "waterfall"_a, "kill_mask"_a = py::none(), py::kw_only(),
-            "stream"_a = py::none(),
-            "Device-memory overload of :meth:`execute` (GPU backends); see "
-            "above.")
+            "stream"_a = py::none(), "state"_a = py::none(),
+            "Device-memory overload of :meth:`execute` (GPU backends).")
+        .def(
+            "execute_batch",
+            [](FDMTBoxcar& search, const py::array& waterfalls,
+               const py::sequence& states_seq, const py::object& kill_masks) {
+                return boxcar_batch_host_call(
+                    search, "FDMTBoxcar.execute_batch", waterfalls, states_seq,
+                    [&](auto sp, std::span<BeamState* const> ptrs) {
+                        const auto masks = extract_batch_kill_masks(
+                            kill_masks, ptrs.size(),
+                            search.get_plan().get_nchans(),
+                            "FDMTBoxcar.execute_batch");
+                        const py::gil_scoped_release release;
+                        search.execute_batch(sp, ptrs, masks);
+                    });
+            },
+            "waterfalls"_a.noconvert(), "states"_a, "kill_masks"_a = py::none(),
+            "Search a batch of waterfalls ``(B, nchans, nsamps|row_bytes)`` "
+            "using external :class:`BeamState` objects; returns a list of "
+            ":class:`BoxcarResult`.")
+        .def(
+            "execute_batch",
+            [](FDMTBoxcar& search, const DeviceArray& waterfalls,
+               const py::sequence& states_seq, const py::object& kill_masks,
+               const py::object& stream) {
+                return boxcar_batch_device_call(
+                    search, "FDMTBoxcar.execute_batch", waterfalls, states_seq,
+                    stream,
+                    [&](auto sp, std::span<BeamState* const> ptrs, Stream s) {
+                        const auto masks = extract_batch_kill_masks(
+                            kill_masks, ptrs.size(),
+                            search.get_plan().get_nchans(),
+                            "FDMTBoxcar.execute_batch");
+                        const py::gil_scoped_release release;
+                        search.execute_batch(sp, ptrs, masks, s);
+                    });
+            },
+            "waterfalls"_a, "states"_a, "kill_masks"_a = py::none(),
+            py::kw_only(), "stream"_a = py::none(),
+            "Device-memory execute_batch() for FDMTBoxcar.")
         .def_property_readonly(
             "search_latency", &FDMTBoxcar::get_search_latency,
             "Input samples a stream sample waits for before every searched "
             "row has searched it (the largest subband row lag on the skewed "
             "paths; 0 otherwise).")
-        .def_property_readonly("fuse_levels", &FDMTBoxcar::get_fuse_levels);
+        .def_property_readonly("fuse_levels", &FDMTBoxcar::get_fuse_levels)
+        .def_property_readonly(
+            "max_memory_bytes", &FDMTBoxcar::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly(
+            "selected_path", &FDMTBoxcar::selected_path,
+            "Transform and boxcar path chosen for this instance.")
+        .def_property_readonly(
+            "direct_levels", &FDMTBoxcar::direct_levels,
+            "Number of lowest tree levels computed directly from level-0 sums "
+            "(0 on the plain or fused tree path).");
     bind_boxcar_common(fdmt_boxcar_cls,
                        R"doc(
             End of stream: search the stream up to its last sample and emit
@@ -691,8 +859,8 @@ void bind_fdmt_boxcar(py::module_& mod) {
         segment's DM rows are searched straight from the inverse transform;
         no DM-time plane is allocated. Packed input (``config.input_nbits``
         1/2/4/8/16, ``input_mean`` and ``noise_sigma`` in code units) is
-        searched as float ``code - input_mean``, through a float32 copy of
-        the block held inside ``max_memory_bytes``. Full-band search only
+        decoded to float ``code - input_mean`` inside each overlap-save
+        segment; no float32 copy of the block is made. Full-band search only
         (plan subband_depth 0: the FFT engines inverse-transform only the
         root rows). With fractional delays (the default) the search lags the input
         by output_latency samples; candidate sample indices are input-stream
@@ -703,9 +871,9 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``memory_usage.budgeted``, as on FDMTBoxcar (device memory on a
         GPU):
         over it the overlap-save segments are shortened (:attr:`chunk_nsamps`)
-        until it fits. Raises ``ValueError`` when even the shortest segment
-        does not fit. On a GPU the device copy of a host (NumPy) block is
-        reserved inside that budget at construction. ``config.screen_mode``
+        until it fits. Raises :class:`MemoryBudgetError` when even the shortest
+        segment does not fit. On a GPU the device copy of a host (NumPy) block
+        is reserved inside that budget at construction. ``config.screen_mode``
         (:class:`BoxcarScreenMode`) applies to every segment's DM-row search
         as on :class:`FDMTBoxcar`.
         )doc");
@@ -776,68 +944,64 @@ void bind_fdmt_boxcar(py::module_& mod) {
             )doc")
         .def(
             "execute",
-            [](FDMTFFTBoxcar& search, const py::array& input) {
-                const bool packed = search.get_config().input_nbits != 32;
+            [](FDMTFFTBoxcar& search, const py::array& input,
+               const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFTBoxcar.execute");
                 check_boxcar_host_input(search, "FDMTFFTBoxcar.execute",
                                         "waterfall", input);
-                CandidateResultView view;
-                {
-                    py::gil_scoped_release release;
-                    if (packed) {
-                        view = search.execute(
-                            std::span(static_cast<const uint8_t*>(input.data()),
-                                      static_cast<SizeType>(input.size())));
-                    } else {
-                        view = search.execute(
-                            std::span(static_cast<const float*>(input.data()),
-                                      static_cast<SizeType>(input.size())));
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, input, [&](auto sp) {
+                    return state != nullptr ? search.execute(sp, *state)
+                                            : search.execute(sp);
+                });
             },
-            "waterfall"_a.noconvert(),
+            "waterfall"_a.noconvert(), py::kw_only(), "state"_a = py::none(),
             R"doc(
-            Search one block and return its candidates: C-contiguous float32
-            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)`` (packed
-            uint8 ``row_bytes`` per row when ``config.input_nbits`` < 32,
-            searched as float ``code - input_mean``), a NumPy array or, on
-            a GPU backend, a device array (as :meth:`FDMTBoxcar.execute`;
-            keyword-only ``stream``).
+            Search one block and return its candidates (:class:`BoxcarResult`).
+
+            ``waterfall`` is a C-contiguous NumPy or device array (GPU
+            backends, read on keyword-only ``stream``): float32
+            ``(nchans, nsamps)`` or ``(nbeams, nchans, nsamps)``, or packed
+            uint8 ``(nchans, ceil(nsamps * nbits / 8))`` when
+            ``config.input_nbits != 32``. On GPU backends this blocks until
+            candidates are copied to the host. Pass keyword-only ``state``
+            (:class:`BeamState`, requires ``nbeams=1``) to run against
+            external per-beam state.
             )doc")
         .def(
             "execute",
             [](FDMTFFTBoxcar& search, const DeviceArray& waterfall,
-               const py::object& stream) {
+               const py::object& stream, const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFTBoxcar.execute");
                 return boxcar_execute_device(
                     search, "FDMTFFTBoxcar.execute", waterfall, stream,
-                    [&](auto in, Stream s) { return search.execute(in, s); });
+                    [&](auto in, Stream s) -> CandidateResultView {
+                        if (state != nullptr) {
+                            return search.execute(in, *state, s);
+                        }
+                        static_cast<void>(search.execute(in, s));
+                        return search.copy_result(s);
+                    });
             },
             "waterfall"_a, py::kw_only(), "stream"_a = py::none(),
+            "state"_a = py::none(),
             "Device-memory overload of :meth:`execute` (GPU backends).")
         .def(
             "drain",
-            [](FDMTFFTBoxcar& search, const py::array& tail, SizeType n_tail) {
-                const bool packed = search.get_config().input_nbits != 32;
+            [](FDMTFFTBoxcar& search, const py::array& tail, SizeType n_tail,
+               const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFTBoxcar.drain");
                 check_boxcar_host_input(search, "FDMTFFTBoxcar.drain", "tail",
                                         tail);
-                CandidateResultView view;
-                {
-                    const py::gil_scoped_release release;
-                    if (packed) {
-                        view = search.drain(
-                            std::span(static_cast<const uint8_t*>(tail.data()),
-                                      static_cast<SizeType>(tail.size())),
-                            n_tail);
-                    } else {
-                        view = search.drain(
-                            std::span(static_cast<const float*>(tail.data()),
-                                      static_cast<SizeType>(tail.size())),
-                            n_tail);
-                    }
-                }
-                return own_result(view);
+                return boxcar_host_call(search, tail, [&](auto sp) {
+                    return state != nullptr ? search.drain(sp, n_tail, *state)
+                                            : search.drain(sp, n_tail);
+                });
             },
             "tail"_a.noconvert(), py::kw_only(), "n_tail"_a,
+            "state"_a = py::none(),
             R"doc(
             End of stream with a short last block: ``tail`` is a whole block
             (as :meth:`execute`, NumPy or device array) whose first
@@ -846,26 +1010,69 @@ void bind_fdmt_boxcar(py::module_& mod) {
             drains as :meth:`drain`: :attr:`searched_nsamps` ends at the
             tail's ``n_tail``-th sample and no candidate reaches past it.
             Device tails are read on keyword-only ``stream``; the result is
-            on the host.
+            on the host. Pass keyword-only ``state`` to drain an external
+            :class:`BeamState`.
             )doc")
         .def(
             "drain",
             [](FDMTFFTBoxcar& search, const DeviceArray& tail, SizeType n_tail,
-               const py::object& stream) {
+               const py::object& stream, const py::object& state_obj) {
+                BeamState* state = extract_optional_beam_state(
+                    state_obj, "FDMTFFTBoxcar.drain");
                 return boxcar_execute_device(
                     search, "FDMTFFTBoxcar.drain", tail, stream,
                     [&](auto in, Stream s) {
+                        if (state != nullptr) {
+                            return search.drain(in, n_tail, *state, s);
+                        }
                         return search.drain(in, n_tail, s);
                     });
             },
             "tail"_a, py::kw_only(), "n_tail"_a, "stream"_a = py::none(),
+            "state"_a = py::none(),
             "Device-memory overload of :meth:`drain` with a tail block.")
+        .def(
+            "execute_batch",
+            [](FDMTFFTBoxcar& search, const py::array& waterfalls,
+               const py::sequence& states_seq) {
+                return boxcar_batch_host_call(
+                    search, "FDMTFFTBoxcar.execute_batch", waterfalls,
+                    states_seq, [&](auto sp, std::span<BeamState* const> ptrs) {
+                        const py::gil_scoped_release release;
+                        search.execute_batch(sp, ptrs);
+                    });
+            },
+            "waterfalls"_a.noconvert(), "states"_a,
+            "Search a batch of waterfalls using external :class:`BeamState` "
+            "objects; returns a list of :class:`BoxcarResult`.")
+        .def(
+            "execute_batch",
+            [](FDMTFFTBoxcar& search, const DeviceArray& waterfalls,
+               const py::sequence& states_seq, const py::object& stream) {
+                return boxcar_batch_device_call(
+                    search, "FDMTFFTBoxcar.execute_batch", waterfalls,
+                    states_seq, stream,
+                    [&](auto sp, std::span<BeamState* const> ptrs, Stream s) {
+                        const py::gil_scoped_release release;
+                        search.execute_batch(sp, ptrs, s);
+                    });
+            },
+            "waterfalls"_a, "states"_a, py::kw_only(), "stream"_a = py::none(),
+            "Device-memory execute_batch() for FDMTFFTBoxcar.")
         .def_property_readonly("output_latency",
                                &FDMTFFTBoxcar::get_output_latency)
         .def_property_readonly(
             "search_latency", &FDMTFFTBoxcar::get_search_latency,
             "Alias of :attr:`output_latency` under :class:`FDMTBoxcar`'s "
-            "name (and :attr:`FDMTBoxcarMemoryEstimate.search_latency`).");
+            "name (and :attr:`FDMTBoxcarMemoryEstimate.search_latency`).")
+        .def_property_readonly(
+            "max_memory_bytes", &FDMTFFTBoxcar::get_max_memory_bytes,
+            "Memory budget this instance was constructed with (0 = unlimited).")
+        .def_property_readonly("selected_path", &FDMTFFTBoxcar::selected_path,
+                               "Transform path chosen for this instance.")
+        .def_property_readonly(
+            "fractional_delays", &FDMTFFTBoxcar::fractional_delays,
+            "True if merges use fractional delays (the default).");
     bind_boxcar_common(fdmt_fft_boxcar_cls,
                        R"doc(
             End of stream: search the stream up to its last sample and emit

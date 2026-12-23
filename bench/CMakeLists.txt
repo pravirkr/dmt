@@ -9,20 +9,18 @@ CPMFindPackage(
 set(TARGET_BENCHMARKS ${PROJECT_NAME}_bench)
 set(TARGET_BENCHMARKS_MEM ${PROJECT_NAME}_bench_mem)
 
-# Developer microbenchmarks (dmt_bench): kernel and fusion calibration,
-# the skewed-window stage breakdown and the CohFDMT stages. The published,
+# Developer microbenchmarks (dmt_bench): FDMT CPU/GPU fusion & packed studies,
+# the skewed-window stage breakdown, and CohFDMT GPU stages. The published,
 # preset-based numbers come from dmt_bench_suite (bench/suite).
 set(BENCH_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cpu_b.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cpu_b.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cpu_b.cpp
 )
 
-# GPU benchmark sources (CUDA source, built for CUDA or HIP): the same
-# algorithms, plus CohFDMT.
+# GPU benchmark sources (CUDA source, built for CUDA or HIP): FDMT packed/fusion
+# and CohFDMT stages.
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_CUDA
-      ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cuda_b.cu ${CMAKE_CURRENT_SOURCE_DIR}/ddmt_cuda_b.cu
-      ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_b.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cuda_b.cu ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_b.cu
   )
   list(APPEND BENCH_SOURCES ${BENCH_SOURCES_CUDA})
 
@@ -33,15 +31,8 @@ endif()
 add_executable(${TARGET_BENCHMARKS} ${BENCH_SOURCES})
 
 target_include_directories(
-  ${TARGET_BENCHMARKS} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
 )
-
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(${TARGET_BENCHMARKS} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl")
-  endif()
-  target_include_directories(${TARGET_BENCHMARKS} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
 
 # DMT_COMPILE_OPTIONS (the CPM fmt) before the benchmark package: a system fmt
 # next to it (Homebrew's /opt/homebrew/include) would otherwise be found first
@@ -76,7 +67,7 @@ set(BENCH_SOURCES_MEM
 add_executable(${TARGET_BENCHMARKS_MEM} ${BENCH_SOURCES_MEM})
 
 target_include_directories(
-  ${TARGET_BENCHMARKS_MEM} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS_MEM} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
 )
 
 target_link_libraries(
@@ -98,6 +89,7 @@ set(BENCH_SOURCES_SUITE
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cpu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cpu.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_multibeam_cpu.cpp
 )
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_SUITE_CUDA
@@ -105,6 +97,7 @@ if(DMT_GPU_BACKEND)
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cfdmt_boxcar_cuda.cu
       ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_boxcar_cuda.cu
+      ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_multibeam_cuda.cu
   )
   set_source_files_properties(
     ${BENCH_SOURCES_SUITE_CUDA} PROPERTIES LANGUAGE ${DMT_GPU_BACKEND}
@@ -114,18 +107,10 @@ endif()
 
 add_executable(${TARGET_BENCHMARKS_SUITE} ${BENCH_SOURCES_SUITE})
 target_include_directories(
-  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib
+  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
                                      ${CMAKE_CURRENT_SOURCE_DIR}
 )
 target_compile_definitions(${TARGET_BENCHMARKS_SUITE} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(
-      ${TARGET_BENCHMARKS_SUITE} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl"
-    )
-  endif()
-  target_include_directories(${TARGET_BENCHMARKS_SUITE} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
 target_link_libraries(
   ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
                                      benchmark::benchmark

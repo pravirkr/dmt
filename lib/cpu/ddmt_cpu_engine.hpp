@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -24,8 +26,10 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/bit_pack_utils.hpp"
+#include "dmt/ddmt_history.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/planned_vector.hpp"
+#include "dmt/time_major_transpose.hpp"
 
 #include "ddmt_cpu_kernels.hpp"
 
@@ -35,11 +39,15 @@ namespace dmt::algorithms::ddmt_cpu {
 inline constexpr SizeType kDefaultGulpSamples = 65536;
 // Largest DM tile (trials sharing one set of staged windows).
 inline constexpr int kMaxTileDM = 256;
-// Byte-family inputs accumulate in uint16 lanes, flushed to int32 before
-// they could overflow: after at most this many channels.
+// Byte-family inputs accumulate in uint16_t partial sums (<=4-bit sums
+// groups of <=16 uint8_t channels in 8-bit SIMD lanes before widening into
+// uint16_t) and flush to int32_t before they could overflow: after at most
+// this many channels.
 template <unsigned NBITS>
 inline constexpr int kU16FlushChans =
-    static_cast<int>(65535U / ((1U << NBITS) - 1));
+    NBITS <= 8
+        ? static_cast<int>(65535U / ((1U << (NBITS <= 8 ? NBITS : 1U)) - 1U))
+        : 0;
 
 using bit_pack_utils::is_packed_width;
 using bit_pack_utils::row_bytes_for;
@@ -48,16 +56,27 @@ template <typename F> void dispatch_nbits(SizeType nbits, F&& f) {
     bit_pack_utils::dispatch_nbits(nbits, std::forward<F>(f), "DDMT");
 }
 
+constexpr SizeType align64(SizeType n) noexcept {
+    return (n + 63U) & ~SizeType{63};
+}
+
 template <unsigned NBITS>
 using Acc = std::conditional_t<NBITS == 32, float, int32_t>;
-/// Staged window and partial-sum lane type: every kernel adds like types.
-/// Byte-family samples widen to uint16 (exact up to kU16FlushChans
-/// channels), 16-bit samples to uint32.
+/// Staged window lane type: <=4-bit unpack directly to uint8 (64-wide AVX-512
+/// / 32-wide AVX2 / 16-wide NEON), 8-bit to uint16, 16-bit to uint32, 32-bit
+/// float.
 template <unsigned NBITS>
-using Win =
-    std::conditional_t<NBITS == 32,
-                       float,
-                       std::conditional_t<NBITS == 16, uint32_t, uint16_t>>;
+using Win = std::conditional_t<
+    NBITS == 32,
+    float,
+    std::conditional_t<NBITS == 16,
+                       uint32_t,
+                       std::conditional_t<NBITS == 8, uint16_t, uint8_t>>>;
+
+/// Partial-accumulator lane type for CPU DDMT and SDMT: uint16_t for <=8-bit,
+/// else Win<NBITS>.
+template <unsigned NBITS>
+using Part = std::conditional_t<NBITS <= 8, uint16_t, Win<NBITS>>;
 
 /**
  * @brief Two-segment view of a beam-major input (see the GPU engine's
@@ -92,16 +111,19 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
                 bit_pack_utils::read_packed_sample<NBITS>(row, first + i));
         }
         if (i < count) {
-            if constexpr (std::is_same_v<T, uint16_t>) {
+            if constexpr (std::is_same_v<T, uint8_t>) {
                 const auto* bytes = row + ((first + i) / kPer);
                 const auto nfull  = (count - i) / kPer;
-                ddmt_cpu::unpack_bytes_u16<NBITS>(bytes, nfull, out + i);
+                bit_pack_utils::detail::unpack_bytes_u8<NBITS>(bytes, nfull,
+                                                               out + i);
                 for (SizeType s = i + (nfull * kPer); s < count; ++s) {
                     out[s] = static_cast<T>(
                         bit_pack_utils::read_packed_sample<NBITS>(row,
                                                                   first + s));
                 }
             } else {
+                static_assert(!std::is_same_v<T, uint16_t>,
+                              "sub-byte staging uses uint8_t");
                 bit_pack_utils::unpack_row<NBITS>(row + ((first + i) / kPer),
                                                   count - i, out + i);
             }
@@ -112,11 +134,8 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
 /// Writes stream samples [g0, g0 + len) of row @p r into @p out (zeros
 /// past the end of the stream).
 template <unsigned NBITS, typename T = Win<NBITS>>
-void stage_window(const Segments& seg,
-                  SizeType r,
-                  SizeType g0,
-                  SizeType len,
-                  T* out) {
+void stage_window(
+    const Segments& seg, SizeType r, SizeType g0, SizeType len, T* out) {
     const auto end = g0 + len;
     auto g         = g0;
     if (g < seg.a_len) {
@@ -135,42 +154,95 @@ void stage_window(const Segments& seg,
     }
 }
 
-/// Copies stream samples [start, start + len) of every row into @p dst
-/// (rows of @p dst_row_bytes, packed from sample 0).
+/// Updates a single linear history buffer in-place so each row retains the
+/// last `new_len = min(a_len + n_new, max_delay)` samples of `[hist, b]`,
+/// zero-padding any unused tail bits/bytes up to `hist_row_bytes`.
 template <unsigned NBITS>
-void copy_tail(const Segments& seg,
-               SizeType nrows,
-               SizeType start,
-               SizeType len,
-               uint8_t* dst,
-               SizeType dst_row_bytes,
-               int nthreads) {
-    if (len == 0) {
+void update_history_inplace(uint8_t* hist,
+                            SizeType hist_row_bytes,
+                            SizeType a_len,
+                            const uint8_t* b,
+                            SizeType b_row_bytes,
+                            SizeType n_new,
+                            SizeType nrows,
+                            SizeType max_delay,
+                            int nthreads) {
+    const SizeType total   = a_len + n_new;
+    const SizeType new_len = std::min(total, max_delay);
+    if (new_len == 0 || nrows == 0) {
         return;
     }
+    const SizeType start = total - new_len;
 #pragma omp parallel for num_threads(nthreads) schedule(static)
     for (SizeType r = 0; r < nrows; ++r) {
-        auto* drow = dst + (r * dst_row_bytes);
-        auto copy  = [&](const uint8_t* src, SizeType from, SizeType to,
-                         SizeType n) {
+        uint8_t* drow       = hist + (r * hist_row_bytes);
+        const uint8_t* brow = b + (r * b_row_bytes);
+        if (start >= a_len) {
+            const SizeType b_from = start - a_len;
             if constexpr (NBITS == 32) {
-                std::memcpy(reinterpret_cast<float*>(drow) + to,
-                            reinterpret_cast<const float*>(src) + from,
-                            n * sizeof(float));
+                std::memcpy(drow, brow + (b_from * sizeof(float)),
+                            new_len * sizeof(float));
             } else {
-                bit_pack_utils::copy_packed_samples<NBITS>(src, from, drow, to,
-                                                           n);
+                bit_pack_utils::copy_packed_samples<NBITS>(brow, b_from, drow,
+                                                           0, new_len);
             }
-        };
-        SizeType g = start;
-        if (g < seg.a_len) {
-            const auto n = std::min(start + len, seg.a_len) - g;
-            copy(seg.a + (r * seg.a_row_bytes), g, 0, n);
-            g += n;
+        } else {
+            const SizeType keep = a_len - start;
+            if (start > 0) {
+                if constexpr (NBITS >= 8) {
+                    constexpr SizeType kBytes = NBITS / 8;
+                    std::memmove(drow, drow + (start * kBytes), keep * kBytes);
+                } else {
+                    constexpr SizeType kPer = 8 / NBITS;
+                    if (start % kPer == 0) {
+                        std::memmove(drow, drow + (start / kPer),
+                                     (keep + kPer - 1) / kPer);
+                    } else {
+                        const SizeType byte_off = start / kPer;
+                        const auto bit_shift =
+                            static_cast<unsigned>((start % kPer) * NBITS);
+                        const SizeType a_bytes    = (a_len + kPer - 1) / kPer;
+                        const SizeType keep_bytes = (keep + kPer - 1) / kPer;
+                        for (SizeType u = 0; u < keep_bytes; ++u) {
+                            const uint32_t lo = drow[u + byte_off];
+                            const uint32_t hi = (u + byte_off + 1 < a_bytes)
+                                                    ? drow[u + byte_off + 1]
+                                                    : 0U;
+                            drow[u]           = static_cast<uint8_t>(
+                                ((lo | (hi << 8U)) >> bit_shift) & 0xFFU);
+                        }
+                    }
+                }
+            }
+            if (n_new > 0) {
+                if constexpr (NBITS == 32) {
+                    std::memcpy(drow + (keep * sizeof(float)), brow,
+                                n_new * sizeof(float));
+                } else {
+                    bit_pack_utils::copy_packed_samples<NBITS>(brow, 0, drow,
+                                                               keep, n_new);
+                }
+            }
         }
-        if (g < start + len) {
-            copy(seg.b + (r * seg.b_row_bytes), g - seg.a_len, g - start,
-                 start + len - g);
+        // Zero-pad unused high bits in the final partial byte and any trailing
+        // bytes so cold/partial save_history() snapshots stay deterministic.
+        if constexpr (NBITS < 8) {
+            constexpr SizeType kPer   = 8 / NBITS;
+            const SizeType full_bytes = new_len / kPer;
+            const SizeType rem        = new_len % kPer;
+            if (rem != 0) {
+                drow[full_bytes] &= static_cast<uint8_t>(
+                    (1U << static_cast<unsigned>(rem * NBITS)) - 1U);
+            }
+            const SizeType used_bytes = full_bytes + (rem != 0 ? 1 : 0);
+            if (used_bytes < hist_row_bytes) {
+                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
+            }
+        } else {
+            const SizeType used_bytes = new_len * (NBITS / 8);
+            if (used_bytes < hist_row_bytes) {
+                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
+            }
         }
     }
 }
@@ -192,16 +264,29 @@ struct Tiling {
     int spread{0};            // largest delay offset within a DM tile
     std::vector<int> base;    // [tile][active]
     std::vector<int> spreads; // [tile][active]
+    bool deferred{false};
 
     [[nodiscard]] SizeType memory_bytes() const noexcept {
+        const SizeType nact = active.size();
+        const SizeType nt   = (ndm == 0 || nact == 0) ? 0 : ntile();
+        if (deferred) {
+            return ((nact + (2 * nt * nact)) * sizeof(int)) +
+                   (ndm * sizeof(SizeType));
+        }
         return ((active.capacity() + base.capacity() + spreads.capacity()) *
                 sizeof(int)) +
                (order.capacity() * sizeof(SizeType));
     }
 
-    Tiling(const plans::DDMTPlan& plan, int time_tile) {
-        const auto& pc = plan.get_container();
-        ndm            = pc.dm_arr.size();
+    Tiling(const plans::DDMTPlan& plan,
+           int time_tile,
+           bool defer_tables = false)
+        : deferred(defer_tables) {
+        const auto& pc            = plan.get_container();
+        ndm                       = pc.dm_arr.size();
+        const SizeType nact_count = static_cast<SizeType>(std::ranges::count_if(
+            pc.kill_mask, [](uint8_t v) { return v != 0; }));
+        active.reserve(nact_count);
         for (SizeType c = 0; c < pc.nchans; ++c) {
             if (pc.kill_mask[c] != 0) {
                 active.push_back(static_cast<int>(c));
@@ -221,32 +306,34 @@ struct Tiling {
             if (static_cast<SizeType>(t) >= 2 * ndm) {
                 continue;
             }
-            const auto s = tile_spread(pc, t);
+            const auto s = tile_spread(plan, t);
             if (std::cmp_less_equal(s, time_tile)) {
                 tdm    = t;
                 spread = static_cast<int>(s);
                 break;
             }
         }
+        if (defer_tables) {
+            return;
+        }
         const auto nact = active.size();
         const auto nt   = ntile();
         const auto td   = static_cast<SizeType>(tdm);
         base.assign(nt * nact, 0);
         spreads.assign(nt * nact, 0);
+        std::vector<int32_t> ends(2 * nact);
         for (SizeType t = 0; t < nt; ++t) {
-            const auto d_end = std::min(td, ndm - (t * td));
+            const auto d_end       = std::min(td, ndm - (t * td));
+            const SizeType pair[2] = {order[t * td],
+                                      order[(t * td) + d_end - 1]};
+            plan.fill_delays_indexed(pair, active, ends);
             for (SizeType k = 0; k < nact; ++k) {
-                const auto c = static_cast<SizeType>(active[k]);
-                auto mn      = pc.delay_table[(order[t * td] * pc.nchans) + c];
-                auto mx      = mn;
-                for (SizeType d = 1; d < d_end; ++d) {
-                    const auto v =
-                        pc.delay_table[(order[(t * td) + d] * pc.nchans) + c];
-                    mn = std::min(mn, v);
-                    mx = std::max(mx, v);
-                }
-                base[(t * nact) + k]    = static_cast<int>(mn);
-                spreads[(t * nact) + k] = static_cast<int>(mx - mn);
+                const int a             = ends[k];
+                const int b             = ends[nact + k];
+                const int mn            = std::min(a, b);
+                const int mx            = std::max(a, b);
+                base[(t * nact) + k]    = mn;
+                spreads[(t * nact) + k] = mx - mn;
             }
         }
     }
@@ -256,22 +343,23 @@ struct Tiling {
         return (ndm + td - 1) / td;
     }
 
-    /// Largest delay offset inside DM tiles of @p t trials.
-    [[nodiscard]] SizeType tile_spread(const plans::DDMTPlanContainer& pc,
+    /// Largest delay offset inside DM tiles of @p t trials. Because `order` is
+    /// sorted by DM and delay(dm, c) is monotone in DM for every channel, each
+    /// tile's min and max lie at its endpoints.
+    [[nodiscard]] SizeType tile_spread(const plans::DDMTPlan& plan,
                                        int t) const {
-        const auto n = static_cast<int>(ndm);
-        SizeType s   = 0;
+        const auto n    = static_cast<int>(ndm);
+        const auto nact = active.size();
+        std::vector<int32_t> ends(2 * nact);
+        SizeType s = 0;
         for (int t0 = 0; t0 < n; t0 += t) {
-            const int t1 = std::min(t0 + t, n);
-            for (const int c : active) {
-                auto mn = pc.delay_table[(order[t0] * pc.nchans) + c];
-                auto mx = mn;
-                for (int dm = t0 + 1; dm < t1; ++dm) {
-                    const auto v = pc.delay_table[(order[dm] * pc.nchans) + c];
-                    mn           = std::min(mn, v);
-                    mx           = std::max(mx, v);
-                }
-                s = std::max(s, mx - mn);
+            const int t1           = std::min(t0 + t, n);
+            const SizeType pair[2] = {order[static_cast<SizeType>(t0)],
+                                      order[static_cast<SizeType>(t1 - 1)]};
+            plan.fill_delays_indexed(pair, active, ends);
+            for (SizeType k = 0; k < nact; ++k) {
+                const int diff = std::abs(ends[nact + k] - ends[k]);
+                s              = std::max(s, static_cast<SizeType>(diff));
             }
         }
         return s;
@@ -324,14 +412,70 @@ inline void flush_no_zero(const P* part,
     }
 }
 
+/// Writes one DM tile's completed rows into @p ob (beam output buffer).
+template <typename A, typename P>
+inline void store_rows(A* ob,
+                       const SizeType* order,
+                       SizeType nd,
+                       SizeType n_out,
+                       SizeType t0,
+                       int cnt,
+                       SizeType time_tile,
+                       bool need_acc,
+                       const A* acc,
+                       const P* part) noexcept {
+    for (SizeType d = 0; d < nd; ++d) {
+        auto* o = ob + (order[d] * n_out) + t0;
+        if (need_acc) {
+            std::copy_n(acc + (d * time_tile), cnt, o);
+        } else if constexpr (std::is_same_v<A, P>) {
+            std::copy_n(part + (d * time_tile), cnt, o);
+        } else {
+            const P* __restrict__ p = part + (d * time_tile);
+#pragma omp simd
+            for (int s = 0; s < cnt; ++s) {
+                o[s] = static_cast<A>(p[s]);
+            }
+        }
+    }
+}
+
+/// Runs work units [0, nb * per_beam) inside an active OpenMP parallel region:
+/// full thread-rounds of whole beams statically, then leftover beams
+/// dynamically per unit.
+template <class Fn>
+inline void for_each_unit(SizeType nb,
+                          SizeType per_beam,
+                          int nthreads,
+                          const Fn& run_unit) {
+    const SizeType nunits = nb * per_beam;
+    const SizeType nc =
+        nthreads > 1 ? nb - (nb % static_cast<SizeType>(nthreads)) : 0;
+    if (nc > 0) {
+#pragma omp for schedule(static) nowait
+        for (SizeType beam = 0; beam < nc; ++beam) {
+            const SizeType u0 = beam * per_beam;
+            for (SizeType u = u0; u < u0 + per_beam; ++u) {
+                run_unit(u);
+            }
+        }
+    }
+    if (nc < nb) {
+#pragma omp for schedule(dynamic, 1)
+        for (SizeType u = nc * per_beam; u < nunits; ++u) {
+            run_unit(u);
+        }
+    }
+}
+
 /**
  * @brief Streaming CPU engine around an algorithm.
  * @details
  * Holds the stream history and implements every entry point; each call
  * dedisperses the retained history followed by the new samples through
- * `Algo::dedisperse<NBITS>(Segments, n_out, out)`. `Algo` provides
+ * `Algo::dedisperse<NBITS>(Segments, n_out, out, nbeams_run)`. `Algo` provides
  * `kName`, `kTimeTile` and a constructor from (plan, tiling, nthreads,
- * nbeams).
+ * defer_allocation).
  */
 template <class Algo>
 class CpuEngine final : public algorithms::detail::DDMTEngine {
@@ -341,31 +485,50 @@ public:
         : m_plan(plan),
           m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_nbeams(cfg.nbeams),
-          m_tiling(plan, Algo::kTimeTile),
-          m_algo(plan, m_tiling, m_nthreads, m_nbeams) {
+          m_max_memory_bytes(cfg.max_memory_bytes),
+          m_tiling(plan,
+                   Algo::kTimeTile,
+                   cfg.defer_allocation && Algo::kDeferTiling),
+          m_algo(plan, m_tiling, m_nthreads, cfg.defer_allocation) {
         m_deferred.defer(cfg.defer_allocation);
-        const auto& pc   = m_plan.get_container();
-        m_ndm            = pc.dm_arr.size();
-        m_max_delay      = pc.delay_table.empty()
-                               ? 0
-                               : *std::ranges::max_element(pc.delay_table);
-        m_hist_row_bytes = row_bytes_for(m_max_delay, pc.nbits);
+        const auto& pc = m_plan.get_container();
+        m_ndm          = pc.dm_arr.size();
+        m_max_delay    = m_plan.get_max_delay();
+        m_hist_row_bytes =
+            algorithms::detail::ddmt_history_row_bytes(m_max_delay, pc.nbits);
+        m_hist_hash = algorithms::detail::ddmt_history_hash(m_plan, m_nbeams);
+        const SizeType hist_bytes = m_nbeams * pc.nchans * m_hist_row_bytes;
+        const SizeType plan_bytes =
+            m_tiling.memory_bytes() + m_algo.memory_bytes();
+        const SizeType required = plan_bytes + hist_bytes;
+        if (m_max_memory_bytes > 0 && required > m_max_memory_bytes) {
+            throw MemoryBudgetError(
+                fmt::format(
+                    "{} (cpu): requires {:.2f} MiB (plan {:.2f} MiB + "
+                    "history {:.2f} MiB), exceeding max_memory_bytes "
+                    "({:.2f} MiB)",
+                    Algo::kName, static_cast<double>(required) / 1048576.0,
+                    static_cast<double>(plan_bytes) / 1048576.0,
+                    static_cast<double>(hist_bytes) / 1048576.0,
+                    static_cast<double>(m_max_memory_bytes) / 1048576.0),
+                required, m_max_memory_bytes);
+        }
         m_deferred.assign(m_hist, m_nbeams * pc.nchans * m_hist_row_bytes, 0);
-        m_deferred.assign(m_hist_next, m_nbeams * pc.nchans * m_hist_row_bytes,
-                          0);
     }
 
-    // Per-call memory is temporary (time-major transpose, per-thread
-    // windows): what an instance holds is independent of the calls.
+    // Per-thread scratch windows are counted in `plan`; only the time-major
+    // transpose copy is per-call temporary, so held memory is call-independent.
     [[nodiscard]] DDMTMemoryUsage memory_usage() const noexcept override {
-        return {.plan = m_tiling.memory_bytes() + m_algo.memory_bytes(),
-                .history =
-                    m_deferred.size(m_hist) + m_deferred.size(m_hist_next),
+        return {.plan    = m_tiling.memory_bytes() + m_algo.memory_bytes(),
+                .history = m_deferred.size(m_hist),
                 .staging = 0,
                 .pinned  = 0};
     }
     [[nodiscard]] DDMTMemoryEstimate estimate(SizeType /*nsamps*/) override {
         return {.usage = memory_usage()};
+    }
+    [[nodiscard]] std::string selected_path() const override {
+        return std::string(m_algo.selected_path());
     }
 
     // Number of output samples execute() will produce for a block of
@@ -377,7 +540,10 @@ public:
         return total > m_max_delay ? total - m_max_delay : 0;
     }
 
-    void reset_history() noexcept override { m_history_len = 0; }
+    void reset_history() noexcept override {
+        m_history_len = 0;
+        std::ranges::fill(m_hist, uint8_t{0});
+    }
 
     void set_gulp_size(SizeType gulp_size) override {
         m_gulp = gulp_size == 0 ? kDefaultGulpSamples : gulp_size;
@@ -389,37 +555,60 @@ public:
     [[nodiscard]] SizeType history_state_size() const noexcept override {
         const auto rows = m_nbeams * m_plan.get_nchans();
         if (m_plan.get_nbits() == 32) {
-            return rows * m_max_delay;
+            return algorithms::detail::kDDMTHistHeaderFloats +
+                   (rows * m_max_delay);
         }
-        return rows * m_hist_row_bytes;
+        return algorithms::detail::kDDMTHistHeaderBytes +
+               (rows * m_hist_row_bytes);
+    }
+
+    template <typename T> void save_history_impl(std::span<T> out) const {
+        constexpr SizeType kHdr =
+            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
+                                     : algorithms::detail::kDDMTHistHeaderBytes;
+        check_size(out.size(), history_state_size(), "save_history");
+        algorithms::detail::write_ddmt_history_header(
+            out.first(kHdr), m_hist_hash, m_history_len, m_hist_row_bytes);
+        const SizeType payload = out.size() - kHdr;
+        if (payload > 0) {
+            std::memcpy(out.data() + kHdr, m_hist.data(), payload * sizeof(T));
+        }
+    }
+
+    template <typename T> void load_history_impl(std::span<const T> in) {
+        constexpr SizeType kHdr =
+            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
+                                     : algorithms::detail::kDDMTHistHeaderBytes;
+        check_size(in.size(), history_state_size(), "load_history");
+        const SizeType loaded_len =
+            algorithms::detail::check_ddmt_history_header(
+                in.first(kHdr), m_hist_hash, m_max_delay, m_hist_row_bytes,
+                Algo::kName);
+        const SizeType payload = in.size() - kHdr;
+        if (payload > 0) {
+            std::memcpy(m_hist.data(), in.data() + kHdr, payload * sizeof(T));
+        }
+        m_history_len = loaded_len;
     }
 
     void save_history(std::span<float> out) const override {
         check_float("save_history(float)");
-        check_warm();
-        check_size(out.size(), history_state_size(), "save_history");
-        std::memcpy(out.data(), m_hist.data(), out.size() * sizeof(float));
+        save_history_impl(out);
     }
 
     void save_history(std::span<uint8_t> out) const override {
         check_packed("save_history(uint8_t)");
-        check_warm();
-        check_size(out.size(), history_state_size(), "save_history");
-        std::memcpy(out.data(), m_hist.data(), out.size());
+        save_history_impl(out);
     }
 
     void load_history(std::span<const float> in) override {
         check_float("load_history(float)");
-        check_size(in.size(), history_state_size(), "load_history");
-        std::memcpy(m_hist.data(), in.data(), in.size() * sizeof(float));
-        m_history_len = m_max_delay;
+        load_history_impl(in);
     }
 
     void load_history(std::span<const uint8_t> in) override {
         check_packed("load_history(uint8_t)");
-        check_size(in.size(), history_state_size(), "load_history");
-        std::memcpy(m_hist.data(), in.data(), in.size());
-        m_history_len = m_max_delay;
+        load_history_impl(in);
     }
 
     void execute(std::span<const float> waterfall,
@@ -478,28 +667,70 @@ public:
                 filterbank_packed.size()));
         }
         check_size(dmt.size(), out_size(nsamps), "execute_time_major (output)");
-        const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
-        const auto nrows     = m_nbeams * nchans;
-        std::vector<uint8_t> cm(nrows * row_bytes, 0);
+        const auto row_bytes  = bit_pack_utils::packed_row_bytes(nsamps, nbits);
+        const auto beam_bytes = nchans * row_bytes;
+        const auto n_out      = get_output_nsamps(nsamps);
+        const SizeType b_slab = std::min<SizeType>(
+            m_nbeams,
+            std::max<SizeType>(1, (SizeType{64} << 20U) /
+                                      std::max<SizeType>(beam_bytes, 1)));
+        std::vector<uint8_t> tm_scratch(b_slab * beam_bytes);
+        const SizeType start_len = m_history_len;
         dispatch_nbits(nbits, [&]<unsigned NBITS>() {
             if constexpr (NBITS != 32) {
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                for (SizeType r = 0; r < nrows; ++r) {
-                    const auto b = r / nchans;
-                    const auto c = r % nchans;
-                    const auto* src =
-                        filterbank_packed.data() + (b * nsamps * samp_bytes);
-                    auto* drow = cm.data() + (r * row_bytes);
-                    for (SizeType s = 0; s < nsamps; ++s) {
-                        bit_pack_utils::write_packed_sample<NBITS>(
-                            drow, s,
-                            bit_pack_utils::read_packed_sample<NBITS>(
-                                src + (s * samp_bytes), c));
-                    }
+                for (SizeType b0 = 0; b0 < m_nbeams; b0 += b_slab) {
+                    const SizeType nb = std::min(b_slab, m_nbeams - b0);
+                    bit_pack_utils::transpose_time_major_packed<NBITS>(
+                        filterbank_packed.data() + (b0 * nsamps * samp_bytes),
+                        nb, nchans, nsamps, samp_bytes, tm_scratch.data(),
+                        row_bytes, m_nthreads);
+                    core_beams<NBITS>(b0, nb, tm_scratch.data(), row_bytes,
+                                      nsamps, start_len,
+                                      dmt.data() + (b0 * m_ndm * n_out));
                 }
-                core<NBITS>(cm.data(), row_bytes, nsamps, dmt.data());
             }
         });
+        if (nsamps > 0) {
+            m_history_len = std::min(start_len + nsamps, m_max_delay);
+        }
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
+        return m_plan.get_container().nchans * m_hist_row_bytes;
+    }
+    [[nodiscard]] algorithms::detail::BeamScalars
+    default_beam_scalars() const noexcept override {
+        return {};
+    }
+    [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override {
+        return m_hist_hash;
+    }
+    void validate_beam_scalars(
+        const algorithms::detail::BeamScalars& sc) const override {
+        if (sc.words[0] > static_cast<uint64_t>(m_max_delay)) {
+            throw std::invalid_argument(fmt::format(
+                "{}::load_beam_state: invalid history length {} (max {})",
+                Algo::kName, sc.words[0], m_max_delay));
+        }
+    }
+    void import_beam_state(const void* src,
+                           const algorithms::detail::BeamScalars& sc,
+                           Stream /*s*/) override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            std::memcpy(m_hist.data(), src, bytes);
+        }
+        m_history_len = static_cast<SizeType>(sc.words[0]);
+    }
+    void export_beam_state(void* dst,
+                           algorithms::detail::BeamScalars& sc,
+                           Stream /*s*/) const override {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes > 0) {
+            std::memcpy(dst, m_hist.data(), bytes);
+        }
+        sc          = {};
+        sc.words[0] = static_cast<uint64_t>(m_history_len);
     }
 
 protected:
@@ -511,16 +742,17 @@ private:
     const plans::DDMTPlan& m_plan; // owned by the DDMT facade
     int m_nthreads;
     SizeType m_nbeams;
+    SizeType m_max_memory_bytes{kDDMTDefaultMaxMemory};
     SizeType m_max_delay{0};
     SizeType m_ndm{0};
     SizeType m_gulp{kDefaultGulpSamples};
+    uint64_t m_hist_hash{0};
     Tiling m_tiling;
     Algo m_algo;
 
     // Retained history (m_history_len samples/row, row stride
-    // m_hist_row_bytes; floats stored as bytes) and its double buffer.
+    // m_hist_row_bytes; floats stored as bytes), updated in-place.
     std::vector<uint8_t> m_hist;
-    std::vector<uint8_t> m_hist_next;
     // History sizes recorded, not allocated, in estimate-only engines.
     planned::HostPlan m_deferred;
     SizeType m_hist_row_bytes{0};
@@ -546,14 +778,6 @@ private:
                 Algo::kName, what, m_plan.get_nbits()));
         }
     }
-    void check_warm() const {
-        if (m_history_len != m_max_delay) {
-            throw std::logic_error(
-                fmt::format("{}::save_history: stream is not fully "
-                            "warmed up yet ({} of {} history samples/channel)",
-                            Algo::kName, m_history_len, m_max_delay));
-        }
-    }
     static void
     check_size(SizeType got, SizeType expected, std::string_view what) {
         if (got != expected) {
@@ -570,28 +794,47 @@ private:
      * @p out (nbeams, ndm, n_out), then retains the last max_delay samples.
      */
     template <unsigned NBITS>
+    void core_beams(SizeType beam0,
+                    SizeType nbeams_run,
+                    const uint8_t* data,
+                    SizeType new_row_bytes,
+                    SizeType n_new,
+                    SizeType cur_hist_len,
+                    Acc<NBITS>* out) {
+        const SizeType nchans = m_plan.get_nchans();
+        const SizeType row0   = beam0 * nchans;
+        const SizeType nrows  = nbeams_run * nchans;
+        uint8_t* hist_ptr     = m_hist.data() + (row0 * m_hist_row_bytes);
+        Segments seg;
+        seg.a           = hist_ptr;
+        seg.a_row_bytes = m_hist_row_bytes;
+        seg.a_len       = cur_hist_len;
+        seg.b           = data;
+        seg.b_row_bytes = new_row_bytes;
+        seg.total       = cur_hist_len + n_new;
+        const auto n_out =
+            seg.total > m_max_delay ? seg.total - m_max_delay : 0;
+        if (n_out > 0 && m_ndm > 0) {
+            m_algo.template dedisperse<NBITS>(seg, n_out, out, nbeams_run);
+        }
+        if (n_new == 0) {
+            return;
+        }
+        update_history_inplace<NBITS>(hist_ptr, m_hist_row_bytes, cur_hist_len,
+                                      data, new_row_bytes, n_new, nrows,
+                                      m_max_delay, m_nthreads);
+    }
+
+    template <unsigned NBITS>
     void core(const uint8_t* data,
               SizeType new_row_bytes,
               SizeType n_new,
               Acc<NBITS>* out) {
-        Segments seg;
-        seg.a           = m_hist.data();
-        seg.a_row_bytes = m_hist_row_bytes;
-        seg.a_len       = m_history_len;
-        seg.b           = data;
-        seg.b_row_bytes = new_row_bytes;
-        seg.total       = m_history_len + n_new;
-        const auto n_out =
-            seg.total > m_max_delay ? seg.total - m_max_delay : 0;
-        if (n_out > 0 && m_ndm > 0) {
-            m_algo.template dedisperse<NBITS>(seg, n_out, out);
+        core_beams<NBITS>(0, m_nbeams, data, new_row_bytes, n_new,
+                          m_history_len, out);
+        if (n_new > 0) {
+            m_history_len = std::min(m_history_len + n_new, m_max_delay);
         }
-        const auto new_len = std::min(seg.total, m_max_delay);
-        copy_tail<NBITS>(seg, m_nbeams * m_plan.get_nchans(),
-                         seg.total - new_len, new_len, m_hist_next.data(),
-                         m_hist_row_bytes, m_nthreads);
-        std::swap(m_hist, m_hist_next);
-        m_history_len = new_len;
     }
 };
 

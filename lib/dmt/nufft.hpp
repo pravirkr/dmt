@@ -46,7 +46,6 @@ public:
     [[nodiscard]] SizeType scratch_size() const noexcept;
     /// @brief Bytes of the plan's own tables (not its FFTW plan object).
     [[nodiscard]] SizeType memory_bytes() const noexcept;
-    [[nodiscard]] SizeType modes() const noexcept;
     [[nodiscard]] SizeType fine_grid() const noexcept;
     [[nodiscard]] int width() const noexcept;
 
@@ -54,12 +53,11 @@ public:
     /// building it (no tables, no FFT plan); tol as the constructor checks.
     [[nodiscard]] static SizeType fine_grid_for(SizeType modes, double tol);
     [[nodiscard]] static int width_for(double tol);
+    [[nodiscard]] static SizeType memory_bytes_for(SizeType modes, double tol);
 
     /// @brief Mode offset of the centred transform: f(d) is computed as the
     /// centred mode m = d - half().
     [[nodiscard]] SizeType half() const noexcept;
-    /// @brief Kernel shape: psi(t) = exp(beta (sqrt(1 - (2t/w)^2) - 1)).
-    [[nodiscard]] double beta() const noexcept;
     /// @brief 1 / Psi(d - half()) for d < modes(): the deconvolution
     /// factors (other backends reuse them to compute the same transform).
     [[nodiscard]] std::span<const float> deconvolution() const noexcept;
@@ -70,15 +68,12 @@ public:
     [[nodiscard]] std::span<const float> kernel_monomials() const noexcept;
     [[nodiscard]] int kernel_degree() const noexcept;
 
-    /// @brief f(d) for d < modes(); x.size() == a.size(), f.size() ==
-    /// modes(). Thread-safe with a distinct @p scratch per thread.
-    /// @param centred True if the caller already multiplied every strength
-    /// by exp(2 pi i half() x_j) (saves a sincos per point).
+    /// @brief f(d) for d < modes; x.size() == a.size(), f.size() == modes.
+    /// Thread-safe with a distinct @p scratch per thread.
     void execute(std::span<const double> x,
                  std::span<const ComplexType> a,
                  std::span<ComplexType> f,
-                 utils::FFTVector<ComplexType>& scratch,
-                 bool centred = false) const;
+                 utils::FFTVector<ComplexType>& scratch) const;
 
     /// @brief Scale of locate(): nf and w / 2.
     struct Locator {
@@ -98,7 +93,8 @@ public:
                         std::span<const float> ar,
                         std::span<const float> ai,
                         std::span<ComplexType> f,
-                        utils::FFTVector<ComplexType>& scratch) const;
+                        utils::FFTVector<ComplexType>& scratch,
+                        float scale = 1.0F) const;
 
 private:
     class Impl;

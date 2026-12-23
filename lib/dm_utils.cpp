@@ -140,44 +140,21 @@ SizeType generate_delay_offset(std::span<const float> dm_arr,
     return static_cast<SizeType>(offset);
 }
 
-std::vector<SizeType> generate_delay_table(std::span<const float> dm_arr,
-                                           SizeType nchans,
-                                           float f_min,
-                                           double df,
-                                           float tsamp,
-                                           double f_ref) {
-    const auto offset =
-        generate_delay_offset(dm_arr, nchans, f_min, df, tsamp, f_ref);
-    const auto ndm = dm_arr.size();
-    std::vector<double> rate(nchans);
-    for (SizeType c = 0; c < nchans; ++c) {
-        rate[c] = delay_rate(c, f_min, df, tsamp, f_ref);
-    }
-    std::vector<SizeType> delay_table(nchans * ndm);
-    for (SizeType idm = 0; idm < ndm; ++idm) {
-        const auto dm = static_cast<double>(dm_arr[idm]);
-        for (SizeType c = 0; c < nchans; ++c) {
-            // A channel's sample for f_ref arrival time t is t + delay; the
-            // table holds offset + delay, >= 0 because offset is the
-            // ceiling of the most negative delay.
-            const double total =
-                static_cast<double>(offset) + std::nearbyint(dm * rate[c]);
-            check_size(total, dm);
-            delay_table[(idm * nchans) + c] = static_cast<SizeType>(total);
-        }
-    }
-    return delay_table;
-}
-
-std::vector<float> generate_fractional_delay_table(
+std::vector<double> generate_delay_rates(
     SizeType nchans, float f_min, double df, float tsamp, double f_ref) {
     check_band(nchans, f_min, df, tsamp, f_ref);
-    std::vector<float> frac_delays(nchans);
+    std::vector<double> rates(nchans);
     for (SizeType c = 0; c < nchans; ++c) {
-        frac_delays[c] =
-            static_cast<float>(delay_rate(c, f_min, df, tsamp, f_ref));
+        rates[c] = delay_rate(c, f_min, df, tsamp, f_ref);
     }
-    return frac_delays;
+    return rates;
+}
+
+SizeType compute_delay_checked(double dm, double rate, SizeType offset) {
+    const double rel   = std::nearbyint(dm * rate);
+    const double total = static_cast<double>(offset) + rel;
+    check_size(total, dm);
+    return static_cast<SizeType>(total);
 }
 
 std::vector<float> generate_levin_dm_grid(float dm_start,
@@ -239,9 +216,14 @@ std::vector<float> generate_levin_dm_grid(float dm_start,
     const double c         = ((dt_us * dt_us) + (ti_us * ti_us)) * (tol2 - 1.0);
     const double denom_inv = 1.0 / (a2 + b2);
 
+    constexpr SizeType kMaxLevinTrials = 10'000'000;
     std::vector<float> dm_table;
     dm_table.push_back(dm_start);
     while (dm_table.back() < dm_end) {
+        if (dm_table.size() >= kMaxLevinTrials) {
+            throw std::runtime_error(
+                "generate_levin_dm_grid: trial count exceeds safety cap");
+        }
         const auto prev    = static_cast<double>(dm_table.back());
         const double prev2 = prev * prev;
         const double k     = c + (tol2 * a2 * prev2);
@@ -312,27 +294,30 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
             step = std::min(step, st(j));
         }
         const double b = std::min(end, static_cast<double>(levin[j + 1]));
-        auto count     = static_cast<SizeType>(std::ceil((b - a) / step));
+        const auto bf  = static_cast<float>(b);
+        const double min_step = static_cast<double>(std::nextafter(
+                                    bf, std::numeric_limits<float>::max())) -
+                                static_cast<double>(bf);
+        step                  = std::max(step, min_step);
+        auto count = static_cast<SizeType>(std::ceil((b - a) / step));
         if (count < min_run) {
             // Too short for the NUFFT: refine it (never coarser), floored at
             // a representable float32 step so consecutive trials stay distinct.
-            const auto bf = static_cast<float>(b);
-            const double min_step =
-                static_cast<double>(
-                    std::nextafter(bf, std::numeric_limits<float>::max())) -
-                static_cast<double>(bf);
             const double refined = (b - a) / static_cast<double>(min_run);
             if (refined >= min_step) {
                 step  = refined;
                 count = min_run;
-            } else {
-                step  = std::max(step, min_step);
-                count = static_cast<SizeType>(std::ceil((b - a) / step));
             }
         }
         count = std::max<SizeType>(count, 1);
         while (a + (step * static_cast<double>(count)) < b) {
             ++count;
+        }
+        constexpr SizeType kMaxPiecewiseTrials = 10'000'000;
+        if (out.size() + count > kMaxPiecewiseTrials) {
+            throw std::runtime_error(
+                "generate_levin_dm_grid_piecewise: trial count exceeds safety "
+                "cap");
         }
         for (SizeType q = 0; q < count; ++q) {
             const auto v =
@@ -353,13 +338,38 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
 
 SizeType next_fft_size(SizeType n) {
     // Even lengths only: R2C/C2R of an odd length loses the Nyquist bin
-    // symmetry FFTW exploits. Search m = 2 * (7-smooth) >= n.
+    // symmetry FFTW/cuFFT exploit. Find the smallest 2 * (7-smooth) >= n;
+    // when >= 64, promote to the smallest 8 * (5-smooth) within 3% length
+    // overhead (avoids slow radix-7 stages on cuFFT, FFTW and rocFFT while
+    // staying strictly monotone and idempotent).
     const SizeType half = std::max<SizeType>(1, (n + 1) / 2);
+    SizeType n7         = 0;
     for (SizeType m = half;; ++m) {
         if (is_smooth7(m)) {
-            return 2 * m;
+            n7 = 2 * m;
+            break;
         }
     }
+    if (n7 < 64) {
+        return n7;
+    }
+    const auto is_smooth5 = [](SizeType v) noexcept {
+        for (const SizeType p : {SizeType{2}, SizeType{3}, SizeType{5}}) {
+            while (v % p == 0) {
+                v /= p;
+            }
+        }
+        return v == 1;
+    };
+    const SizeType max_n5 = n7 + ((n7 * 3) / 100);
+    const SizeType e0     = (n7 + 7) / 8;
+    const SizeType e1     = max_n5 / 8;
+    for (SizeType e = e0; e <= e1; ++e) {
+        if (is_smooth5(e)) {
+            return 8 * e;
+        }
+    }
+    return n7;
 }
 
 } // namespace dmt::utils

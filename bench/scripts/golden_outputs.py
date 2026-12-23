@@ -4,20 +4,20 @@
     python bench/scripts/golden_outputs.py compare base.npz new.npz [--tol 0]
         [--only PATTERN] [--exclude PATTERN ...]
 
-`capture` runs a fixed set of FDMT, DDMT, FDMTFFT, CohFDMT, FDMTBoxcar and
-FDMTFFTBoxcar configurations on one backend (including the FDMTBoxcar screen
-modes, keep-brightest, boxes wider than 4096, `chan_dm` and subband DM grids)
-and stores every output (FDMTBoxcar candidate streams field by field, sorted;
-the CPU skewed-window path through a memory budget). Two data sets are used:
-integer-valued inputs, whose sums are exact on every backend (so a GPU capture
-must equal the CPU one bit for bit), and normal-distributed
-float inputs (bitwise only between builds of the same backend). `compare`
-reports each differing key and exits non-zero on any mismatch beyond `--tol`
-(absolute), or when the key sets differ. Across backends, exclude the keys
-that differ by design: the skewed-window state (`--exclude skew/`, the GPU
-runs its direct path and the saved state is backend-specific), the
-float-input FDMTBoxcar `snr` fields, which differ by rounding, and
-`boxcar_x/fft_boxcar/` (float FFT sums).
+`capture` runs a fixed set of FDMT, DDMT, SDMT, DDMTFFT, FDMTFFT, CohFDMT,
+FDMTBoxcar, FDMTFFTBoxcar and BeamState configurations on one backend (including
+the FDMTBoxcar screen modes, keep-brightest, boxes wider than 4096, `chan_dm`
+and subband DM grids) and stores every output (FDMTBoxcar candidate streams
+field by field, sorted; the CPU skewed-window path through a memory budget).
+Two data sets are used: integer-valued inputs, whose sums are exact on every
+backend (so a GPU capture must equal the CPU one bit for bit), and
+normal-distributed float inputs (bitwise only between builds of the same
+backend). `compare` reports each differing key and exits non-zero on any
+mismatch beyond `--tol` (absolute), on NaN/dtype/shape mismatches, when key
+sets differ, or when zero keys match. Across backends, exclude the keys that
+differ by design: `skew/`, `fdmt/float/`, `ddmt/float/`, `sdmt/float/`,
+`ddmt_fft/`, `fdmt_fft`, `cfdmt/`, `baseband/`, float-input FDMTBoxcar `snr`
+fields, and `boxcar_x/fft_boxcar/`.
 """
 
 from __future__ import annotations
@@ -105,20 +105,125 @@ def _fdmt_stepper(out: dict, backend: str, data: np.ndarray) -> None:
 
 def _ddmt(out: dict, backend: str, kind: str, data: np.ndarray) -> None:
     nchans = data.shape[0]
-    d = dmtlib.DDMT(F_MIN, F_MAX, nchans, TSAMP, 100.0, 1.0, backend=backend)
-    out[f"ddmt/{kind}/f32"] = d.execute(data)
-    out[f"ddmt/{kind}/f32/block2"] = d.execute(data[:, ::-1].copy())
-    out[f"ddmt/{kind}/f32/history"] = d.save_history()
+    for name, cls in (("ddmt", dmtlib.DDMT), ("sdmt", dmtlib.SDMT)):
+        d = cls(F_MIN, F_MAX, nchans, TSAMP, 100.0, 1.0, backend=backend)
+        out[f"{name}/{kind}/f32"] = d.execute(data)
+        out[f"{name}/{kind}/f32/block2"] = d.execute(data[:, ::-1].copy())
+        out[f"{name}/{kind}/f32/history"] = d.save_history()
 
 
 def _ddmt_packed(out: dict, backend: str, rng: np.random.Generator) -> None:
     nchans, nsamps = 128, 3000
     for nbits in (1, 2, 4, 8, 16):
         values = rng.integers(0, 2**nbits, size=(nchans, nsamps), dtype=np.uint32)
-        d = dmtlib.DDMT(
-            F_MIN, F_MAX, nchans, TSAMP, 100.0, 1.0, nbits=nbits, backend=backend
+        packed = _pack(values, nbits)
+        for name, cls in (("ddmt", dmtlib.DDMT), ("sdmt", dmtlib.SDMT)):
+            d = cls(
+                F_MIN, F_MAX, nchans, TSAMP, 100.0, 1.0, nbits=nbits, backend=backend
+            )
+            out[f"{name}/packed{nbits}"] = d.execute(packed, nsamps=nsamps)
+
+
+def _ddmt_fft(
+    out: dict, backend: str, data: np.ndarray, rng: np.random.Generator
+) -> None:
+    nchans, nsamps = data.shape
+    # Uniform grid (single NUFFT run) and piecewise grid.
+    grid_pw = dmtlib.generate_dm_grid(
+        F_MIN,
+        F_MAX,
+        nchans,
+        TSAMP,
+        0.0,
+        80.0,
+        max_snr_loss=0.05,
+        pulse_width=TSAMP,
+        piecewise=True,
+        box_smearing=True,
+    )
+    for gtag, plan in (
+        ("unif", dmtlib.DDMTPlan(F_MIN, F_MAX, nchans, TSAMP, 80.0, 2.0)),
+        ("pw", dmtlib.DDMTPlan(F_MIN, F_MAX, nchans, TSAMP, grid_pw)),
+    ):
+        for method in ("brute", "nufft"):
+            eng = dmtlib.DDMTFFT(plan, backend=backend, method=method)
+            out[f"ddmt_fft/{gtag}/{method}/b1"] = eng.execute(data)
+            out[f"ddmt_fft/{gtag}/{method}/b2"] = eng.execute(data[:, ::-1].copy())
+            out[f"ddmt_fft/{gtag}/{method}/history"] = eng.save_history()
+    # Packed 8-bit streaming.
+    p8 = dmtlib.DDMTPlan(F_MIN, F_MAX, nchans, TSAMP, 80.0, 2.0, nbits=8)
+    e8 = dmtlib.DDMTFFT(p8, backend=backend, method="auto")
+    vals = rng.integers(0, 256, size=(nchans, nsamps), dtype=np.uint32)
+    packed = _pack(vals, 8)
+    out["ddmt_fft/packed8/b1"] = e8.execute(packed, nsamps=nsamps)
+    out["ddmt_fft/packed8/b2"] = e8.execute(packed[:, ::-1].copy(), nsamps=nsamps)
+
+
+def _beam_state(out: dict, backend: str, rng: np.random.Generator) -> None:
+    nchans, nsamps = 64, 512
+    stor = dmtlib.BeamStorage.DEVICE if backend != "cpu" else dmtlib.BeamStorage.HOST
+    # DDMT float and 4-bit interleaved BeamStates.
+    for tag, nbits in (("f32", 32), ("u4", 4)):
+        plan = dmtlib.DDMTPlan(F_MIN, F_MAX, nchans, TSAMP, 40.0, 2.0, nbits=nbits)
+        eng = dmtlib.DDMT(plan, backend=backend)
+        states = eng.create_beam_states(2, storage=stor)
+        for blk in range(2):
+            if nbits == 32:
+                wf = rng.integers(0, 8, size=(2, nchans, nsamps)).astype(np.float32)
+                out[f"beam_state/ddmt/{tag}/b{blk}"] = eng.execute_batch(
+                    wf, states=states
+                )
+            else:
+                vals = rng.integers(0, 16, size=(2 * nchans, nsamps), dtype=np.uint32)
+                wf = _pack(vals, 4).reshape(2, nchans, -1)
+                out[f"beam_state/ddmt/{tag}/b{blk}"] = eng.execute_batch(
+                    wf, states=states, nsamps=nsamps
+                )
+    # FDMTBoxcar float and 4-bit interleaved BeamStates + drain.
+    fplan = dmtlib.FDMTPlan(F_MIN, F_MAX, nchans, nsamps, TSAMP, 64, mode="valid")
+    for tag, nbits, mean, sigma in (("f32", 32, 0.0, 1.0), ("u4", 4, 7.0, 2.0)):
+        cfg = dmtlib.BoxcarConfig(
+            max_boxcar=16,
+            wtsp=1.5,
+            detect_thresh=5.0,
+            input_nbits=nbits,
+            input_mean=mean,
+            noise_sigma=sigma,
         )
-        out[f"ddmt/packed{nbits}"] = d.execute(_pack(values, nbits), nsamps=nsamps)
+        eng = dmtlib.FDMTBoxcar(fplan, cfg, backend=backend)
+        states = eng.create_beam_states(2, storage=stor)
+        parts, counts = [], []
+        for blk in range(2):
+            raw = rng.standard_normal((2, nchans, nsamps)).astype(np.float32) * sigma
+            raw[:, :, 200:204] += 2.5 * sigma
+            if nbits == 32:
+                res = eng.execute_batch(raw, states=states)
+            else:
+                codes = np.clip(np.rint(mean + raw), 0, 15).astype(np.uint32)
+                wf = _pack(codes.reshape(2 * nchans, nsamps), 4).reshape(2, nchans, -1)
+                res = eng.execute_batch(wf, states=states)
+            for r in res:
+                parts.append(r.candidates)
+                counts.append(
+                    (
+                        r.emitted_count,
+                        r.total_detected,
+                        r.dropped_global,
+                        r.dropped_per_dm,
+                    )
+                )
+        for st in states:
+            r = eng.drain(st)
+            parts.append(r.candidates)
+            counts.append(
+                (
+                    r.emitted_count,
+                    r.total_detected,
+                    r.dropped_global,
+                    r.dropped_per_dm,
+                )
+            )
+        _store_candidates(out, f"beam_state/fdmt_boxcar/{tag}", parts, counts)
 
 
 def _fft(out: dict, backend: str, data: np.ndarray) -> None:
@@ -478,6 +583,175 @@ def _skewed(out: dict, backend: str) -> None:
         _store_candidates(out, f"skew/fdmt_boxcar/{kind}", parts, counts)
 
 
+def _baseband(out: dict, backend: str) -> None:
+    """Baseband-input engines: CohFDMT, CohFDMTBoxcar, BasebandDechirp, BasebandFilterbank."""
+    # Shared simulated baseband with one injected pulse + noise.
+    f_c, bw_sub, nsub = 400.0, 1.0, 16
+    base_cfg = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0)
+    plan0 = dmtlib.CohFDMT(base_cfg, backend=backend).plan
+    ns = plan0.block_nsamps
+    v = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        ns,
+        pulses=[(10.5, 0.002, 25.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2026,
+    )
+
+    # CohFDMT: nbits=2, 4, 32, mirrored (descending + lower_sideband), subband_groups,
+    # skewed_input, execute_tail, mask + notch + remove_dc.
+    for nbits in (2, 4):
+        fmt = dmtlib.BasebandFormat("FTPRI", nbits=nbits)
+        cfg = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, format=fmt)
+        coh = dmtlib.CohFDMT(cfg, backend=backend)
+        raw = dmtlib.pack_baseband(v, fmt, scale=2.0)
+        out[f"baseband/cfdmt/b{nbits}"] = coh.execute(raw)
+
+    fmt32 = dmtlib.BasebandFormat("FTPRI", nbits=32)
+    cfg32 = dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, format=fmt32)
+    coh32 = dmtlib.CohFDMT(cfg32, backend=backend)
+    c64 = np.ascontiguousarray(np.transpose(v, (1, 2, 0)))  # (nsub, ns, 2) complex64
+    out["baseband/cfdmt/f32"] = coh32.execute(c64)
+
+    fmt_mir = dmtlib.BasebandFormat(
+        "FTPRI", nbits=8, descending=True, lower_sideband=True
+    )
+    cfg_mir = dmtlib.CohFDMTConfig(
+        f_c,
+        bw_sub,
+        nsub,
+        4.0e-6,
+        10.0,
+        11.0,
+        format=fmt_mir,
+        subband_groups=[8, 8],
+        remove_dc=True,
+    )
+    coh_mir = dmtlib.CohFDMT(cfg_mir, backend=backend)
+    g0 = dmtlib.pack_baseband(v, fmt_mir, scale=8.0, sub_begin=0, sub_count=8)
+    g1 = dmtlib.pack_baseband(v, fmt_mir, scale=8.0, sub_begin=8, sub_count=8)
+    mask = np.ones(coh_mir.plan.nchans, dtype=np.uint8)
+    mask[3:6] = 0
+    notch = [(coh_mir.plan.f_min + 1.1, coh_mir.plan.f_min + 1.3)]
+    out["baseband/cfdmt/mirrored_groups_mask"] = coh_mir.execute(
+        [g0, g1], mask=mask, notch=notch
+    )
+    tail_arr, tail_n = coh_mir.execute_tail([g0, g1], ns - 256, mask=mask, notch=notch)
+    out["baseband/cfdmt/mirrored_tail"] = tail_arr
+    out["baseband/cfdmt/mirrored_tail_n"] = np.asarray([tail_n], dtype=np.int64)
+
+    cfg_skew = dmtlib.CohFDMTConfig(
+        f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, skewed_input=True
+    )
+    coh_skew = dmtlib.CohFDMT(cfg_skew, backend=backend)
+    offs = coh_skew.plan.subband_read_offsets
+    skew_ns = coh_skew.block_nsamps
+    v_skew = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        skew_ns + int(np.max(offs)),
+        pulses=[(10.5, 0.002, 25.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2027,
+    )
+    v_shifted = np.empty((2, nsub, skew_ns), dtype=np.complex64)
+    for s in range(nsub):
+        o = int(offs[s])
+        v_shifted[:, s, :] = v_skew[:, s, o : o + skew_ns]
+    raw_skew = dmtlib.pack_baseband(
+        v_shifted, dmtlib.BasebandFormat("FTPRI"), scale=8.0
+    )
+    out["baseband/cfdmt/skewed"] = coh_skew.execute(raw_skew)
+
+    # CohFDMTBoxcar: execute + execute_tail + mask/notch + KEEP_BRIGHTEST_BY_WIDTH.
+    bcfg = dmtlib.CohFDMTBoxcarConfig(
+        dmtlib.CohFDMTConfig(f_c, bw_sub, nsub, 4.0e-6, 10.0, 11.0, remove_dc=True),
+        dmtlib.BoxcarConfig(
+            16,
+            wtsp=1.5,
+            detect_thresh=4.5,
+            max_candidates=256,
+            overflow_policy=dmtlib.OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
+        ),
+    )
+    search = dmtlib.CohFDMTBoxcar(bcfg, backend=backend)
+    sb_ns = search.block_nsamps
+    sb_st = search.stride_nsamps
+    v_box = dmtlib.simulate_baseband(
+        f_c,
+        bw_sub,
+        nsub,
+        sb_ns + sb_st,
+        pulses=[(10.5, 0.002, 40.0, 1.0e-5)],
+        noise_sigma=1.0,
+        seed=2028,
+    )
+    b0 = dmtlib.pack_baseband(
+        v_box, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=sb_ns
+    )
+    b1 = dmtlib.pack_baseband(
+        v_box, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=sb_st, t_count=sb_ns
+    )
+    r0 = search.execute(b0, mask=mask, notch=notch)
+    r1 = search.execute_tail(b1, sb_ns - 512, mask=mask, notch=notch)
+    _store_candidates(
+        out,
+        "baseband/cfdmt_boxcar/masked_tail",
+        [r0.candidates, r1.candidates],
+        [
+            (r0.emitted_count, r0.total_detected, r0.dropped_global, r0.dropped_per_dm),
+            (r1.emitted_count, r1.total_detected, r1.dropped_global, r1.dropped_per_dm),
+        ],
+    )
+
+    # BasebandDechirp: standard and mirrored multi-group.
+    dc_cfg = dmtlib.BasebandDechirpConfig(f_c, bw_sub, nsub, 10.0, block_nsamps=4096)
+    dc = dmtlib.BasebandDechirp(dc_cfg, backend=backend)
+    raw_dc = dmtlib.pack_baseband(
+        v, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=dc.block_nsamps
+    )
+    out["baseband/dechirp/std"] = dc.execute(raw_dc)
+
+    dc_mir_cfg = dmtlib.BasebandDechirpConfig(
+        f_c,
+        bw_sub,
+        nsub,
+        10.0,
+        block_nsamps=4096,
+        format=fmt_mir,
+        subband_groups=[8, 8],
+    )
+    dc_mir = dmtlib.BasebandDechirp(dc_mir_cfg, backend=backend)
+    dg0 = dmtlib.pack_baseband(
+        v, fmt_mir, scale=8.0, sub_begin=0, sub_count=8, t_begin=0, t_count=4096
+    )
+    dg1 = dmtlib.pack_baseband(
+        v, fmt_mir, scale=8.0, sub_begin=8, sub_count=8, t_begin=0, t_count=4096
+    )
+    out["baseband/dechirp/mirrored_groups"] = dc_mir.execute([dg0, dg1])
+
+    # BasebandFilterbank: n_v=1, 8, 15 (odd), 32 (per_pol), 64 (tscrunch=0).
+    fb_ns = 4096
+    raw_fb = dmtlib.pack_baseband(
+        v, dmtlib.BasebandFormat("FTPRI"), scale=8.0, t_begin=0, t_count=fb_ns
+    )
+    for tag, n_v, tscrunch, per_pol in (
+        ("nv1", 1, 16, False),
+        ("nv8", 8, 16, False),
+        ("nv15_odd", 15, 8, False),
+        ("nv32_pol", 32, 8, True),
+        ("nv64_all", 64, 0, False),
+    ):
+        fb_cfg = dmtlib.BasebandFilterbankConfig(
+            f_c, bw_sub, nsub, fb_ns, n_v=n_v, tscrunch=tscrunch, per_pol=per_pol
+        )
+        fb = dmtlib.BasebandFilterbank(fb_cfg, backend=backend)
+        out[f"baseband/filterbank/{tag}"] = fb.execute(raw_fb)
+
+
 def capture(path: str, backend: str) -> None:
     out: dict[str, np.ndarray] = {}
     rng = np.random.default_rng(12345)
@@ -489,10 +763,13 @@ def capture(path: str, backend: str) -> None:
     _fdmt_packed(out, backend, rng)
     _fdmt_stepper(out, backend, ints)
     _ddmt_packed(out, backend, rng)
+    _ddmt_fft(out, backend, floats, rng)
     _fft(out, backend, floats)
     _fdmt_boxcar(out, backend)
     _boxcar_features(out, backend)
     _skewed(out, backend)
+    _baseband(out, backend)
+    _beam_state(out, backend, rng)
     np.savez_compressed(path, **{k: np.asarray(v) for k, v in out.items()})
     print(f"captured {len(out)} arrays on {backend} -> {path}")
 
@@ -513,23 +790,28 @@ def compare(
     for k in sorted(keys_a ^ keys_b):
         print(f"only in {'base' if k in keys_a else 'new'}: {k}")
         status = 1
+    common = sorted(keys_a & keys_b)
+    if not common:
+        print("DIFF: no matching keys compared")
+        return 1
     same = 0
-    for k in sorted(keys_a & keys_b):
+    for k in common:
         x, y = a[k], b[k]
-        if x.shape != y.shape:
-            print(f"DIFF {k}: shape {x.shape} vs {y.shape}")
+        if x.shape != y.shape or x.dtype != y.dtype:
+            print(f"DIFF {k}: shape/dtype {x.shape}/{x.dtype} vs {y.shape}/{y.dtype}")
             status = 1
             continue
         if np.array_equal(x, y):
             same += 1
             continue
-        diff = float(np.max(np.abs(x.astype(np.float64) - y.astype(np.float64))))
+        t = np.complex128 if np.iscomplexobj(x) or np.iscomplexobj(y) else np.float64
+        diff = float(np.max(np.abs(x.astype(t) - y.astype(t))))
         ndiff = int(np.count_nonzero(x != y))
         verdict = "ok " if diff <= tol else "DIFF"
         print(f"{verdict} {k}: {ndiff}/{x.size} differ, max |diff| {diff:.3g}")
-        if diff > tol:
+        if not diff <= tol:
             status = 1
-    print(f"{same}/{len(keys_a & keys_b)} arrays bitwise identical")
+    print(f"{same}/{len(common)} arrays bitwise identical")
     return status
 
 

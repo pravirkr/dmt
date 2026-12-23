@@ -173,6 +173,7 @@ struct NoiseTables {
     std::vector<float> thresh;
     std::vector<float> inv_sigma;
     std::vector<uint64_t> integer_thresh; ///< Packed input only.
+    std::vector<uint8_t> mask;            ///< Effective kill mask (nchans).
     std::shared_ptr<std::atomic<SizeType>> live;
     uint64_t id = 0; ///< unique per model (device copies are keyed by it)
 
@@ -333,6 +334,12 @@ public:
     [[nodiscard]] SizeType bytes() const noexcept {
         return m_until.capacity() * sizeof(uint64_t);
     }
+    [[nodiscard]] std::span<const uint64_t> until() const noexcept {
+        return m_until;
+    }
+    void load(std::span<const uint64_t> u) {
+        m_until.assign(u.begin(), u.end());
+    }
 
 private:
     std::vector<uint64_t> m_until;
@@ -424,6 +431,28 @@ public:
     [[nodiscard]] SizeType ring_size() const noexcept { return m_ring_size; }
     [[nodiscard]] std::span<const BlockNoise> entries() const noexcept {
         return m_ring;
+    }
+    [[nodiscard]] bool has_catch_all() const noexcept {
+        return m_has_catch_all;
+    }
+    [[nodiscard]] const std::shared_ptr<const NoiseTables>&
+    catch_all() const noexcept {
+        return m_catch_all;
+    }
+    void restore(std::vector<BlockNoise> ring_entries,
+                 bool has_ca,
+                 std::shared_ptr<const NoiseTables> ca) {
+        m_pending.reset();
+        m_evicted.reset();
+        m_prev_evicted.reset();
+        m_commit_open   = false;
+        m_catch_undo    = {};
+        m_has_catch_all = has_ca;
+        m_catch_all     = std::move(ca);
+        m_ring          = std::move(ring_entries);
+        if (m_ring.capacity() < m_ring_size + 1) {
+            m_ring.reserve(m_ring_size + 1);
+        }
     }
     [[nodiscard]] const std::vector<std::pair<SizeType, SizeType>>&
     current_kill_runs() const noexcept {

@@ -89,12 +89,11 @@ same: the noise model still counts them, so sigma is too high by
 `sqrt(N / (N - k))` (5% S/N for a 10% mask). Rows whose channels are all
 killed (a killed subband) have no noise and never detect.
 
-On the CPU each block is copied once into a staging buffer to zero the
-killed rows; it appears in `memory_usage.staging` and counts against
-`max_memory_bytes`. On a GPU the FDMT reads killed rows as zero itself, from
-one byte per beam and channel, so there is no copy of the block (device
-input under a mask needs no extra block-sized memory). Without a mask there
-is no copy.
+On both CPU and GPU the FDMT engine reads killed rows as zero (or the
+mean code under packed per-call masks) directly from a one-byte-per-beam-and-channel
+keep table, so neither backend copies the input block (device and host input
+under a mask need no block-sized staging buffer; `memory_usage.staging` holds
+only `nbeams * nchans` bytes). Without a mask there is no keep table.
 
 #### A mask per block
 
@@ -137,8 +136,8 @@ the tables of new masks (below) costs time per call.
 The first per-call mask checks that its noise tables fit in
 `max_memory_bytes` and raises (`ValueError`; C++ `std::invalid_argument`)
 without changing the stream if not: on the CPU the noise model, a few table
-sets of `rows x widths x 8` bytes (16 for packed input) and the staging
-block if the constructor had no mask; on GPUs the device copies of the tables (the host-side model
+sets of `rows x widths x 8` bytes (16 for packed input) and the
+one-byte-per-beam-and-channel keep-flag table if the constructor had no mask; on GPUs the device copies of the tables (the host-side model
 and tables are reported in `memory_usage.host`).
 
 The tables of a new mask are computed on the host when it first appears,
@@ -185,12 +184,11 @@ channels; the engine does not estimate them. Float32 remains the default
 - **C++.** The C++ overloads accept `std::span<const uint8_t>` or
   `DeviceSpan<const uint8_t>` with the same layout on CPU and GPU backends.
 - **`FDMTFFTBoxcar`.** It takes the same configuration and layout but has
-  no integer search: each packed block is converted to the float rows
-  `code - input_mean` and searched as float input of those values (the same
-  candidates, bit for bit). The float32 block is inside `max_memory_bytes`:
-  on the CPU it is a copy the instance adds; on a GPU it is the device block
-  host input is staged in anyway, and a device copy of one packed host block
-  is added.
+  no integer search: each packed block is decoded as the float rows
+  `code - input_mean` inside each overlap-save segment, producing the same
+  candidates bit for bit without allocating a full-block float32 copy (on a
+  GPU, one packed host block is staged on the device inside
+  `max_memory_bytes`).
   The rest of this section is about `FDMTBoxcar`.
 
 :::{dropdown} Integer arithmetic and thresholds
@@ -214,11 +212,21 @@ plan bounds every tree value below 2^32, else uint64. On the GPU the packed
 search computes levels 0–3 directly from integer running sums and, where the
 plan allows, sums the upper levels' rows straight from a lower level (the
 direct top of the float transform, see the performance guide), all in exact
-integers. 8-bit input then takes about the float32 search time (0.92–0.96×
-at subband depth 0 on the three presets, 0.96–1.02× at depth 1 on
-`cryopaf_lband`; boxcar suite). The CPU packed search fuses its first tree
-levels (with `uint16` low levels where bounds fit) and takes 0.98–1.01× the
-float32 time on 8 threads.
+integers. 8-bit input is faster than float32 on the GPU at full band
+(0.87–0.96× of the float32 search time at subband depth 0 across the three
+presets, 0.93–1.05× across subband depths 1–3; boxcar suite). 4-bit input is
+faster than both float32 and 8-bit on the GPU across every preset and depth
+(0.74–0.96× of float32 at depth 0: 41.3 ms / 486× real time on
+`meerkat_lband`, 22.6 ms / 660× on `cryopaf_lband`, 36.2 ms / 463× on
+`cryopaf_low`; 0.86–0.95× at depth 3, 235–252× real time) and halves the
+input buffer relative to 8-bit, because tighter 4-bit value bounds keep more
+intermediate tree levels in `uint8`/`uint16`. On 8 CPU threads, the packed
+search fuses its first tree levels (with `uint16` low levels where bounds
+fit): 8-bit takes 0.98–1.00× the float32 time on `meerkat_lband` and
+`cryopaf_lband` at depth 0 and 4-bit matches or beats float32 across depths
+0–3 (0.92–1.00×); on `cryopaf_low`, both 8-bit and 4-bit switch to the
+compact skewed path, cutting memory from 1.44 to 0.59–0.60 GiB at 1.98–2.00×
+the float32 time (646–651 ms vs 326 ms at depth 0).
 
 ## Running a search
 
@@ -509,7 +517,7 @@ What survives an overflow depends on `BoxcarConfig.overflow_policy`:
   the memory budget, so the cap must be in 1..1024 and is best small (e.g. 16,
   the Python `BoxcarConfig` default when a keep-brightest policy is selected
   without an explicit `max_cands_per_dm`): the `DROP_NEW` default of 4096 per
-  row would be about 27 GiB on the `parkes_uwl` depth-4 search (217 941 rows ×
+  row would be about 47 GiB on the `parkes_uwl` depth-4 search (384 839 rows ×
   4096 × 32 bytes; on GPUs an entry takes 32 bytes, on the CPU a full
   candidate). On GPUs the brightest are kept per row inside the scoring kernel;
   when the stores can exceed `max_candidates`, a radix select on the device
@@ -539,11 +547,12 @@ Three constructor arguments touch memory, each with one job:
   an `FDMTBoxcar` search: the FDMT's memory does not depend on it (the
   Parkes UWL depth-4 example below needs the same minimum, 3.35 GiB, at
   65536 and at 262144 samples), and
-  any length works, since histories carry across calls. Two exceptions
-  scale with the block: a kill mask on the CPU copies the block into a
-  budgeted staging buffer, and the FDMT-FFT engines transform whole
-  blocks (`FDMTFFTBoxcar` also reserves a device copy of one; with packed
-  input, a float32 copy on the CPU or a packed device copy on a GPU).
+  any length works, since histories carry across calls. The exception is the
+  FDMT-FFT engines, which transform whole blocks (`FDMTFFTBoxcar` also
+  reserves a device copy of one on a GPU; packed input is decoded to float
+  `code - input_mean` inside each overlap-save segment, so no float32 copy of
+  the block is made). Kill masks on both backends use a one-byte-per-beam-and-channel
+  keep-flag table without copying the block.
 - **`max_memory_bytes`** is the only memory setting. The default is a
   fixed 10 GiB; set it to what you give dmt on your machine or card. A
   larger budget can buy a faster configuration.
@@ -751,50 +760,33 @@ RTX 6000 Ada, device-resident; AMD EPYC 9654, 8 threads one per CCD; GPU:
 median of 3 after warm-up; CPU: one measurement; the CPU `FDMT` column is the main suite's reference
 point):
 
-| preset, backend | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 | `FDMTBoxcar`, wtsp 1.0 |
-| :--- | ---: | ---: | ---: |
-| `meerkat_lband` (4057 trials), GPU | 30.2 ms | 32.5 ms (13 widths) | 33.6 ms (163 widths) |
-| `cryopaf_lband` (1941 trials), GPU | 13.4 ms | 14.7 ms (14 widths) | 15.5 ms (219 widths) |
-| `cryopaf_lband`, subband depth 1, GPU | – | 18.7 ms | 20.8 ms |
-| `cryopaf_low` (1545 trials), GPU | 18.9 ms | 20.3 ms (13 widths) | 20.8 ms (195 widths) |
-| `meerkat_lband`, CPU | 187 ms | 199 ms | 200 ms |
-| `cryopaf_lband`, subband depth 1, CPU | 90.8 ms | 116 ms | 136 ms |
-| `cryopaf_low`, CPU | 169 ms | 172 ms | 201 ms |
+| preset, backend (DM 0–3000) | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 (`sb:0`) | `FDMTBoxcar`, wtsp 1.0 (`sb:0`) | `FDMTBoxcar`, wtsp 1.5 (`sb:3`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `meerkat_lband` (9158 trials), GPU | 48.8 ms | 55.6 ms (13 widths) | 57.2 ms (163 widths) | 99.4 ms |
+| `cryopaf_lband` (4192 trials), GPU | 25.3 ms | 28.4 ms (14 widths) | 29.4 ms (219 widths) | 69.0 ms |
+| `cryopaf_low` (2803 trials), GPU | 36.8 ms | 38.0 ms (13 widths) | 38.9 ms (195 widths) | 69.8 ms |
+| `meerkat_lband`, CPU | 296 ms | 309 ms | 321 ms | 571 ms |
+| `cryopaf_lband`, CPU | 139 ms | 151 ms | 179 ms | 282 ms |
+| `cryopaf_low`, CPU | 318 ms | 326 ms | 373 ms | 540 ms |
 
 On the GPU the root merge the search saves costs about as much as scoring a
-dozen widths, so the full-band search adds 5–14%; a depth-1 subband search
-on `cryopaf_lband` adds a quarter (wtsp 1.5) to a third (wtsp 1.0) more. On the CPU the scorer is a separate
-pass over each chunk's searched rows; the search takes 1.0–1.5× the
-transform time (the depth-1 `cryopaf_lband` search the most), still well
-faster than real time on 8 threads. Thanks to the width screen, on the
-full-band searches scoring every integer width up to 100 ms costs 0–5% more
-than a dozen widths on the GPU and 0–17% more on the CPU. `working_bytes` in the results is the allocation plus the
-input block, not process RSS.
+dozen widths, so the full-band search adds 3–14%; searching down to subband
+depth 3 (64–107 MHz subbands) takes 1.9–2.7× the transform time on the GPU
+(202–240× real time) and 1.7–2.0× on the CPU (31–53× real time on float32).
+On the CPU the scorer is a separate pass over each chunk's searched rows;
+full-band `wtsp = 1.5` adds 3–9%, and scoring every integer width up to
+100 ms (`wtsp = 1.0`) costs 2–4% more on the GPU and 4–19% more on the CPU.
+Stage-1 tile screening (`screen_mode="auto"`, default) cuts deep subband
+scoring sharply — on 4-bit wide-band depth-4 search (`gpu_boxcar_screen` and
+`cpu_boxcar_screen` studies in `bench/results/studies/`), it delivers a 2.5×
+GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.2× CPU at
+threshold 4 with over $10^6$ detections per block), while
+`use_trapezoid=True` adds 3% at full band and 18% at depth 4 on the GPU.
+`working_bytes` in the results is the allocation plus the input block, not
+process RSS.
 
-The `parkes_uwl` search (6656 channels at 64 µs, 4749 trials, 2.1 s
-blocks, subband depth 4: 218k searched rows, wtsp 1.5) runs within the
-10 GiB budget on the skewed-window path:
-
-| backend | input | chunk | time per block | real-time factor | working memory | peak |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| GPU | uint8 | 4096 | 1.02 s | 2.06× | 9.8 GiB | 9.6 GiB |
-| GPU | float32 | 1024 | 2.05 s | 1.02× | 9.6 GiB | 9.6 GiB |
-| CPU, 8 threads | uint8 | 4096 | 4.06 s | 0.52× | 6.6 GiB | 6.7 GiB |
-| CPU, 8 threads | float32 | 2048 | 6.42 s | 0.33× | 9.7 GiB | 9.8 GiB |
-
-*working memory* is the library's accounting plus the input block; *peak* is
-the measured device memory (GPU) or process resident set (CPU) in the same
-run. The GPU peak can be below the working memory because the accounting
-also counts host-side tables and the host candidate buffer. Float32 input on
-the GPU fits the 10 GiB budget only at 1024-sample chunks, which keeps it
-at about real time (1.02×); the 8-bit tree is narrower and fits 4096.
-
-The full band alone takes 0.31–0.34 s on the GPU (6.2–6.9× real time,
-2.1–2.8 GiB). Searching at a coarser resolution is much cheaper: at 256 µs
-the GPU runs depth 4 at 53× real time and 8 CPU threads keep up
-(5.7–6.1×), and at 512 µs the CPU is 26–29× faster than real time (the
-real-time sweep on the
-[Benchmarks](../benchmarks.md#parkes-uwl-search) page).
+The `parkes_uwl` depth-4 search runs within 10 GiB on the skewed-window path;
+see [Benchmarks](../benchmarks.md#parkes-uwl-search).
 
 ## FDMTFFTBoxcar
 
@@ -821,9 +813,8 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   variance therefore depends only on its channels' level-0 boxes, as for
   `FDMTBoxcar`, and the same analytical sigma applies. Channels with
   `kill_mask[c] = 0` read as zero and are left out of it.
-- **Latency.** With fractional delays the transform needs
-  `fdmt_fft::kFractionalGuard` (64) samples of look-ahead, so a block searches
-  input samples `[block_start - 64, block_end - 64)`. Candidate sample indices
+- **Latency.** With fractional delays the transform needs 64 samples of
+  look-ahead, so a block searches input samples `[block_start - 64, block_end - 64)`. Candidate sample indices
   are input-stream indices, comparable with `FDMTBoxcar`'s; `output_latency`
   reports the lag (0 with `fractional_delays=False`). Cold windows also wait
   for the interpolation guard behind each row's support.
@@ -839,13 +830,16 @@ CPU it scores one beam's segment from a buffer of `ndm × segment` samples.
   when nothing does. Shorter segments change the rows as blocking does (see
   Streaming). On a GPU the device copy of a host-memory block is reserved
   inside this budget at construction, so host calls allocate nothing; packed
-  input adds a float32 block on the CPU and a packed block on a GPU (see
-  [Packed integer input](#packed-integer-input)).
+  input makes no full-block float32 copy and is decoded inside each segment
+  (see [Packed integer input](#packed-integer-input)).
   `estimate_minimum_memory()` reports the smallest budget an instance can be
-  built with. On `parkes_uwl` (the suite's plan, 8 threads) the CPU
-  instance needs about 20 GiB even at the shortest segment, so the default
-  budget raises; pass a larger
-  `max_memory_bytes`.
+  built with. On `parkes_uwl` (the suite's 64 µs, `max_snr_loss = 0.10`,
+  32 768-sample plan, `max_boxcar = 1562`, `wtsp = 1.5`),
+  `FDMTFFTBoxcar.estimate_minimum_memory(plan, cfg, backend=..., nthreads=8)`
+  reports 14.14 GiB on 8 CPU threads and 15.34 GiB on the GPU (`budgeted`) for
+  float32 input (above the 10 GiB default, so pass a larger
+  `max_memory_bytes`), and 9.42 GiB on the CPU versus 10.01 GiB on the GPU for
+  packed 8-bit input.
 - **End of stream.** `drain()` searches the last `output_latency` samples
   (`search_latency` is the same value under `FDMTBoxcar`'s name);
   `drain(block, n_tail=n)` first searches a short last block, its padding

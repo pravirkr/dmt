@@ -849,7 +849,7 @@ TEST_CASE("FDMTBoxcar kill mask reads killed channels as zero",
                 append(actual, search.flush());
                 compare(actual, expected);
                 CHECK(search.get_memory_usage().staging ==
-                      dirty.front().size() * sizeof(float));
+                      2 * plan.get_nchans());
             }
             // The noise model is the plan's, with the same mask.
             FDMTBoxcar search(plan, cfg, true, Exec::cpu(), 2,
@@ -958,7 +958,8 @@ TEST_CASE("Packed FDMTBoxcar kill mask reads killed channels as code zero",
             }
             append(actual, search.flush());
             compare(actual, expected);
-            CHECK(search.get_memory_usage().staging == packed.front().size());
+            CHECK(search.get_memory_usage().staging ==
+                  beams * plan.get_nchans());
         }
     }
 }

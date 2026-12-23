@@ -1,7 +1,6 @@
 #include "dmt/boxcar_noise.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -234,6 +233,7 @@ BoxcarNoiseModel::compute(std::span<const uint8_t> mask) {
     fill(mask, false);
     const SizeType nf = m_widths.size();
     auto tables       = std::make_shared<NoiseTables>();
+    tables->mask.assign(mask.begin(), mask.end());
     tables->thresh.resize(rows() * nf);
     tables->inv_sigma.resize(rows() * nf);
     if (m_packed) {

@@ -300,6 +300,14 @@ DMT_HD inline void fdmt_init_packed_column(const FDMTBoxMeans& box,
                                            int t,
                                            GetSample&& get_sample,
                                            WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && std::is_same_v<TOut, float>) {
+        if (box.round == nullptr) {
+            fdmt_init_column<true, float>(
+                dt_first, dt_last, t, get_sample, write_row,
+                [&](int s, float sum) { return box.of_float(s, sum); });
+            return;
+        }
+    }
     if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
         if (box.round_u64 != 0) {
             fdmt_init_column<true, uint64_t>(
@@ -328,6 +336,14 @@ DMT_HD inline void fdmt_init_packed_column_lag(const FDMTBoxMeans& box,
                                                int t,
                                                GetSample&& get_sample,
                                                WriteRow&& write_row) {
+    if constexpr (UseBoxSmearing && std::is_same_v<TOut, float>) {
+        if (box.round == nullptr) {
+            fdmt_init_column_lag<true, float>(
+                ndt, box0, order0, t, get_sample, write_row,
+                [&](int s, float sum) { return box.of_float(s, sum); });
+            return;
+        }
+    }
     if constexpr (UseBoxSmearing && !std::is_same_v<TOut, uint64_t>) {
         if (box.round_u64 != 0) {
             fdmt_init_column_lag<true, uint64_t>(

@@ -755,11 +755,10 @@ TEST_CASE("FDMT valid-mode cross-block streaming", "[fdmt_cpu][cpu]") {
         {32, 0},
         {32, -32},
         {16, -32},
-        // block_size < dt_max: exercises the cross-block history FIFO
-        // generalization (Phase 1), not just the original block_size >
-        // dt_max regime covered by the three configs above. n_blocks is
-        // bumped up so total_nsamp comfortably exceeds abs_dt_max, leaving
-        // samples beyond the warm-up region to actually check.
+        // block_size < dt_max: exercises the cross-block history FIFO, not
+        // just the block_size > dt_max regime covered by the three configs
+        // above. n_blocks is bumped up so total_nsamp comfortably exceeds
+        // abs_dt_max, leaving samples beyond the warm-up region to check.
         {32, 0, 4, 40},
         {32, -32, 4, 40},
         {32, -32, 17, 10},
@@ -1580,10 +1579,10 @@ TEST_CASE("FDMT nbeams>1 produces independent per-beam results",
 TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history "
           "isolated across blocks",
           "[fdmt_cpu][cpu]") {
-    // Combines Phase 1 (cross-block history FIFO, including block_size <
-    // dt_max) with Phase 3 (nbeams): each beam's history must evolve
-    // completely independently across streamed blocks, matching nbeams
-    // separate single-beam streaming runs exactly.
+    // Combines cross-block history FIFO (including block_size < dt_max) with
+    // multi-beam execution: each beam's history must evolve completely
+    // independently across streamed blocks, matching nbeams separate
+    // single-beam streaming runs exactly.
     const float f_min      = 1000.0F;
     const float f_max      = 1500.0F;
     const SizeType nchans  = 16;
@@ -1592,8 +1591,7 @@ TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history "
     const IndexType dt_min = -40;
     const SizeType nbeams  = 3;
 
-    const SizeType block_size = 8; // < dt_max: exercises Phase 1 + Phase 3
-                                   // together
+    const SizeType block_size = 8; // < dt_max: multi-block FIFO + nbeams
     const SizeType n_blocks   = 15;
     const auto total_nsamp    = block_size * n_blocks;
 

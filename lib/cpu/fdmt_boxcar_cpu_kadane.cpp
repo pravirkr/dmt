@@ -11,8 +11,8 @@
 
 #include "fdmt_boxcar_cpu_engine.hpp"
 
-// CPU FDMTBoxcar engine: Design A batched multi-row SIMD Kadane bound gate
-// (kKadane), branchless row staging, and lazy exact prefix + score_tile().
+// CPU FDMTBoxcar engine: batched multi-row SIMD Kadane bound gate (kKadane),
+// branchless row staging, and lazy exact prefix + score_tile().
 
 namespace dmt::algorithms::detail::fdmt_boxcar_cpu {
 
@@ -33,7 +33,7 @@ const Elem* stage_row_typed(const Elem* state_base,
                             Elem* dst) noexcept {
     if (!row.unmaterialized || in.materialized_root) {
         return state_base + (beam * in.beam_stride) +
-               (row.row * in.row_stride) + t0;
+               ((row.row - in.row_begin) * in.row_stride) + t0;
     }
     const Elem* prev = (prev_base != nullptr ? prev_base : state_base) +
                        (beam * in.beam_stride);
@@ -124,15 +124,15 @@ void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
         m_kadane_plan = kadane::make_kadane_gate_plan(
             m_planes.front().widths, m_config.use_trapezoid, n_rows,
             eff_raw_thresh, m_integer_means, all_int_thresh, m_carry32,
-            max_int_sample);
+            max_int_sample, m_threads);
         m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
         if (!m_kadane_int32) {
             populate_row_int_m1();
         }
     } else {
-        m_kadane_plan  = kadane::make_kadane_gate_plan(m_planes.front().widths,
-                                                       m_config.use_trapezoid,
-                                                       n_rows, all_raw_thresh);
+        m_kadane_plan = kadane::make_kadane_gate_plan(
+            m_planes.front().widths, m_config.use_trapezoid, n_rows,
+            all_raw_thresh, {}, {}, false, 0, m_threads);
         m_kadane_int32 = false;
     }
 
@@ -161,6 +161,11 @@ void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
             m_deferred.resize(m_lag_f32, rows * nb);
         }
     }
+    const SizeType max_s = std::max<SizeType>(
+        {m_plan.get_nsamps(), m_driver->chunk_nsamps(), SizeType{1}});
+    m_hit_stride = (max_s + kGateTile - 1) / kGateTile;
+    m_deferred.resize(m_hit_masks,
+                      static_cast<SizeType>(m_threads) * m_hit_stride);
 }
 
 void FDMTBoxcarCpuEngine::populate_row_int_m1() {
@@ -210,7 +215,7 @@ FDMTBoxcarCpuEngine::stage_row_int_centered_f32(const FDMTSearchInput& in,
                             const auto* hist_base) {
         if (!row.unmaterialized || in.materialized_root) {
             const auto* s = state_base + (beam * in.beam_stride) +
-                            (row.row * in.row_stride) + t0;
+                            ((row.row - in.row_begin) * in.row_stride) + t0;
 #pragma omp simd
             for (SizeType j = 0; j < n; ++j) {
                 dst[j] =
@@ -302,29 +307,69 @@ void FDMTBoxcarCpuEngine::save_row_carry(SizeType row_idx,
         return;
     }
     const SizeType index = (beam * m_rows.size()) + row_idx;
-    C* carry             = nullptr;
-    if constexpr (std::is_same_v<C, uint32_t>) {
-        carry = m_integer_carry32.data() + (index * m_width);
-    } else if constexpr (std::is_integral_v<T>) {
-        carry = m_integer_carry.data() + (index * m_width);
-    } else {
-        carry = m_carry.data() + (index * m_width);
+    C* carry             = carry_of<T, C>(index);
+    if (carry == nullptr) {
+        return;
     }
     const auto& row        = m_rows[row_idx];
     const SizeType p       = m_row_plane[row_idx];
     const bool root        = m_planes[p].level == m_plan.get_niters();
     const SizeType ring0   = boxcar_ring0(in, row);
     const SizeType t_first = in.nsamps - keep;
-    auto slot = static_cast<SizeType>((in.sample_begin + t_first) % m_width);
-    for (SizeType t = t_first; t < in.nsamps; ++t) {
+    const auto slot =
+        static_cast<SizeType>((in.sample_begin + t_first) % m_width);
+    const SizeType first = std::min(keep, m_width - slot);
+    const SizeType rest  = keep - first;
+    if (!(row.unmaterialized || root) || in.materialized_root) {
+        const auto copy_mat = [&](const auto* state_base) {
+            const auto* src = state_base + (beam * in.beam_stride) +
+                              ((row.row - in.row_begin) * in.row_stride) +
+                              t_first;
+            using Src = std::remove_cv_t<std::remove_pointer_t<decltype(src)>>;
+            if constexpr (std::is_same_v<Src, C>) {
+                std::memcpy(carry + slot, src, first * sizeof(C));
+                if (rest > 0) {
+                    std::memcpy(carry, src + first, rest * sizeof(C));
+                }
+            } else {
+#pragma omp simd
+                for (SizeType i = 0; i < first; ++i) {
+                    carry[slot + i] = static_cast<C>(src[i]);
+                }
+#pragma omp simd
+                for (SizeType i = 0; i < rest; ++i) {
+                    carry[i] = static_cast<C>(src[first + i]);
+                }
+            }
+        };
         if constexpr (std::is_integral_v<T>) {
-            carry[slot] = static_cast<C>(
-                boxcar_integer_sample(in, row, beam, t, root, ring0));
+            if (in.integer32_state != nullptr) {
+                copy_mat(in.integer32_state);
+            } else {
+                copy_mat(in.integer_state);
+            }
         } else {
-            carry[slot] =
-                static_cast<C>(boxcar_sample(in, row, beam, t, root, ring0));
+            copy_mat(in.state);
         }
-        slot = (slot + 1 == m_width) ? 0 : (slot + 1);
+        return;
+    }
+    for (SizeType i = 0; i < first; ++i) {
+        if constexpr (std::is_integral_v<T>) {
+            carry[slot + i] = static_cast<C>(
+                boxcar_integer_sample(in, row, beam, t_first + i, root, ring0));
+        } else {
+            carry[slot + i] = static_cast<C>(
+                boxcar_sample(in, row, beam, t_first + i, root, ring0));
+        }
+    }
+    for (SizeType i = 0; i < rest; ++i) {
+        if constexpr (std::is_integral_v<T>) {
+            carry[i] = static_cast<C>(boxcar_integer_sample(
+                in, row, beam, t_first + first + i, root, ring0));
+        } else {
+            carry[i] = static_cast<C>(
+                boxcar_sample(in, row, beam, t_first + first + i, root, ring0));
+        }
     }
 }
 
@@ -335,21 +380,18 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
                                           SizeType t0,
                                           SizeType n,
                                           RowPrefixState& st) {
-    const auto tid = static_cast<SizeType>(omp_get_thread_num());
+    const auto tid = in.scratch_slot >= 0
+                         ? static_cast<SizeType>(in.scratch_slot)
+                         : static_cast<SizeType>(omp_get_thread_num());
     using Prefix = std::conditional_t<std::is_integral_v<T>, uint64_t, double>;
-    Prefix* prefix       = nullptr;
-    const C* carry       = nullptr;
     const SizeType index = (beam * m_rows.size()) + row_idx;
-    if constexpr (std::is_same_v<C, uint32_t>) {
+    Prefix* prefix       = nullptr;
+    if constexpr (std::is_integral_v<T>) {
         prefix = m_integer_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_integer_carry32.data() + (index * m_width);
-    } else if constexpr (std::is_integral_v<T>) {
-        prefix = m_integer_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_integer_carry.data() + (index * m_width);
     } else {
         prefix = m_prefix.data() + (tid * m_prefix_stride);
-        carry  = m_carry.data() + (index * m_width);
     }
+    const C* carry = carry_of<T, C>(index);
 
     const SizeType p        = m_row_plane[row_idx];
     const SizeType dm       = row_idx - m_offsets[p];
@@ -375,9 +417,12 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
             } else {
                 const SizeType pre_in = lookback - t0;
                 const SizeType cold =
-                    in.sample_begin >= pre_in
-                        ? SizeType{0}
-                        : (pre_in - static_cast<SizeType>(in.sample_begin));
+                    carry == nullptr
+                        ? pre_in
+                        : (in.sample_begin >= pre_in
+                               ? SizeType{0}
+                               : (pre_in -
+                                  static_cast<SizeType>(in.sample_begin)));
                 for (SizeType j = 0; j < cold; ++j) {
                     prefix[j + 1] = Prefix{0};
                 }
@@ -421,8 +466,11 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
             const uint64_t first = in.sample_begin;
             prefix[0]            = 0.0;
             const SizeType cold =
-                first >= lookback ? SizeType{0}
-                                  : (lookback - static_cast<SizeType>(first));
+                carry == nullptr
+                    ? lookback
+                    : (first >= lookback
+                           ? SizeType{0}
+                           : (lookback - static_cast<SizeType>(first)));
             for (SizeType j = 0; j < cold; ++j) {
                 prefix[j + 1] = 0.0;
             }
@@ -489,7 +537,7 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
 
     auto* peaks = m_peaks.data() + (index * m_peak_count);
     score_tile<T, Prefix, Noise>(plane, dm, row, beam, tile_prefix, lookback,
-                                 start, n, peaks, row_idx, local_tables);
+                                 start, n, peaks, row_idx, local_tables, tid);
     bool any_open = false;
     if (m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
         any_open = std::any_of(peaks, peaks + m_peak_count,
@@ -511,25 +559,14 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
     const SizeType rs         = m_kadane_plan.row_stride;
 
     const auto batch_task = [&](SizeType task_id) {
-        const auto tid           = static_cast<SizeType>(omp_get_thread_num());
-        const SizeType beam      = first_beam + (task_id / nbatches);
+        const auto tid      = input.scratch_slot >= 0
+                                  ? static_cast<SizeType>(input.scratch_slot)
+                                  : static_cast<SizeType>(omp_get_thread_num());
+        const SizeType beam = first_beam + (task_id / nbatches);
         const SizeType batch_idx = task_id % nbatches;
         const SizeType b_lo      = row_lo + (batch_idx * kBatch);
         const SizeType b_hi      = std::min(row_hi, b_lo + kBatch);
         const SizeType b_cap     = b_hi - b_lo;
-
-        if (!m_kadane_int32) {
-            // Carries from the previous call: a non-finite one restarts at
-            // 0 (kadane::sanitize_carry_f32), so a NaN/Inf glitch stays in
-            // the call that read it.
-            float* carry = m_kadane_fc.data() + (beam * nb * rs);
-            for (SizeType k = 0; k < nb; ++k) {
-                for (SizeType r = b_lo; r < b_hi; ++r) {
-                    carry[(k * rs) + r] =
-                        kadane::sanitize_carry_f32(carry[(k * rs) + r]);
-                }
-            }
-        }
 
         std::array<FDMTSearchInput, kBatch> lane_in{};
         std::array<bool, kBatch> lane_active{};
@@ -561,13 +598,8 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
             const SizeType sub_n  = q1 - q0;
             const SizeType r_off  = b_lo + q0;
             const SizeType ntiles = (total_nsamps + kGateTile - 1) / kGateTile;
-            std::array<uint32_t, 256> hit_stack{};
-            std::vector<uint32_t> hit_heap;
-            uint32_t* hit_masks = hit_stack.data();
-            if (ntiles > hit_stack.size()) {
-                hit_heap.resize(ntiles, 0U);
-                hit_masks = hit_heap.data();
-            }
+            uint32_t* hit_masks   = m_hit_masks.data() + (tid * m_hit_stride);
+            std::fill_n(hit_masks, ntiles, 0U);
             uint32_t any_hit = 0U;
 
             SizeType ti = 0;
@@ -587,6 +619,27 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                     }
                 }
                 const SizeType* fv_ptr = any_fv ? fv.data() : nullptr;
+                const auto query_lags  = [&](auto& windows, auto& out) {
+                    if (!m_any_edge_lag) {
+                        return;
+                    }
+                    for (SizeType k = 0; k < nb; ++k) {
+                        const uint32_t lag_len = m_kadane_plan.max_edge_lag[k];
+                        if (lag_len > 0U) {
+                            for (SizeType l = 0; l < sub_n; ++l) {
+                                const uint64_t s0 =
+                                    lane_in[q0 + l].sample_begin + t0;
+                                const uint64_t w_beg =
+                                    s0 > lag_len ? (s0 - lag_len) : 0ULL;
+                                const SizeType idx =
+                                    (beam * m_rows.size()) + r_off + l;
+                                out[(k * kBatch) + l] =
+                                    windows[(idx * nb) + k].query_and_prune(
+                                        w_beg);
+                            }
+                        }
+                    }
+                };
 
                 if (m_kadane_int32) {
                     std::array<const uint32_t*, kBatch> ptrs{};
@@ -601,25 +654,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         lag_in{};
                     std::array<int32_t, kadane::kMaxGateBuckets * kBatch>
                         max_out{};
-                    if (m_any_edge_lag) {
-                        for (SizeType k = 0; k < nb; ++k) {
-                            const uint32_t lag_len =
-                                m_kadane_plan.max_edge_lag[k];
-                            if (lag_len > 0U) {
-                                for (SizeType l = 0; l < sub_n; ++l) {
-                                    const uint64_t s0 =
-                                        lane_in[q0 + l].sample_begin + t0;
-                                    const uint64_t w_beg =
-                                        s0 > lag_len ? (s0 - lag_len) : 0ULL;
-                                    const SizeType idx =
-                                        (beam * m_rows.size()) + r_off + l;
-                                    lag_in[(k * kBatch) + l] =
-                                        m_lag_i32[(idx * nb) + k]
-                                            .query_and_prune(w_beg);
-                                }
-                            }
-                        }
-                    }
+                    query_lags(m_lag_i32, lag_in);
 
                     // Per-call masks: the tile's integer cutoffs give the
                     // lanes' cuts at the plan's fixed biases.
@@ -666,8 +701,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                     int32_t* state_base =
                         m_kadane_ic.data() + (beam * nb * rs) + r_off;
                     const uint32_t hit_mask = kadane::scan_gate_tile_i32(
-                        nb, std::min(sub_n, m_kadane_plan.n_rows - r_off), n,
-                        ptrs.data(), m_kadane_plan.int_shift,
+                        nb, sub_n, n, ptrs.data(), m_kadane_plan.int_shift,
                         m_kadane_plan.ibias.data() + r_off, rs, icut_ptr,
                         icut_stride, state_base, rs, fv_ptr,
                         m_any_edge_lag ? lag_in.data() : nullptr, kBatch,
@@ -774,34 +808,31 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         lag_in{};
                     std::array<float, kadane::kMaxGateBuckets * kBatch>
                         max_out{};
-                    if (m_any_edge_lag) {
-                        for (SizeType k = 0; k < nb; ++k) {
-                            const uint32_t lag_len =
-                                m_kadane_plan.max_edge_lag[k];
-                            if (lag_len > 0U) {
-                                for (SizeType l = 0; l < sub_n; ++l) {
-                                    const uint64_t s0 =
-                                        lane_in[q0 + l].sample_begin + t0;
-                                    const uint64_t w_beg =
-                                        s0 > lag_len ? (s0 - lag_len) : 0ULL;
-                                    const SizeType idx =
-                                        (beam * m_rows.size()) + r_off + l;
-                                    lag_in[(k * kBatch) + l] =
-                                        m_lag_f32[(idx * nb) + k]
-                                            .query_and_prune(w_beg);
-                                }
-                            }
-                        }
-                    }
+                    query_lags(m_lag_f32, lag_in);
 
                     float* state_base =
                         m_kadane_fc.data() + (beam * nb * rs) + r_off;
-                    const uint32_t hit_mask = kadane::scan_gate_tile_f32(
+                    uint32_t hit_mask = kadane::scan_gate_tile_f32(
                         nb, sub_n, n, ptrs.data(),
                         m_kadane_plan.bias.data() + r_off, rs, cut_ptr,
                         cut_stride, state_base, rs, fv_ptr,
                         m_any_edge_lag ? lag_in.data() : nullptr, kBatch,
                         m_any_edge_lag ? max_out.data() : nullptr, kBatch);
+
+                    // Sanitize any non-finite carry or tile max immediately so
+                    // NaN/Inf cannot blind later tiles in this chunk or leak
+                    // across calls through LagWindow. Force Stage 2 on
+                    // contaminated lanes so finite pulses in the same tile are
+                    // not suppressed.
+                    for (SizeType k = 0; k < nb; ++k) {
+                        for (SizeType l = 0; l < sub_n; ++l) {
+                            float& c_ref = state_base[(k * rs) + l];
+                            if (!kadane::is_finite_monoid_f32(c_ref)) {
+                                c_ref = 0.0F;
+                                hit_mask |= (1U << static_cast<uint32_t>(l));
+                            }
+                        }
+                    }
 
                     if (m_any_edge_lag) {
                         for (SizeType k = 0; k < nb; ++k) {
@@ -811,8 +842,14 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                                         lane_in[q0 + l].sample_begin + t0 + n;
                                     const SizeType idx =
                                         (beam * m_rows.size()) + r_off + l;
-                                    m_lag_f32[(idx * nb) + k].push(
-                                        s_end, max_out[(k * kBatch) + l]);
+                                    float m_val = max_out[(k * kBatch) + l];
+                                    if (!kadane::is_finite_monoid_f32(m_val)) {
+                                        m_val = 0.0F;
+                                        hit_mask |=
+                                            (1U << static_cast<uint32_t>(l));
+                                    }
+                                    m_lag_f32[(idx * nb) + k].push(s_end,
+                                                                   m_val);
                                 }
                             }
                         }
@@ -881,6 +918,12 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
         }
     };
 
+    if (input.scratch_slot >= 0) {
+        for (SizeType t = 0; t < ntasks; ++t) {
+            batch_task(t);
+        }
+        return;
+    }
     const bool one_plane = m_row_plane[row_lo] == m_row_plane[row_hi - 1];
     if (one_plane) {
 #pragma omp parallel for num_threads(m_threads) schedule(static)

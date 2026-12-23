@@ -6,6 +6,78 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-beam `BeamState`:** swappable per-beam streaming state
+  (`BeamState`, `BeamStorage::kHost` / `kPinnedHost` / `kDevice`) with
+  `create_beam_state(s)`, `execute_batch()`, checksummed `save()` /
+  `load_beam_state()`, and 2-slot async GPU state swapping across all seven
+  intensity engines (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
+- **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
+  `estimate_minimum_memory()`, `DMT_VERSION_*` macros, `CohFDMT.config`,
+  `BeamState.candidate_frontier`, `stepper_state` on `FDMTMemoryUsage`, plan
+  `memory_usage`, `buffer_size` in Python, and equality for
+  `FDMTBoxcarMemoryUsage`, `CohFDMTBoxcarMemoryUsage`,
+  `BasebandFilterbankMemoryUsage` and `BasebandDechirpMemoryUsage`.
+- **Intensity path reporting:** `selected_path` on intensity engines and
+  estimates (`DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`, `FDMTBoxcar`,
+  `FDMTFFTBoxcar`), plus `direct_levels()` on `FDMT` and `FDMTBoxcar`.
+- **Benchmarks and docs:** unified 5-preset suite on piecewise
+  `generate_dm_grid` (adding `dsa_full`, native 4-bit `FDMTBoxcar`,
+  multi-beam `BeamState` scaling, and boxcar screening/trapezoid studies),
+  plus `direct_dedispersion.md` and `multibeam.md` pipeline guides.
+
+### Changed
+
+- **Breaking — `CohFDMTBoxcarPlan` renamed to `CohFDMTBoxcarPlanEstimate`:**
+  returned by `CohFDMTBoxcar::estimate_plan()` (C++ and Python).
+- **Breaking — `DDMTPlanContainer::delay_table`:** removed the eager full
+  delay table field; use `delay()`, `fill_delays()`, or
+  `compute_delay_table()`.
+- **Breaking — default memory budgets (`DDMT`, `SDMT`, `DDMTFFT`):**
+  `max_memory_bytes` now defaults to 10 GiB (was unlimited) and raises
+  `MemoryBudgetError` when exceeded; pass `max_memory_bytes=0` for the
+  previous unbounded behaviour.
+- **Breaking — saved history format:** unified 64-byte validated headers
+  replace the 0.9.5 layout for `DDMT`, `SDMT`, `DDMTFFT`, and `FDMTFFT`
+  (supporting cold and partial-warmup snapshots and compact 8/16-bit
+  packed Fourier rings); snapshots saved by 0.9.5 are rejected by
+  `load_history()`.
+- **Input validation (Python):** `compute_fdmt`, `compute_fdmt_fft`, and
+  `add_frb_track` reject mismatched shapes; invalid notch inputs,
+  non-numeric `dt_grid` / `dm_grid` items and a negative or overflowing
+  `stream` now raise `ValueError`.
+- **Multi-beam intensity slabbing:** GPU intensity engines slab transient
+  buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
+  `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines
+  run coarse beam-parallel OpenMP with `O(min(nbeams, nthreads))` scratch.
+- **Direct and Fourier engine performance:** lazy on-demand `DDMTPlan`
+  delays; faster low-bit `DDMT`/`SDMT` kernels on CPU and GPU; faster
+  Fourier-domain transforms in `FDMTFFT` and `DDMTFFT` (real-FFT folding,
+  near 5-smooth length selection, deterministic fixed-point GPU NUFFT
+  spreading, and vectorized CPU `DDMTFFT`), which change their float output
+  at rounding level.
+- **FDMT, boxcar and baseband performance:** narrower integer GPU
+  `FDMTBoxcar` intermediates, faster CPU packed-input unpacking and
+  zero-copy kill-mask staging, faster GPU/CPU boxcar screening and
+  scoring, memoized `CohFDMT` plan tables, stateless `CohFDMTBoxcar`
+  scoring, and direct `BasebandFilterbank` kernels.
+
+### Fixed
+
+- **GPU and numeric safety:** accurate float32 running sums under
+  `-ffast-math`, NaN/Inf input sanitization and Kadane gate recovery,
+  GPU `BeamState` stream ordering and packed open-peak rescoring, skewed
+  `execute_tail()` padding and DM-grid history hashing, `FDMTFFT` tail
+  history reset and GPU-to-CPU history rotation, `DDMTFFT` zero-output
+  host sync and async geometry-cache eviction, `FDMT` integer-tree width
+  tracking across mid-stream narrowing, odd-aligned 16-bit `DDMT` reads,
+  and transactional host staging / deferred DLPack owner release.
+- **Planning and edge cases:** GPU sorting for unsorted `DDMT` grids,
+  budget-aware `CohFDMT` auto-block fitting, strict notch and mask
+  validation, overflow and zero-sample guards, and dead-code/helper
+  deduplication across engines, Python bindings, and CMake.
+
 ## [0.9.5] - 2026-12-10
 
 ### Added

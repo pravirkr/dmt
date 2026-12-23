@@ -27,6 +27,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/fdmt_search.hpp"
 
 namespace dmt::algorithms::detail {
@@ -135,6 +136,9 @@ struct FDMTEngineConfig {
     SizeType max_memory_bytes{algorithms::kFDMTDefaultMaxMemory};
     /// Private: requested transform path (kAuto selects by budget).
     FDMTPath path{FDMTPath::kAuto};
+    /// Private (GPU): largest top-level ring in bytes (0: from the budget).
+    /// try_make_fdmt_gpu() lowers it when the larger ring does not fit.
+    SizeType max_top_ring_bytes{0};
     /// Private (CPU, tests): leaf level of a skewed engine when path ==
     /// kSkewed with an explicit chunk (0: automatic / fastest fitting leaf).
     SizeType skew_leaf{0};
@@ -146,12 +150,18 @@ struct FDMTEngineConfig {
     /// (get_memory_usage()), but allocate the buffers only on allocate().
     /// Memory estimates and budget searches build engines this way.
     bool defer_allocation{false};
+    /// Private (CohFDMTBoxcar): every driven search starts at sample 0 after
+    /// reset_history() and flushes at end of call, so inter-call carry history
+    /// is never read and can be omitted (along with per-trial frontier
+    /// tracking), and GPU results can be stashed into a bounded multi-trial
+    /// batch.
+    bool stateless_scorer{false};
 };
 
-class FDMTEngine {
+class FDMTEngine : public BeamStateEngine {
 public:
     FDMTEngine()                             = default;
-    virtual ~FDMTEngine()                    = default;
+    ~FDMTEngine() override                   = default;
     FDMTEngine(const FDMTEngine&)            = delete;
     FDMTEngine& operator=(const FDMTEngine&) = delete;
     FDMTEngine(FDMTEngine&&)                 = delete;
@@ -270,10 +280,28 @@ public:
     /// (GPU direct levels and direct top), e.g. "direct levels 0-3, direct
     /// top 5 -> 9"; empty otherwise.
     [[nodiscard]] virtual std::string search_path() const { return {}; }
+    /// Human-readable transform path chosen for this engine (never empty:
+    /// "tree", "fused 0-F", "direct levels ...", or "skewed ...").
+    [[nodiscard]] virtual std::string selected_path() const {
+        auto p = search_path();
+        if (!p.empty()) {
+            return p;
+        }
+        const SizeType f = get_fuse_levels();
+        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
+    }
+    /// Number of lowest tree levels computed directly from level-0 sums
+    /// (0 when running the plain or fused tree path).
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Search latency of execute_search(): input samples that a stream
     /// sample waits for before every searched row has emitted it (the
     /// largest row lag of a subband search on the skewed paths; 0 otherwise).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
+
+    /// Extra state bytes the first multi-beam stepper reset() would add.
+    [[nodiscard]] virtual SizeType stepper_state_bytes() const noexcept {
+        return 0;
+    }
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -299,9 +327,8 @@ std::unique_ptr<FDMTEngine> make_fdmt_cpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
 std::unique_ptr<FDMTEngine> make_fdmt_gpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
-/// GPU: the automatic chunk whose two state halves fit a fixed 96 MiB cache
-/// target, the L40S's L2 (fdmt_cache_chunk()) for this plan and config; 0 when
-/// none fits.
+/// GPU: the automatic chunk whose two state halves fit the fixed 96 MiB cache
+/// target (fdmt_cache_chunk()) for this plan and config; 0 when none fits.
 SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
                               const FDMTEngineConfig& cfg);
 
@@ -312,6 +339,8 @@ SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
 struct DDMTEngineConfig {
     SizeType nbeams{1};
     Exec exec{};
+    // Memory budget in bytes (0 = unlimited).
+    SizeType max_memory_bytes{kDDMTDefaultMaxMemory};
     // Estimate-only engine: buffers are sized, never allocated (estimate()).
     bool defer_allocation{false};
     // SDMT GPU: run the shared-sum kernel whenever its programs fit, even
@@ -319,10 +348,10 @@ struct DDMTEngineConfig {
     bool force_shared_sums{false};
 };
 
-class DDMTEngine {
+class DDMTEngine : public BeamStateEngine {
 public:
     DDMTEngine()                             = default;
-    virtual ~DDMTEngine()                    = default;
+    ~DDMTEngine() override                   = default;
     DDMTEngine(const DDMTEngine&)            = delete;
     DDMTEngine& operator=(const DDMTEngine&) = delete;
     DDMTEngine(DDMTEngine&&)                 = delete;
@@ -371,6 +400,7 @@ public:
     [[nodiscard]] virtual DDMTMemoryUsage memory_usage() const noexcept = 0;
     // Estimate-only engines: what calls of `nsamps` samples hold.
     [[nodiscard]] virtual DDMTMemoryEstimate estimate(SizeType nsamps) = 0;
+    [[nodiscard]] virtual std::string selected_path() const            = 0;
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -399,10 +429,10 @@ struct DDMTFFTEngineConfig {
     bool defer_allocation{false};
 };
 
-class DDMTFFTEngine {
+class DDMTFFTEngine : public BeamStateEngine {
 public:
     DDMTFFTEngine()                                = default;
-    virtual ~DDMTFFTEngine()                       = default;
+    ~DDMTFFTEngine() override                      = default;
     DDMTFFTEngine(const DDMTFFTEngine&)            = delete;
     DDMTFFTEngine& operator=(const DDMTFFTEngine&) = delete;
     DDMTFFTEngine(DDMTFFTEngine&&)                 = delete;
@@ -452,6 +482,7 @@ public:
     // Estimate-only engines: sizes what a cold stream of calls of `nsamps`
     // holds once warm, replaying the calls' buffer requests.
     [[nodiscard]] virtual DDMTFFTMemoryEstimate estimate(SizeType nsamps) = 0;
+    [[nodiscard]] virtual std::string selected_path() const               = 0;
 
 protected:
     [[nodiscard]] virtual Backend backend() const noexcept = 0;
@@ -487,21 +518,32 @@ struct FDMTFFTEngineConfig {
     // Per channel, 1 = keep (empty: keep all); killed channels read as zero.
     std::vector<uint8_t> kill_mask;
     // Longest overlap-save transform execute() may use (0: no cap). The
-    // FDMTFFTBoxcar memory budget sets it.
+    // memory budget sets it.
     SizeType max_segment{0};
+    // Maximum root DM trials processed per tree+C2R pass (0: all ndms).
+    SizeType max_dm_batch{0};
+    // Maximum frequency bins per tree slab for inner stage buffers (0: auto
+    // L2).
+    SizeType max_slab_bins{0};
+    // Target elements per strip-mined GPU FFT batch (0: default 32M).
+    SizeType max_strip_elems{0};
     // The engine drives a boxcar search (execute_search()): allocate the
     // search's row buffer at construction, so memory_usage() is complete
     // before the first block (the budget compares against it).
     bool search{false};
+    // Packed bit depth and mean for fused `code - search_mean` boxcar search
+    // (32: float32 input).
+    SizeType search_nbits{32};
+    float search_mean{0.0F};
     // Size every buffer (memory_usage() reports them) but allocate them
     // only on allocate(): the memory estimate and the budget search.
     bool defer_allocation{false};
 };
 
-class FDMTFFTEngine {
+class FDMTFFTEngine : public BeamStateEngine {
 public:
     FDMTFFTEngine()                                = default;
-    virtual ~FDMTFFTEngine()                       = default;
+    ~FDMTFFTEngine() override                      = default;
     FDMTFFTEngine(const FDMTFFTEngine&)            = delete;
     FDMTFFTEngine& operator=(const FDMTFFTEngine&) = delete;
     FDMTFFTEngine(FDMTFFTEngine&&)                 = delete;
@@ -521,6 +563,26 @@ public:
                                 Stream /*unused*/) {
         throw_no_device_memory("FDMTFFT search device execution", backend());
     }
+    virtual void execute_search(std::span<const uint8_t> /*unused*/,
+                                SizeType /*nbits*/,
+                                FDMTSearchSink& /*unused*/) {
+        throw_no_device_memory("FDMTFFT packed search host execution",
+                               backend());
+    }
+    virtual void execute_search(DeviceSpan<const uint8_t> /*unused*/,
+                                SizeType /*nbits*/,
+                                FDMTSearchSink& /*unused*/,
+                                Stream /*unused*/) {
+        throw_no_device_memory("FDMTFFT packed search device execution",
+                               backend());
+    }
+    [[nodiscard]] virtual bool stages_host_input() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual SizeType host_staging_bytes() const noexcept {
+        return 0;
+    }
+    [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
     /// Clears the overlap history and restarts the search stream at 0.
     virtual void reset_search_history(Stream /*unused*/) { reset_history(); }
     /// Engine-owned buffers (output: the caller's DM-time plane).
@@ -532,6 +594,17 @@ public:
     virtual void allocate() = 0;
     /// Output samples per overlap-save segment (the search chunk).
     [[nodiscard]] virtual SizeType segment_nsamps() const noexcept { return 0; }
+    /// Human-readable transform path selected for this engine.
+    [[nodiscard]] virtual std::string selected_path() const = 0;
+    /// True when execute_search_zero() can search an all-zero block without
+    /// allocating or copying a full block of zeros.
+    [[nodiscard]] virtual bool search_zero_supported() const noexcept {
+        return false;
+    }
+    /// Host search of one all-zero block (used by FDMTFFTBoxcar::drain()).
+    virtual void execute_search_zero(FDMTSearchSink& /*unused*/) {
+        throw std::logic_error("FDMTFFT: zero-block search not supported");
+    }
     /// Input samples per channel row that are data (FDMTFFT::execute_tail()):
     /// later samples of a block read as zero, in the transform and in the
     /// history it keeps. SIZE_MAX (the default) reads whole blocks.
@@ -601,43 +674,6 @@ std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_cpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
 std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_gpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
-
-/// Packed input of FDMTFFTBoxcar on a GPU: a float32 device block of `rows`
-/// rows of nsamps samples, filled from packed rows (LSB first, nbits per
-/// sample) as code - mean into a float block the caller owns, with a device
-/// copy of one packed host block.
-class PackedFloatBlock {
-public:
-    PackedFloatBlock()                                   = default;
-    virtual ~PackedFloatBlock()                          = default;
-    PackedFloatBlock(const PackedFloatBlock&)            = delete;
-    PackedFloatBlock& operator=(const PackedFloatBlock&) = delete;
-    PackedFloatBlock(PackedFloatBlock&&)                 = delete;
-    PackedFloatBlock& operator=(PackedFloatBlock&&)      = delete;
-    /// Device bytes (sized at construction; allocate() allocates them).
-    [[nodiscard]] virtual SizeType bytes() const noexcept = 0;
-    virtual void allocate()                               = 0;
-    /// Unpacks a device block into the device float rows @p dst on
-    /// @p stream (samples from n_valid on read zero), after the search that
-    /// last read @p dst (release()).
-    virtual DeviceSpan<const float> unpack(DeviceSpan<const uint8_t> packed,
-                                           SizeType n_valid,
-                                           float* dst,
-                                           Stream stream) = 0;
-    /// Copies a host block to the device, then unpack()s it (legacy stream).
-    virtual DeviceSpan<const float>
-    upload(std::span<const uint8_t> packed, SizeType n_valid, float* dst) = 0;
-    /// The search that read the last result was enqueued on @p stream: the
-    /// next unpack() waits for it.
-    virtual void release(Stream stream) = 0;
-};
-
-std::unique_ptr<PackedFloatBlock> make_packed_float_block_gpu(SizeType rows,
-                                                              SizeType nsamps,
-                                                              SizeType nbits,
-                                                              float mean,
-                                                              int device,
-                                                              bool defer);
 
 // ---------------------------------------------------------------------------
 // CohFDMT

@@ -523,9 +523,10 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
         CHECK(e.usage.total() <= budget);
     }
     SECTION("nothing is allocated") {
-        // 2^24 beams: hundreds of GB of state and history, sized, never
-        // allocated (an allocation would throw std::bad_alloc).
-        const SizeType beams = SizeType{1} << 24;
+        // 2^25 beams: hundreds of GB of history (transient state is slabbed to
+        // O(min(nbeams, nthreads))), sized, never allocated (an allocation
+        // would throw std::bad_alloc).
+        const SizeType beams = SizeType{1} << 25;
         const auto tree      = FDMT::estimate_memory(
             kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1, true, "valid", cpu,
             beams, kFDMTAutoFuse, true, 0, SIZE_MAX / 2);

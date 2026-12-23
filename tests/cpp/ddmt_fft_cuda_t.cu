@@ -50,7 +50,7 @@ double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
 } // namespace
 
 // GPU vs CPU over a stream of blocks (history, beams, kill mask), both
-// methods. (Segmentation needs spectra beyond the 1 GiB cap: not exercised.)
+// methods. (Segmentation needs spectra beyond the 512 MiB cap: not exercised.)
 TEST_CASE("DDMTFFT GPU matches CPU", "[ddmt_fft_gpu][gpu][parity]") {
     const SizeType nchans = 64;
     const SizeType nsamps = 3000;
@@ -250,34 +250,70 @@ TEST_CASE("DDMTFFT (gpu) estimate_memory equals a warm stream",
                                                     c.nbeams, c.options);
             DDMTFFT eng(c.plan, exec, c.nbeams, c.options);
             ddmt_fft_estimate::check_stream(
-                eng, c.nsamps, e, e.device_staging, 0, [&](SizeType out) {
+                eng, c.nsamps, e, 0, 0, [&](SizeType out) {
                     device_call(eng, c.plan, c.nbeams, c.nsamps, out);
                 });
             if (c.plan.get_nbits() == 32) {
                 CHECK(e.device_staging == 0);
+            } else {
+                CHECK(e.device_staging > 0);
+                const auto sb = bit_pack_utils::packed_row_bytes(
+                    c.plan.get_nchans(), c.plan.get_nbits());
+                thrust::device_vector<uint8_t> d_tm(c.nbeams * c.nsamps * sb,
+                                                    0);
+                const SizeType out_tm = eng.get_output_nsamps(c.nsamps);
+                thrust::device_vector<float> d_out_tm(
+                    c.nbeams * c.plan.get_dm_arr().size() * out_tm, 0.0F);
+                eng.execute_time_major(
+                    DeviceSpan<const uint8_t>(
+                        thrust::raw_pointer_cast(d_tm.data()), d_tm.size()),
+                    c.nsamps,
+                    DeviceSpan<float>(thrust::raw_pointer_cast(d_out_tm.data()),
+                                      d_out_tm.size()),
+                    Stream{});
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(eng.get_memory_usage().staging == e.device_staging);
             }
         } else {
             const auto e = ddmt_fft_estimate::make_capped_engine(c, exec, true)
                                ->estimate(c.nsamps);
             auto eng = ddmt_fft_estimate::make_capped_engine(c, exec, false);
             ddmt_fft_estimate::check_stream(
-                *eng, c.nsamps, e, e.device_staging, 0, [&](SizeType out) {
+                *eng, c.nsamps, e, 0, 0, [&](SizeType out) {
                     device_call(*eng, c.plan, c.nbeams, c.nsamps, out);
                 });
             if (c.plan.get_nbits() == 32) {
                 CHECK(e.device_staging == 0);
+            } else {
+                CHECK(e.device_staging > 0);
+                const auto sb = bit_pack_utils::packed_row_bytes(
+                    c.plan.get_nchans(), c.plan.get_nbits());
+                thrust::device_vector<uint8_t> d_tm(c.nbeams * c.nsamps * sb,
+                                                    0);
+                const SizeType out_tm = eng->get_output_nsamps(c.nsamps);
+                thrust::device_vector<float> d_out_tm(
+                    c.nbeams * c.plan.get_dm_arr().size() * out_tm, 0.0F);
+                eng->execute_time_major(
+                    DeviceSpan<const uint8_t>(
+                        thrust::raw_pointer_cast(d_tm.data()), d_tm.size()),
+                    c.nsamps,
+                    DeviceSpan<float>(thrust::raw_pointer_cast(d_out_tm.data()),
+                                      d_out_tm.size()),
+                    Stream{});
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(eng->memory_usage().staging == e.device_staging);
             }
         }
     }
     ddmt_fft_estimate::check_call_lengths(exec);
     // The estimate allocates nothing: a history larger than the device
-    // (2^23 beams: two copies of 32 GiB) is sized; a buffer made outside the
-    // engine's own deferral scope would defer into this outer list instead.
+    // (2^24 beams, one circular ring per beam) is sized; a buffer made outside
+    // the engine's own deferral scope would defer into this outer list instead.
     gpu_utils::PendingList stray;
     algorithms::DDMTFFTMemoryEstimate e{};
     {
         const gpu_utils::DeferScope outer(&stray);
-        const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 23);
+        const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 24);
         e = DDMTFFT::estimate_memory(big.plan, big.nsamps, exec, big.nbeams,
                                      big.options);
     }
@@ -288,13 +324,14 @@ TEST_CASE("DDMTFFT (gpu) estimate_memory equals a warm stream",
                                               << " bytes)");
     }
     CHECK(e.usage.total() > props.totalGlobalMem);
-    // Building it fails with a std::bad_alloc (Python MemoryError) naming
-    // the buffer that did not fit.
-    const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 23);
+    // Building it fails before allocating with std::bad_alloc (Python
+    // MemoryError) reporting what was needed vs free on the device.
+    const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 24);
     CHECK_THROWS_MATCHES(
         DDMTFFT(big.plan, exec, big.nbeams, big.options), std::bad_alloc,
         Catch::Matchers::MessageMatches(
-            Catch::Matchers::ContainsSubstring("out of memory") &&
+            Catch::Matchers::ContainsSubstring(
+                "is free on the device (nothing allocated)") &&
             Catch::Matchers::ContainsSubstring("estimate_memory()")));
 }
 
@@ -363,6 +400,7 @@ TEST_CASE("DDMTFFT async DeviceSpan LRU eviction across >4 lengths (gpu)",
     std::vector<std::vector<float>> ref_out(lens.size());
 
     DDMTFFT cpu(plan, Exec::cpu());
+    DDMTFFT gpu(plan, exec);
     for (SizeType i = 0; i < lens.size(); ++i) {
         h_in[i].resize(nchans * lens[i]);
         for (SizeType j = 0; j < h_in[i].size(); ++j) {
@@ -370,15 +408,13 @@ TEST_CASE("DDMTFFT async DeviceSpan LRU eviction across >4 lengths (gpu)",
         }
         d_in[i].assign(h_in[i].begin(), h_in[i].end());
         ref_out[i].resize(ndm * cpu.get_output_nsamps(lens[i]));
+        d_out[i].resize(ref_out[i].size());
         cpu.execute(h_in[i], ref_out[i]);
     }
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
 
-    DDMTFFT gpu(plan, exec);
     // Queue 6 distinct transform lengths asynchronously with no host sync.
     for (SizeType i = 0; i < lens.size(); ++i) {
-        const SizeType out_n = ndm * gpu.get_output_nsamps(lens[i]);
-        d_out[i].resize(out_n);
         gpu.execute(
             DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[i].data()),
                                     d_in[i].size(), dev),
@@ -411,6 +447,126 @@ TEST_CASE("DDMTFFT execute_time_major handles zero samples (gpu)",
     DDMTFFT gpu(plan, test::gpu_exec());
     CHECK_NOTHROW(gpu.execute_time_major(std::span<const uint8_t>{}, 0,
                                          std::span<float>{}));
+}
+
+TEST_CASE("DDMTFFT GPU adversarial DC+1e7 tol=1e-7 determinism and parity",
+          "[ddmt_fft_cuda][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const SizeType nchans = 512;
+    const SizeType nsamps = 512;
+    const plans::DDMTPlan plan(1200.0F, 1500.0F, nchans, 0.001F, 40.0F, 0.5F,
+                               0.0F);
+    algorithms::DDMTFFTOptions opts{};
+    opts.method    = algorithms::DDMTFFTMethod::kNUFFT;
+    opts.tolerance = 1e-7;
+    std::vector<float> wf(nchans * nsamps, 1.0F);
+    // Inject extreme 1e7 spike + huge DC dynamic range (tests p=42 two-limb
+    // deterministic spreading without overflow or precision loss).
+    wf[(17 * nsamps) + 123]  = 1.0e7F;
+    wf[(251 * nsamps) + 400] = -5.0e6F;
+
+    DDMTFFT cpu(plan, Exec::cpu(1), 1, opts);
+    DDMTFFT gpu1(plan, test::gpu_exec(), 1, opts);
+    DDMTFFT gpu2(plan, test::gpu_exec(), 1, opts);
+    const SizeType n_out =
+        plan.get_dm_arr().size() * cpu.get_output_nsamps(nsamps);
+    std::vector<float> o_cpu(n_out), o_g1(n_out), o_g2(n_out);
+    cpu.execute(wf, o_cpu);
+    gpu1.execute(wf, o_g1);
+    gpu2.execute(wf, o_g2);
+    // GPU spreading must be 100% bitwise deterministic across runs.
+    CHECK(o_g1 == o_g2);
+    float max_err = 0.0F;
+    float max_ref = 0.0F;
+    for (SizeType i = 0; i < n_out; ++i) {
+        max_err = std::max(max_err, std::abs(o_cpu[i] - o_g1[i]));
+        max_ref = std::max(max_ref, std::abs(o_cpu[i]));
+    }
+    CHECK(max_err / (max_ref + 1e-12F) < 2e-6F);
+}
+
+TEST_CASE(
+    "DDMTFFT GPU all-killed channels, 64B history validation and budget sweep",
+    "[ddmt_fft_cuda][gpu][budget]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const auto exec = test::gpu_exec();
+    // All channels killed (m_nact == 0).
+    {
+        const std::vector<uint8_t> kill(16, 0);
+        const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 20.0F, 2.0F,
+                                   0.0F, 32, kill);
+        DDMTFFT eng(plan, exec);
+        const SizeType ns = 512;
+        const std::vector<float> wf(16 * ns, 3.0F);
+        std::vector<float> out(
+            plan.get_dm_arr().size() * eng.get_output_nsamps(ns), 1.0F);
+        CHECK_NOTHROW(eng.execute(wf, out));
+        for (const float v : out) {
+            CHECK(v == 0.0F);
+        }
+    }
+    // Validated 64B header: cold save, partial save, bad-hash rejection.
+    {
+        std::vector<uint8_t> kill(16, 1);
+        kill[5] = 0;
+        const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 40.0F, 1.0F,
+                                   0.0F, 32, kill);
+        DDMTFFT eng(plan, exec);
+        std::vector<float> cold_h(eng.history_state_size());
+        CHECK_NOTHROW(eng.save_history(cold_h));
+        std::vector<float> bad_h = cold_h;
+        bad_h[0] += 1.0F;
+        CHECK_THROWS_AS(eng.load_history(bad_h), std::invalid_argument);
+        const std::vector<float> wf(16 * 32, 2.0F);
+        std::vector<float> out(plan.get_dm_arr().size() *
+                               eng.get_output_nsamps(32));
+        eng.execute(wf, out);
+        std::vector<float> part_h(eng.history_state_size());
+        eng.save_history(part_h);
+        const SizeType ctx = eng.get_max_delay() + eng.get_options().guard;
+        for (SizeType i = 0; i < ctx; ++i) {
+            CHECK(part_h[16 + (5 * ctx) + i] == 0.0F);
+        }
+        DDMTFFT eng2(plan, exec);
+        CHECK_NOTHROW(eng2.load_history(part_h));
+        const std::vector<float> wf2(16 * 512, 1.5F);
+        std::vector<float> o1(plan.get_dm_arr().size() *
+                              eng.get_output_nsamps(512));
+        std::vector<float> o2(plan.get_dm_arr().size() *
+                              eng2.get_output_nsamps(512));
+        eng.execute(wf2, o1);
+        eng2.execute(wf2, o2);
+        CHECK(o1 == o2);
+    }
+    // Hole-free budget sweep + min - 1 throws MemoryBudgetError.
+    {
+        const plans::DDMTPlan plan(1200.0F, 1500.0F, 256, 0.001F, 60.0F, 0.25F,
+                                   0.0F);
+        const SizeType ns = 1024;
+        const auto emin   = DDMTFFT::estimate_minimum_memory(plan, ns, exec);
+        algorithms::DDMTFFTOptions unlim_opts{};
+        unlim_opts.max_memory_bytes = 0;
+        const auto eunlim =
+            DDMTFFT::estimate_memory(plan, ns, exec, 1, unlim_opts);
+        REQUIRE(emin.usage.total() <= eunlim.usage.total());
+        algorithms::DDMTFFTOptions below_opts{};
+        below_opts.max_memory_bytes = emin.usage.total() - 1;
+        CHECK_THROWS_AS(DDMTFFT::estimate_memory(plan, ns, exec, 1, below_opts),
+                        MemoryBudgetError);
+        for (SizeType i = 0; i < 15; ++i) {
+            const SizeType b =
+                emin.usage.total() +
+                (((eunlim.usage.total() - emin.usage.total()) * i) / 14);
+            algorithms::DDMTFFTOptions bo{};
+            bo.max_memory_bytes = b;
+            const auto eb = DDMTFFT::estimate_memory(plan, ns, exec, 1, bo);
+            CHECK(eb.usage.total() <= b);
+        }
+    }
 }
 
 } // namespace dmt

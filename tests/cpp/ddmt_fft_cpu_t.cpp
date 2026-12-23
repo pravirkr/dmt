@@ -154,7 +154,7 @@ TEST_CASE("DDMTFFT options, delays and streaming sizes",
     const auto d = lin.get_max_delay();
     CHECK(lin.get_output_nsamps(d + 10) == 10);
     CHECK(lin.get_output_nsamps(d) == 0);
-    CHECK(lin.history_state_size() == kNc * (d + 64));
+    CHECK(lin.history_state_size() == 16 + (kNc * (d + 64)));
     const auto sug = lin.get_suggested_nsamps();
     CHECK(sug >= 4 * (d + 64));
     CHECK(utils::next_fft_size(sug + d + 64) == sug + d + 64);
@@ -181,12 +181,15 @@ TEST_CASE("DDMTFFT options, delays and streaming sizes",
     CHECK_THROWS_AS(algorithms::parse_ddmt_fft_method("x"),
                     std::invalid_argument);
 
-    // Wrong input size / warm-up
+    // Wrong input size / cold save_history succeeds and restores cold state
     std::vector<float> wf(kNc * 100, 0.0F);
     std::vector<float> bad(3);
     CHECK_THROWS_AS(ex.execute(wf, bad), std::invalid_argument);
     std::vector<float> hist(ex.history_state_size());
-    CHECK_THROWS_AS(ex.save_history(hist), std::logic_error);
+    CHECK_NOTHROW(ex.save_history(hist));
+    CHECK_NOTHROW(ex.load_history(hist));
+    std::vector<float> zeros(ex.history_state_size(), 0.0F);
+    CHECK_THROWS_AS(ex.load_history(zeros), std::invalid_argument);
 }
 
 TEST_CASE("DDMTFFT matches a double-precision reference",
@@ -652,10 +655,10 @@ TEST_CASE("DDMTFFT estimate_memory equals a warm stream (cpu)",
         ddmt_fft_estimate::check_host(c, Exec::cpu());
     }
     ddmt_fft_estimate::check_call_lengths(Exec::cpu());
-    // The estimate allocates nothing: a history of over 2 TB (2^29 beams) is
+    // The estimate allocates nothing: a history of over 2 TB (2^30 beams) is
     // sized, never allocated (an allocation would throw). Estimate only, as
     // ASan aborts on allocations that large instead of throwing.
-    const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 29);
+    const auto big = ddmt_fft_estimate::many_beams(SizeType{1} << 30);
     const auto e   = DDMTFFT::estimate_memory(big.plan, big.nsamps, Exec::cpu(),
                                               big.nbeams, big.options);
     CHECK(e.usage.history > (SizeType{1} << 41));
@@ -776,6 +779,152 @@ TEST_CASE("DDMTFFT DelayModel offset never goes negative when guard == 0",
     CHECK_NOTHROW(eng.execute(wf, out2));
     for (const float v : out2) {
         CHECK(v == Catch::Approx(333.0F).margin(0.1F));
+    }
+}
+
+TEST_CASE("DDMTFFT DelayModel backward scan keeps longest valid uniform prefix",
+          "[ddmt_fft_cpu][cpu]") {
+    // Non-monotonic endpoint-line tolerance jitter: j=8 fails at i=5 and
+    // j=4 fails at i=2, while j=7 (count=8) fits all 8 points within 1e-3*step.
+    // Binary search discards [5..7] after failing at mid=4 (returning count=2),
+    // whereas the backward scan finds the true longest valid prefix (count=8).
+    const std::vector<float> dms{0.0F,    1.0F,    2.0014F, 3.0006F, 4.0004F,
+                                 5.0004F, 6.0014F, 7.0016F, 8.0028F};
+    const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, dms);
+    const algorithms::ddmt_fft::DelayModel model(plan, 16);
+    REQUIRE(!model.runs.empty());
+    CHECK(model.runs.front().begin == 0);
+    CHECK(model.runs.front().count == 8);
+}
+
+TEST_CASE("next_fft_size is monotone, idempotent and promotes near 5-smooth",
+          "[ddmt_fft_cpu][cpu]") {
+    SizeType prev = 0;
+    for (SizeType n = 1; n <= 4096; ++n) {
+        const SizeType m = utils::next_fft_size(n);
+        REQUIRE(m >= n);
+        REQUIRE(m >= prev);
+        REQUIRE(utils::next_fft_size(m) == m);
+        prev = m;
+    }
+    CHECK(utils::next_fft_size(47040) == 48000);
+    CHECK(utils::next_fft_size(54880) == 55296);
+    CHECK(utils::next_fft_size(286720) == 288000);
+    CHECK(utils::next_fft_size(55296) == 55296);
+    CHECK(utils::next_fft_size(80000) == 80000);
+}
+
+TEST_CASE("DDMTFFT all-killed channels, 64B history validation and budget "
+          "sweep (cpu)",
+          "[ddmt_fft_cpu][cpu][budget]") {
+    // All channels killed (m_nact == 0): zero output, valid history round-trip.
+    {
+        const std::vector<uint8_t> kill(16, 0);
+        const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 20.0F, 2.0F,
+                                   0.0F, 32, kill);
+        DDMTFFT eng(plan, Exec::cpu());
+        const SizeType ns = 512;
+        const std::vector<float> wf(16 * ns, 3.0F);
+        std::vector<float> out(
+            plan.get_dm_arr().size() * eng.get_output_nsamps(ns), 1.0F);
+        CHECK_NOTHROW(eng.execute(wf, out));
+        for (const float v : out) {
+            CHECK(v == 0.0F);
+        }
+        std::vector<float> hist(eng.history_state_size());
+        CHECK_NOTHROW(eng.save_history(hist));
+        CHECK_NOTHROW(eng.load_history(hist));
+    }
+
+    // Validated 64B header: cold save, partial save, bad-hash rejection,
+    // killed-channel zeroing.
+    {
+        std::vector<uint8_t> kill(16, 1);
+        kill[3] = 0;
+        const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 40.0F, 1.0F,
+                                   0.0F, 32, kill);
+        DDMTFFT eng(plan, Exec::cpu());
+        std::vector<float> cold_h(eng.history_state_size());
+        CHECK_NOTHROW(eng.save_history(cold_h));
+        std::vector<float> bad_h = cold_h;
+        bad_h[0] += 1.0F; // corrupt magic/header
+        CHECK_THROWS_AS(eng.load_history(bad_h), std::invalid_argument);
+        // Feed a partial block (< max_delay) and round-trip into a fresh
+        // engine.
+        const SizeType ns = 32;
+        std::vector<float> wf(16 * ns, 2.5F);
+        std::vector<float> out(plan.get_dm_arr().size() *
+                               eng.get_output_nsamps(ns));
+        eng.execute(wf, out);
+        std::vector<float> part_h(eng.history_state_size());
+        eng.save_history(part_h);
+        // Killed channel 3 must be zeroed in saved payload.
+        const SizeType ctx = eng.get_max_delay() + eng.get_options().guard;
+        for (SizeType i = 0; i < ctx; ++i) {
+            CHECK(part_h[16 + (3 * ctx) + i] == 0.0F);
+        }
+        DDMTFFT eng2(plan, Exec::cpu());
+        CHECK_NOTHROW(eng2.load_history(part_h));
+        const SizeType ns2 = 512;
+        const std::vector<float> wf2(16 * ns2, 1.25F);
+        std::vector<float> o1(plan.get_dm_arr().size() *
+                              eng.get_output_nsamps(ns2));
+        std::vector<float> o2(plan.get_dm_arr().size() *
+                              eng2.get_output_nsamps(ns2));
+        eng.execute(wf2, o1);
+        eng2.execute(wf2, o2);
+        CHECK(o1 == o2);
+    }
+
+    // Hole-free budget sweep, min - 1 throws MemoryBudgetError, and channel
+    // slab accuracy matches unconstrained transform.
+    {
+        const plans::DDMTPlan plan(1200.0F, 1500.0F, 256, 0.001F, 60.0F, 0.25F,
+                                   0.0F);
+        const SizeType ns = 1024;
+        const auto emin =
+            DDMTFFT::estimate_minimum_memory(plan, ns, Exec::cpu(1));
+        algorithms::DDMTFFTOptions unlim_opts{};
+        unlim_opts.max_memory_bytes = 0;
+        const auto eunlim =
+            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, unlim_opts);
+        REQUIRE(emin.usage.total() < eunlim.usage.total());
+        algorithms::DDMTFFTOptions below_opts{};
+        below_opts.max_memory_bytes = emin.usage.total() - 1;
+        CHECK_THROWS_AS(
+            DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, below_opts),
+            MemoryBudgetError);
+        for (SizeType i = 0; i < 20; ++i) {
+            const SizeType b =
+                emin.usage.total() +
+                (((eunlim.usage.total() - emin.usage.total()) * i) / 19);
+            algorithms::DDMTFFTOptions bo{};
+            bo.max_memory_bytes = b;
+            const auto eb =
+                DDMTFFT::estimate_memory(plan, ns, Exec::cpu(1), 1, bo);
+            CHECK(eb.usage.total() <= b);
+        }
+        algorithms::DDMTFFTOptions mid_opts{};
+        mid_opts.max_memory_bytes = (eunlim.usage.total() * 55) / 100;
+        DDMTFFT eng_u(plan, Exec::cpu(1), 1, unlim_opts);
+        DDMTFFT eng_m(plan, Exec::cpu(1), 1, mid_opts);
+        std::vector<float> wf(256 * ns);
+        for (SizeType i = 0; i < wf.size(); ++i) {
+            wf[i] = static_cast<float>((i * 17) % 23) * 0.1F - 1.0F;
+        }
+        std::vector<float> ou(plan.get_dm_arr().size() *
+                              eng_u.get_output_nsamps(ns));
+        std::vector<float> om(plan.get_dm_arr().size() *
+                              eng_m.get_output_nsamps(ns));
+        eng_u.execute(wf, ou);
+        eng_m.execute(wf, om);
+        float max_err = 0.0F;
+        float max_ref = 0.0F;
+        for (SizeType i = 0; i < ou.size(); ++i) {
+            max_err = std::max(max_err, std::abs(ou[i] - om[i]));
+            max_ref = std::max(max_ref, std::abs(ou[i]));
+        }
+        CHECK(max_err / (max_ref + 1e-12F) < 1e-5F);
     }
 }
 

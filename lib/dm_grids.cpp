@@ -461,21 +461,21 @@ std::vector<double> piecewise_wrap(const std::vector<double>& dms,
 }
 
 double target_loss(const DMGridConfig& c) {
+    constexpr double kMinLoss = 0.5 * std::numeric_limits<double>::epsilon();
     if (c.tol != 0.0) {
         if (!utils::is_finite_bits(c.tol) || !(c.tol > 1.0)) {
             throw std::invalid_argument(
                 fmt::format("DM grid: tol must be > 1 (or 0), got {}", c.tol));
         }
         const double loss = 1.0 - (1.0 / c.tol);
-        if (!(loss > 0.0 && loss < 1.0 && 1.0 - loss < 1.0)) {
+        if (!(loss >= kMinLoss && loss < 1.0)) {
             throw std::invalid_argument(fmt::format(
                 "DM grid: tol ({}) produces an unusable target loss", c.tol));
         }
         return loss;
     }
     if (!utils::is_finite_bits(c.max_snr_loss) ||
-        !(c.max_snr_loss > 0.0 && c.max_snr_loss < 1.0) ||
-        !(1.0 - c.max_snr_loss < 1.0)) {
+        !(c.max_snr_loss >= kMinLoss && c.max_snr_loss < 1.0)) {
         throw std::invalid_argument(fmt::format(
             "DM grid: max_snr_loss must be in (0, 1) and resolve in float64, "
             "got {}",

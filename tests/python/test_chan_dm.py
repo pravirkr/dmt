@@ -3,6 +3,11 @@
 import numpy as np
 import pytest
 
+try:
+    from ._helpers import sorted_candidates
+except ImportError:
+    from _helpers import sorted_candidates
+
 from dmtlib import (
     FDMT,
     FDMTFFT,
@@ -352,24 +357,6 @@ def boxcar_config(
     return BoxcarConfig(
         max_boxcar=17, wtsp=1.5, detect_thresh=4, max_cands_per_dm=0, peak_mode=mode
     )
-
-
-def sorted_candidates(parts: list[np.ndarray]) -> np.ndarray:
-    data = np.concatenate(parts)
-    order = np.lexsort(
-        [
-            data[k]
-            for k in (
-                "filter_idx",
-                "begin_sample",
-                "peak_sample",
-                "dm_idx",
-                "subband_idx",
-                "subband_level",
-            )
-        ]
-    )
-    return data[order]
 
 
 def burst(

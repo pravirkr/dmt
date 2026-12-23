@@ -47,7 +47,8 @@ FDMTCpuEngine::FDMTCpuEngine(const plans::FDMTPlan& plan,
       m_search_upper(cfg.search_upper_levels),
       m_search_u32(detail::int_search_fits_u32(
           m_plan, m_use_box_smearing, m_search_nbits)),
-      m_skew_leaf(skew_leaf) {
+      m_skew_leaf(skew_leaf),
+      m_max_memory(cfg.max_memory_bytes) {
     if (m_nbeams == 0) {
         throw std::invalid_argument("FDMT: nbeams must be at least 1");
     }
@@ -105,6 +106,7 @@ std::string FDMTCpuEngine::summary() const {
         "*** FDMT (cpu) ***\n"
         "Mode: {}, {}, nbeams {}, chunk {} of {} samples, fuse_levels "
         "{}{}, int_tree {}\n"
+        "Path: {}\n"
         "Host memory: plan {:.1f} MiB, state {:.1f} MiB, history {:.1f} "
         "MiB, workspace {:.1f} MiB (total {:.1f} MiB); output buffer "
         "{:.1f} MiB per execute()\n",
@@ -112,8 +114,8 @@ std::string FDMTCpuEngine::summary() const {
         m_nbeams, m_chunk, m_plan.get_nsamps(), m_fuse_levels,
         (m_fuse_tile > 0) ? fmt::format(" (time tiles of {})", m_fuse_tile)
                           : std::string{},
-        m_int_tree ? "on" : "off", mib(mem.plan), mib(mem.state),
-        mib(mem.history), mib(mem.workspace), mib(mem.total()),
+        m_int_tree ? "on" : "off", selected_path(), mib(mem.plan),
+        mib(mem.state), mib(mem.history), mib(mem.workspace), mib(mem.total()),
         mib(mem.output));
     return m_plan.summary() + summary;
 }
@@ -130,9 +132,17 @@ FDMTMemoryUsage FDMTCpuEngine::get_memory_usage() const noexcept {
             .output    = m_nbeams * m_plan.get_dmt_size() * sizeof(float),
         };
     }
+    SizeType tile_pos_bytes = 0;
+    for (const auto& v : m_tile_ring_pos) {
+        tile_pos_bytes += v.size() * sizeof(SizeType);
+    }
+    const SizeType box_bytes =
+        (m_box_w_f32.size() * sizeof(float)) +
+        (m_box_round.size() * sizeof(detail::FDMTBoxRound));
     return {
         .plan  = m_plan.get_container().get_memory_usage() +
-                 (m_ops_elems * sizeof(FDMTMergeOp)),
+                 (m_ops_elems * sizeof(FDMTMergeOp)) + box_bytes +
+                 tile_pos_bytes,
         .state = m_planned.state,
         // history_state_size() (with its header) plus the integer rings.
         .history = planned_history_words() * sizeof(float) +
@@ -173,7 +183,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
             m_plan, m_use_box_smearing, m_nthreads, m_chunk, SizeType{4},
             m_search_nbits, req_fuse, m_search_nbits != 32, m_search_u32,
             m_search_upper ? m_plan.get_subband_depth() : SizeType{0},
-            m_skew_leaf, /*defer_allocation=*/true); // see allocate()
+            m_skew_leaf, /*defer_allocation=*/true, m_nbeams); // see allocate()
         m_fuse_levels = m_skew->get_fuse_level();
         return;
     }
@@ -182,7 +192,8 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
     m_fuse_elem               = state_elem;
-    m_planned.state           = 2 * m_nbeams * m_half_elems * state_elem;
+    m_state_slots             = detail::fdmt_beam_slots(m_nbeams, m_nthreads);
+    m_planned.state           = 2 * m_state_slots * m_half_elems * state_elem;
     if (m_mode == FDMTMode::kValid) {
         m_planned.history      = m_nbeams * m_plan.get_history_size();
         m_planned.tree_history = m_nbeams * m_plan.get_tree_history_size();
@@ -227,6 +238,14 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
     for (const SizeType nbits : {1, 2, 4, 8, 16}) {
         m_int_levels[nbits] =
             detail::int_tree_level_types(m_plan, m_use_box_smearing, nbits);
+        // execute_iter_beam() only widens from one level to the next.
+        if (!std::ranges::is_sorted(m_int_levels[nbits])) {
+            throw std::logic_error("FDMT: invalid narrowing level transition");
+        }
+    }
+    if (m_search_nbits != 32 && m_mode != FDMTMode::kValid) {
+        throw std::invalid_argument(
+            "FDMT integer search: requires mode 'valid'");
     }
     m_levels.resize(niters + 1);
 
@@ -243,7 +262,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
         round_up_64(m_row_len[0] *
                     (m_search_nbits == 32 ? sizeof(float) : sizeof(uint64_t)));
     m_fuse_tile = (m_mode == FDMTMode::kValid && m_fuse_levels > 0)
-                      ? fuse_tile_for(m_fuse_levels)
+                      ? std::min(kFuseTile, m_chunk)
                       : 0;
     if (m_fuse_tile > 0 && m_search_nbits != 32) {
         // Leading levels below the lowest level the boxcar search reads (the
@@ -260,7 +279,7 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
     if (m_fuse_tile > 0) {
         m_tile_ring_pos.assign(m_fuse_levels + 1, {});
         for (SizeType l = 1; l <= m_fuse_levels; ++l) {
-            m_tile_ring_pos[l].assign(m_ops[l].size(), 0);
+            m_tile_ring_pos[l].assign(m_state_slots * m_ops[l].size(), 0);
         }
     }
     m_ws.fused_bytes =
@@ -268,7 +287,6 @@ void FDMTCpuEngine::plan_working_memory(SizeType fuse_levels,
             ? round_up_64(fused_scratch_bytes(m_fuse_levels, m_fuse_tile))
             : 0;
     m_ws.stride         = (3 * m_ws.row_bytes) + (2 * m_ws.fused_bytes);
-    m_ws.nthreads       = m_nthreads;
     m_planned.workspace = m_nthreads * m_ws.stride;
 }
 
@@ -364,10 +382,6 @@ double FDMTCpuEngine::fused_tile_working_set(SizeType fuse,
     return total / static_cast<double>(ngroups);
 }
 
-SizeType FDMTCpuEngine::fuse_tile_for(SizeType /*fuse*/) const noexcept {
-    return std::min(kFuseTile, m_chunk);
-}
-
 SizeType FDMTCpuEngine::auto_fuse_levels() const noexcept {
     if (m_mode == FDMTMode::kValid) {
         const auto& pc   = m_plan.get_container();
@@ -414,8 +428,10 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
     const SizeType state_elem = (cfg.search_nbits == 32 || search_u32)
                                     ? sizeof(uint32_t)
                                     : sizeof(uint64_t);
+    const SizeType state_slots =
+        detail::fdmt_beam_slots(cfg.nbeams, cfg.exec.nthreads);
     const SizeType auto_chunk =
-        detail::fdmt_chunk_nsamps(plan, cfg.mode, cfg.nbeams, cfg.chunk_nsamps,
+        detail::fdmt_chunk_nsamps(plan, cfg.mode, state_slots, cfg.chunk_nsamps,
                                   cfg.search_upper_levels, state_elem);
 
     const SizeType niters = plan.get_niters();
@@ -423,8 +439,8 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
     const SizeType depth =
         cfg.search_upper_levels ? plan.get_subband_depth() : SizeType{0};
     const bool skew_eligible =
-        cfg.mode == FDMTMode::kValid && cfg.nbeams == 1 && niters >= 5 &&
-        cfg.fuse_levels != 0 && cfg.max_fuse_levels >= 4 &&
+        cfg.mode == FDMTMode::kValid && niters >= 5 && cfg.fuse_levels != 0 &&
+        cfg.max_fuse_levels >= 4 &&
         // Searched subband levels sit above the leaf and fused levels.
         (!cfg.search_upper_levels || niters >= depth + 5);
     const SizeType ring_elem = cfg.search_nbits == 32   ? sizeof(float)
@@ -482,7 +498,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         const SizeType min_first =
             std::max(detail::fdmt_cpu::FDMTCpuEngine::kSkewFirstMinChunk,
                      detail::fdmt_chunk_nsamps(
-                         plan, cfg.mode, cfg.nbeams, cfg.chunk_nsamps,
+                         plan, cfg.mode, state_slots, cfg.chunk_nsamps,
                          cfg.search_upper_levels, sizeof(uint32_t)));
         const auto first = [&](SizeType c) {
             return skew_first && c >= min_first;
@@ -502,7 +518,7 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
                 }
             }
         } else if (cfg.mode == FDMTMode::kValid) {
-            // Tree-only plans (too few levels, multi-beam, or unfused):
+            // Tree-only plans (too few levels or unfused):
             // halve the automatic chunk down to 256, matching the GPU path.
             for (SizeType c = auto_chunk / 2; c >= 256; c /= 2) {
                 candidates.push_back({false, c, 0});
