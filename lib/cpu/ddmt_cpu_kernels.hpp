@@ -347,6 +347,46 @@ sum_widen_dispatch(uint16_t* dst, const uint8_t* const* p, int k, int n) {
             sum_k_widen_u8_u16<8, ACC>(dst, p, n);
         }
         break;
+    case 9:
+        if constexpr (9 <= KMax) {
+            sum_k_widen_u8_u16<9, ACC>(dst, p, n);
+        }
+        break;
+    case 10:
+        if constexpr (10 <= KMax) {
+            sum_k_widen_u8_u16<10, ACC>(dst, p, n);
+        }
+        break;
+    case 11:
+        if constexpr (11 <= KMax) {
+            sum_k_widen_u8_u16<11, ACC>(dst, p, n);
+        }
+        break;
+    case 12:
+        if constexpr (12 <= KMax) {
+            sum_k_widen_u8_u16<12, ACC>(dst, p, n);
+        }
+        break;
+    case 13:
+        if constexpr (13 <= KMax) {
+            sum_k_widen_u8_u16<13, ACC>(dst, p, n);
+        }
+        break;
+    case 14:
+        if constexpr (14 <= KMax) {
+            sum_k_widen_u8_u16<14, ACC>(dst, p, n);
+        }
+        break;
+    case 15:
+        if constexpr (15 <= KMax) {
+            sum_k_widen_u8_u16<15, ACC>(dst, p, n);
+        }
+        break;
+    case 16:
+        if constexpr (16 <= KMax) {
+            sum_k_widen_u8_u16<16, ACC>(dst, p, n);
+        }
+        break;
     default:
         break;
     }
@@ -535,14 +575,14 @@ inline void sum_into(T* dst, const T* const* p, int k, int n, bool accumulate) {
 }
 
 /**
- * @brief Widening uint8 -> uint16 variant of sum_into() for SDMT group
- * combines (each uint8 leaf holds <= 240, so up to 8 leaves sum carry-free
- * into uint16).
+ * @brief Widening uint8 -> uint16 variant of sum_into() for 8-bit DDMT windows
+ * and SDMT group combines. The caller keeps the running sum within uint16: at
+ * most 257 full-range uint8 sources between flushes.
  */
 template <int KMax>
 inline void sum_into_widen(
     uint16_t* dst, const uint8_t* const* p, int k, int n, bool accumulate) {
-    static_assert(KMax >= 1 && KMax <= 8);
+    static_assert(KMax >= 1 && KMax <= kMaxSources);
     if (accumulate) {
         detail::sum_widen_dispatch<true, KMax>(dst, p, k, n);
     } else {

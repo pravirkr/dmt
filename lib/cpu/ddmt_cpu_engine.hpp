@@ -131,12 +131,9 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
 
 /// Writes stream samples [g0, g0 + len) of row @p r into @p out (zeros
 /// past the end of the stream).
-template <unsigned NBITS>
-void stage_window(const Segments& seg,
-                  SizeType r,
-                  SizeType g0,
-                  SizeType len,
-                  Win<NBITS>* out) {
+template <unsigned NBITS, typename T>
+void stage_window(
+    const Segments& seg, SizeType r, SizeType g0, SizeType len, T* out) {
     const auto end = g0 + len;
     auto g         = g0;
     if (g < seg.a_len) {
@@ -151,7 +148,7 @@ void stage_window(const Segments& seg,
         g += n;
     }
     if (g < end) {
-        std::fill(out + (g - g0), out + len, Win<NBITS>{0});
+        std::fill(out + (g - g0), out + len, T{0});
     }
 }
 

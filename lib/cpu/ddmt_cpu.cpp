@@ -30,6 +30,11 @@ using ddmt_cpu::stage_window;
 using ddmt_cpu::Tiling;
 using ddmt_cpu::Win;
 
+// Staged window lane type of the direct path: 8-bit windows stay uint8 and are
+// widened to uint16 in the kernel, which halves the staged bytes.
+template <unsigned NBITS>
+using DirectWin = std::conditional_t<NBITS == 8, uint8_t, Win<NBITS>>;
+
 // Channels summed per staged pass: 16 for <=8-bit (16*15 = 240 <= 255 in
 // uint8 SIMD lanes), 10 for 16-bit and float32 to keep staged windows compact
 // and avoid GPR pointer spill.
@@ -249,7 +254,7 @@ public:
                     Acc<NBITS>* out,
                     SizeType nb) {
         using A           = Acc<NBITS>;
-        using W           = Win<NBITS>;
+        using W           = DirectWin<NBITS>;
         using P           = Part<NBITS>;
         constexpr bool kU = NBITS <= 8;
         const auto nchans = m_plan.get_nchans();
@@ -329,6 +334,10 @@ public:
                         if constexpr (NBITS <= 4) {
                             ddmt_cpu::sum_u8_into_u16<kChanGroup<W>>(
                                 part + (d * kTimeTile), ptr, ng, cnt);
+                        } else if constexpr (NBITS == 8) {
+                            ddmt_cpu::sum_into_widen<kChanGroup<W>>(
+                                part + (d * kTimeTile), ptr, ng, cnt,
+                                /*accumulate=*/true);
                         } else {
                             ddmt_cpu::sum_into<kChanGroup<W>>(
                                 part + (d * kTimeTile), ptr, ng, cnt,
@@ -561,7 +570,7 @@ private:
         }
 #endif
         ddmt_cpu::dispatch_nbits(m_plan.get_nbits(), [&]<unsigned NBITS>() {
-            using W           = Win<NBITS>;
+            using W           = DirectWin<NBITS>;
             using P           = Part<NBITS>;
             using A           = Acc<NBITS>;
             constexpr bool kU = NBITS <= 8;
