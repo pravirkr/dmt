@@ -17,9 +17,6 @@
 #include <fmt/format.h>
 #include <omp.h>
 
-#if defined(__linux__)
-#include <sys/mman.h>
-#endif
 #if defined(__AVX__)
 #include "dmt/x86_intrinsics.hpp"
 #endif
@@ -32,6 +29,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
 #include "dmt/fdmt_cpu_mem.hpp"
@@ -41,7 +39,7 @@
 #include "dmt/fdmt_skew_windows.hpp"
 #include "dmt/fdmt_tree.hpp"
 
-// Skewed-window streaming FDMT (CPU prototype, mode "valid").
+// Skewed-window streaming FDMT (CPU, mode "valid").
 //
 // The tree engine streams by keeping, at every merge, the last `delay`
 // samples of its head input (plan tree_history_size = sum of delays). Here
@@ -104,18 +102,19 @@ inline SizeType auto_skew_fuse_level(const plans::FDMTPlan& plan,
     }
     const SizeType nt         = static_cast<SizeType>(std::max(1, nthreads));
     const SizeType min_groups = std::max<SizeType>(2 * nt, 8);
-    const auto st0            = w.stats(level);
-    const bool large_state    = ((st0.sum_spread + (st0.used * chunk)) *
-                                 sizeof(float)) >= (SizeType{512} << 20);
-    const SizeType max_f      = large_state ? SizeType{8} : SizeType{6};
-    const SizeType spread_mul = large_state ? SizeType{2} : SizeType{8};
-    SizeType best             = level;
-    for (SizeType f = level + 1; f <= std::min(cap, max_f); ++f) {
+    // Smooth scale-invariant fusion cap: fuse up to level 8 while average
+    // per-row ring spread stays within a quarter of the chunk length (avoiding
+    // any 512 MiB step-function cliff between DM regimes and capping halo
+    // work).
+    constexpr SizeType kMaxF      = 8;
+    constexpr SizeType kSpreadMul = 4;
+    SizeType best                 = level;
+    for (SizeType f = level + 1; f <= std::min(cap, kMaxF); ++f) {
         if (pc.state_shape[f].nchans < min_groups) {
             break;
         }
         const auto st = w.stats(f - 1);
-        if (st.sum_spread * spread_mul > st.used * chunk) {
+        if (st.sum_spread * kSpreadMul > st.used * chunk) {
             break;
         }
         best = f;
@@ -158,10 +157,9 @@ inline SizeType skew_leaf_level(const plans::FDMTPlan& plan,
     return auto_skew_leaf_level(plan, w, level, fuse_ring, chunk);
 }
 
-/// 2 MiB-aligned hugepage-backed array zero-filled in parallel across threads.
 /**
  * @brief Streaming FDMT on skewed windows (see the file comment). Valid
- * mode only; float or packed (1, 2, 4, 8, 16 bit) input, one beam.
+ * mode only; float or packed (1, 2, 4, 8, 16 bit) input, one or more beams.
  */
 class FDMTSkewCpu {
 public:
@@ -181,10 +179,14 @@ public:
                 bool search_u32       = true,
                 SizeType search_depth = 0,
                 SizeType leaf         = 0,
-                bool defer_allocation = false)
+                bool defer_allocation = false,
+                SizeType nbeams       = 1)
         : m_plan(plan),
           m_smear(use_box_smearing),
           m_nthreads(std::max(1, nthreads)),
+          m_nbeams(std::max<SizeType>(1, nbeams)),
+          m_coarse_beams(fdmt_beam_slots(m_nbeams, m_nthreads) > 1),
+          m_state_slots(fdmt_beam_slots(m_nbeams, m_nthreads)),
           m_fuse(level),
           m_level(level),
           m_root(plan.get_niters()),
@@ -203,8 +205,7 @@ public:
             throw std::invalid_argument("FDMT skew: chunk must be > 0");
         }
         if (nbits != 32) {
-            if (!bit_pack_utils::detail::is_packed_nbits(
-                    static_cast<unsigned>(nbits))) {
+            if (!bit_pack_utils::is_packed_width(nbits)) {
                 throw std::invalid_argument(
                     "FDMT skew: nbits must be 1, 2, 4, 8, 16 or 32");
             }
@@ -238,10 +239,12 @@ public:
             return;
         }
         const SizeType elem_scale = m_state_elem / sizeof(float);
-        m_state.assign((m_half0_len + m_half1_len) * elem_scale, m_nthreads);
-        m_ring_f.assign(m_ring_f_floats, 0.0F);
+        m_state.assign(m_state_slots * (m_half0_len + m_half1_len) * elem_scale,
+                       m_nthreads);
+        m_ring_f.assign(m_nbeams * m_ring_f_floats, m_nthreads);
         if (m_nbits != 32) {
-            m_ring.assign(m_chan_ring_off[m_nchans] * m_ring_elem, m_nthreads);
+            m_ring.assign(m_nbeams * m_chan_ring_off[m_nchans] * m_ring_elem,
+                          m_nthreads);
         }
         m_scratch.assign(static_cast<SizeType>(m_nthreads) *
                              m_thread_scratch_bytes,
@@ -264,7 +267,8 @@ public:
     void execute(std::span<const float> waterfall,
                  std::span<float> dmt,
                  SizeType n_valid = std::numeric_limits<SizeType>::max()) {
-        check_sizes(waterfall.size(), m_nchans * m_nsamps, dmt.size());
+        check_sizes(waterfall.size(), m_nbeams * m_nchans * m_nsamps,
+                    dmt.size());
         if (m_nbits != 32) {
             throw std::invalid_argument(
                 "FDMT skew: this engine was built for packed input");
@@ -283,14 +287,13 @@ public:
             throw std::invalid_argument(fmt::format(
                 "FDMT skew: built for {}-bit input, got {}", m_nbits, nbits));
         }
-        if (!bit_pack_utils::detail::is_packed_nbits(
-                static_cast<unsigned>(nbits))) {
+        if (!bit_pack_utils::is_packed_width(nbits)) {
             throw std::invalid_argument(
                 fmt::format("FDMT skew: unsupported nbits={}", nbits));
         }
         const auto row_bytes =
             bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
-        check_sizes(packed.size(), m_nchans * row_bytes, dmt.size());
+        check_sizes(packed.size(), m_nbeams * m_nchans * row_bytes, dmt.size());
         run(Input{.packed    = packed.data(),
                   .row_bytes = row_bytes,
                   .nbits     = nbits,
@@ -303,10 +306,10 @@ public:
     execute_search(std::span<const float> waterfall,
                    FDMTSearchSink& sink,
                    SizeType n_valid = std::numeric_limits<SizeType>::max()) {
-        if (waterfall.size() != m_nchans * m_nsamps) {
+        if (waterfall.size() != m_nbeams * m_nchans * m_nsamps) {
             throw std::invalid_argument(
                 fmt::format("FDMT skew: input size {} != {}", waterfall.size(),
-                            m_nchans * m_nsamps));
+                            m_nbeams * m_nchans * m_nsamps));
         }
         if (m_nbits != 32) {
             throw std::invalid_argument(
@@ -315,7 +318,9 @@ public:
         run_search(
             Input{.f32       = waterfall.data(),
                   .ring_elem = sizeof(float),
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
+                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
+                  .keep      = m_search_keep,
+                  .fill      = m_search_fill},
             sink);
     }
 
@@ -330,18 +335,25 @@ public:
         }
         const auto row_bytes =
             bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
-        if (packed.size() != m_nchans * row_bytes) {
+        if (packed.size() != m_nbeams * m_nchans * row_bytes) {
             throw std::invalid_argument(
                 fmt::format("FDMT skew: input size {} != {}", packed.size(),
-                            m_nchans * row_bytes));
+                            m_nbeams * m_nchans * row_bytes));
         }
         run_search(
             Input{.packed    = packed.data(),
                   .row_bytes = row_bytes,
                   .nbits     = nbits,
                   .ring_elem = m_ring_elem,
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
+                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
+                  .keep      = m_search_keep,
+                  .fill      = m_search_fill},
             sink);
+    }
+
+    void set_search_keep(const uint8_t* keep, float fill) noexcept {
+        m_search_keep = keep;
+        m_search_fill = fill;
     }
 
     /// One block of zero input (FDMTBoxcar::drain() padding), searched as
@@ -364,6 +376,97 @@ public:
                              .zero      = true},
                        sink);
         }
+    }
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept {
+        const SizeType ring_cap_elem =
+            m_nbits == 32 ? sizeof(float) : m_ring_elem;
+        const SizeType ring_bytes   = m_chan_ring_off[m_nchans] * ring_cap_elem;
+        const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
+        return ring_bytes + ring_f_bytes;
+    }
+
+    [[nodiscard]] uint64_t beam_layout_hash() const noexcept {
+        return layout_hash();
+    }
+
+    void validate_beam_scalars(uint64_t saved_elem) const {
+        const SizeType ring_cap_elem =
+            m_nbits == 32 ? sizeof(float) : m_ring_elem;
+        const bool ok_val = (saved_elem == 0 || saved_elem == 1 ||
+                             saved_elem == 2 || saved_elem == 4);
+        if (!ok_val || saved_elem > static_cast<uint64_t>(ring_cap_elem)) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid skewed ring element size {} "
+                "(max {})",
+                saved_elem, ring_cap_elem));
+        }
+    }
+
+    void import_beam_state(const void* src,
+                           uint64_t stream_pos,
+                           uint64_t nonint_until,
+                           uint64_t nonpacked_until,
+                           uint64_t saved_elem) {
+        const SizeType ring_cap_elem =
+            m_nbits == 32 ? sizeof(float) : m_ring_elem;
+        const SizeType ring_cap_bytes =
+            m_chan_ring_off[m_nchans] * ring_cap_elem;
+        const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
+        const auto* p               = static_cast<const std::byte*>(src);
+        if (saved_elem == 0) {
+            std::fill(m_ring.begin(), m_ring.end(), std::byte{0});
+        } else {
+            const auto need = static_cast<SizeType>(saved_elem);
+            if (m_ring.empty() || need != m_ring_elem) {
+                alloc_ring(need);
+            }
+            const SizeType copy_bytes = m_chan_ring_off[m_nchans] * need;
+            if (copy_bytes > 0) {
+                std::memcpy(m_ring.data(), p, copy_bytes);
+            }
+        }
+        if (ring_f_bytes > 0) {
+            std::memcpy(m_ring_f.data(), p + ring_cap_bytes, ring_f_bytes);
+        }
+        m_stream_pos      = stream_pos;
+        m_nonint_until    = nonint_until;
+        m_nonpacked_until = nonpacked_until;
+        m_valid_nsamps    = std::numeric_limits<SizeType>::max();
+    }
+
+    void export_beam_state(void* dst,
+                           uint64_t& stream_pos,
+                           uint64_t& nonint_until,
+                           uint64_t& nonpacked_until,
+                           uint64_t& saved_elem) const {
+        const SizeType ring_cap_elem =
+            m_nbits == 32 ? sizeof(float) : m_ring_elem;
+        const SizeType ring_cap_bytes =
+            m_chan_ring_off[m_nchans] * ring_cap_elem;
+        const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
+        auto* p                     = static_cast<std::byte*>(dst);
+        if (m_ring.empty()) {
+            if (ring_cap_bytes > 0) {
+                std::memset(p, 0, ring_cap_bytes);
+            }
+            saved_elem = 0;
+        } else {
+            const SizeType used_bytes = m_chan_ring_off[m_nchans] * m_ring_elem;
+            if (used_bytes > 0) {
+                std::memcpy(p, m_ring.data(), used_bytes);
+            }
+            if (used_bytes < ring_cap_bytes) {
+                std::memset(p + used_bytes, 0, ring_cap_bytes - used_bytes);
+            }
+            saved_elem = static_cast<uint64_t>(m_ring_elem);
+        }
+        if (ring_f_bytes > 0) {
+            std::memcpy(p + ring_cap_bytes, m_ring_f.data(), ring_f_bytes);
+        }
+        stream_pos      = m_stream_pos;
+        nonint_until    = m_nonint_until;
+        nonpacked_until = m_nonpacked_until;
     }
 
     void reset_history() noexcept {
@@ -415,7 +518,7 @@ public:
             4);
         detail::put16(out, 14, m_ring_elem, 1);
         float* ring          = out.data() + kHistHeader;
-        const SizeType tot   = m_chan_ring_off[m_nchans];
+        const SizeType tot   = m_nbeams * m_chan_ring_off[m_nchans];
         const SizeType words = hist_ring_words(m_ring_elem);
         if (m_ring.empty()) {
             std::fill_n(ring, words, 0.0F);
@@ -466,7 +569,7 @@ public:
         const uint64_t pos   = detail::get16(in, 6, 4, kBadSkewHeader);
         const uint64_t rem   = detail::get16(in, 10, 4, kBadSkewHeader);
         const float* ring    = in.data() + kHistHeader;
-        const SizeType tot   = m_chan_ring_off[m_nchans];
+        const SizeType tot   = m_nbeams * m_chan_ring_off[m_nchans];
         const SizeType words = hist_ring_words(elem);
         // The ring type that holds every saved sample: the saved width for
         // a packed ring; for a float ring, the narrowest type holding its
@@ -556,7 +659,9 @@ public:
             ops += v.size() * sizeof(Op);
         }
         return ops + (m_leaves.size() * sizeof(Leaf)) +
-               (m_subs.size() * sizeof(KSub));
+               (m_subs.size() * sizeof(KSub)) +
+               (m_box_w.size() * sizeof(float)) +
+               (m_box_round.size() * sizeof(FDMTBoxRound));
     }
     [[nodiscard]] const FDMTSkewWindows& windows() const noexcept {
         return m_win;
@@ -610,6 +715,10 @@ private:
         SizeType n_valid{std::numeric_limits<SizeType>::max()};
         /// All-zero block: f32/packed only select the path, never read.
         bool zero{false};
+        /// Optional per-channel flag: 0=zero, 1=read, 2=fill.
+        const uint8_t* keep{nullptr};
+        /// Packed fill code when keep[c] == 2.
+        float fill{0.0F};
     };
 
     static constexpr uint32_t kOpNone = UINT32_MAX;
@@ -677,9 +786,10 @@ private:
             throw std::invalid_argument(
                 fmt::format("FDMT skew: input size {} != {}", in, in_expected));
         }
-        if (out < m_plan.get_dmt_size()) {
-            throw std::invalid_argument(fmt::format(
-                "FDMT skew: output size {} < {}", out, m_plan.get_dmt_size()));
+        if (out < m_nbeams * m_plan.get_dmt_size()) {
+            throw std::invalid_argument(
+                fmt::format("FDMT skew: output size {} < {}", out,
+                            m_nbeams * m_plan.get_dmt_size()));
         }
     }
 
@@ -714,9 +824,8 @@ private:
         const auto direct =
             build_fdmt_direct_plan(m_plan, m_level, m_smear, m_box_w);
 
-        const SizeType k      = m_level;
-        const SizeType f      = m_fuse;
-        const SizeType f_ring = m_fuse;
+        const SizeType k = m_level;
+        const SizeType f = m_fuse;
         m_row_off.assign(m_root + 1, {});
         m_level_len.assign(m_root + 1, 0);
         for (SizeType l = k; l < m_root; ++l) {
@@ -759,17 +868,17 @@ private:
             }
         }
 
-        // Overlap ring at level f_ring only (zero rings at all other levels).
+        // Overlap ring at level f only (zero rings at all other levels).
         {
-            const auto n = pc.state_shape[f_ring].ncoords;
+            const auto n = pc.state_shape[f].ncoords;
             m_ring_f_off.assign(n, SIZE_MAX);
             SizeType off = 0;
             for (SizeType r = 0; r < n; ++r) {
-                if (!m_win.used(f_ring, r)) {
+                if (!m_win.used(f, r)) {
                     continue;
                 }
                 m_ring_f_off[r] = off;
-                off += m_win.spread(f_ring, r);
+                off += m_win.spread(f, r);
             }
             m_ring_f_floats = off * (m_state_elem / sizeof(float));
         }
@@ -803,7 +912,7 @@ private:
                     m_chan_reach[c]  = std::max(m_chan_reach[c], s_hi + le);
                 }
                 sub_need_back           = std::max(sub_need_back, s_hi + ext);
-                const bool at_f         = (f_ring == k);
+                const bool at_f         = (f == k);
                 const SizeType carry_sp = at_f ? m_win.spread(k, row) : 0;
                 const SizeType loc_sp   = at_f ? 0 : m_loc_win.spread(k, row);
                 all_rows.push_back(
@@ -925,10 +1034,10 @@ private:
         const SizeType stripe_elem = m_ring_elem == sizeof(float) ? 8 : 4;
         const SizeType one_sub_stripe_bytes = m_sub_stripe_elems * stripe_elem;
         SizeType max_loc_sp                 = 0;
-        for (SizeType l = k; l < f_ring; ++l) {
+        for (SizeType l = k; l < f; ++l) {
             max_loc_sp = std::max(max_loc_sp, m_loc_win.stats(l).max_spread);
         }
-        if (f > k && f_ring == f && m_chunk > 512 && max_loc_sp <= 128 &&
+        if (f > k && m_chunk > 512 && max_loc_sp <= 128 &&
             one_sub_stripe_bytes <= (SizeType{512} << 10)) {
             m_tile        = 512;
             m_stripe_subs = SizeType{1} << (f - k);
@@ -979,13 +1088,8 @@ private:
                     const auto [cb, ce] = fdmt_group_coords(pc, f, g, l);
                     SizeType off        = 0;
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used = (l < f_ring) ? m_loc_win.used(l, r)
-                                                       : m_win.used(l, r);
-                        if (used) {
-                            const SizeType sp = (l < f_ring)
-                                                    ? m_loc_win.spread(l, r)
-                                                    : m_win.spread(l, r);
-                            off += sp + m_tile;
+                        if (m_loc_win.used(l, r)) {
+                            off += m_loc_win.spread(l, r) + m_tile;
                         }
                     }
                     if ((l - k) % 2 == 0) {
@@ -1093,16 +1197,11 @@ private:
                     const auto [cb, ce] = fdmt_group_coords(pc, f, g, l);
                     SizeType off = ((l - k) % 2 == 0) ? base_a[g] : base_b[g];
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used = (l < f_ring) ? m_loc_win.used(l, r)
-                                                       : m_win.used(l, r);
-                        if (!used) {
+                        if (!m_loc_win.used(l, r)) {
                             continue;
                         }
-                        m_row_off[l][r]   = off;
-                        const SizeType sp = (l < f_ring)
-                                                ? m_loc_win.spread(l, r)
-                                                : m_win.spread(l, r);
-                        off += sp + m_tile;
+                        m_row_off[l][r] = off;
+                        off += m_loc_win.spread(l, r) + m_tile;
                     }
                 }
             }
@@ -1149,27 +1248,20 @@ private:
                     fg.op_lo[l]          = m_ops[l].size();
                     const auto stride_in = pc.state_shape[l - 1].nsamps;
                     const auto [cb, ce]  = fdmt_group_coords(pc, f, g, l);
-                    const bool at_ring   = (l == f_ring);
-                    const bool post_ring = (l > f_ring);
+                    const bool at_ring   = (l == f);
                     for (SizeType r = cb; r < ce; ++r) {
-                        const bool used =
-                            post_ring ? m_win.used(l, r) : m_loc_win.used(l, r);
-                        if (!used) {
+                        if (!m_loc_win.used(l, r)) {
                             continue;
                         }
-                        const auto& c = pc.coordinates[l][r];
-                        const auto s_ref =
-                            post_ring ? m_win.s_hi[l][r] : m_loc_win.s_hi[l][r];
-                        const auto& prev_shi = post_ring
-                                                   ? m_win.s_hi[l - 1]
-                                                   : m_loc_win.s_hi[l - 1];
+                        const auto& c        = pc.coordinates[l][r];
+                        const auto s_ref     = m_loc_win.s_hi[l][r];
+                        const auto& prev_shi = m_loc_win.s_hi[l - 1];
                         const auto t         = c.tail_buf_offset / stride_in;
                         Op op{};
                         op.spread = static_cast<uint32_t>(
                             at_ring ? m_win.spread(l, r) : 0);
                         op.local_spread = static_cast<uint32_t>(
-                            post_ring ? m_win.spread(l, r)
-                                      : (at_ring ? 0 : m_loc_win.spread(l, r)));
+                            at_ring ? 0 : m_loc_win.spread(l, r));
                         op.out =
                             static_cast<uint32_t>(m_row_off[l][r] + op.spread);
                         op.ring_off =
@@ -1263,8 +1355,12 @@ private:
         // a packed ring widened to float by non-integer input switches
         // level K to double sums (level_k_for) without reallocating.
         constexpr SizeType kStripeElem = sizeof(double);
+        // write_ring() also unpacks one chunk of a channel into it.
         m_stripe_bytes =
-            ((m_stripe_subs * m_sub_stripe_elems * kStripeElem) + 63) / 64 * 64;
+            (std::max(m_stripe_subs * m_sub_stripe_elems * kStripeElem,
+                      m_chunk * sizeof(float)) +
+             63) /
+            64 * 64;
         const SizeType group_bytes = m_group_a_bytes + m_group_b_bytes;
         const SizeType nt          = static_cast<SizeType>(m_nthreads);
         if (m_shared_group || m_group_in_idle) {
@@ -1275,10 +1371,11 @@ private:
         const SizeType elem_scale = m_state_elem / sizeof(float);
         // The float ring of float-built engines is allocated by the first
         // execute() (ensure_ring); it is counted here all the same.
-        m_mem.ring    = m_chan_ring_off[m_nchans] * m_ring_elem;
+        m_mem.ring    = m_nbeams * m_chan_ring_off[m_nchans] * m_ring_elem;
         m_mem.stripes = nt * m_thread_scratch_bytes;
-        m_mem.state  = (m_half0_len + m_half1_len) * elem_scale * sizeof(float);
-        m_mem.rings  = m_ring_f_floats * sizeof(float);
+        m_mem.state = m_state_slots * (m_half0_len + m_half1_len) * elem_scale *
+                      sizeof(float);
+        m_mem.rings = m_nbeams * m_ring_f_floats * sizeof(float);
         m_stream_pos = 0;
     }
 
@@ -1295,14 +1392,14 @@ private:
 
     void alloc_ring(SizeType elem) {
         m_ring_elem = elem;
-        m_ring.assign(m_chan_ring_off[m_nchans] * elem, m_nthreads);
+        m_ring.assign(m_nbeams * m_chan_ring_off[m_nchans] * elem, m_nthreads);
         m_mem.ring = m_ring.size();
     }
 
     /// Re-types the ring to a wider sample type, keeping every sample (and
     /// so the stream history) in place.
     void widen_ring(SizeType elem) {
-        const SizeType tot = m_chan_ring_off[m_nchans];
+        const SizeType tot = m_nbeams * m_chan_ring_off[m_nchans];
         FDMTLargeArray<std::byte> wide;
         wide.assign(tot * elem, m_nthreads);
         ring_dispatch(m_ring_elem, [&](auto from_tag) {
@@ -1343,21 +1440,22 @@ private:
     /// sample for a float ring; for 8- and 16-bit rings, groups of three
     /// samples packed into one (8-bit) or two (16-bit) 24-bit words.
     [[nodiscard]] SizeType hist_ring_words(SizeType elem) const noexcept {
-        const SizeType tot = m_chan_ring_off[m_nchans];
+        const SizeType tot = m_nbeams * m_chan_ring_off[m_nchans];
         if (elem == sizeof(float)) {
             return tot;
         }
         return ((tot + 2) / 3) * elem;
     }
     [[nodiscard]] SizeType history_size_for(SizeType elem) const noexcept {
-        return kHistHeader + hist_ring_words(elem) + m_ring_f.size();
+        return kHistHeader + hist_ring_words(elem) +
+               (m_nbeams * m_ring_f_floats);
     }
 
     template <typename T>
     void pack_history(const T* src, float* words) const noexcept {
         constexpr SizeType kBits = 8 * sizeof(T);
         constexpr SizeType kW    = sizeof(T); // words per group of three
-        const SizeType tot       = m_chan_ring_off[m_nchans];
+        const SizeType tot       = m_nbeams * m_chan_ring_off[m_nchans];
         const SizeType ng        = (tot + 2) / 3;
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
         for (SizeType q = 0; q < ng; ++q) {
@@ -1380,7 +1478,7 @@ private:
         constexpr SizeType kBits = 8 * sizeof(S);
         constexpr SizeType kW    = sizeof(S);
         constexpr uint64_t kMask = (uint64_t{1} << kBits) - 1;
-        const SizeType tot       = m_chan_ring_off[m_nchans];
+        const SizeType tot       = m_nbeams * m_chan_ring_off[m_nchans];
         const SizeType ng        = (tot + 2) / 3;
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
         for (SizeType q = 0; q < ng; ++q) {
@@ -1399,31 +1497,30 @@ private:
     /// Identifies the saved-history layout: everything that sizes or
     /// places the causal rings and the level-F carry ring.
     [[nodiscard]] uint64_t layout_hash() const noexcept {
-        uint64_t h     = 1469598103934665603ULL;
-        const auto mix = [&](uint64_t v) {
-            for (int i = 0; i < 8; ++i) {
-                h = (h ^ ((v >> (8 * i)) & 0xFFU)) * 1099511628211ULL;
-            }
-        };
-        mix(m_nchans);
-        mix(m_level);
-        mix(m_fuse);
-        mix(m_fuse); // historical ring-level slot (keeps saved hashes stable)
-        mix(m_chunk);
-        mix(m_search_from);
-        mix(m_smear ? 1 : 0);
+        BeamLayoutHasher h{1469598103934665603ULL};
+        h.mix_u64(m_nchans);
+        h.mix_u64(m_level);
+        h.mix_u64(m_fuse);
+        h.mix_u64(
+            m_fuse); // historical ring-level slot (keeps saved hashes stable)
+        h.mix_u64(m_chunk);
+        h.mix_u64(m_search_from);
+        h.mix_u64(m_smear ? 1 : 0);
         if (const double cd = m_plan.get_chan_dm(); cd != 0.0) {
-            mix(std::bit_cast<uint64_t>(cd)); // other level-0 boxes
+            h.mix_u64(std::bit_cast<uint64_t>(cd)); // other level-0 boxes
         }
-        mix(m_state_elem);
-        mix(m_ring_f.size());
+        h.mix_u64(m_state_elem);
+        h.mix_u64(m_ring_f_floats);
+        if (m_nbeams > 1) {
+            h.mix_u64(m_nbeams);
+        }
         for (SizeType c = 0; c < m_nchans; ++c) {
-            mix(m_chan_ring_len[c]);
+            h.mix_u64(m_chan_ring_len[c]);
         }
         for (const auto off : m_ring_f_off) {
-            mix(off);
+            h.mix_u64(off);
         }
-        return h;
+        return h.h;
     }
 
     /// Samples back from the current position that any channel reads.
@@ -1478,21 +1575,55 @@ private:
     void run(const Input& in, float* dmt) {
         ensure_ring(in.ring_elem);
         if (in.packed != nullptr && m_smear) {
-            m_prod_u32 = m_prod_u32_by_nbits[in.nbits];
+            const SizeType eff_nb =
+                m_ring_elem >= sizeof(float)
+                    ? SizeType{16}
+                    : std::max<SizeType>(in.nbits, 8 * m_ring_elem);
+            m_prod_u32 = m_prod_u32_by_nbits[eff_nb];
         }
         // Float input holding integers (a filterbank) takes the exact
         // integer running sums of the packed path, at half the stripe
         // bytes; anything else takes double sums.
-        const BlockKind kind = block_kind(in);
-        for (SizeType t0 = 0; t0 < m_nsamps; t0 += m_chunk) {
-            const SizeType n = std::min(m_chunk, m_nsamps - t0);
-            write_ring(in, t0, n);
-            level_k_for<float>(in, kind, n);
-            for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                merge_level<float>(l, n, dmt, t0);
+        const BlockKind kind    = block_kind(in);
+        const SizeType dmt_beam = m_plan.get_dmt_size();
+        const SizeType pos0     = m_stream_pos;
+        const auto run_beam     = [&](SizeType beam, SizeType slot,
+                                      int inner_threads, int scratch_slot) {
+            Input bin = in;
+            if (bin.f32 != nullptr) {
+                bin.f32 += beam * m_nchans * m_nsamps;
             }
-            m_stream_pos += n;
+            if (bin.packed != nullptr) {
+                bin.packed += beam * m_nchans * bin.row_bytes;
+            }
+            if (bin.keep != nullptr) {
+                bin.keep += beam * m_nchans;
+            }
+            float* dmt_b = dmt + (beam * dmt_beam);
+            SizeType pos = pos0;
+            for (SizeType t0 = 0; t0 < m_nsamps; t0 += m_chunk) {
+                const SizeType n = std::min(m_chunk, m_nsamps - t0);
+                write_ring(beam, bin, t0, n, pos, inner_threads, scratch_slot);
+                level_k_for<float>(beam, slot, bin, kind, n, pos, inner_threads,
+                                   scratch_slot);
+                for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
+                    merge_level<float>(slot, l, n, dmt_b, t0, inner_threads);
+                }
+                pos += n;
+            }
+        };
+        const SizeType nc = fdmt_coarse_beams(m_nbeams, m_nthreads);
+        if (nc > 0) {
+#pragma omp parallel for num_threads(m_nthreads) schedule(static)
+            for (SizeType beam = 0; beam < nc; ++beam) {
+                const int tid = omp_get_thread_num();
+                run_beam(beam, static_cast<SizeType>(tid), 1, tid);
+            }
         }
+        for (SizeType beam = nc; beam < m_nbeams; ++beam) {
+            run_beam(beam, 0, m_nthreads, -1);
+        }
+        m_stream_pos = pos0 + m_nsamps;
         end_block(in, kind);
     }
 
@@ -1501,85 +1632,124 @@ private:
     /// box means whatever the ring type; float input (always a float ring)
     /// takes integer sums when exact (BlockKind), else double sums.
     template <typename StateT>
-    void level_k_for(const Input& in, const BlockKind& kind, SizeType n) {
-        if (m_ring_elem == sizeof(float)) {
-            if constexpr (std::is_same_v<StateT, float>) {
-                if (in.packed != nullptr && m_stream_pos >= m_nonpacked_until) {
-                    level_k<float, uint32_t, true, float>(n);
+    void level_k_for(SizeType beam,
+                     SizeType slot,
+                     const Input& in,
+                     const BlockKind& kind,
+                     SizeType n,
+                     SizeType stream_pos,
+                     int inner_threads,
+                     int scratch_slot) {
+        // Integer state means an engine built for packed input, whose ring is
+        // never float.
+        if constexpr (std::is_same_v<StateT, float>) {
+            if (m_ring_elem == sizeof(float)) {
+                if (in.packed != nullptr && stream_pos >= m_nonpacked_until) {
+                    level_k<float, uint32_t, true, float>(
+                        beam, slot, n, stream_pos, inner_threads, scratch_slot);
                 } else if (in.packed == nullptr && kind.int_sums) {
-                    level_k<float, uint32_t, false, float>(n);
+                    level_k<float, uint32_t, false, float>(
+                        beam, slot, n, stream_pos, inner_threads, scratch_slot);
                 } else {
-                    level_k<float, double, false, float>(n);
+                    level_k<float, double, false, float>(
+                        beam, slot, n, stream_pos, inner_threads, scratch_slot);
                 }
-            } else {
-                throw std::logic_error(
-                    "FDMT skew: integer search needs a packed ring");
+                return;
             }
-        } else if (m_ring_elem == 2) {
-            level_k<uint16_t, uint32_t, true, StateT>(n);
+        }
+        if (m_ring_elem == 2) {
+            level_k<uint16_t, uint32_t, true, StateT>(
+                beam, slot, n, stream_pos, inner_threads, scratch_slot);
         } else {
-            level_k<uint8_t, uint32_t, true, StateT>(n);
+            level_k<uint8_t, uint32_t, true, StateT>(
+                beam, slot, n, stream_pos, inner_threads, scratch_slot);
         }
     }
 
     void run_search(const Input& in, FDMTSearchSink& sink) {
         ensure_ring(in.ring_elem);
         if (in.packed != nullptr && m_smear) {
-            m_prod_u32 = m_prod_u32_by_nbits[in.nbits];
+            const SizeType eff_nb =
+                m_ring_elem >= sizeof(float)
+                    ? SizeType{16}
+                    : std::max<SizeType>(in.nbits, 8 * m_ring_elem);
+            m_prod_u32 = m_prod_u32_by_nbits[eff_nb];
         }
-        const BlockKind kind   = block_kind(in);
-        const SizeType ntrials = m_plan.get_dmt_ndms();
-        for (SizeType t0 = 0; t0 < m_nsamps; t0 += m_chunk) {
-            const SizeType n = std::min(m_chunk, m_nsamps - t0);
-            write_ring(in, t0, n);
-            if (!m_search_int) {
-                level_k_for<float>(in, kind, n);
-                for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                    merge_level<float>(l, n, nullptr, 0);
-                    if (l >= m_search_from && l < m_root) {
-                        consume_level(sink, l, n, {.state = half<float>(l)});
-                    }
+        const BlockKind kind = block_kind(in);
+        const SizeType pos0  = m_stream_pos;
+        const auto run_beam  = [&](SizeType beam, SizeType slot,
+                                   int inner_threads, int scratch_slot) {
+            Input bin = in;
+            if (!bin.zero) {
+                if (bin.f32 != nullptr) {
+                    bin.f32 += beam * m_nchans * m_nsamps;
                 }
-                sink.consume(m_root, {.state             = half<float>(m_root),
-                                      .row_stride        = m_chunk,
-                                      .beam_stride       = ntrials * m_chunk,
-                                      .nsamps            = n,
-                                      .sample_begin      = m_stream_pos,
-                                      .materialized_root = true});
-            } else if (m_search_u32) {
-                level_k_for<uint32_t>(in, kind, n);
-                for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                    merge_level<uint32_t>(l, n, nullptr, 0);
-                    if (l >= m_search_from && l < m_root) {
-                        consume_level(sink, l, n,
-                                      {.integer32_state = half<uint32_t>(l)});
-                    }
+                if (bin.packed != nullptr) {
+                    bin.packed += beam * m_nchans * bin.row_bytes;
                 }
-                sink.consume(m_root,
-                             {.row_stride        = m_chunk,
-                              .beam_stride       = ntrials * m_chunk,
-                              .nsamps            = n,
-                              .sample_begin      = m_stream_pos,
-                              .materialized_root = true,
-                              .integer32_state   = half<uint32_t>(m_root)});
-            } else {
-                level_k_for<uint64_t>(in, kind, n);
-                for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
-                    merge_level<uint64_t>(l, n, nullptr, 0);
-                    if (l >= m_search_from && l < m_root) {
-                        consume_level(sink, l, n,
-                                      {.integer_state = half<uint64_t>(l)});
-                    }
+                if (bin.keep != nullptr) {
+                    bin.keep += beam * m_nchans;
                 }
-                sink.consume(m_root, {.row_stride        = m_chunk,
-                                      .beam_stride       = ntrials * m_chunk,
-                                      .nsamps            = n,
-                                      .sample_begin      = m_stream_pos,
-                                      .materialized_root = true,
-                                      .integer_state = half<uint64_t>(m_root)});
             }
-            m_stream_pos += n;
+            SizeType pos = pos0;
+            for (SizeType t0 = 0; t0 < m_nsamps; t0 += m_chunk) {
+                const SizeType n = std::min(m_chunk, m_nsamps - t0);
+                write_ring(beam, bin, t0, n, pos, inner_threads, scratch_slot);
+                const auto step = [&]<typename StateT>() {
+                    auto make_input = [](const StateT* ptr) noexcept {
+                        FDMTSearchInput out{};
+                        if constexpr (std::is_same_v<StateT, float>) {
+                            out.state = ptr;
+                        } else if constexpr (std::is_same_v<StateT, uint32_t>) {
+                            out.integer32_state = ptr;
+                        } else {
+                            out.integer_state = ptr;
+                        }
+                        return out;
+                    };
+                    level_k_for<StateT>(beam, slot, bin, kind, n, pos,
+                                        inner_threads, scratch_slot);
+                    for (SizeType l = m_fuse + 1; l <= m_root; ++l) {
+                        merge_level<StateT>(slot, l, n, nullptr, 0,
+                                            inner_threads);
+                        if (l >= m_search_from && l < m_root) {
+                            consume_level(sink, l, n, pos, beam, scratch_slot,
+                                          make_input(half<StateT>(l, slot)));
+                        }
+                    }
+                    auto root_in       = make_input(half<StateT>(m_root, slot));
+                    root_in.row_stride = m_chunk;
+                    root_in.beam_stride       = 0;
+                    root_in.nsamps            = n;
+                    root_in.sample_begin      = pos;
+                    root_in.materialized_root = true;
+                    root_in.beam_begin        = beam;
+                    root_in.beam_count        = 1;
+                    root_in.scratch_slot      = scratch_slot;
+                    sink.consume(m_root, root_in);
+                };
+                if (!m_search_int) {
+                    step.template operator()<float>();
+                } else if (m_search_u32) {
+                    step.template operator()<uint32_t>();
+                } else {
+                    step.template operator()<uint64_t>();
+                }
+                pos += n;
+            }
+        };
+        const SizeType nc = fdmt_coarse_beams(m_nbeams, m_nthreads);
+        if (nc > 0) {
+#pragma omp parallel for num_threads(m_nthreads) schedule(static)
+            for (SizeType beam = 0; beam < nc; ++beam) {
+                const int tid = omp_get_thread_num();
+                run_beam(beam, static_cast<SizeType>(tid), 1, tid);
+            }
         }
+        for (SizeType beam = nc; beam < m_nbeams; ++beam) {
+            run_beam(beam, 0, m_nthreads, -1);
+        }
+        m_stream_pos = pos0 + m_nsamps;
         end_block(in, kind);
     }
 
@@ -1588,13 +1758,20 @@ private:
     void consume_level(FDMTSearchSink& sink,
                        SizeType l,
                        SizeType n,
+                       SizeType stream_pos,
+                       SizeType beam,
+                       int scratch_slot,
                        FDMTSearchInput in) {
         in.row_stride        = m_chunk;
+        in.beam_stride       = 0;
         in.nsamps            = n;
-        in.sample_begin      = m_stream_pos;
+        in.sample_begin      = stream_pos;
         in.materialized_root = true;
+        in.beam_begin        = beam;
+        in.beam_count        = 1;
         in.row_offset        = m_emit_off[l].data();
         in.row_lag           = m_emit_lag[l].data();
+        in.scratch_slot      = scratch_slot;
         sink.consume(l, in);
     }
 
@@ -1621,7 +1798,7 @@ private:
         bool ok_int       = true;
         bool ok_u16       = true;
         if (n_valid >= m_nsamps) {
-            const SizeType n = m_nchans * m_nsamps;
+            const SizeType n = m_nbeams * m_nchans * m_nsamps;
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)              \
     reduction(&& : ok_int) reduction(&& : ok_u16)
             for (SizeType i = 0; i < n; ++i) {
@@ -1633,9 +1810,10 @@ private:
             }
             return {.signed_int = ok_int, .unsigned_u16 = ok_u16};
         }
+        const SizeType total_rows = m_nbeams * m_nchans;
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)              \
     reduction(&& : ok_int) reduction(&& : ok_u16)
-        for (SizeType c = 0; c < m_nchans; ++c) {
+        for (SizeType c = 0; c < total_rows; ++c) {
             const float* row = wf + (c * m_nsamps);
             bool row_int     = true;
             bool row_u16     = true;
@@ -1653,24 +1831,29 @@ private:
     }
 
     template <typename StateT = float>
-    [[nodiscard]] StateT* half(SizeType l) noexcept {
+    [[nodiscard]] StateT* half(SizeType l, SizeType slot = 0) noexcept {
         return reinterpret_cast<StateT*>(m_state.data()) +
+               (slot * (m_half0_len + m_half1_len)) +
                ((l % 2 == 0) ? 0 : m_half0_len);
     }
 
     /// Writes samples [t0, t0 + n) of every channel at stream times
-    /// [m_stream_pos, m_stream_pos + n) of its causal ring; samples at or
+    /// [stream_pos, stream_pos + n) of its causal ring; samples at or
     /// after in.n_valid (short-tail padding) are zero-filled without reading
     /// the caller's padding.
     /// The input is converted to the ring's sample type, which is never
     /// narrower than the input's (ensure_ring()).
-    void write_ring(const Input& in, SizeType t0, SizeType n) {
+    void write_ring(SizeType beam,
+                    const Input& in,
+                    SizeType t0,
+                    SizeType n,
+                    SizeType stream_pos,
+                    int inner_threads,
+                    int scratch_slot) {
         ring_dispatch(m_ring_elem, [&](auto tag) {
-            using T = decltype(tag);
-            if (in.f32 == nullptr && n * sizeof(T) > m_thread_scratch_bytes) {
-                throw std::logic_error("FDMT skew: unpack scratch too small");
-            }
-            auto* ring = reinterpret_cast<T*>(m_ring.data());
+            using T    = decltype(tag);
+            auto* ring = reinterpret_cast<T*>(m_ring.data()) +
+                         (beam * m_chan_ring_off[m_nchans]);
             const SizeType valid =
                 t0 < in.n_valid ? std::min(n, in.n_valid - t0) : SizeType{0};
             const auto zero_span = [](T* dst, SizeType W, SizeType pos,
@@ -1681,37 +1864,71 @@ private:
             };
             if (in.zero || valid == 0) {
                 // The bytes of a copied zero block (float +0.0, code 0).
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
+#pragma omp parallel for if (inner_threads > 1) num_threads(inner_threads)     \
+    schedule(static)
                 for (SizeType c = 0; c < m_nchans; ++c) {
                     const SizeType W = m_chan_ring_len[c];
-                    zero_span(ring + m_chan_ring_off[c], W, m_stream_pos % W,
-                              n);
+                    zero_span(ring + m_chan_ring_off[c], W, stream_pos % W, n);
                 }
                 return;
             }
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
+#pragma omp parallel for if (inner_threads > 1) num_threads(inner_threads)     \
+    schedule(static)
             for (SizeType c = 0; c < m_nchans; ++c) {
-                const SizeType W   = m_chan_ring_len[c];
-                const SizeType pos = m_stream_pos % W;
-                T* dst             = ring + m_chan_ring_off[c];
-                const T* src       = nullptr;
+                const SizeType W     = m_chan_ring_len[c];
+                const SizeType pos   = stream_pos % W;
+                T* dst               = ring + m_chan_ring_off[c];
+                const SizeType first = std::min(valid, W - pos);
+                const uint8_t k =
+                    (in.keep != nullptr) ? in.keep[c] : uint8_t{1};
+                if (k == 0) {
+                    zero_span(dst, W, pos, n);
+                    continue;
+                }
+                if (k == 2) {
+                    const auto v = static_cast<T>(in.fill);
+                    std::fill_n(dst + pos, first, v);
+                    std::fill_n(dst, valid - first, v);
+                    if (valid < n) {
+                        zero_span(dst, W, (pos + valid) % W, n - valid);
+                    }
+                    continue;
+                }
                 if (in.f32 != nullptr) {
                     if constexpr (std::is_same_v<T, float>) {
-                        src = in.f32 + (c * m_nsamps) + t0;
+                        const T* src = in.f32 + (c * m_nsamps) + t0;
+                        std::memcpy(dst + pos, src, first * sizeof(T));
+                        std::memcpy(dst, src + first,
+                                    (valid - first) * sizeof(T));
                     }
                 } else {
-                    auto* tid_scratch = reinterpret_cast<T*>(
-                        m_scratch.data() +
-                        (static_cast<SizeType>(omp_get_thread_num()) *
-                         m_thread_scratch_bytes));
-                    bit_pack_utils::unpack_row(in.packed + (c * in.row_bytes) +
-                                                   ((t0 * in.nbits) / 8),
-                                               in.nbits, valid, tid_scratch);
-                    src = tid_scratch;
+                    const uint8_t* prow =
+                        in.packed + (c * in.row_bytes) + ((t0 * in.nbits) / 8);
+                    if (first == valid) {
+                        // Contiguous span: unpack directly into the ring.
+                        bit_pack_utils::unpack_row(prow, in.nbits, valid,
+                                                   dst + pos);
+                    } else if (((first * in.nbits) & 7U) == 0U) {
+                        // Byte-aligned wrap: unpack both halves directly.
+                        bit_pack_utils::unpack_row(prow, in.nbits, first,
+                                                   dst + pos);
+                        bit_pack_utils::unpack_row(
+                            prow + ((first * in.nbits) / 8), in.nbits,
+                            valid - first, dst);
+                    } else {
+                        const auto tid =
+                            scratch_slot >= 0
+                                ? static_cast<SizeType>(scratch_slot)
+                                : static_cast<SizeType>(omp_get_thread_num());
+                        auto* tid_scratch = reinterpret_cast<T*>(
+                            m_scratch.data() + (tid * m_thread_scratch_bytes));
+                        bit_pack_utils::unpack_row(prow, in.nbits, valid,
+                                                   tid_scratch);
+                        std::memcpy(dst + pos, tid_scratch, first * sizeof(T));
+                        std::memcpy(dst, tid_scratch + first,
+                                    (valid - first) * sizeof(T));
+                    }
                 }
-                const SizeType first = std::min(valid, W - pos);
-                std::memcpy(dst + pos, src, first * sizeof(T));
-                std::memcpy(dst, src + first, (valid - first) * sizeof(T));
                 if (valid < n) {
                     zero_span(dst, W, (pos + valid) % W, n - valid);
                 }
@@ -1726,11 +1943,19 @@ private:
               typename AccT,
               bool Packed,
               typename StateT = float>
-    void level_k(SizeType n) {
-        StateT* out_f    = half<StateT>(m_fuse);
-        StateT* rings_f  = reinterpret_cast<StateT*>(m_ring_f.data());
-        const int64_t T  = static_cast<int64_t>(m_stream_pos);
-        const bool fused = (m_fuse > m_level);
+    void level_k(SizeType beam,
+                 SizeType slot,
+                 SizeType n,
+                 SizeType stream_pos,
+                 int inner_threads,
+                 int scratch_slot) {
+        StateT* out_f   = half<StateT>(m_fuse, slot);
+        StateT* rings_f = reinterpret_cast<StateT*>(m_ring_f.data() +
+                                                    (beam * m_ring_f_floats));
+        const auto* ring_b = reinterpret_cast<const RingT*>(m_ring.data()) +
+                             (beam * m_chan_ring_off[m_nchans]);
+        const int64_t T    = static_cast<int64_t>(stream_pos);
+        const bool fused   = (m_fuse > m_level);
 
         const auto build_stripes = [&](SizeType s, AccT* P) {
             const auto& sub = m_subs[s];
@@ -1742,9 +1967,8 @@ private:
                 const int64_t rch     = m_chan_reach[c];
                 const int64_t j_limit = rch + static_cast<int64_t>(n);
                 const SizeType W      = m_chan_ring_len[c];
-                const auto* x  = reinterpret_cast<const RingT*>(m_ring.data()) +
-                                 m_chan_ring_off[c];
-                const auto& sp = sub.spans[static_cast<SizeType>(ci)];
+                const auto* x         = ring_b + m_chan_ring_off[c];
+                const auto& sp        = sub.spans[static_cast<SizeType>(ci)];
                 if (sp.len == 0 || sp.j0 >= j_limit) {
                     continue;
                 }
@@ -1967,13 +2191,15 @@ private:
         };
 
         if (m_shared_group) {
-            StateT* idle_half = half<StateT>(m_fuse + 1);
-#pragma omp parallel num_threads(m_nthreads)
+            StateT* idle_half = half<StateT>(m_fuse + 1, slot);
+#pragma omp parallel if (inner_threads > 1) num_threads(inner_threads)
             {
+                const auto tid =
+                    scratch_slot >= 0
+                        ? static_cast<SizeType>(scratch_slot)
+                        : static_cast<SizeType>(omp_get_thread_num());
                 auto* P = reinterpret_cast<AccT*>(
-                    m_scratch.data() +
-                    (static_cast<SizeType>(omp_get_thread_num()) *
-                     m_thread_scratch_bytes));
+                    m_scratch.data() + (tid * m_thread_scratch_bytes));
                 for (const auto& batch : m_group_batches) {
                     StateT* grp_a         = batch.a_in_out_tail
                                                 ? (out_f + batch.a_off)
@@ -2034,18 +2260,23 @@ private:
                 }
             }
         } else {
-#pragma omp parallel for num_threads(m_nthreads) schedule(dynamic, 1)
+#pragma omp parallel for if (inner_threads > 1) num_threads(inner_threads)     \
+    schedule(dynamic, 1)
             for (SizeType g = 0; g < m_groups.size(); ++g) {
                 const auto& fg = m_groups[g];
-                const auto tid = static_cast<SizeType>(omp_get_thread_num());
+                const auto tid =
+                    scratch_slot >= 0
+                        ? static_cast<SizeType>(scratch_slot)
+                        : static_cast<SizeType>(omp_get_thread_num());
                 std::byte* scratch =
                     m_scratch.data() + (tid * m_thread_scratch_bytes);
-                auto* P = reinterpret_cast<AccT*>(scratch);
+                auto* P                 = reinterpret_cast<AccT*>(scratch);
+                const SizeType idle_idx = inner_threads > 1 ? tid : SizeType{0};
                 std::byte* grp_base =
                     m_group_in_idle
                         ? (reinterpret_cast<std::byte*>(
-                               half<StateT>(m_fuse + 1)) +
-                           (tid * (m_group_a_bytes + m_group_b_bytes)))
+                               half<StateT>(m_fuse + 1, slot)) +
+                           (idle_idx * (m_group_a_bytes + m_group_b_bytes)))
                         : (scratch + m_stripe_bytes);
                 auto* grp_a = reinterpret_cast<StateT*>(grp_base);
                 auto* grp_b =
@@ -2195,7 +2426,14 @@ private:
                 }
             }
         } else {
-            const float unit = m_int_unit;
+            const float unit   = m_int_unit;
+            const auto store32 = [&](uint32_t v) -> StateT {
+                if constexpr (std::is_integral_v<StateT>) {
+                    return static_cast<StateT>(v);
+                } else {
+                    return static_cast<float>(v) * unit;
+                }
+            };
             const auto store = [&](uint64_t v) -> StateT {
                 if constexpr (std::is_integral_v<StateT>) {
                     return static_cast<StateT>(v);
@@ -2210,6 +2448,48 @@ private:
                 const AccT* pb0 = P + static_cast<SizeType>(lf0.b);
                 const AccT* pa1 = P + static_cast<SizeType>(lf1.a);
                 const AccT* pb1 = P + static_cast<SizeType>(lf1.b);
+                if (m_prod_u32) {
+                    if (m_smear) {
+                        const FDMTBoxRound r0 =
+                            m_box_round[static_cast<SizeType>(lf0.s)];
+                        const FDMTBoxRound r1 =
+                            m_box_round[static_cast<SizeType>(lf1.s)];
+                        if constexpr (std::is_integral_v<StateT>) {
+                            const uint32_t m0 = r0.mul;
+                            const uint32_t m1 = r1.mul;
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                const auto s1 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                                out[i] = store32((s0 * m0) + (s1 * m1));
+                            }
+                        } else {
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                const auto s1 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                                out[i] =
+                                    store32(box_round_apply<uint32_t>(s0, r0) +
+                                            box_round_apply<uint32_t>(s1, r1));
+                            }
+                        }
+                    } else {
+#pragma omp simd
+                        for (SizeType i = 0; i < len; ++i) {
+                            const uint32_t v =
+                                static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i])) +
+                                static_cast<uint32_t>(
+                                    static_cast<AccT>(pa1[i] - pb1[i]));
+                            out[i] = store32(v);
+                        }
+                    }
+                    return;
+                }
                 if (m_smear) {
                     const FDMTBoxRound r0 =
                         m_box_round[static_cast<SizeType>(lf0.s)];
@@ -2242,6 +2522,37 @@ private:
                 const Leaf& lf0 = leaves[0];
                 const AccT* pa0 = P + static_cast<SizeType>(lf0.a);
                 const AccT* pb0 = P + static_cast<SizeType>(lf0.b);
+                if (m_prod_u32) {
+                    if (m_smear) {
+                        const FDMTBoxRound r0 =
+                            m_box_round[static_cast<SizeType>(lf0.s)];
+                        if constexpr (std::is_integral_v<StateT>) {
+                            const uint32_t m0 = r0.mul;
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                out[i] = store32(s0 * m0);
+                            }
+                        } else {
+#pragma omp simd
+                            for (SizeType i = 0; i < len; ++i) {
+                                const auto s0 = static_cast<uint32_t>(
+                                    static_cast<AccT>(pa0[i] - pb0[i]));
+                                out[i] =
+                                    store32(box_round_apply<uint32_t>(s0, r0));
+                            }
+                        }
+                    } else {
+#pragma omp simd
+                        for (SizeType i = 0; i < len; ++i) {
+                            const auto v = static_cast<uint32_t>(
+                                static_cast<AccT>(pa0[i] - pb0[i]));
+                            out[i] = store32(v);
+                        }
+                    }
+                    return;
+                }
                 if (m_smear) {
                     const FDMTBoxRound r0 =
                         m_box_round[static_cast<SizeType>(lf0.s)];
@@ -2377,14 +2688,19 @@ private:
     }
 
     template <typename StateT = float>
-    void merge_level(SizeType l, SizeType n, StateT* dmt, SizeType t0) {
-        const StateT* in      = half<StateT>(l - 1);
+    void merge_level(SizeType slot,
+                     SizeType l,
+                     SizeType n,
+                     StateT* dmt,
+                     SizeType t0,
+                     int inner_threads) {
+        const StateT* in      = half<StateT>(l - 1, slot);
         const bool is_root    = (l == m_root);
         const bool search_out = (is_root && dmt == nullptr);
         StateT* out_half =
-            (is_root && dmt != nullptr) ? dmt + t0 : half<StateT>(l);
+            (is_root && dmt != nullptr) ? dmt + t0 : half<StateT>(l, slot);
         const auto& ops = m_ops[l];
-#pragma omp parallel num_threads(m_nthreads)
+#pragma omp parallel if (inner_threads > 1) num_threads(inner_threads)
         {
 #pragma omp for schedule(static) nowait
             for (SizeType k = 0; k < ops.size(); ++k) {
@@ -2418,6 +2734,9 @@ private:
     const plans::FDMTPlan& m_plan;
     bool m_smear;
     int m_nthreads;
+    SizeType m_nbeams{1};
+    bool m_coarse_beams{false};
+    SizeType m_state_slots{1};
     SizeType m_fuse;
     SizeType m_level;
     SizeType m_root;
@@ -2456,7 +2775,7 @@ private:
     std::vector<std::vector<SizeType>> m_row_off; ///< per level, per row
     std::vector<SizeType> m_level_len;
     std::vector<SizeType> m_ring_f_off;
-    std::vector<float> m_ring_f;
+    FDMTLargeArray<float> m_ring_f;
     SizeType m_ring_f_floats{0}; ///< m_ring_f's planned size
     std::vector<std::vector<Op>> m_ops;
 
@@ -2478,6 +2797,8 @@ private:
     SizeType m_thread_scratch_bytes{0};
     SizeType m_stream_pos{0};
     SizeType m_valid_nsamps{std::numeric_limits<SizeType>::max()};
+    const uint8_t* m_search_keep{nullptr};
+    float m_search_fill{0.0F};
     Memory m_mem;
     bool m_allocated{false};
 };

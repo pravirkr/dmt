@@ -61,10 +61,17 @@ bool skip_if_over_device_budget(benchmark::State& state,
     const double budget = memory_budget_bytes();
     const double usable = 0.9 * static_cast<double>(free_bytes);
     if (need.engine > budget) {
-        state.SkipWithError(fmt::format(
-            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB budget "
-            "(DMT_BENCH_MAX_GB)",
-            need.engine / 1.0737e9, budget / 1.0737e9));
+        if (need.engine >= std::numeric_limits<double>::max() * 0.5) {
+            state.SkipWithError(fmt::format(
+                "skipped: no configuration fits the {:.1f} GiB budget "
+                "(DMT_BENCH_MAX_GB)",
+                budget / 1.0737e9));
+        } else {
+            state.SkipWithError(fmt::format(
+                "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB "
+                "budget (DMT_BENCH_MAX_GB)",
+                need.engine / 1.0737e9, budget / 1.0737e9));
+        }
         return true;
     }
     if (need.engine + need.arrays > usable) {
@@ -156,7 +163,8 @@ void bench_ddmt_cuda(benchmark::State& state, Point p) {
         return;
     }
     const auto dms = dm_grid(p);
-    Engine ddmt(kFMin, kFMax, kNchans, kTsamp, dms, bench_gpu_exec(), p.nbits);
+    Engine ddmt(kFMin, kFMax, kNchans, kTsamp, dms, bench_gpu_exec(), p.nbits,
+                {}, 1, std::nullopt, engine_budget());
     const auto ndms = dms.size();
     if (p.nbits == 32) {
         const auto host = make_float_input(kNchans * p.nsamps);
@@ -199,7 +207,8 @@ void bench_ddmt_fft_cuda(benchmark::State& state, Point p) {
         const auto dms = dm_grid(p);
         DDMTFFT eng(kFMin, kFMax, kNchans, kTsamp, std::span<const float>(dms),
                     bench_gpu_exec(), p.nbits, {}, 1,
-                    DDMTFFTOptions{.method = DDMTFFTMethod::kNUFFT});
+                    DDMTFFTOptions{.method           = DDMTFFTMethod::kNUFFT,
+                                   .max_memory_bytes = engine_budget()});
         const auto ndms   = dms.size();
         const auto n_warm = ndms * p.nsamps;
         const bool packed = p.nbits != 32;

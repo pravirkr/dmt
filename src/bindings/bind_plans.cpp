@@ -1,5 +1,6 @@
+#include <algorithm>
+#include <cstring>
 #include <optional>
-#include <span>
 #include <string_view>
 #include <vector>
 
@@ -263,6 +264,13 @@ void bind_plans(py::module_& mod) {
             "point (none). Empty (0, 3) when chan_dm == 0.")
         .def_property_readonly("max_fuse_levels",
                                &FDMTPlan::get_max_fuse_levels)
+        .def_property_readonly(
+            "memory_usage",
+            [](const FDMTPlan& plan) {
+                return plan.get_container().get_memory_usage();
+            },
+            "Host memory held by this plan's coordinate and grid tables, in "
+            "bytes.")
         .def_property_readonly("container", &FDMTPlan::get_container)
         .def_property_readonly(
             "dt_grid_final",
@@ -715,13 +723,7 @@ void bind_plans(py::module_& mod) {
         .def(
             "__eq__",
             [](const plans::CohFDMTMemoryUsage& a,
-               const plans::CohFDMTMemoryUsage& b) {
-                return a.spectrum == b.spectrum && a.waterfall == b.waterfall &&
-                       a.fdmt == b.fdmt && a.workspace == b.workspace &&
-                       a.output == b.output && a.pinned == b.pinned &&
-                       a.host_pinned == b.host_pinned &&
-                       a.host_staging == b.host_staging;
-            },
+               const plans::CohFDMTMemoryUsage& b) { return a == b; },
             py::is_operator())
         .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
             return fmt::format(
@@ -883,6 +885,29 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("nchans", &DDMTPlan::get_nchans)
         .def_property_readonly("tsamp", &DDMTPlan::get_tsamp)
         .def_property_readonly("nbits", &DDMTPlan::get_nbits)
+        .def_property_readonly(
+            "max_delay", &DDMTPlan::get_max_delay,
+            "Largest integer sample delay across all (DM, channel) pairs "
+            "(streaming warm-up length; independent of kill_mask).")
+        .def("delay", &DDMTPlan::delay, "idm"_a, "chan"_a,
+             "Integer sample delay for trial index ``idm`` and channel "
+             "``chan``.")
+        .def_property_readonly(
+            "delay_table",
+            [](const DDMTPlan& plan) {
+                const auto ndm    = plan.get_container().dm_arr.size();
+                const auto nchans = plan.get_nchans();
+                auto table        = plan.compute_delay_table();
+                py::array_t<SizeType> arr({static_cast<py::ssize_t>(ndm),
+                                           static_cast<py::ssize_t>(nchans)});
+                if (!table.empty()) {
+                    std::memcpy(arr.mutable_data(), table.data(),
+                                table.size() * sizeof(SizeType));
+                }
+                return arr;
+            },
+            "On-demand 2-D uint64 delay table of shape ``(ndm, nchans)``. "
+            "Computed on access; engines do not store this table on host.")
         .def_property_readonly(
             "dm_arr",
             [](const DDMTPlan& plan) { return as_pyarray(plan.get_dm_arr()); })

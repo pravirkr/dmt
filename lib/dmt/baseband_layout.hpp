@@ -5,19 +5,55 @@
 
 #include <array>
 #include <bit>
+#include <complex>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
-#include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
 
+#include "dmt/common/backend.hpp"
 #include "dmt/common/baseband.hpp"
 #include "dmt/common/types.hpp"
 
 namespace dmt::utils {
+
+template <typename DataType>
+[[nodiscard]] inline std::span<const uint8_t>
+as_baseband_bytes(std::span<const DataType> s) noexcept {
+    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
+}
+
+template <typename DataType>
+[[nodiscard]] inline DeviceSpan<const uint8_t>
+as_baseband_bytes(DeviceSpan<const DataType> s, std::string_view who) {
+    if (s.count > std::numeric_limits<SizeType>::max() / sizeof(DataType)) {
+        throw std::invalid_argument(
+            fmt::format("{}: device span byte length overflows SizeType", who));
+    }
+    DeviceSpan<const uint8_t> out;
+    out.handle      = s.handle;
+    out.byte_offset = s.byte_offset;
+    out.count       = s.count * sizeof(DataType);
+    out.device      = s.device;
+    return out;
+}
+
+template <typename DataType>
+inline void check_baseband_input_type(const BasebandFormat& format,
+                                      std::string_view who) {
+    constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
+    const bool want_float   = format.nbits == 32;
+    if (kIsFloat != want_float) {
+        throw std::invalid_argument(fmt::format(
+            "{}: BasebandFormat nbits={} takes {} input", who, format.nbits,
+            want_float ? "std::complex<float>" : "byte (char, int8, uint8)"));
+    }
+}
 
 /// Axes of a baseband block.
 enum class BasebandAxis : uint8_t { kPol = 0, kRI = 1, kTime = 2, kFreq = 3 };

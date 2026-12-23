@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include <fmt/format.h>
@@ -12,7 +15,6 @@
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_utils.cuh"
 #include "dmt/logging.hpp"
-#include "dmt/planned_vector.hpp"
 
 namespace dmt::utils {
 
@@ -37,24 +39,23 @@ void check_extent(SizeType count, SizeType stride, const char* what) {
 
 } // namespace
 
-// The plan is made at construction (it gives the exact work-area size);
-// inside a planned::DeferScope the work area itself is allocated only when
-// the scope's list is materialised.
-class CUFFTManager::Impl : public planned::PlannedBase {
+class CUFFTManager::Impl {
 public:
     Impl(FFTKind kind,
          SizeType length,
          SizeType howmany,
          int device_id,
-         SizeType real_dist   = 0,
-         SizeType freq_dist   = 0,
-         SizeType real_stride = 1,
-         SizeType freq_stride = 1)
+         SizeType real_dist      = 0,
+         SizeType freq_dist      = 0,
+         SizeType real_stride    = 1,
+         SizeType freq_stride    = 1,
+         bool external_workspace = false)
         : m_kind(kind),
           m_length(length),
           m_howmany(howmany),
           m_n_complex(is_real(kind) ? (length / 2) + 1 : length),
-          m_device_id(device_id) {
+          m_device_id(device_id),
+          m_external_workspace(external_workspace) {
         if (length == 0 || howmany == 0) {
             throw std::invalid_argument(
                 "CUFFTManager: length and howmany must be positive");
@@ -90,11 +91,7 @@ public:
                        m_workspace_size);
     }
 
-    ~Impl() override {
-        if (m_list != nullptr) {
-            m_list->replace(this, nullptr);
-            m_list = nullptr;
-        }
+    ~Impl() {
         const gpu_utils::ScopedDevice dev(m_device_id,
                                           gpu_utils::ScopedDevice::kNoThrow);
         if (m_has_plan) {
@@ -114,6 +111,12 @@ public:
 
     void execute(cuda::std::span<ComplexTypeGPU> data,
                  cudaStream_t stream) const {
+        execute_c2c(data, m_kind == FFTKind::kC2CBackward, stream);
+    }
+
+    void execute_c2c(cuda::std::span<ComplexTypeGPU> data,
+                     bool inverse,
+                     cudaStream_t stream) const {
         if (m_kind != FFTKind::kC2CForward && m_kind != FFTKind::kC2CBackward) {
             throw std::logic_error(
                 "CUFFTManager: execute(complex) requires a C2C plan");
@@ -127,9 +130,8 @@ public:
         const gpu_utils::ScopedDevice dev(m_device_id);
         gpu_utils::check_gpu_call(cufftSetStream(m_plan, stream),
                                   "CUFFTManager: cufftSetStream");
-        auto* ptr = reinterpret_cast<cufftComplex*>(data.data());
-        const int direction =
-            m_kind == FFTKind::kC2CForward ? CUFFT_FORWARD : CUFFT_INVERSE;
+        auto* ptr           = reinterpret_cast<cufftComplex*>(data.data());
+        const int direction = inverse ? CUFFT_INVERSE : CUFFT_FORWARD;
         gpu_utils::check_gpu_call(cufftExecC2C(m_plan, ptr, ptr, direction),
                                   "CUFFTManager: cufftExecC2C");
     }
@@ -207,13 +209,8 @@ private:
             cufftMakePlanMany64(m_plan, 1, &n, inembed, istr, idist, onembed,
                                 ostr, odist, type, howmany, &m_workspace_size),
             "CUFFTManager: cufftMakePlanMany64");
-        if (m_workspace_size > 0) {
-            if (auto* list = planned::active_pending(); list != nullptr) {
-                m_list = list;
-                list->add(this);
-            } else {
-                allocate_workspace();
-            }
+        if (m_workspace_size > 0 && !m_external_workspace) {
+            allocate_workspace();
         }
     }
 
@@ -227,11 +224,19 @@ private:
     }
 
 public:
-    void materialize() override {
-        m_list = nullptr;
-        allocate_workspace();
+    void set_work_area(void* ptr, SizeType bytes) {
+        if (m_workspace_size == 0) {
+            return;
+        }
+        if (ptr == nullptr || bytes < m_workspace_size) {
+            throw std::invalid_argument(fmt::format(
+                "CUFFTManager::set_work_area: need {} bytes, got {}",
+                m_workspace_size, bytes));
+        }
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        gpu_utils::check_gpu_call(cufftSetWorkArea(m_plan, ptr),
+                                  "CUFFTManager: cufftSetWorkArea");
     }
-    void detach() noexcept override { m_list = nullptr; }
 
 private:
     static cufftType real_type(FFTKind kind) {
@@ -262,18 +267,20 @@ private:
     SizeType m_real_stride{1};
     SizeType m_freq_stride{1};
     int m_device_id;
+    bool m_external_workspace{false};
     cufftHandle m_plan{0};
     bool m_has_plan{false};
     void* m_workspace{nullptr};
     size_t m_workspace_size{0};
-    planned::PendingList* m_list{nullptr};
 };
 
 CUFFTManager::CUFFTManager(FFTKind kind,
                            SizeType length,
                            SizeType howmany,
-                           int device_id)
-    : m_impl(std::make_unique<Impl>(kind, length, howmany, device_id)) {}
+                           int device_id,
+                           bool external_workspace)
+    : m_impl(std::make_unique<Impl>(
+          kind, length, howmany, device_id, 0, 0, 1, 1, external_workspace)) {}
 CUFFTManager::CUFFTManager(FFTKind kind,
                            SizeType length,
                            SizeType howmany,
@@ -281,7 +288,8 @@ CUFFTManager::CUFFTManager(FFTKind kind,
                            SizeType real_dist,
                            SizeType freq_dist,
                            SizeType real_stride,
-                           SizeType freq_stride)
+                           SizeType freq_stride,
+                           bool external_workspace)
     : m_impl(std::make_unique<Impl>(kind,
                                     length,
                                     howmany,
@@ -289,9 +297,42 @@ CUFFTManager::CUFFTManager(FFTKind kind,
                                     real_dist,
                                     freq_dist,
                                     real_stride,
-                                    freq_stride)) {}
+                                    freq_stride,
+                                    external_workspace)) {}
 SizeType CUFFTManager::workspace_bytes() const noexcept {
     return m_impl->workspace_bytes();
+}
+SizeType CUFFTManager::query_workspace_bytes(FFTKind kind,
+                                             SizeType length,
+                                             SizeType howmany,
+                                             int device_id) {
+    if (length == 0 || howmany == 0) {
+        return 0;
+    }
+    using Key = std::tuple<int, int, SizeType, SizeType>;
+    static std::mutex cache_mu;
+    static std::map<Key, SizeType> cache;
+    const Key key{device_id, static_cast<int>(kind), length, howmany};
+    {
+        const std::lock_guard<std::mutex> lock(cache_mu);
+        if (const auto it = cache.find(key); it != cache.end()) {
+            return it->second;
+        }
+    }
+    const CUFFTManager probe(kind, length, howmany, device_id,
+                             /*external_workspace=*/true);
+    const SizeType bytes = probe.workspace_bytes();
+    {
+        const std::lock_guard<std::mutex> lock(cache_mu);
+        if (cache.size() >= 4096) {
+            cache.clear();
+        }
+        cache[key] = bytes;
+    }
+    return bytes;
+}
+void CUFFTManager::set_work_area(void* ptr, SizeType bytes) {
+    m_impl->set_work_area(ptr, bytes);
 }
 CUFFTManager::~CUFFTManager()                                        = default;
 CUFFTManager::CUFFTManager(CUFFTManager&& other) noexcept            = default;
@@ -300,6 +341,11 @@ CUFFTManager& CUFFTManager::operator=(CUFFTManager&& other) noexcept = default;
 void CUFFTManager::execute(cuda::std::span<ComplexTypeGPU> data,
                            cudaStream_t stream) const {
     m_impl->execute(data, stream);
+}
+void CUFFTManager::execute_c2c(cuda::std::span<ComplexTypeGPU> data,
+                               bool inverse,
+                               cudaStream_t stream) const {
+    m_impl->execute_c2c(data, inverse, stream);
 }
 void CUFFTManager::execute(cuda::std::span<float> real,
                            cuda::std::span<ComplexTypeGPU> freq,

@@ -21,6 +21,7 @@
 #include "dmt/fdmt_int_tree.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
+#include "test_helpers.hpp"
 
 namespace {
 
@@ -254,7 +255,7 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
         REQUIRE_FALSE(
             algorithms::detail::int_search_fits_u32(u64_plan, true, 16));
         // The GPU kKeepBrightest uint64-carry plan of
-        // fdmt_boxcar_overflow_t.cpp (B43) does not fit uint32_t either.
+        // fdmt_boxcar_overflow_t.cpp does not fit uint32_t either.
         const plans::FDMTPlan overflow_plan(
             700.0F, 1200.0F, 8, 1024, 0.001F,
             std::vector<IndexType>{0, 32, 16384});
@@ -517,5 +518,47 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
         REQUIRE_FALSE(fused.candidates.empty());
         require_bit_exact(fused,
                           run_packed_fused(u64_plan, cfg, blocks, 1, 0, 0));
+    }
+}
+
+TEST_CASE("FDMTBoxcar Kadane float gate recovers after NaN in last tile",
+          "[fdmt_boxcar][kadane][cpu]") {
+    const plans::FDMTPlan plan(1200.0F, 1500.0F, 16, 256, 0.001F, 16, 0, 1,
+                               "valid", 0);
+    auto cfg        = make_cfg(8, 1.0F, 5.0F);
+    cfg.noise_sigma = 1.0F;
+
+    SECTION("NaN in last tile before sample carry recovers in next block") {
+        std::vector<std::vector<float>> blocks(
+            2, std::vector<float>(plan.get_nchans() * plan.get_nsamps(), 0.0F));
+        // Sample 220 lies in the last 64-sample gate tile [192, 256) and
+        // outside the 7-sample prefix lookback carry [249, 256).
+        for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+            test::set_float_bits(blocks[0][(c * plan.get_nsamps()) + 220],
+                                 0x7FC00000U);
+            blocks[1][(c * plan.get_nsamps()) + 120] = 6.0F;
+        }
+        const auto rk =
+            run_float(plan, cfg, BoxcarScreenMode::kKadane, blocks, 1);
+        const auto rp =
+            run_float(plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
+        REQUIRE_FALSE(rk.candidates.empty());
+        require_bit_exact(rk, rp);
+    }
+
+    SECTION("NaN in last sample carry recovers after carry clears") {
+        std::vector<std::vector<float>> blocks(
+            3, std::vector<float>(plan.get_nchans() * plan.get_nsamps(), 0.0F));
+        for (SizeType c = 0; c < plan.get_nchans(); ++c) {
+            test::set_float_bits(blocks[0][(c * plan.get_nsamps()) + 254],
+                                 0x7FC00000U);
+            blocks[2][(c * plan.get_nsamps()) + 120] = 6.0F;
+        }
+        const auto rk =
+            run_float(plan, cfg, BoxcarScreenMode::kKadane, blocks, 1);
+        const auto rp =
+            run_float(plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
+        REQUIRE_FALSE(rk.candidates.empty());
+        require_bit_exact(rk, rp);
     }
 }

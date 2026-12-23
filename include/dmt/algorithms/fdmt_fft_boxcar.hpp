@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "dmt/algorithms/fdmt_boxcar.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/candidate.hpp"
 
@@ -23,10 +27,9 @@ namespace dmt::algorithms {
  * codes (config.input_nbits 1/2/4/8/16, FDMT byte order, independent row
  * padding) with input_mean and noise_sigma in code units: a packed block is
  * searched as the float rows code - input_mean (equal to float input of
- * those values), converted into a float32 block inside the budget: on the
- * CPU a copy the instance adds, on a GPU the device block host input is
- * staged in anyway, plus a device copy of one packed host block. Subband
- * search (plan subband_depth > 0) is
+ * those values), decoded inside each overlap-save segment with no full-block
+ * float32 copy (on a GPU, only one packed host block is staged on the device
+ * inside the budget). Subband search (plan subband_depth > 0) is
  * not supported: the FFT engines inverse-transform only the root rows of
  * each segment, and searching subbands would need every searched level's
  * rows too.
@@ -178,6 +181,12 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// Output samples per overlap-save segment, the unit of one search pass.
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
+    /// Memory budget this instance was constructed with (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// Transform path chosen for this instance.
+    [[nodiscard]] std::string selected_path() const;
+    /// True if merges use fractional delays (the default).
+    [[nodiscard]] bool fractional_delays() const noexcept;
     /// Samples by which the search lags the input (0 with integer delays).
     [[nodiscard]] SizeType get_output_latency() const noexcept;
     /// The same value under FDMTBoxcar's name (and
@@ -189,6 +198,59 @@ public:
     [[nodiscard]] int nthreads() const noexcept;
     [[nodiscard]] FDMTBoxcarMemoryUsage get_memory_usage() const noexcept;
     [[nodiscard]] std::string summary() const;
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+    void reset_history(BeamState& state);
+
+    [[nodiscard]] CandidateResultView execute(std::span<const float> waterfall,
+                                              BeamState& state);
+    [[nodiscard]] CandidateResultView execute(DeviceSpan<const float> waterfall,
+                                              BeamState& state,
+                                              Stream stream = {});
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const uint8_t> waterfall, BeamState& state);
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const uint8_t> waterfall,
+            BeamState& state,
+            Stream stream = {});
+
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(std::span<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+
+    [[nodiscard]] CandidateResultView flush(BeamState& state);
+    [[nodiscard]] CandidateResultView drain(BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const float> tail, SizeType n_tail, BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const uint8_t> tail, SizeType n_tail, BeamState& state);
+    [[nodiscard]] CandidateResultView drain(DeviceSpan<const float> tail,
+                                            SizeType n_tail,
+                                            BeamState& state,
+                                            Stream stream = {});
+    [[nodiscard]] CandidateResultView drain(DeviceSpan<const uint8_t> tail,
+                                            SizeType n_tail,
+                                            BeamState& state,
+                                            Stream stream = {});
 
 private:
     class Impl;

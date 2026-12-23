@@ -268,11 +268,22 @@ if(NOT DEFINED SKBUILD)
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
   )
 
+  # Generate public version header (DMT_VERSION_MAJOR/MINOR/PATCH)
+  configure_file(
+    ${PROJECT_SOURCE_DIR}/cmake/dmt_version.hpp.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/include/dmt/common/version.hpp
+    @ONLY
+  )
+
   # Install headers
   install(
     DIRECTORY ${PROJECT_SOURCE_DIR}/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     PATTERN ".DS_Store" EXCLUDE
+  )
+  install(
+    FILES ${CMAKE_CURRENT_BINARY_DIR}/generated/include/dmt/common/version.hpp
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/dmt/common
   )
   # dmtConfig.cmake's find_dependency(FFTW) (static builds) needs the finder.
   install(FILES ${PROJECT_SOURCE_DIR}/cmake/FindFFTW.cmake DESTINATION ${DMT_CMAKE_PACKAGE_DIR})

@@ -18,6 +18,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/bit_pack_utils.hpp"
 #include "dmt/dm_utils.hpp"
 
 namespace dmt::algorithms::ddmt_fft {
@@ -58,9 +59,6 @@ struct DelayModel {
     std::vector<double> rate;          // per channel, samples per pc/cm^3
     std::vector<std::uint32_t> active; // unmasked channel indices
     std::vector<UniformRun> runs;      // cover dm in order
-    bool uniform{false};               // one run covers the whole grid
-    double dm0{0.0};                   // uniform: first trial
-    double ddm{0.0};                   // uniform: spacing
     double max_tau{0.0};               // samples: largest |tau|
     SizeType offset{0};                // DDMTPlan::get_time_offset()
     SizeType guard{0};
@@ -195,14 +193,9 @@ private:
                     }
                     ++j;
                 }
-                if (!fits(i, j)) {
-                    SizeType lo = i + 1; // always fits (two points)
-                    SizeType hi = j;     // does not fit
-                    while (hi - lo > 1) {
-                        const SizeType mid       = lo + ((hi - lo) / 2);
-                        (fits(i, mid) ? lo : hi) = mid;
-                    }
-                    j = lo;
+                // Backward scan from j because fits() is not monotone.
+                while (j > i + 1 && !fits(i, j)) {
+                    --j;
                 }
             }
             UniformRun r{.begin = i, .count = j - i + 1, .dm0 = dm[i]};
@@ -211,11 +204,6 @@ private:
             }
             runs.push_back(r);
             i = j + 1;
-        }
-        uniform = runs.size() == 1;
-        if (uniform) {
-            dm0 = runs[0].dm0;
-            ddm = runs[0].ddm;
         }
     }
 };
@@ -288,6 +276,32 @@ plan_segments(SizeType n_out, SizeType context, SizeType max_len) {
             return s;
         }
         ++s.nseg;
+    }
+}
+
+inline void check_float(SizeType nbits, std::string_view what) {
+    if (nbits != 32) {
+        throw std::invalid_argument(fmt::format(
+            "DDMTFFT::{}: plan nbits={} != 32; use the packed overload", what,
+            nbits));
+    }
+}
+
+inline void check_packed(SizeType nbits, std::string_view what) {
+    if (!bit_pack_utils::is_packed_width(nbits)) {
+        throw std::invalid_argument(
+            fmt::format("DDMTFFT::{}: plan nbits={} is not a packed width "
+                        "(1,2,4,8,16); use the float overload",
+                        what, nbits));
+    }
+}
+
+inline void check_size(SizeType got, SizeType expected, std::string_view what) {
+    if (got != expected) {
+        throw std::invalid_argument(
+            fmt::format("DDMTFFT: {} buffer size mismatch: expected {}, "
+                        "got {}",
+                        what, expected, got));
     }
 }
 

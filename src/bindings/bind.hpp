@@ -5,6 +5,7 @@
 namespace dmt {
 
 // CPU extension (libdmt). Each function registers one public surface.
+void bind_beam_state(pybind11::module_& mod);
 void bind_plans(pybind11::module_& mod);
 void bind_fdmt_boxcar(pybind11::module_& mod);
 void bind_fdmt(pybind11::module_& mod);

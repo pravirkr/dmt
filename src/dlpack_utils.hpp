@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -286,14 +287,16 @@ public:
         for (const auto& entry : ready) {
             backend_detail::destroy_stream_event(
                 entry.device.backend, entry.device.id, entry.event, false);
-            release_capsules(entry.versioned, entry.unversioned);
+            release_capsules(entry.versioned, entry.unversioned,
+                             entry.cai_owner);
         }
     }
 
     void enqueue(Device device,
                  Stream stream,
                  DLManagedTensorVersioned* versioned,
-                 DLManagedTensor* unversioned) noexcept {
+                 DLManagedTensor* unversioned,
+                 PyObject* cai_owner = nullptr) noexcept {
         try {
             reap();
         } catch (...) { // NOLINT(bugprone-empty-catch)
@@ -303,7 +306,7 @@ public:
         if (event == nullptr) {
             backend_detail::stream_synchronize(device.backend, device.id,
                                                stream);
-            release_capsules(versioned, unversioned);
+            release_capsules(versioned, unversioned, cai_owner);
             return;
         }
         try {
@@ -311,12 +314,13 @@ public:
             m_entries.push_back({.device      = device,
                                  .event       = event,
                                  .versioned   = versioned,
-                                 .unversioned = unversioned});
+                                 .unversioned = unversioned,
+                                 .cai_owner   = cai_owner});
             m_has_pending.store(true, std::memory_order_relaxed);
         } catch (...) {
             backend_detail::destroy_stream_event(device.backend, device.id,
                                                  event, true);
-            release_capsules(versioned, unversioned);
+            release_capsules(versioned, unversioned, cai_owner);
         }
     }
 
@@ -338,7 +342,8 @@ public:
             }
         }
         for (const auto& entry : all) {
-            release_capsules(entry.versioned, entry.unversioned);
+            release_capsules(entry.versioned, entry.unversioned,
+                             entry.cai_owner);
         }
     }
 
@@ -348,15 +353,22 @@ private:
         void* event                         = nullptr;
         DLManagedTensorVersioned* versioned = nullptr;
         DLManagedTensor* unversioned        = nullptr;
+        PyObject* cai_owner                 = nullptr;
     };
 
+    // NOLINTNEXTLINE(bugprone-exception-escape): the interpreter is running
     static void release_capsules(DLManagedTensorVersioned* versioned,
-                                 DLManagedTensor* unversioned) noexcept {
+                                 DLManagedTensor* unversioned,
+                                 PyObject* cai_owner = nullptr) noexcept {
         if (versioned != nullptr && versioned->deleter != nullptr) {
             versioned->deleter(versioned);
         }
         if (unversioned != nullptr && unversioned->deleter != nullptr) {
             unversioned->deleter(unversioned);
+        }
+        if (cai_owner != nullptr && Py_IsInitialized() != 0) {
+            const py::gil_scoped_acquire gil;
+            Py_DECREF(cai_owner);
         }
     }
 
@@ -512,22 +524,38 @@ public:
         m_defer        = true;
     }
 
+    /// Retargets a previously deferred release to `stream` (e.g. stepper
+    /// finalize() running on a different stream than reset()).
+    void retarget_defer_stream(Stream stream) noexcept {
+        if (m_defer && stream.native != nullptr) {
+            m_defer_stream = stream;
+        }
+    }
+
 private:
     static void mark_used(PyObject* capsule, const char* used_name) {
         if (PyCapsule_SetName(capsule, used_name) != 0) {
             throw py::error_already_set();
         }
     }
+    // NOLINTNEXTLINE(bugprone-exception-escape): the interpreter is running
     void release() noexcept {
-        if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr)) {
+        PyObject* cai_owner = m_cai ? m_cai->owner.release().ptr() : nullptr;
+        if (m_defer && (m_versioned != nullptr || m_unversioned != nullptr ||
+                        cai_owner != nullptr)) {
             deferred_dlpack_queue().enqueue(m_defer_device, m_defer_stream,
-                                            m_versioned, m_unversioned);
+                                            m_versioned, m_unversioned,
+                                            cai_owner);
         } else {
             if (m_versioned != nullptr && m_versioned->deleter != nullptr) {
                 m_versioned->deleter(m_versioned);
             }
             if (m_unversioned != nullptr && m_unversioned->deleter != nullptr) {
                 m_unversioned->deleter(m_unversioned);
+            }
+            if (cai_owner != nullptr && Py_IsInitialized() != 0) {
+                const py::gil_scoped_acquire gil;
+                Py_DECREF(cai_owner);
             }
         }
         m_versioned   = nullptr;
@@ -548,11 +576,23 @@ private:
 /// the call returns (the stepper's reset()).
 inline py::capsule keep_alive(DeviceTensor&& tensor) {
     auto owned = std::make_unique<DeviceTensor>(std::move(tensor));
-    py::capsule capsule(owned.get(), [](void* p) {
+    py::capsule capsule(owned.get(), "dmt.DeviceTensor", [](void* p) {
         delete static_cast<DeviceTensor*>(p); // NOLINT
     });
     owned.release(); // NOLINT(bugprone-unused-return-value): capsule owns it
     return capsule;
+}
+
+inline void retarget_keep_alive(py::handle obj, Stream stream) noexcept {
+    if (stream.native == nullptr || !py::isinstance<py::capsule>(obj)) {
+        return;
+    }
+    void* ptr = PyCapsule_GetPointer(obj.ptr(), "dmt.DeviceTensor");
+    if (ptr == nullptr) {
+        PyErr_Clear();
+        return;
+    }
+    static_cast<DeviceTensor*>(ptr)->retarget_defer_stream(stream);
 }
 
 template <typename T> constexpr DLDataType dl_dtype() noexcept {
@@ -640,9 +680,18 @@ inline std::uintptr_t resolve_stream(const py::object& stream,
             "stream must be an int, a stream object, or None, not bool");
     }
     if (py::isinstance<py::int_>(stream)) {
-        return stream.cast<std::uintptr_t>();
+        try {
+            return stream.cast<std::uintptr_t>();
+        } catch (const py::cast_error&) {
+            throw py::value_error("stream must be a non-negative handle");
+        }
     }
-    return device_helper("stream_handle")(stream, like).cast<std::uintptr_t>();
+    try {
+        return device_helper("stream_handle")(stream, like)
+            .cast<std::uintptr_t>();
+    } catch (const py::cast_error&) {
+        throw py::value_error("stream must be a non-negative handle");
+    }
 }
 
 /// A stepper call's stream: None keeps the one given to reset().
@@ -718,7 +767,9 @@ struct DeviceCall {
                 // NOLINTNEXTLINE(performance-no-int-to-ptr,bugprone-unchecked-optional-access)
                 Stream{reinterpret_cast<void*>(*cai->stream)});
         }
-        return DeviceTensor::from_interface(std::move(cai));
+        auto t = DeviceTensor::from_interface(std::move(cai));
+        t.defer_release_on(device, native_stream());
+        return t;
     }
 
     /// Checks that `t` is a C-contiguous T array (and writeable in place
@@ -848,12 +899,6 @@ inline void check_disjoint_device(const DeviceTensor& in,
     check_disjoint_bytes(a_ptr, a_bytes, b_ptr, b_bytes, name);
 }
 
-/// The shape of a DLPack tensor.
-inline std::vector<SizeType> shape_of(const DeviceTensor& t) {
-    const auto& dl = t.tensor();
-    return std::vector<SizeType>(dl.shape, dl.shape + dl.ndim);
-}
-
 /// Device-memory save_history(): the engine's streaming history into `out`
 /// (T elements), asynchronously on the stream. Returns `out`.
 template <typename T, typename Engine>
@@ -920,23 +965,59 @@ void check_ddmt_packed_shape(const Engine& eng,
     }
 }
 
+/// Host-memory save_history(), returning a 1D C-contiguous NumPy array.
+template <typename T, typename Engine>
+py::array_t<T, py::array::c_style> save_history_host(const Engine& eng) {
+    py::array_t<T, py::array::c_style> hist(
+        static_cast<py::ssize_t>(eng.history_state_size()));
+    const std::span<T> out(hist.mutable_data(), hist.size());
+    {
+        const py::gil_scoped_release release;
+        eng.save_history(out);
+    }
+    return hist;
+}
+
+/// Host-memory load_history() from a C-contiguous NumPy array of exact dtype.
+template <typename T, typename Engine>
+void load_history_host(Engine& eng,
+                       std::string_view what,
+                       const char* dtype_name,
+                       const py::array& hist_obj) {
+    const auto hist = require_contiguous_array<T>(hist_obj, what, dtype_name);
+    const std::span<const T> in(hist.data(), hist.size());
+    const py::gil_scoped_release release;
+    eng.load_history(in);
+}
+
+/// Host output shape of the DDMT family: (nbeams, ndm, nout) when beam_axis,
+/// else (ndm, nout).
+inline std::vector<py::ssize_t>
+ddmt_out_shape(bool beam_axis, SizeType nbeams, SizeType ndm, SizeType nout) {
+    if (beam_axis) {
+        return {static_cast<py::ssize_t>(nbeams), static_cast<py::ssize_t>(ndm),
+                static_cast<py::ssize_t>(nout)};
+    }
+    return {static_cast<py::ssize_t>(ndm), static_cast<py::ssize_t>(nout)};
+}
+
 /// Device-memory execute() of the DDMT family (DDMT, SDMT, DDMTFFT): `In`
-/// input, `Out` output of shape (n_dm, output_nsamps), or (nbeams, n_dm,
-/// output_nsamps) when `beam_axis`; `like` is the input array. `run(in, out,
-/// stream)` calls the engine with the GIL released.
+/// input, `Out` output of shape (n_dm, nsamps_out), or
+/// (lead_extent, n_dm, nsamps_out) when `lead_extent > 0`; `like` is the input
+/// array. `run(in, out, stream)` calls the engine with the GIL released.
 template <typename In, typename Out, typename Engine, typename Run>
 py::object ddmt_execute_device(Engine& eng,
                                const DeviceCall& call,
                                py::handle like,
                                const DeviceTensor& input,
-                               SizeType nsamps,
-                               bool beam_axis,
+                               SizeType nsamps_out,
+                               SizeType lead_extent,
                                const py::object& out,
                                Run&& run) {
     std::vector<SizeType> shape{eng.get_plan().get_container().dm_arr.size(),
-                                eng.get_output_nsamps(nsamps)};
-    if (beam_axis) {
-        shape.insert(shape.begin(), eng.get_nbeams());
+                                nsamps_out};
+    if (lead_extent > 0) {
+        shape.insert(shape.begin(), lead_extent);
     }
     auto result = device_output<Out>(call, like, out, shape);
     check_disjoint_device(input, result.tensor, call.what);

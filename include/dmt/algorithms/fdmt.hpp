@@ -1,13 +1,16 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -117,6 +120,23 @@ struct FDMTMemoryEstimate {
     /// execute_time_major() on packed input adds (its float32 block), outside
     /// the budget. 0 for FDMT and on the CPU.
     SizeType device_staging{0};
+    /// Transform path chosen for this configuration (FDMT: "tree",
+    /// "fused 0-F", "direct levels ...", or "skewed ..."; FDMTFFT:
+    /// "single ..." or "segmented ...").
+    std::string selected_path;
+    /// The max_memory_bytes it was made with; from
+    /// estimate_minimum_memory(), the smallest that builds (one byte less
+    /// throws MemoryBudgetError).
+    SizeType max_memory_bytes{0};
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU backends: device bytes lazily allocated on the first host/pinned
+    /// BeamState swap (2 * beam_state_bytes); 0 on CPU or when payload is 0.
+    SizeType beam_swap_slots_bytes{0};
+    /// Extra state bytes lazily allocated on the first stepper reset() when
+    /// nbeams > 1 (subject to max_memory_bytes); 0 for single-beam, chunked,
+    /// or skewed plans.
+    SizeType stepper_state{0};
 };
 
 /**
@@ -192,8 +212,7 @@ public:
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
      * `Exec::cpu(8)` or `Exec::cuda(0)`. GPU backends ignore
      * `exec.nthreads`: compute runs on the device and the host-side work on
-     * one thread. It takes the place of the old `nthreads` / `device_id`
-     * argument; an `int` does not convert to it.
+     * one thread.
      * @throws std::invalid_argument if `exec.backend` is not in this build
      * (see available_backends()).
      * @param nbeams Number of independent beams to process together
@@ -225,9 +244,9 @@ public:
      *   two buffers fit in max(36 MiB / nthreads, 8 MiB) per thread.
      * - GPU: one thread block per (channel group, time tile) with the
      *   intermediate levels in shared memory; the deepest depth whose tile of
-     *   >= 128 samples fits a quarter of the SM's shared memory (four
-     *   resident blocks, at most 48 KiB) with a level-0 halo of at most half
-     *   a tile. An explicit depth is also
+     *   >= 128 samples fits a fixed 24 KiB per-block shared-memory budget
+     *   (lowered only if the kernel's device limit is smaller) with a level-0
+     *   halo of at most half a tile. An explicit depth is also
      *   clamped to 8 and reduced until a tile fits the device's opt-in shared
      *   memory.
      * - GPU, mode "valid", float or packed input, when that tile depth
@@ -261,7 +280,7 @@ public:
      * 0 (default) = automatic: the
      * longest power of two >= 2048 whose state fits 2 GiB, capped at nsamps
      * (GPU: the longest power of two >= 512 whose state fits a fixed 96 MiB
-     * cache target, the L40S's L2, when one does; see get_chunk_nsamps());
+     * cache target when one does; see get_chunk_nsamps());
      * other values are rounded up to a multiple of 64. The stepper
      * (reset()/advance()) needs chunk >= nsamps.
      * @param max_memory_bytes Budget for everything the instance allocates
@@ -273,10 +292,12 @@ public:
      * tree path on both backends). Throws MemoryBudgetError (derived from
      * std::invalid_argument) when no path fits a positive budget.
      *
-     * All working memory is allocated here (see get_memory_usage()). The
-     * only later allocation is the GPU staging of host-memory calls (the
-     * input block and output plane, on the first host execute() or reset()),
-     * which is outside this budget; device-memory calls never need it.
+     * All working memory is allocated here (see get_memory_usage()). Later
+     * lazy allocations outside this initial allocation are the GPU staging of
+     * host-memory calls (the input block and output plane, on the first host
+     * execute() or reset(), outside the budget), stepper_state (on the first
+     * multi-beam reset() for an unchunked, unskewed plan), and GPU BeamState
+     * swap slots (on the first host/pinned BeamState batch).
      */
     FDMT(float f_min,
          float f_max,
@@ -429,6 +450,64 @@ public:
                     bool int_tree             = true,
                     SizeType chunk_nsamps     = 0,
                     SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
+
+    /**
+     * @brief Smallest max_memory_bytes an FDMT instance can be built with
+     * (returned in max_memory_bytes; one byte less throws MemoryBudgetError),
+     * together with that configuration's exact memory estimate.
+     */
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            IndexType dt_max,
+                            IndexType dt_min      = 0,
+                            SizeType dt_step      = 1,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<IndexType>& dt_grid,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<float>& dm_grid,
+                            bool use_box_smearing = true,
+                            std::string_view mode = "valid",
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(const plans::FDMTPlan& plan,
+                            bool use_box_smearing = true,
+                            Exec exec             = {},
+                            SizeType nbeams       = 1,
+                            SizeType fuse_levels  = kFDMTAutoFuse,
+                            bool int_tree         = true,
+                            SizeType chunk_nsamps = 0);
 
     ~FDMT();
     FDMT(FDMT&&) noexcept;
@@ -597,6 +676,17 @@ public:
      * output buffer size each execute() call needs.
      */
     [[nodiscard]] FDMTMemoryUsage get_memory_usage() const noexcept;
+
+    /// @brief Memory budget this instance was constructed with (0: unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+
+    /// @brief Transform path chosen for this instance (e.g. "tree",
+    /// "fused 0-4", "direct levels 0-3, direct top 5 -> 9", or "skewed ...").
+    [[nodiscard]] std::string selected_path() const;
+
+    /// @brief Number of lowest levels computed directly from level-0 sums
+    /// (0 on the plain or fused tree path).
+    [[nodiscard]] SizeType direct_levels() const noexcept;
 
     /**
      * @brief Human-readable summary: the plan (see FDMTPlan::summary()),
@@ -889,6 +979,89 @@ public:
      * load_history().
      */
     void load_history(DeviceSpan<const float> in, Stream stream = {});
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    /// Persistent numeric state payload size in bytes for one BeamState.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// Allocate a freshly initialized BeamState for this engine (nbeams == 1).
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Allocate `n` freshly initialized BeamStates (nbeams == 1).
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Restore a BeamState from bytes produced by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Reset a single BeamState back to cold start (clears ended()).
+    void reset_history(BeamState& state);
+
+    /// Single-beam execute using an external BeamState.
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nbits,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nbits,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+
+    /// Single-beam execute_tail using an external BeamState (marks ended()).
+    void execute_tail(std::span<const float> waterfall,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(std::span<const uint8_t> waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(DeviceSpan<const float> d_waterfall,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+    void execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+
+    /// Batched execution across independent BeamStates with 2-slot async GPU
+    /// state swapping for host/pinned states.
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nbits,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nbits,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
 
 private:
     class Impl;

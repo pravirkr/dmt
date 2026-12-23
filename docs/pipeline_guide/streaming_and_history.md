@@ -37,9 +37,9 @@ working state is sized by the chunk, not the block.
 
 - **Default chunk.** The longest power of two ≥ 2048 whose state fits in
   2 GiB, capped at `nsamps`, and shorter on a GPU when that keeps the state
-  within a fixed 96 MiB cache target (an L2-sized constant, so the choice
-  does not depend on the device). For `cryopaf_low` with 32 768-sample blocks: 5.5 GiB
-  for the whole block, 1.4 GiB with the automatic 8192-sample chunk.
+  within a fixed 96 MiB cache target. For `cryopaf_low`
+  with 32 768-sample blocks: 5.5 GiB for the whole block, 1.4 GiB with the
+  automatic 8192-sample chunk.
 - **Output.** Bit-identical for any chunk with packed input (on the GPU
   automatic direct levels while integer sums stay below $2^{24}$ units),
   integer-valued input, explicit fusion depths and the CPU tree. Automatic GPU
@@ -83,8 +83,17 @@ channel; `DDMTFFT` keeps overlap-save FFT guard segments instead.
   time-major, host and device input share it; you can mix them in one stream.
 - **GPU.** The history stays on the device. Device-memory calls are one
   asynchronous launch sequence with no host sync. For `DDMT` and `SDMT`,
-  host-memory calls stream through the device in `gulp_size` chunks
-  (`set_gulp_size()`); `DDMTFFT` transforms each call whole.
+  host-memory calls stream through the device in slabs of up to 64 MiB (at
+  least one beam), outside `max_memory_bytes`; the automatic gulp is shortened
+  to fit `max_memory_bytes` (default 10 GiB; `0` means unlimited) where it can,
+  while an explicit `set_gulp_size()` is used as given.
+  `DDMTFFT` transforms each call whole.
+- **Cold and partial-warmup snapshots.** `DDMT`, `SDMT`, `DDMTFFT` and
+  `FDMTFFT` history snapshots carry a validated 64-byte (16-float) header
+  (magic, version, layout hash, length/flags). They work at cold start,
+  during partial warmup, and once warm, are portable across CPU and GPU
+  (and between `DDMT` and `SDMT` for the same plan and beam count), zero
+  killed channels on save, and reject mismatched or uninitialized buffers.
 
 ## Several streams through one engine
 

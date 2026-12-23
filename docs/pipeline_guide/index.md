@@ -49,6 +49,13 @@ Several beams through one plan, on CPU and GPU.
 FDMT-FFT and DDMT-FFT, fractional delays, NUFFT options and FFT settings.
 :::
 
+:::{grid-item-card} Direct dedispersion (DDMT and SDMT)
+:link: direct_dedispersion
+:link-type: doc
+
+Exact brute-force and subband-shared kernels, bit-sliced 1/2-bit execution, lazy plans, and memory budgets.
+:::
+
 ::::
 
 ```{toctree}
@@ -61,4 +68,5 @@ quirks_and_gotchas
 periodicity
 multibeam
 fourier_variants
+direct_dedispersion
 ```

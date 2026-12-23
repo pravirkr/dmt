@@ -3,14 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,6 +18,7 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
 
+#include "dmt/baseband_layout.hpp"
 #include "dmt/boxcar.hpp"
 #include "dmt/boxcar_noise.hpp"
 #include "dmt/cfdmt_common.hpp"
@@ -238,12 +237,19 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
     Exec exec,
     std::span<const uint8_t> kill_mask,
     bool defer,
-    std::vector<plans::BoxcarPlanePlan> prebuilt_planes)
+    std::vector<plans::BoxcarPlanePlan> prebuilt_planes,
+    SizeType work_bytes)
     : m_plan(std::move(plan)),
       m_config(resolve_screen_mode(config, is_gpu(exec))),
       m_gpu(is_gpu(exec)),
       m_lead(plans::detail::CohFDMTPlanAccess::lead_nsamps(m_plan)) {
     check_config(m_plan, m_config, m_lead, exec);
+    if (m_plan.get_ndm() >
+        static_cast<SizeType>(std::numeric_limits<uint32_t>::max())) {
+        throw std::invalid_argument(fmt::format(
+            "CohFDMTBoxcar: total DM trial count ({}) exceeds uint32_t limit",
+            m_plan.get_ndm()));
+    }
     if (!kill_mask.empty() && kill_mask.size() != m_plan.get_nchans()) {
         throw std::invalid_argument(fmt::format(
             "CohFDMTBoxcar: kill_mask has {} entries, expected {} (nchans)",
@@ -261,7 +267,8 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
     }
     m_live = m_ctor_live;
     CohFDMTEngineConfig coh_cfg;
-    coh_cfg.exec = exec;
+    coh_cfg.exec       = exec;
+    coh_cfg.work_bytes = work_bytes;
     coh_cfg.kill_mask =
         std::vector<uint8_t>(kill_mask.begin(), kill_mask.end());
     coh_cfg.stepwise         = true;
@@ -285,6 +292,7 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
     ecfg.search_nbits     = 32;
     ecfg.search_only      = true;
     ecfg.defer_allocation = true;
+    ecfg.stateless_scorer = true;
 #ifdef DMT_ENABLE_GPU
     if (m_gpu) {
         m_scorer = make_fdmt_boxcar_gpu(fp, m_config, m_planes, ecfg,
@@ -512,17 +520,8 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
     const uint64_t keep_from  = drop_lead ? first + m_lead : first;
     const uint64_t local_keep = drop_lead ? m_lead : 0;
     // Nothing to keep: a tail too short to reach past the lead-in.
-    const SizeType ntrials = first + n > keep_from ? m_plan.get_ndm_coh() : 0;
-    for (SizeType k = 0; k < ntrials; ++k) {
-        // Score in block-local sample indices [0, n) after reset_history(),
-        // then offset kept candidates by `first` in collect(). That way
-        // skip_cold_prefix suppresses zero-padded partial windows [0, w - 2]
-        // on every block (not only block 0) so cold lead-in windows never
-        // enter peak tracking or consume per-DM caps on later blocks.
-        // On a GPU, trials and the scorer run on `stream` (the caller's
-        // stream for device input, default stream for host input), so a
-        // trial's rows are scored before the next trial overwrites them and
-        // non-blocking streams never stall on the legacy default stream.
+    const SizeType ntrials  = first + n > keep_from ? m_plan.get_ndm_coh() : 0;
+    const auto launch_trial = [&](SizeType k) {
         const float* rows = m_gpu ? m_coh->trial_device(k, stream).data()
                                   : m_coh->trial(k).data();
         m_driver->set_rows(rows, 0, n);
@@ -536,10 +535,50 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
         if (m_gpu) {
             static_cast<void>(
                 m_scorer->execute_driven(0, n, true, local_keep, stream));
-            collect(m_scorer->copy_result(stream), k, first, local_keep);
-        } else {
-            collect(m_scorer->execute_driven(0, n, true, local_keep), k, first,
-                    local_keep);
+            return CandidateResultView{};
+        }
+        return m_scorer->execute_driven(0, n, true, local_keep);
+    };
+    const auto run_single_trial = [&](SizeType k) {
+        const auto view = launch_trial(k);
+        collect(m_gpu ? m_scorer->copy_result(stream) : view, k, first,
+                local_keep);
+    };
+    const SizeType batch_slots = m_gpu ? m_scorer->result_batch_slots() : 0;
+    if (batch_slots > 1 && ntrials > 1) {
+        for (SizeType k0 = 0; k0 < ntrials; k0 += batch_slots) {
+            const SizeType nb = std::min(batch_slots, ntrials - k0);
+            m_scorer->begin_result_batch(nb, stream);
+            for (SizeType s = 0; s < nb; ++s) {
+                static_cast<void>(launch_trial(k0 + s));
+                m_scorer->stash_result(s, stream);
+            }
+            if (m_scorer->drain_result_batch(nb, stream, m_batch_counts,
+                                             m_batch_offsets, m_batch_cands)) {
+                for (SizeType s = 0; s < nb; ++s) {
+                    const auto& cnt = m_batch_counts[s];
+                    const auto off  = m_batch_offsets[s];
+                    CandidateResultView view;
+                    static_cast<CandidateCounts&>(view) = cnt;
+                    view.candidates = std::span<const RawCandidate>(
+                        m_batch_cands.data() + off,
+                        static_cast<SizeType>(cnt.emitted_count));
+                    collect(view, k0 + s, first, local_keep);
+                }
+            } else {
+                for (SizeType s = 0; s < nb; ++s) {
+                    run_single_trial(k0 + s);
+                }
+            }
+        }
+    } else {
+        for (SizeType k = 0; k < ntrials; ++k) {
+            // Score in block-local sample indices [0, n) after reset_history(),
+            // then offset kept candidates by `first` in collect(). That way
+            // skip_cold_prefix suppresses zero-padded partial windows [0, w -
+            // 2] on every block (not only block 0) so cold lead-in windows
+            // never enter peak tracking or consume per-DM caps on later blocks.
+            run_single_trial(k);
         }
     }
     m_driver->set_rows(nullptr, 0, 0);
@@ -561,22 +600,6 @@ CandidateResultView CohFDMTBlockSearch::trials(uint64_t first,
 namespace dmt::algorithms {
 
 namespace {
-
-// The engines take raw bytes; complex float samples are their float32
-// elements' bytes (BasebandFormat nbits 32).
-template <BasebandDataType DataType>
-std::span<const uint8_t> bytes_of(std::span<const DataType> s) {
-    return {reinterpret_cast<const uint8_t*>(s.data()), s.size_bytes()};
-}
-template <BasebandDataType DataType>
-DeviceSpan<const uint8_t> bytes_of(DeviceSpan<const DataType> s) {
-    DeviceSpan<const uint8_t> out;
-    out.handle      = s.handle;
-    out.byte_offset = s.byte_offset;
-    out.count       = s.count * sizeof(DataType);
-    out.device      = s.device;
-    return out;
-}
 
 void check_boxcar_inputs(const CohFDMTBoxcarConfig& config) {
     if (!config.cfdmt.normalize) {
@@ -607,30 +630,41 @@ public:
     Impl(const CohFDMTBoxcarConfig& config,
          Exec exec,
          std::span<const uint8_t> kill_mask,
-         bool estimate_only = false)
+         bool estimate_only = false,
+         bool minimum_only  = false)
         : m_config(config),
           m_exec(exec) {
         check_boxcar_inputs(config);
-        using SearchPtr = std::unique_ptr<detail::CohFDMTBlockSearch>;
-        m_search        = cfdmt::fit_auto_block(
-            config.cfdmt, config.boxcar.max_boxcar - 1, exec.backend,
-            "CohFDMTBoxcar",
-            [&](plans::CohFDMTPlan plan, const SearchPtr* reuse) -> SearchPtr {
-                std::vector<plans::BoxcarPlanePlan> planes;
-                if (reuse != nullptr &&
-                    (*reuse)->plan().get_msamp() == plan.get_msamp()) {
-                    const auto src = (*reuse)->planes();
-                    planes.assign(src.begin(), src.end());
-                }
-                return std::make_unique<detail::CohFDMTBlockSearch>(
-                    std::move(plan), config.boxcar, exec, kill_mask, true,
-                    std::move(planes));
-            },
-            [](const SearchPtr& s) { return s->memory_usage().budgeted(); },
+        using SearchPtr  = std::unique_ptr<detail::CohFDMTBlockSearch>;
+        const auto build = [&](plans::CohFDMTPlan plan, const SearchPtr* reuse,
+                               SizeType work_bytes) -> SearchPtr {
+            std::vector<plans::BoxcarPlanePlan> planes;
+            if (reuse != nullptr &&
+                (*reuse)->plan().get_msamp() == plan.get_msamp() &&
+                (*reuse)->plan().get_mbin() == plan.get_mbin()) {
+                const auto src = (*reuse)->planes();
+                planes.assign(src.begin(), src.end());
+            }
+            return std::make_unique<detail::CohFDMTBlockSearch>(
+                std::move(plan), config.boxcar, exec, kill_mask, true,
+                std::move(planes), work_bytes);
+        };
+        const auto budgeted = [](const SearchPtr& s) {
+            return s->memory_usage().budgeted();
+        };
+        const auto plan_of =
             [](const SearchPtr& s) -> const plans::CohFDMTPlan& {
-                return s->plan();
-            });
-        if (!estimate_only) {
+            return s->plan();
+        };
+        m_search = minimum_only
+                       ? cfdmt::fit_minimum_block(config.cfdmt,
+                                                  config.boxcar.max_boxcar - 1,
+                                                  build, budgeted, plan_of)
+                       : cfdmt::fit_auto_block(config.cfdmt,
+                                               config.boxcar.max_boxcar - 1,
+                                               exec.backend, "CohFDMTBoxcar",
+                                               build, budgeted, plan_of);
+        if (!estimate_only && !minimum_only) {
             m_search->allocate();
             const auto msamp  = m_search->plan().get_msamp();
             const double frac = static_cast<double>(config.boxcar.max_boxcar) /
@@ -647,15 +681,8 @@ public:
     }
 
     template <BasebandDataType DataType> void check_input_type() const {
-        constexpr bool kIsFloat = std::is_same_v<DataType, std::complex<float>>;
-        const bool want_float   = m_search->plan().get_format().nbits == 32;
-        if (kIsFloat != want_float) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMTBoxcar: BasebandFormat nbits={} takes {} input",
-                m_search->plan().get_format().nbits,
-                want_float ? "std::complex<float>"
-                           : "byte (char, int8, uint8)"));
-        }
+        utils::check_baseband_input_type<DataType>(
+            m_search->plan().get_format(), "CohFDMTBoxcar");
     }
 
     template <BasebandDataType DataType>
@@ -666,7 +693,7 @@ public:
         std::vector<std::span<const uint8_t>> bytes;
         bytes.reserve(groups.size());
         for (const auto& g : groups) {
-            bytes.push_back(bytes_of(g));
+            bytes.push_back(utils::as_baseband_bytes(g));
         }
         return next_block(
             [&](uint64_t first, bool drop_lead) {
@@ -690,7 +717,7 @@ public:
         for (const auto& g : groups) {
             detail::check_device(g.device, m_exec.backend, m_exec.device,
                                  "CohFDMTBoxcar::execute");
-            bytes.push_back(bytes_of(g));
+            bytes.push_back(utils::as_baseband_bytes(g, "CohFDMTBoxcar"));
         }
         return next_block(
             [&](uint64_t first, bool drop_lead) {
@@ -865,13 +892,20 @@ CohFDMTBoxcar::estimate_memory(const CohFDMTBoxcarConfig& config,
     const Impl impl(config, exec, kill_mask, true);
     return impl.m_search->memory_usage();
 }
-CohFDMTBoxcarPlan
+CohFDMTBoxcarPlanEstimate
 CohFDMTBoxcar::estimate_plan(const CohFDMTBoxcarConfig& config,
                              Exec exec,
                              std::span<const uint8_t> kill_mask) {
     const Impl impl(config, exec, kill_mask, true);
     return {.plan   = impl.m_search->plan(),
             .memory = impl.m_search->memory_usage()};
+}
+CohFDMTBoxcarMemoryUsage
+CohFDMTBoxcar::estimate_minimum_memory(const CohFDMTBoxcarConfig& config,
+                                       Exec exec,
+                                       std::span<const uint8_t> kill_mask) {
+    const Impl impl(config, exec, kill_mask, true, true);
+    return impl.m_search->memory_usage();
 }
 const plans::CohFDMTPlan& CohFDMTBoxcar::get_plan() const noexcept {
     return m_impl->m_search->plan();

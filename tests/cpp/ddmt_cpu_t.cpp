@@ -20,8 +20,11 @@
 #include "dmt/utils/simulate.hpp"
 
 #include "dmt/bit_pack_utils.hpp"
+#include "dmt/bitslice_csa.hpp"
+#include "dmt/dm_utils.hpp"
 
 #include "ddmt_estimate_cases.hpp"
+#include "delay_table_helper.hpp"
 #include "test_helpers.hpp"
 #include "test_random.hpp"
 
@@ -45,8 +48,9 @@ TEST_CASE("DDMTPlan construction and getters", "[ddmt][cpu]") {
         CHECK(plan.get_tsamp() == tsamp);
         CHECK(plan.get_dm_arr().size() > 1);
         CHECK(plan.get_container().nchans == nchans);
-        CHECK(plan.get_container().delay_table.size() ==
+        CHECK(plan.compute_delay_table().size() ==
               plan.get_dm_arr().size() * nchans);
+        CHECK(plan.get_max_delay() == plan.get_container().max_delay);
         REQUIRE_THAT(plan.get_dm_grid(),
                      Catch::Matchers::Equals(plan.get_dm_arr()));
     }
@@ -65,8 +69,8 @@ TEST_CASE("DDMTPlan delay table refers times to f_min", "[ddmt][cpu]") {
     const float tsamp     = 0.001F;
 
     DDMTPlan plan(f_min, f_max, nchans, tsamp, 20.0F, 5.0F, 0.0F);
-    const auto& delay_table = plan.get_container().delay_table;
-    const auto dm_arr       = plan.get_dm_arr();
+    const auto delay_table = plan.compute_delay_table();
+    const auto dm_arr      = plan.get_dm_arr();
     CHECK(plan.get_f_ref() == f_min);
 
     // Channel c is centred at f_min + (c + 1/2) df and lags f_min by
@@ -199,7 +203,7 @@ TEST_CASE("DDMT execute recovers a zero-DM ones waterfall", "[ddmt][cpu]") {
 
     DDMT ddmt(f_min, f_max, nchans, tsamp, 10.0F, 5.0F, 0.0F);
     const auto& plan_c   = ddmt.get_plan().get_container();
-    const auto max_delay = *std::ranges::max_element(plan_c.delay_table);
+    const auto max_delay = plan_c.max_delay;
     REQUIRE(nsamps > max_delay);
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = plan_c.dm_arr.size();
@@ -256,8 +260,7 @@ TEST_CASE("DDMT packed-integer execute matches the float path", "[ddmt][cpu]") {
                 /*nbits=*/8);
     CHECK(ddmt_i.get_plan().get_nbits() == 8);
 
-    const auto max_delay = *std::ranges::max_element(
-        ddmt_f.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt_f.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = dms.size();
 
@@ -313,7 +316,7 @@ TEST_CASE("DDMT kill_mask excludes masked channels from the sum",
                  Catch::Matchers::Equals(kill_mask));
 
     const auto& plan_c        = ddmt.get_plan().get_container();
-    const auto max_delay      = *std::ranges::max_element(plan_c.delay_table);
+    const auto max_delay      = plan_c.max_delay;
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = plan_c.dm_arr.size();
 
@@ -432,8 +435,7 @@ TEST_CASE("DDMT streaming reproduces a monolithic call", "[ddmt][cpu]") {
     }
 
     DDMT monolithic(f_min, f_max, nchans, tsamp, dms);
-    const auto max_delay = *std::ranges::max_element(
-        monolithic.get_plan().get_container().delay_table);
+    const auto max_delay      = monolithic.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     std::vector<float> dmt_mono(dms.size() * nsamps_reduced, 0.0F);
     monolithic.execute(waterfall, dmt_mono);
@@ -488,8 +490,7 @@ TEST_CASE("DDMT save_history/load_history multiplex two streams",
     const std::vector<float> dms = {0.0F, 4.0F};
 
     DDMT ddmt(f_min, f_max, nchans, tsamp, dms);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt.get_plan().get_container().delay_table);
+    const auto max_delay = ddmt.get_max_delay();
     REQUIRE(max_delay > 0);
 
     // Warm up stream A.
@@ -497,7 +498,7 @@ TEST_CASE("DDMT save_history/load_history multiplex two streams",
     std::vector<float> block_a0(nchans * n0, 1.0F);
     std::vector<float> out_a0(dms.size() * ddmt.get_output_nsamps(n0), 0.0F);
     ddmt.execute(block_a0, out_a0);
-    REQUIRE(ddmt.history_state_size() == nchans * max_delay);
+    REQUIRE(ddmt.history_state_size() == 16 + (nchans * max_delay));
 
     std::vector<float> state_a(ddmt.history_state_size());
     ddmt.save_history(state_a);
@@ -542,7 +543,7 @@ TEST_CASE("DDMT add_frb_track-style peak on the injected DM", "[ddmt][cpu]") {
                                           std::pow(f_max, kDispCoeff))));
     DDMT ddmt(f_min, f_max, nchans, tsamp, std::vector<float>{0.0F, dm});
     const auto& plan_c        = ddmt.get_plan().get_container();
-    const auto max_delay      = *std::ranges::max_element(plan_c.delay_table);
+    const auto max_delay      = plan_c.max_delay;
     const auto nsamps_reduced = nsamps - max_delay;
     std::vector<float> dmt(plan_c.dm_arr.size() * nsamps_reduced, 0.0F);
     ddmt.execute(waterfall, dmt);
@@ -605,8 +606,7 @@ TEST_CASE("DDMT execute_time_major matches channel-major packed",
             DDMTPlan plan(f_min, f_max, nchans, tsamp, dms, nbits);
             DDMT ddmt(plan);
 
-            const auto max_delay =
-                *std::ranges::max_element(plan.get_container().delay_table);
+            const auto max_delay      = plan.get_max_delay();
             const auto nsamps_reduced = nsamps - max_delay;
             const auto dm_count       = dms.size();
 
@@ -675,8 +675,7 @@ TEST_CASE("DDMT multi-beam float execute matches per-beam single-beam calls",
     DDMT ddmt_multi(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1),
                     /*nbits=*/32, /*kill_mask=*/{}, nbeams);
     CHECK(ddmt_multi.get_nbeams() == nbeams);
-    const auto max_delay = *std::ranges::max_element(
-        ddmt_multi.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt_multi.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = dms.size();
 
@@ -721,8 +720,7 @@ TEST_CASE("DDMT multi-beam packed execute matches per-beam single-beam calls",
 
     DDMT ddmt_multi(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1),
                     /*nbits=*/8, /*kill_mask=*/{}, nbeams);
-    const auto max_delay = *std::ranges::max_element(
-        ddmt_multi.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt_multi.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = dms.size();
     const auto row_bytes      = nsamps; // nbits == 8
@@ -767,8 +765,7 @@ TEST_CASE("DDMT multi-beam time-major matches per-beam single-beam calls",
 
     DDMT ddmt_multi(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1),
                     /*nbits=*/8, /*kill_mask=*/{}, nbeams);
-    const auto max_delay = *std::ranges::max_element(
-        ddmt_multi.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt_multi.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = dms.size();
 
@@ -814,8 +811,7 @@ TEST_CASE("DDMT multi-beam streaming reproduces a monolithic call",
 
     DDMT monolithic(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1),
                     /*nbits=*/32, /*kill_mask=*/{}, nbeams);
-    const auto max_delay = *std::ranges::max_element(
-        monolithic.get_plan().get_container().delay_table);
+    const auto max_delay      = monolithic.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     std::vector<float> dmt_mono(nbeams * dms.size() * nsamps_reduced, 0.0F);
     monolithic.execute(waterfall, dmt_mono);
@@ -878,8 +874,7 @@ TEST_CASE("DDMT packed streaming matches monolithic execution across all "
         const SizeType split = 67;
 
         DDMT ddmt_mono(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1), nbits);
-        const auto max_delay = *std::ranges::max_element(
-            ddmt_mono.get_plan().get_container().delay_table);
+        const auto max_delay      = ddmt_mono.get_max_delay();
         const auto nsamps_reduced = nsamps - max_delay;
         const auto dm_count       = dms.size();
 
@@ -985,8 +980,7 @@ TEST_CASE(
     for (SizeType nbits : {1, 2, 4}) {
         INFO("Stress test nbits = " << nbits);
         DDMT ddmt_mono(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1), nbits);
-        const auto max_delay = *std::ranges::max_element(
-            ddmt_mono.get_plan().get_container().delay_table);
+        const auto max_delay      = ddmt_mono.get_max_delay();
         const auto nsamps_reduced = total_samps - max_delay;
         const auto dm_count       = dms.size();
 
@@ -1085,8 +1079,7 @@ TEST_CASE("DDMT packed multi-beam streaming matches monolithic execution",
 
     DDMT ddmt_mono(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1), nbits, {},
                    nbeams);
-    const auto max_delay = *std::ranges::max_element(
-        ddmt_mono.get_plan().get_container().delay_table);
+    const auto max_delay      = ddmt_mono.get_max_delay();
     const auto nsamps_reduced = nsamps - max_delay;
     const auto dm_count       = dms.size();
 
@@ -1160,16 +1153,20 @@ TEST_CASE("DDMT packed history snapshot save, load, and validation",
     const std::vector<float> dms = {0.0F, 5.0F};
 
     DDMT ddmt1(f_min, f_max, nchans, tsamp, dms, Exec::cpu(1), nbits);
-    const auto max_delay =
-        *std::ranges::max_element(ddmt1.get_plan().get_container().delay_table);
+    const auto max_delay   = ddmt1.get_max_delay();
     const auto state_bytes = ddmt1.history_state_size();
-    CHECK(state_bytes ==
-          nchans * bit_pack_utils::packed_row_bytes(max_delay, nbits));
+    const auto padded_row =
+        ((bit_pack_utils::packed_row_bytes(max_delay, nbits) + 3) / 4) * 4;
+    CHECK(state_bytes == 64 + (nchans * padded_row));
 
     std::vector<uint8_t> hist_buf(state_bytes, 0);
 
-    // 1. save before stream is warmed up throws
-    CHECK_THROWS_AS(ddmt1.save_history(hist_buf), std::logic_error);
+    // 1. Cold save succeeds (header records hist_len = 0), while loading an
+    // all-zero buffer (no header) is rejected.
+    CHECK_THROWS_AS(ddmt1.load_history(hist_buf), std::invalid_argument);
+    CHECK_NOTHROW(ddmt1.save_history(hist_buf));
+    CHECK_NOTHROW(ddmt1.load_history(hist_buf));
+    CHECK(ddmt1.get_output_nsamps(32) == 32 - max_delay);
 
     // 2. float overload on packed plan throws
     std::vector<float> float_buf(state_bytes);
@@ -1225,10 +1222,12 @@ TEST_CASE("DDMT packed history snapshot save, load, and validation",
         CHECK(out_dmt1[i] == out_dmt2[i]);
     }
 
-    // 6. reset_history clears state
+    // 6. reset_history clears state; cold save round-trips with hist_len = 0
     ddmt2.reset_history();
     CHECK(ddmt2.get_output_nsamps(32) == 32 - max_delay);
-    CHECK_THROWS_AS(ddmt2.save_history(hist_buf), std::logic_error);
+    CHECK_NOTHROW(ddmt2.save_history(hist_buf));
+    ddmt1.load_history(hist_buf);
+    CHECK(ddmt1.get_output_nsamps(32) == 32 - max_delay);
 }
 
 namespace {
@@ -1264,11 +1263,12 @@ void check_against_reference(DDMT& ddmt,
                              SizeType nbeams,
                              SizeType nsamps,
                              const std::vector<SizeType>& chunks) {
-    const auto& pc    = ddmt.get_plan().get_container();
+    const auto& plan  = ddmt.get_plan();
+    const auto& pc    = plan.get_container();
     const auto nchans = pc.nchans;
     const auto nbits  = pc.nbits;
     const auto ndm    = pc.dm_arr.size();
-    const auto maxd   = *std::ranges::max_element(pc.delay_table);
+    const auto maxd   = plan.get_max_delay();
     const auto n_out  = nsamps - maxd;
     std::vector<double> ref(nbeams * ndm * n_out, 0.0);
     std::vector<double> mag(ref.size(), 0.0);
@@ -1278,7 +1278,7 @@ void check_against_reference(DDMT& ddmt,
                 if (pc.kill_mask[c] == 0) {
                     continue;
                 }
-                const auto dl = pc.delay_table[(d * nchans) + c];
+                const auto dl = plan.delay(d, c);
                 const auto* x = values.data() + ((b * nchans + c) * nsamps);
                 auto* r       = ref.data() + ((b * ndm + d) * n_out);
                 auto* m       = mag.data() + ((b * ndm + d) * n_out);
@@ -1404,8 +1404,7 @@ TEST_CASE("DDMT and SDMT match a naive delay-and-sum reference",
                                                         tsamp, dms, Exec::cpu(),
                                                         nbits, mask, nbeams);
                     DDMT& ddmt      = *engine;
-                    const auto maxd = *std::ranges::max_element(
-                        ddmt.get_plan().get_container().delay_table);
+                    const auto maxd = ddmt.get_max_delay();
                     REQUIRE(maxd > 40);
                     REQUIRE(maxd < 600);
                     const SizeType nvals = nbeams * nchans * nsamps;
@@ -1472,14 +1471,528 @@ TEST_CASE("DDMT and SDMT estimate_memory equal the instance (cpu)",
           "[ddmt_cpu][cpu][budget]") {
     ddmt_estimate::check_host(Exec::cpu());
     ddmt_estimate::check_sdmt_differs(Exec::cpu());
-    // The estimate allocates nothing: a history of over 2 TB (2^30 beams)
+    // The estimate allocates nothing: a history of over 1 TiB (2^30 beams)
     // is sized, never allocated (an allocation would throw). Estimate only,
     // as ASan aborts on allocations that large instead of throwing.
     const auto big = ddmt_estimate::many_beams(SizeType{1} << 30);
     for (const bool sdmt : {false, true}) {
-        const auto e = ddmt_estimate::estimate(sdmt, big, Exec::cpu());
-        CHECK(e.usage.history > (SizeType{1} << 41));
+        CHECK_THROWS_AS(ddmt_estimate::estimate(sdmt, big, Exec::cpu()),
+                        MemoryBudgetError);
+        const auto e = ddmt_estimate::estimate(sdmt, big, Exec::cpu(), 0);
+        CHECK(e.usage.history > (SizeType{1} << 40));
         CHECK(e.host_staging == 0);
+    }
+}
+
+TEST_CASE("DDMTPlan lazy delays match generate_delay_table bit-exact",
+          "[ddmt][cpu]") {
+    const float f_min            = 1000.0F;
+    const float f_max            = 1500.0F;
+    const SizeType nchans        = 32;
+    const float tsamp            = 0.0005F;
+    const std::vector<float> dms = {15.0F, 0.0F, 42.5F, 7.25F, 0.0F, 100.0F};
+    const double df =
+        (static_cast<double>(f_max) - static_cast<double>(f_min)) /
+        static_cast<double>(nchans);
+
+    for (const float f_ref : {f_min, f_max}) {
+        CAPTURE(f_ref);
+        const DDMTPlan plan(f_min, f_max, nchans, tsamp, dms, /*nbits=*/32,
+                            /*kill_mask=*/{}, f_ref);
+        const auto ref = test::generate_delay_table(
+            dms, nchans, f_min, df, tsamp, static_cast<double>(f_ref));
+        const auto computed = plan.compute_delay_table();
+        REQUIRE(computed == ref);
+
+        SizeType ref_max = 0;
+        for (SizeType idm = 0; idm < dms.size(); ++idm) {
+            for (SizeType c = 0; c < nchans; ++c) {
+                const int32_t d = plan.delay(idm, c);
+                CHECK(static_cast<SizeType>(d) == ref[(idm * nchans) + c]);
+                ref_max = std::max(ref_max, static_cast<SizeType>(d));
+            }
+        }
+        CHECK(plan.get_max_delay() == ref_max);
+
+        std::vector<int32_t> slice(2 * nchans);
+        plan.fill_delays(1, 2, 0, nchans, slice);
+        for (SizeType i = 0; i < 2 * nchans; ++i) {
+            CHECK(static_cast<SizeType>(slice[i]) == ref[nchans + i]);
+        }
+
+        const std::vector<SizeType> dm_idx = {5, 1, 3};
+        const std::vector<int> ch_idx      = {0, 7, 15, 31};
+        std::vector<int32_t> sub(dm_idx.size() * ch_idx.size());
+        plan.fill_delays_indexed(dm_idx, ch_idx, sub);
+        for (SizeType i = 0; i < dm_idx.size(); ++i) {
+            for (SizeType k = 0; k < ch_idx.size(); ++k) {
+                CHECK(static_cast<SizeType>(sub[(i * ch_idx.size()) + k]) ==
+                      ref[(dm_idx[i] * nchans) +
+                          static_cast<SizeType>(ch_idx[k])]);
+            }
+        }
+
+        CHECK_THROWS_AS(plan.delay(dms.size(), 0), std::out_of_range);
+        CHECK_THROWS_AS(plan.delay(0, nchans), std::out_of_range);
+        CHECK_THROWS_AS(plan.fill_delays(0, 2, 0, nchans,
+                                         std::span<int32_t>(slice).first(1)),
+                        std::invalid_argument);
+    }
+}
+
+TEST_CASE("DDMT and SDMT cold and partial-warmup history snapshots (cpu)",
+          "[ddmt][sdmt][cpu]") {
+    const SizeType nchans        = 16;
+    const std::vector<float> dms = {0.0F, 5.0F, 10.0F, 15.0F, 20.0F};
+
+    SECTION(
+        "float32 cold, partial warmup, DDMT-to-SDMT handoff, header checks") {
+        const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms);
+        const SizeType max_delay = plan.get_max_delay();
+        REQUIRE(max_delay > 12);
+        const SizeType b1    = max_delay / 3;
+        const SizeType b2    = max_delay / 3;
+        const SizeType b3    = max_delay + 17;
+        const SizeType total = b1 + b2 + b3;
+        std::mt19937 gen(42);
+        std::uniform_real_distribution<float> dist(-2.0F, 2.0F);
+        std::vector<float> wf(nchans * total);
+        for (auto& v : wf) {
+            v = dist(gen);
+        }
+        auto slice_block = [&](SizeType off, SizeType len) {
+            std::vector<float> blk(nchans * len);
+            for (SizeType c = 0; c < nchans; ++c) {
+                std::copy_n(wf.data() + (c * total) + off, len,
+                            blk.data() + (c * len));
+            }
+            return blk;
+        };
+
+        DDMT ref(plan, Exec::cpu());
+        const SizeType expected_n = ref.get_output_nsamps(total);
+        std::vector<float> expected(dms.size() * expected_n);
+        ref.execute(wf, expected);
+
+        // Cold save and load keeps history_len == 0.
+        DDMT cold_src(plan, Exec::cpu());
+        std::vector<float> snap(cold_src.history_state_size());
+        CHECK_NOTHROW(cold_src.save_history(snap));
+        DDMT a(plan, Exec::cpu());
+        CHECK_NOTHROW(a.load_history(snap));
+        CHECK(a.get_output_nsamps(b1) == 0);
+
+        // Feed partial block 1 (< max_delay), snapshot, load into SDMT,
+        // feed partial block 2 (still < max_delay), snapshot, load into DDMT,
+        // feed block 3 -> must match monolithic execution.
+        const auto blk1 = slice_block(0, b1);
+        const auto blk2 = slice_block(b1, b2);
+        const auto blk3 = slice_block(b1 + b2, b3);
+        std::vector<float> empty_out;
+        a.execute(blk1, empty_out);
+        a.save_history(snap);
+
+        SDMT b(plan, Exec::cpu());
+        b.load_history(snap);
+        CHECK(b.get_output_nsamps(b2) == 0);
+        b.execute(blk2, empty_out);
+        b.save_history(snap);
+
+        DDMT c(plan, Exec::cpu());
+        c.load_history(snap);
+        const SizeType n_out = c.get_output_nsamps(b3);
+        REQUIRE(n_out == expected_n);
+        std::vector<float> got(dms.size() * n_out);
+        c.execute(blk3, got);
+        for (SizeType i = 0; i < got.size(); ++i) {
+            CHECK(got[i] == Catch::Approx(expected[i]).margin(1e-4F));
+        }
+
+        // Header validation rejects zeroed, corrupted, and mismatched buffers.
+        std::vector<float> zeros(c.history_state_size(), 0.0F);
+        CHECK_THROWS_AS(c.load_history(zeros), std::invalid_argument);
+        auto bad_magic = snap;
+        bad_magic[0]   = 1234.0F;
+        CHECK_THROWS_AS(c.load_history(bad_magic), std::invalid_argument);
+        auto bad_len = snap;
+        bad_len[6]   = static_cast<float>(max_delay + 1);
+        CHECK_THROWS_AS(c.load_history(bad_len), std::invalid_argument);
+
+        // Perturb f_max slightly so max_delay and snapshot size stay identical
+        // while the layout hash changes.
+        const DDMTPlan other_plan(1000.0F, 1500.001F, nchans, 0.001F, dms);
+        DDMT other_eng(other_plan, Exec::cpu());
+        REQUIRE(other_eng.history_state_size() == snap.size());
+        CHECK_THROWS_AS(other_eng.load_history(snap), std::invalid_argument);
+    }
+
+    SECTION("packed partial warmup across 1, 4, 8 bits") {
+        for (const SizeType nbits : {SizeType{1}, SizeType{4}, SizeType{8}}) {
+            CAPTURE(nbits);
+            const DDMTPlan plan(1000.0F, 1500.0F, nchans, 0.001F, dms, nbits);
+            const SizeType max_delay = plan.get_max_delay();
+            const SizeType b1        = (max_delay / 2) + 1;
+            const SizeType b2        = max_delay + 13;
+            const SizeType total     = b1 + b2;
+            const uint32_t mask      = (1U << nbits) - 1U;
+            std::mt19937 gen(100 + static_cast<unsigned>(nbits));
+
+            auto pack_slice = [&](const std::vector<uint32_t>& raw,
+                                  SizeType off, SizeType len) {
+                const SizeType rb =
+                    bit_pack_utils::packed_row_bytes(len, nbits);
+                std::vector<uint8_t> out(nchans * rb, 0);
+                bit_pack_utils::dispatch_nbits(
+                    nbits,
+                    [&]<unsigned NB>() {
+                        if constexpr (NB <= 16) {
+                            for (SizeType ch = 0; ch < nchans; ++ch) {
+                                for (SizeType s = 0; s < len; ++s) {
+                                    bit_pack_utils::write_packed_sample<NB>(
+                                        out.data() + (ch * rb), s,
+                                        raw[(ch * total) + off + s]);
+                                }
+                            }
+                        }
+                    },
+                    "test");
+                return out;
+            };
+
+            std::vector<uint32_t> raw(nchans * total);
+            for (auto& v : raw) {
+                v = gen() & mask;
+            }
+            const auto all_p = pack_slice(raw, 0, total);
+            const auto blk1  = pack_slice(raw, 0, b1);
+            const auto blk2  = pack_slice(raw, b1, b2);
+
+            DDMT ref(plan, Exec::cpu());
+            std::vector<int32_t> expected(dms.size() *
+                                          ref.get_output_nsamps(total));
+            ref.execute(all_p, total, expected);
+
+            DDMT a(plan, Exec::cpu());
+            std::vector<int32_t> empty_out;
+            a.execute(blk1, b1, empty_out);
+            std::vector<uint8_t> snap(a.history_state_size());
+            a.save_history(snap);
+
+            SDMT b(plan, Exec::cpu());
+            b.load_history(snap);
+            std::vector<int32_t> got(dms.size() * b.get_output_nsamps(b2));
+            b.execute(blk2, b2, got);
+            CHECK(got == expected);
+
+            std::vector<uint8_t> zeros(snap.size(), 0);
+            CHECK_THROWS_AS(b.load_history(zeros), std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("DDMT and SDMT edge geometries and budget errors (cpu)",
+          "[ddmt][sdmt][cpu][budget]") {
+    SECTION("max_delay == 0 streaming and history") {
+        const std::vector<float> zero_dm = {0.0F};
+        const DDMTPlan plan(1000.0F, 1500.0F, 8, 0.001F, zero_dm);
+        REQUIRE(plan.get_max_delay() == 0);
+        DDMT ddmt(plan, Exec::cpu());
+        SDMT sdmt(plan, Exec::cpu());
+        CHECK(ddmt.get_max_delay() == 0);
+        CHECK(sdmt.get_max_delay() == 0);
+        CHECK(ddmt.selected_path() == "direct");
+        CHECK(ddmt.get_max_memory_bytes() == algorithms::kDDMTDefaultMaxMemory);
+
+        std::vector<float> wf(8 * 16, 1.0F);
+        std::vector<float> out_d(16);
+        std::vector<float> out_s(16);
+        ddmt.execute(wf, out_d);
+        sdmt.execute(wf, out_s);
+        for (SizeType i = 0; i < 16; ++i) {
+            CHECK(out_d[i] == Catch::Approx(8.0F));
+            CHECK(out_s[i] == Catch::Approx(8.0F));
+        }
+        std::vector<float> snap(ddmt.history_state_size());
+        CHECK_NOTHROW(ddmt.save_history(snap));
+        CHECK_NOTHROW(sdmt.load_history(snap));
+    }
+
+    SECTION("nchans == 1, all-masked kill_mask, and nsamps == 0") {
+        const std::vector<float> dms = {0.0F, 10.0F};
+        DDMT one_ch(1000.0F, 1500.0F, 1, 0.001F, dms, Exec::cpu());
+        const SizeType ns1 = one_ch.get_max_delay() + 4;
+        std::vector<float> wf1(ns1);
+        for (SizeType i = 0; i < ns1; ++i) {
+            wf1[i] = static_cast<float>(i + 1);
+        }
+        std::vector<float> out1(dms.size() * 4);
+        one_ch.execute(wf1, out1);
+        const int32_t d0 = one_ch.get_plan().delay(0, 0);
+        const int32_t d1 = one_ch.get_plan().delay(1, 0);
+        for (SizeType i = 0; i < 4; ++i) {
+            CHECK(out1[i] == Catch::Approx(wf1[i + static_cast<SizeType>(d0)]));
+            CHECK(out1[4 + i] ==
+                  Catch::Approx(wf1[i + static_cast<SizeType>(d1)]));
+        }
+
+        const std::vector<uint8_t> all_zero_mask(8, 0);
+        const DDMTPlan masked(1000.0F, 1500.0F, 8, 0.001F, dms, 32,
+                              all_zero_mask);
+        DDMT dm_eng(masked, Exec::cpu());
+        SDMT sm_eng(masked, Exec::cpu());
+        const SizeType ns = masked.get_max_delay() + 8;
+        std::vector<float> wf(8 * ns, 3.0F);
+        std::vector<float> out_d(dms.size() * dm_eng.get_output_nsamps(ns),
+                                 9.0F);
+        std::vector<float> out_s(dms.size() * sm_eng.get_output_nsamps(ns),
+                                 9.0F);
+        dm_eng.execute(wf, out_d);
+        sm_eng.execute(wf, out_s);
+        for (const float v : out_d) {
+            CHECK(v == 0.0F);
+        }
+        for (const float v : out_s) {
+            CHECK(v == 0.0F);
+        }
+
+        // nsamps == 0 is a no-op
+        std::vector<float> empty_in;
+        std::vector<float> empty_out;
+        CHECK_NOTHROW(dm_eng.execute(empty_in, empty_out));
+        CHECK_NOTHROW(sm_eng.execute(empty_in, empty_out));
+    }
+
+    SECTION("tight max_memory_bytes throws MemoryBudgetError") {
+        const std::vector<float> dms = {0.0F, 10.0F, 20.0F};
+        const DDMTPlan plan(1000.0F, 1500.0F, 32, 0.001F, dms);
+        CHECK_THROWS_AS(DDMT(plan, Exec::cpu(), 1, /*max_memory_bytes=*/64),
+                        MemoryBudgetError);
+        CHECK_THROWS_AS(SDMT(plan, Exec::cpu(), 1, /*max_memory_bytes=*/64),
+                        MemoryBudgetError);
+    }
+}
+
+TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
+          "16x16 transpose are exact across boundary counts",
+          "[ddmt][bitslice][cpu]") {
+    namespace bs = algorithms::bitslice;
+
+    SECTION("funnel_r32 is exact for every shift residue") {
+        const uint32_t lo32 = 0xA5C3F019U;
+        const uint32_t hi32 = 0x5E2B8D47U;
+        const uint64_t comb32 =
+            static_cast<uint64_t>(lo32) | (static_cast<uint64_t>(hi32) << 32U);
+        for (unsigned r = 0; r < 32U; ++r) {
+            const uint32_t want = static_cast<uint32_t>(comb32 >> r);
+            CHECK(bs::funnel_r32(lo32, hi32, r) == want);
+        }
+    }
+
+    SECTION("deinterleave_2bit_32 and deinterleave_2bit_64 match bit layout") {
+        std::mt19937 rng(12345);
+        for (int iter = 0; iter < 16; ++iter) {
+            const uint32_t lo = rng();
+            const uint32_t hi = rng();
+            uint32_t b0       = 0;
+            uint32_t b1       = 0;
+            bs::deinterleave_2bit_32(lo, hi, b0, b1);
+            const uint64_t w =
+                static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32U);
+            for (unsigned s = 0; s < 32U; ++s) {
+                const unsigned v = static_cast<unsigned>((w >> (2U * s)) & 3U);
+                CHECK(((b0 >> s) & 1U) == (v & 1U));
+                CHECK(((b1 >> s) & 1U) == ((v >> 1U) & 1U));
+            }
+        }
+    }
+
+    SECTION("1-bit and 2-bit Harley-Seal counters + 16x16 transpose match "
+            "naive sums across all boundary channel counts") {
+        const std::vector<int> counts = {0,   1,    7,    15,   16,   17,
+                                         31,  32,   33,   255,  256,  257,
+                                         512, 4095, 4096, 4097, 10752};
+        std::mt19937_64 rng(98765);
+        for (const int nact : counts) {
+            // 1-bit on uint32_t (32 samples) and uint64_t (64 samples),
+            // including all-ones saturation on sample 0 and sample 31/63.
+            std::vector<uint32_t> x32(static_cast<SizeType>(nact));
+            std::vector<uint64_t> x64(static_cast<SizeType>(nact));
+            std::array<int32_t, 32> ref32{};
+            std::array<int32_t, 64> ref64{};
+            for (int c = 0; c < nact; ++c) {
+                uint64_t w = rng();
+                w |= 1ULL;          // sample 0 always 1 -> max carry saturation
+                w |= (1ULL << 31U); // sample 31 always 1
+                w |= (1ULL << 63U); // sample 63 always 1
+                w &= ~(1ULL << 15U); // sample 15 always 0
+                x64[static_cast<SizeType>(c)] = w;
+                x32[static_cast<SizeType>(c)] = static_cast<uint32_t>(w);
+                for (int s = 0; s < 32; ++s) {
+                    ref32[static_cast<SizeType>(s)] += static_cast<int32_t>(
+                        (w >> static_cast<unsigned>(s)) & 1ULL);
+                }
+                for (int s = 0; s < 64; ++s) {
+                    ref64[static_cast<SizeType>(s)] += static_cast<int32_t>(
+                        (w >> static_cast<unsigned>(s)) & 1ULL);
+                }
+            }
+            uint32_t p32[16]{};
+            uint64_t p64[16]{};
+            int c = 0;
+            for (; c + 32 <= nact; c += 32) {
+                bs::add_1bit_group32_fn<16>(p32, [&](int i) {
+                    return x32[static_cast<SizeType>(c + i)];
+                });
+                bs::add_1bit_group32_fn<16>(p64, [&](int i) {
+                    return x64[static_cast<SizeType>(c + i)];
+                });
+            }
+            for (; c + 16 <= nact; c += 16) {
+                bs::add_1bit_group16_fn<16>(p32, [&](int i) {
+                    return x32[static_cast<SizeType>(c + i)];
+                });
+                bs::add_1bit_group16_fn<16>(p64, [&](int i) {
+                    return x64[static_cast<SizeType>(c + i)];
+                });
+            }
+            for (; c < nact; ++c) {
+                bs::ripple_add<0, 16>(p32, x32[static_cast<SizeType>(c)]);
+                bs::ripple_add<0, 16>(p64, x64[static_cast<SizeType>(c)]);
+            }
+            bs::transpose_16x16(p32);
+            bs::transpose_16x16(p64);
+            std::array<int32_t, 32> got32{};
+            std::array<int32_t, 64> got64{};
+            bs::extract_transposed_32(p32, got32.data());
+            bs::extract_transposed_64(p64, got64.data());
+            REQUIRE(got32 == ref32);
+            REQUIRE(got64 == ref64);
+
+            // 2-bit on uint32_t and uint64_t (all-3s saturation on sample 0)
+            std::vector<uint32_t> b0_32(static_cast<SizeType>(nact));
+            std::vector<uint32_t> b1_32(static_cast<SizeType>(nact));
+            std::vector<uint64_t> b0_64(static_cast<SizeType>(nact));
+            std::vector<uint64_t> b1_64(static_cast<SizeType>(nact));
+            std::array<int32_t, 32> ref2_32{};
+            std::array<int32_t, 64> ref2_64{};
+            for (int ch = 0; ch < nact; ++ch) {
+                uint64_t w0                      = rng() | 1ULL | (1ULL << 63U);
+                uint64_t w1                      = rng() | 1ULL | (1ULL << 63U);
+                b0_64[static_cast<SizeType>(ch)] = w0;
+                b1_64[static_cast<SizeType>(ch)] = w1;
+                b0_32[static_cast<SizeType>(ch)] = static_cast<uint32_t>(w0);
+                b1_32[static_cast<SizeType>(ch)] = static_cast<uint32_t>(w1);
+                for (int s = 0; s < 32; ++s) {
+                    const int32_t v =
+                        static_cast<int32_t>((w0 >> static_cast<unsigned>(s)) &
+                                             1ULL) +
+                        (2 * static_cast<int32_t>(
+                                 (w1 >> static_cast<unsigned>(s)) & 1ULL));
+                    ref2_32[static_cast<SizeType>(s)] += v;
+                }
+                for (int s = 0; s < 64; ++s) {
+                    const int32_t v =
+                        static_cast<int32_t>((w0 >> static_cast<unsigned>(s)) &
+                                             1ULL) +
+                        (2 * static_cast<int32_t>(
+                                 (w1 >> static_cast<unsigned>(s)) & 1ULL));
+                    ref2_64[static_cast<SizeType>(s)] += v;
+                }
+            }
+            uint32_t q32[16]{};
+            uint64_t q64[16]{};
+            int ch = 0;
+            for (; ch + 16 <= nact; ch += 16) {
+                bs::add_2bit_group16_fn<16>(
+                    q32,
+                    [&](int i) { return b0_32[static_cast<SizeType>(ch + i)]; },
+                    [&](int i) {
+                        return b1_32[static_cast<SizeType>(ch + i)];
+                    });
+                bs::add_2bit_group16_fn<16>(
+                    q64,
+                    [&](int i) { return b0_64[static_cast<SizeType>(ch + i)]; },
+                    [&](int i) {
+                        return b1_64[static_cast<SizeType>(ch + i)];
+                    });
+            }
+            for (; ch < nact; ++ch) {
+                bs::ripple_add<0, 16>(q32, b0_32[static_cast<SizeType>(ch)]);
+                bs::ripple_add<1, 16>(q32, b1_32[static_cast<SizeType>(ch)]);
+                bs::ripple_add<0, 16>(q64, b0_64[static_cast<SizeType>(ch)]);
+                bs::ripple_add<1, 16>(q64, b1_64[static_cast<SizeType>(ch)]);
+            }
+            bs::transpose_16x16(q32);
+            bs::transpose_16x16(q64);
+            bs::extract_transposed_32(q32, got32.data());
+            bs::extract_transposed_64(q64, got64.data());
+            REQUIRE(got32 == ref2_32);
+            REQUIRE(got64 == ref2_64);
+        }
+
+#if defined(__AVX512F__)
+        // Verify AVX-512 Vec512 512-sample CSA + 16x16 transpose!
+        const int nact = 4097;
+        std::vector<bs::Vec512> x512(static_cast<SizeType>(nact));
+        std::vector<int32_t> ref512(512, 0);
+        for (int ch = 0; ch < nact; ++ch) {
+            alignas(64) uint64_t lanes[8];
+            for (int l = 0; l < 8; ++l) {
+                lanes[l] = rng() | (l == 0 ? 1ULL : 0ULL);
+                for (int b = 0; b < 64; ++b) {
+                    ref512[static_cast<SizeType>((l * 64) + b)] +=
+                        static_cast<int32_t>(
+                            (lanes[l] >> static_cast<unsigned>(b)) & 1ULL);
+                }
+            }
+            x512[static_cast<SizeType>(ch)] =
+                bs::Vec512{_mm512_load_si512(lanes)};
+        }
+        bs::Vec512 p512[16];
+        for (auto& v : p512) {
+            v = bs::WordOps<bs::Vec512>::zero();
+        }
+        int ch = 0;
+        for (; ch + 32 <= nact; ch += 32) {
+            bs::add_1bit_group32_fn<16>(p512, [&](int i) {
+                return x512[static_cast<SizeType>(ch + i)];
+            });
+        }
+        for (; ch + 16 <= nact; ch += 16) {
+            bs::add_1bit_group16_fn<16>(p512, [&](int i) {
+                return x512[static_cast<SizeType>(ch + i)];
+            });
+        }
+        for (; ch < nact; ++ch) {
+            bs::ripple_add<0, 16>(p512, x512[static_cast<SizeType>(ch)]);
+        }
+        bs::transpose_16x16(p512);
+        std::vector<int32_t> got512(512, 0);
+        bs::extract_transposed_512(p512, got512.data());
+        REQUIRE(got512 == ref512);
+#endif
+    }
+}
+
+TEST_CASE("SDMT CPU construction respects the memory budget",
+          "[sdmt][cpu][budget]") {
+    const SizeType nchans = 1024;
+    std::vector<float> dms(1024);
+    for (SizeType i = 0; i < dms.size(); ++i) {
+        dms[i] = 0.5F * static_cast<float>(i);
+    }
+    const DDMTPlan plan(856.0F, 1712.0F, nchans, 0.001F, dms, /*nbits=*/8);
+    const SizeType min_mem =
+        algorithms::SDMT::estimate_minimum_memory(plan, 1024, Exec::cpu(1), 1)
+            .usage.total();
+    REQUIRE(min_mem > 1);
+    REQUIRE_THROWS_AS(algorithms::SDMT(plan, Exec::cpu(1), 1, min_mem - 1),
+                      MemoryBudgetError);
+
+    for (const SizeType budget : {min_mem, algorithms::kDDMTDefaultMaxMemory}) {
+        INFO("budget=" << budget);
+        const algorithms::SDMT eng(plan, Exec::cpu(1), 1, budget);
+        REQUIRE(eng.get_memory_usage().total() <= budget);
     }
 }
 

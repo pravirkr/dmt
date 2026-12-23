@@ -47,7 +47,7 @@ public:
     void assign(SizeType n, int nthreads) {
         std::free(m_data); // NOLINT
         m_data = nullptr;
-        m_size = n;
+        m_size = 0;
         if (n == 0) {
             return;
         }
@@ -58,6 +58,7 @@ public:
         if (m_data == nullptr) {
             throw std::bad_alloc();
         }
+        m_size = n;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
         ::madvise(m_data, bytes, MADV_HUGEPAGE); // a hint; failure is harmless
 #endif
@@ -140,9 +141,10 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
 #endif
     } else {
 #if defined(__AVX512F__)
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
-            constexpr SizeType kLanes       = 16;
-            constexpr std::uintptr_t kAlign = kLanes * sizeof(uint32_t);
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
+            constexpr SizeType kLanes       = 64 / sizeof(StateT);
+            constexpr std::uintptr_t kAlign = 64;
             SizeType i                      = 0;
             for (; i < m &&
                    (reinterpret_cast<std::uintptr_t>(out + i) % kAlign) != 0;
@@ -150,13 +152,18 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
                 out[i] = a[i] + b[i];
             }
             for (; i + kLanes <= m; i += kLanes) {
-                _mm512_stream_si512(
-                    reinterpret_cast<__m512i*>(out + i),
-                    _mm512_add_epi32(
-                        _mm512_loadu_si512(
-                            reinterpret_cast<const __m512i*>(a + i)),
-                        _mm512_loadu_si512(
-                            reinterpret_cast<const __m512i*>(b + i))));
+                const __m512i va =
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(a + i));
+                const __m512i vb =
+                    _mm512_loadu_si512(reinterpret_cast<const __m512i*>(b + i));
+                const __m512i vs = [&]() {
+                    if constexpr (std::is_same_v<StateT, uint32_t>) {
+                        return _mm512_add_epi32(va, vb);
+                    } else {
+                        return _mm512_add_epi64(va, vb);
+                    }
+                }();
+                _mm512_stream_si512(reinterpret_cast<__m512i*>(out + i), vs);
             }
             for (; i < m; ++i) {
                 out[i] = a[i] + b[i];
@@ -164,9 +171,10 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
             return;
         }
 #elif defined(__AVX2__)
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
-            constexpr SizeType kLanes       = 8;
-            constexpr std::uintptr_t kAlign = kLanes * sizeof(uint32_t);
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
+            constexpr SizeType kLanes       = 32 / sizeof(StateT);
+            constexpr std::uintptr_t kAlign = 32;
             SizeType i                      = 0;
             for (; i < m &&
                    (reinterpret_cast<std::uintptr_t>(out + i) % kAlign) != 0;
@@ -174,13 +182,18 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
                 out[i] = a[i] + b[i];
             }
             for (; i + kLanes <= m; i += kLanes) {
-                _mm256_stream_si256(
-                    reinterpret_cast<__m256i*>(out + i),
-                    _mm256_add_epi32(
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(a + i)),
-                        _mm256_loadu_si256(
-                            reinterpret_cast<const __m256i*>(b + i))));
+                const __m256i va =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+                const __m256i vb =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i));
+                const __m256i vs = [&]() {
+                    if constexpr (std::is_same_v<StateT, uint32_t>) {
+                        return _mm256_add_epi32(va, vb);
+                    } else {
+                        return _mm256_add_epi64(va, vb);
+                    }
+                }();
+                _mm256_stream_si256(reinterpret_cast<__m256i*>(out + i), vs);
             }
             for (; i < m; ++i) {
                 out[i] = a[i] + b[i];
@@ -190,7 +203,8 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
 #elif defined(__clang__) && __has_builtin(__builtin_nontemporal_store)
         // ARM64 and other non-x86 targets: Clang's non-temporal stores (as
         // the float path above).
-        if constexpr (std::is_same_v<StateT, uint32_t>) {
+        if constexpr (std::is_same_v<StateT, uint32_t> ||
+                      std::is_same_v<StateT, uint64_t>) {
             for (SizeType i = 0; i < m; ++i) {
                 __builtin_nontemporal_store(a[i] + b[i], out + i);
             }
@@ -211,6 +225,28 @@ inline void fdmt_stream_fence() noexcept {
 #elif defined(__clang__) && __has_builtin(__builtin_nontemporal_store)
     std::atomic_thread_fence(std::memory_order_release);
 #endif
+}
+
+/// Number of concurrent beam state slots: one per thread when there are
+/// enough beams to split coarsely across threads, else one shared slot.
+[[nodiscard]] inline SizeType fdmt_beam_slots(SizeType nbeams,
+                                              int nthreads) noexcept {
+    return (nthreads > 1 && std::cmp_greater_equal(nbeams, nthreads))
+               ? static_cast<SizeType>(nthreads)
+               : SizeType{1};
+}
+
+/// Number of beams dispatched on the coarse beam-parallel path (keeping
+/// at least half a thread round for coarse balance, else running leftovers
+/// with inner threads).
+[[nodiscard]] inline SizeType fdmt_coarse_beams(SizeType nbeams,
+                                                int nthreads) noexcept {
+    if (fdmt_beam_slots(nbeams, nthreads) <= 1) {
+        return 0;
+    }
+    const auto nt      = static_cast<SizeType>(nthreads);
+    const SizeType rem = nbeams % nt;
+    return (2 * rem >= nt) ? nbeams : (nbeams - rem);
 }
 
 } // namespace dmt::algorithms::detail

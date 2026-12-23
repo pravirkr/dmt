@@ -8,6 +8,7 @@
 
 #include <fmt/format.h>
 
+#include "dmt/baseband_decode.cuh"
 #include "dmt/baseband_layout.hpp"
 #include "dmt/fourier_gpu.cuh"
 
@@ -26,29 +27,10 @@ struct SubbandDesc {
     uint64_t valid; // raw samples of the subband that are data
 };
 
-__device__ __forceinline__ float decode(const uint8_t* data,
-                                        uint64_t e,
-                                        unsigned nbits,
-                                        bool is_signed,
-                                        const float* lut) {
-    if (nbits == 32) {
-        // float32 elements: the input is a span of std::complex<float>.
-        return __ldg(reinterpret_cast<const float*>(data) + e);
-    }
-    if (nbits == 8) {
-        const uint8_t b = data[e];
-        return is_signed ? static_cast<float>(static_cast<int8_t>(b))
-                         : static_cast<float>(b) - 128.0F;
-    }
-    const unsigned per = 8U / nbits;
-    return lut[(static_cast<unsigned>(data[e / per]) * 4U) +
-               static_cast<unsigned>(e % per)];
-}
-
 // Samples per thread per row: enough thread blocks per row to keep the
-// GPU busy, and float sums of 8-bit data stay exact up to the warp level
-// (32 x 4 x 2 x 128^2 < 2^24).
-constexpr uint64_t kStatsPer = 4;
+// GPU busy, halving m_partials while float sums of 8-bit data stay exact
+// up to the warp level (32 x 8 x 2 x 128^2 = 8.4M < 2^24).
+constexpr uint64_t kStatsPer = 8;
 
 // Warps per thread block (one statistics partial each per row and tile).
 constexpr uint64_t kWarps = fourier_gpu::kBlock / 32;
@@ -64,11 +46,10 @@ constexpr unsigned kStatsSlots = 8;
 // ([0, step), and all of the last FFT block) in its part of the tile to
 // partials[((row * gridDim.x + x) * kWarps + warp) * 8 + slot]; no atomics
 // or block-wide barriers in the hot loop (stats_kernel adds them up).
+template <BasebandDec D>
 __global__ void __launch_bounds__(fourier_gpu::kBlock)
     unpack_kernel(const SubbandDesc* __restrict__ desc,
-                  const float* __restrict__ lut,
-                  unsigned nbits,
-                  bool is_signed,
+                  BasebandDecodeParams dec,
                   float im_sign,
                   float level_lo,
                   float level_hi,
@@ -104,20 +85,45 @@ __global__ void __launch_bounds__(fourier_gpu::kBlock)
                 continue;
             }
             const uint64_t e0 = d.base + (((j * step) + i) * d.time);
-            const uint64_t e1 = e0 + d.pol;
-            const float a0    = decode(d.data, e0, nbits, is_signed, lut);
-            const float b0 = decode(d.data, e0 + d.ri, nbits, is_signed, lut);
-            const float a1 = decode(d.data, e1, nbits, is_signed, lut);
-            const float b1 = decode(d.data, e1 + d.ri, nbits, is_signed, lut);
-            dst[i]         = {a0, im_sign * b0};
-            dst[nbin + i]  = {a1, im_sign * b1};
+            float a0          = 0.0F;
+            float b0          = 0.0F;
+            float a1          = 0.0F;
+            float b1          = 0.0F;
+            decode_baseband_sample_t<D>(d.data, e0, d.pol, d.ri, dec, a0, b0,
+                                        a1, b1);
+            float c0 = 0.0F;
+            float c1 = 0.0F;
+            if constexpr (D == BasebandDec::kF32 ||
+                          D == BasebandDec::kGeneric) {
+                if (dec.nbits == 32U) {
+                    auto sanitize = [](float& v) -> float {
+                        if ((__float_as_uint(v) & 0x7F800000U) == 0x7F800000U) {
+                            v = 0.0F;
+                            return 1.0F;
+                        }
+                        return 0.0F;
+                    };
+                    c0 = sanitize(a0) + sanitize(b0);
+                    c1 = sanitize(a1) + sanitize(b1);
+                } else {
+                    c0 =
+                        static_cast<float>((a0 <= level_lo) + (a0 >= level_hi) +
+                                           (b0 <= level_lo) + (b0 >= level_hi));
+                    c1 =
+                        static_cast<float>((a1 <= level_lo) + (a1 >= level_hi) +
+                                           (b1 <= level_lo) + (b1 >= level_hi));
+                }
+            } else {
+                c0 = static_cast<float>((a0 <= level_lo) + (a0 >= level_hi) +
+                                        (b0 <= level_lo) + (b0 >= level_hi));
+                c1 = static_cast<float>((a1 <= level_lo) + (a1 >= level_hi) +
+                                        (b1 <= level_lo) + (b1 >= level_hi));
+            }
+            dst[i]        = {a0, im_sign * b0};
+            dst[nbin + i] = {a1, im_sign * b1};
             if (i < own) {
-                acc[0] +=
-                    static_cast<float>((a0 <= level_lo) + (a0 >= level_hi) +
-                                       (b0 <= level_lo) + (b0 >= level_hi));
-                acc[1] +=
-                    static_cast<float>((a1 <= level_lo) + (a1 >= level_hi) +
-                                       (b1 <= level_lo) + (b1 >= level_hi));
+                acc[0] += c0;
+                acc[1] += c1;
                 acc[2] += a0;
                 acc[3] += a1;
                 acc[4] += b0;
@@ -183,7 +189,8 @@ public:
           m_nbin(nbin),
           m_nfft(nfft),
           m_noverlap(noverlap),
-          m_device_id(device_id) {
+          m_device_id(device_id),
+          m_desc_stage(device_id) {
         if (m_groups.empty() || noverlap >= (nbin + 1) / 2 || nfft == 0) {
             throw std::invalid_argument(fmt::format(
                 "BasebandUnpackerCUDA: invalid geometry (groups={}, nbin={}, "
@@ -194,7 +201,14 @@ public:
         m_step   = m_nbin - (2 * m_noverlap);
         m_nsamps = (m_nfft * m_step) + (2 * m_noverlap);
         m_nsub   = 0;
+        m_strides.reserve(m_groups.size());
         for (const auto g : m_groups) {
+            if (g == 0) {
+                throw std::invalid_argument(
+                    "BasebandUnpackerCUDA: subband_groups entries must be "
+                    "positive");
+            }
+            m_strides.push_back(baseband_strides(m_format, m_nsamps, g));
             m_nsub += g;
         }
         {
@@ -214,17 +228,8 @@ public:
             }
         }
         m_stats.reserve(m_nsub * kStatsSlots);
-        m_partials.reserve(m_nsub * m_nfft * ntiles() * kWarps * kStatsSlots);
-        if (m_format.nbits != 8 && m_format.nbits != 32) {
-            const auto table = make_decode_table(m_format);
-            std::vector<float> lut(256 * 4);
-            for (SizeType b = 0; b < 256; ++b) {
-                for (SizeType k = 0; k < 4; ++k) {
-                    lut[(b * 4) + k] = table.value[b][k];
-                }
-            }
-            m_lut.upload(lut);
-        }
+        m_partials.reserve_zeroed(m_nsub * m_nfft * ntiles() * kWarps *
+                                  kStatsSlots);
         m_desc_h.resize(m_nsub);
         m_desc.reserve(m_nsub);
     }
@@ -237,8 +242,7 @@ public:
         return m_nsub * m_nfft * 2 * m_nbin;
     }
     SizeType memory_bytes() const noexcept {
-        return m_lut.bytes() + m_desc.bytes() + m_stats.bytes() +
-               m_partials.bytes();
+        return m_desc.bytes() + m_stats.bytes() + m_partials.bytes();
     }
 
     void execute(std::span<const cuda::std::span<const uint8_t>> groups,
@@ -268,7 +272,7 @@ public:
                     "CohFDMT: input group {} has {} bytes, expected {}", g,
                     groups[g].size(), input_size(g)));
             }
-            const auto st = baseband_strides(m_format, m_nsamps, m_groups[g]);
+            const auto& st = m_strides[g];
             for (SizeType s = 0; s < m_groups[g]; ++s, ++isub) {
                 // Descriptors in ascending frequency; isub is the input's
                 // order.
@@ -285,14 +289,8 @@ public:
                                        : valid[k]};
             }
         }
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        // The descriptors hold this call's pointers; the (pageable) copy is
-        // staged by the runtime before cudaMemcpyAsync returns.
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(m_desc.data(), m_desc_h.data(),
-                            m_nsub * sizeof(SubbandDesc),
-                            cudaMemcpyHostToDevice, stream),
-            "BasebandUnpackerCUDA: descriptor upload failed");
+        m_desc_stage.upload(m_desc.data(), m_desc_h.data(), m_nsub, stream,
+                            "BasebandUnpackerCUDA: descriptor upload failed");
     }
 
     const double* stats(cudaStream_t stream) {
@@ -333,11 +331,42 @@ public:
         const dim3 grid(static_cast<unsigned>(ntiles()),
                         static_cast<unsigned>(
                             std::min<SizeType>(rows, fourier_gpu::kMaxGridY)));
-        unpack_kernel<<<grid, fourier_gpu::kBlock, 0, stream>>>(
-            m_desc.data(), m_lut.data(), static_cast<unsigned>(m_format.nbits),
-            m_format.is_signed, m_format.lower_sideband ? -1.0F : 1.0F,
-            m_level_lo, m_level_hi, sub_begin, nsub, m_nfft, m_nbin, m_step,
-            reinterpret_cast<float2*>(out.data()), m_partials.data());
+        const auto dec_params = make_decode_params(m_format);
+        const float im_sign   = m_format.lower_sideband ? -1.0F : 1.0F;
+        auto* out_f2          = reinterpret_cast<float2*>(out.data());
+        auto launch           = [&]<BasebandDec D>() {
+            unpack_kernel<D><<<grid, fourier_gpu::kBlock, 0, stream>>>(
+                m_desc.data(), dec_params, im_sign, m_level_lo, m_level_hi,
+                sub_begin, nsub, m_nfft, m_nbin, m_step, out_f2,
+                m_partials.data());
+        };
+        BasebandDec mode = classify_baseband_dec(m_format, m_strides[0]);
+        for (SizeType g = 1; g < m_strides.size(); ++g) {
+            if (classify_baseband_dec(m_format, m_strides[g]) != mode) {
+                mode = BasebandDec::kGeneric;
+                break;
+            }
+        }
+        switch (mode) {
+        case BasebandDec::kS8:
+            launch.template operator()<BasebandDec::kS8>();
+            break;
+        case BasebandDec::kU8:
+            launch.template operator()<BasebandDec::kU8>();
+            break;
+        case BasebandDec::kB2:
+            launch.template operator()<BasebandDec::kB2>();
+            break;
+        case BasebandDec::kB4:
+            launch.template operator()<BasebandDec::kB4>();
+            break;
+        case BasebandDec::kF32:
+            launch.template operator()<BasebandDec::kF32>();
+            break;
+        case BasebandDec::kGeneric:
+            launch.template operator()<BasebandDec::kGeneric>();
+            break;
+        }
         gpu_utils::check_last_gpu_error("BasebandUnpackerCUDA: unpack kernel");
     }
 
@@ -351,9 +380,10 @@ private:
     SizeType m_step{};
     SizeType m_nsamps{};
     SizeType m_nsub{};
-    fourier_gpu::DevBuf<float> m_lut;
+    std::vector<BasebandStrides> m_strides;
     std::vector<SubbandDesc> m_desc_h;
     fourier_gpu::DevBuf<SubbandDesc> m_desc;
+    gpu_utils::PinnedStage<SubbandDesc> m_desc_stage;
     fourier_gpu::DevBuf<double> m_stats;   // (nsub, kStatsSlots)
     fourier_gpu::DevBuf<float> m_partials; // (nsub, nfft, tile, warp, slot)
     float m_level_lo{};

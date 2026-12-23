@@ -16,6 +16,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/bit_pack_utils.hpp"
 #include "dmt/ddmt_fft_common.hpp"
 #include "dmt/dm_utils.hpp"
 #include "dmt/engines.hpp"
@@ -98,7 +99,11 @@ public:
                 .exec             = exec,
                 .options          = resolve_options(m_plan, options),
                 .defer_allocation = estimate_only},
-          m_engine(make_engine(m_plan, m_cfg)) {
+          m_engine(make_engine(m_plan, m_cfg)),
+          m_swapper((!estimate_only && exec.backend != Backend::kCPU)
+                        ? std::make_unique<detail::GpuBeamSwapper>(
+                              exec.device, m_engine->beam_state_bytes())
+                        : nullptr) {
         m_plan.seal();
     }
 
@@ -106,6 +111,50 @@ public:
     plans::DDMTPlan m_plan;
     detail::DDMTFFTEngineConfig m_cfg;
     std::unique_ptr<detail::DDMTFFTEngine> m_engine;
+    std::unique_ptr<detail::GpuBeamSwapper> m_swapper;
+    detail::BeamModeLatch m_beam_latch;
+
+    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
+        detail::BeamLayoutHasher h;
+        h.mix_u64(static_cast<uint64_t>(detail::BeamEngineKind::kDDMTFFT));
+        h.mix_u64(m_engine->beam_state_layout_hash());
+        h.mix_u64(m_engine->beam_state_bytes());
+        return h.h;
+    }
+    void require_single_beam(std::string_view where) const {
+        if (m_cfg.nbeams != 1) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTFFT::{}: BeamState API requires nbeams == 1 (got {})",
+                where, m_cfg.nbeams));
+        }
+    }
+    template <typename ExecFn>
+    void run_beam_batch(std::span<BeamState* const> states,
+                        Stream compute_stream,
+                        SizeType nsamps,
+                        std::string_view where,
+                        const ExecFn& exec_fn) {
+        require_single_beam(where);
+        const bool is_gpu = (m_cfg.exec.backend != Backend::kCPU);
+        detail::BeamBatchGuard guard(states, beam_layout_id(),
+                                     is_gpu ? m_cfg.exec.device : -1, is_gpu,
+                                     fmt::format("DDMTFFT::{}", where));
+        m_beam_latch.enter_external(fmt::format("DDMTFFT::{}", where),
+                                    m_cfg.nbeams);
+        if (states.empty()) {
+            return;
+        }
+        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
+                             Stream s) {
+            m_engine->import_beam_state(src, st.scalars, s);
+        };
+        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
+            m_engine->export_beam_state(dst, st.scalars, s);
+            st.stream_position += nsamps;
+        };
+        detail::run_beam_states(m_swapper.get(), states, compute_stream,
+                                import_fn, exec_fn, export_fn);
+    }
 
     // Once per engine: blocks short against the context waste most of every
     // transform on overlap (the time-domain engines have no such cost).
@@ -131,6 +180,104 @@ public:
     void check_device(const DeviceSpan<T>& span, std::string_view what) const {
         detail::check_device(span.device, m_cfg.exec.backend, m_cfg.exec.device,
                              what);
+    }
+
+    template <typename RunFn>
+    void dispatch_batch(const DDMTFFT& owner,
+                        std::span<BeamState* const> states,
+                        SizeType nsamps,
+                        SizeType out_size,
+                        Stream stream,
+                        std::string_view method,
+                        std::string_view out_desc,
+                        const RunFn& run_fn) {
+        if (states.empty()) {
+            return;
+        }
+        const auto tag = fmt::format("DDMTFFT::{}", method);
+        for (SizeType i = 0; i < states.size(); ++i) {
+            if (states[i] == nullptr) {
+                throw std::invalid_argument(
+                    fmt::format("{}: beam state {} is null or empty", tag, i));
+            }
+        }
+        const SizeType n_out = owner.get_output_nsamps(*states[0], nsamps);
+        for (SizeType i = 1; i < states.size(); ++i) {
+            const SizeType cur = owner.get_output_nsamps(*states[i], nsamps);
+            if (cur != n_out) {
+                throw std::invalid_argument(fmt::format(
+                    "{}: execute_batch requires uniform output length across "
+                    "BeamStates (beam 0: {}, beam {}: {})",
+                    tag, n_out, i, cur));
+            }
+        }
+        const SizeType beam_out = m_plan.get_container().dm_arr.size() * n_out;
+        if (out_size != states.size() * beam_out) {
+            throw std::invalid_argument(
+                fmt::format("{}: expected {} {}, got {}", tag,
+                            states.size() * beam_out, out_desc, out_size));
+        }
+        note_block(nsamps);
+        run_beam_batch(states, stream, nsamps, method,
+                       [&](SizeType i, Stream s) { run_fn(i, beam_out, s); });
+    }
+
+    template <typename InSpan, typename OutSpan, typename RunFn>
+    void batch_float(const DDMTFFT& owner,
+                     InSpan waterfalls,
+                     OutSpan dmts,
+                     std::span<BeamState* const> states,
+                     Stream stream,
+                     std::string_view in_desc,
+                     std::string_view out_desc,
+                     const RunFn& run_fn) {
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n      = states.size();
+        const SizeType nchans = m_plan.get_nchans();
+        if (waterfalls.size() % (n * nchans) != 0) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTFFT::execute_batch: {} size {} not divisible by "
+                "nbeams*nchans",
+                in_desc, waterfalls.size()));
+        }
+        const SizeType nsamps  = waterfalls.size() / (n * nchans);
+        const SizeType beam_in = nchans * nsamps;
+        dispatch_batch(owner, states, nsamps, dmts.size(), stream,
+                       "execute_batch", out_desc,
+                       [&](SizeType i, SizeType beam_out, Stream s) {
+                           run_fn(waterfalls.subspan(i * beam_in, beam_in),
+                                  dmts.subspan(i * beam_out, beam_out), s);
+                       });
+    }
+
+    template <typename InSpan, typename OutSpan, typename RunFn>
+    void batch_packed(const DDMTFFT& owner,
+                      InSpan inputs,
+                      SizeType nsamps,
+                      SizeType beam_in,
+                      OutSpan dmts,
+                      std::span<BeamState* const> states,
+                      Stream stream,
+                      std::string_view method,
+                      std::string_view in_desc,
+                      std::string_view out_desc,
+                      const RunFn& run_fn) {
+        if (states.empty()) {
+            return;
+        }
+        const SizeType n = states.size();
+        if (inputs.size() != n * beam_in) {
+            throw std::invalid_argument(
+                fmt::format("DDMTFFT::{}: expected {} {}, got {}", method,
+                            n * beam_in, in_desc, inputs.size()));
+        }
+        dispatch_batch(owner, states, nsamps, dmts.size(), stream, method,
+                       out_desc, [&](SizeType i, SizeType beam_out, Stream s) {
+                           run_fn(inputs.subspan(i * beam_in, beam_in),
+                                  dmts.subspan(i * beam_out, beam_out), s);
+                       });
     }
 };
 
@@ -209,7 +356,41 @@ DDMTFFTMemoryEstimate DDMTFFT::estimate_memory(const plans::DDMTPlan& plan,
                                                SizeType nbeams,
                                                DDMTFFTOptions options) {
     Impl impl(plan, exec, nbeams, options, /*estimate_only=*/true);
-    return impl.m_engine->estimate(nsamps);
+    auto e             = impl.m_engine->estimate(nsamps);
+    e.max_memory_bytes = options.max_memory_bytes;
+    e.selected_path    = impl.m_engine->selected_path();
+    e.beam_state_bytes = impl.m_engine->beam_state_bytes();
+    e.beam_swap_slots_bytes =
+        (exec.backend != Backend::kCPU) ? (2 * e.beam_state_bytes) : 0;
+    return e;
+}
+
+DDMTFFTMemoryEstimate
+DDMTFFT::estimate_minimum_memory(const plans::DDMTPlan& plan,
+                                 SizeType nsamps,
+                                 Exec exec,
+                                 SizeType nbeams,
+                                 DDMTFFTOptions options) {
+    options.max_memory_bytes = 0;
+    auto e        = estimate_memory(plan, nsamps, exec, nbeams, options);
+    SizeType best = e.usage.total();
+    for (;;) {
+        if (best <= 1) {
+            break;
+        }
+        options.max_memory_bytes = best - 1;
+        try {
+            e = estimate_memory(plan, nsamps, exec, nbeams, options);
+        } catch (const MemoryBudgetError&) {
+            break;
+        }
+        if (e.usage.total() >= best) {
+            break;
+        }
+        best = e.usage.total();
+    }
+    options.max_memory_bytes = best;
+    return estimate_memory(plan, nsamps, exec, nbeams, options);
 }
 
 DDMTFFT::~DDMTFFT()                                   = default;
@@ -234,6 +415,12 @@ DDMTFFTMemoryUsage DDMTFFT::get_memory_usage() const noexcept {
 DDMTFFTOptions DDMTFFT::get_options() const noexcept {
     return m_impl->m_cfg.options;
 }
+SizeType DDMTFFT::get_max_memory_bytes() const noexcept {
+    return m_impl->m_cfg.options.max_memory_bytes;
+}
+std::string DDMTFFT::selected_path() const {
+    return m_impl->m_engine->selected_path();
+}
 std::string DDMTFFT::summary() const {
     const auto mem = get_memory_usage();
     const auto mib = [](SizeType b) {
@@ -245,17 +432,21 @@ std::string DDMTFFT::summary() const {
                "*** DDMTFFT ({}) ***\n{}, nbeams {}, method {} (tolerance "
                "{:g}), guard {}, max delay {} samples, suggested block {} "
                "samples\n"
+               "Path: {}\n"
                "Memory: plan {:.1f} MiB, history {:.1f} MiB, transform {:.1f} "
                "MiB, workspace {:.1f} MiB, staging {:.1f} MiB (total {:.1f} "
-               "MiB)\n",
+               "MiB, budget {})\n",
                to_string(backend()),
                backend() == Backend::kCPU
                    ? fmt::format("{} threads", nthreads())
                    : fmt::format("device {}", device()),
                get_nbeams(), method_used(), opt.tolerance, opt.guard,
-               get_max_delay(), get_suggested_nsamps(), mib(mem.plan),
-               mib(mem.history), mib(mem.transform), mib(mem.workspace),
-               mib(mem.staging), mib(mem.total()));
+               get_max_delay(), get_suggested_nsamps(), selected_path(),
+               mib(mem.plan), mib(mem.history), mib(mem.transform),
+               mib(mem.workspace), mib(mem.staging), mib(mem.total()),
+               opt.max_memory_bytes == 0
+                   ? std::string("unlimited")
+                   : fmt::format("{:.1f} MiB", mib(opt.max_memory_bytes)));
 }
 std::string_view DDMTFFT::method_used() const noexcept {
     return m_impl->m_engine->method_used();
@@ -272,6 +463,7 @@ SizeType DDMTFFT::get_suggested_nsamps() const noexcept {
 }
 
 void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     const auto rows = m_impl->m_cfg.nbeams * m_impl->m_plan.get_nchans();
     m_impl->note_block(rows > 0 ? waterfall.size() / rows : 0);
     m_impl->m_engine->execute(waterfall, dmt);
@@ -279,6 +471,7 @@ void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
 void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
@@ -286,6 +479,7 @@ void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
 void DDMTFFT::execute(std::span<const uint8_t> waterfall_packed,
                       SizeType nsamps,
                       std::span<float> dmt) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute(waterfall_packed, nsamps, dmt);
 }
@@ -293,6 +487,7 @@ void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                       SizeType nsamps,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall_packed, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall_packed, nsamps, d_dmt, stream);
@@ -300,6 +495,7 @@ void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  SizeType nsamps,
                                  std::span<float> dmt) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
 }
@@ -307,6 +503,7 @@ void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                                  SizeType nsamps,
                                  DeviceSpan<float> d_dmt,
                                  Stream stream) {
+    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
     m_impl->check_device(d_filterbank_packed, "DDMTFFT::execute_time_major");
     m_impl->check_device(d_dmt, "DDMTFFT::execute_time_major");
     m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,
@@ -316,23 +513,235 @@ void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
 SizeType DDMTFFT::get_output_nsamps(SizeType input_nsamps) const noexcept {
     return m_impl->m_engine->get_output_nsamps(input_nsamps);
 }
-void DDMTFFT::reset_history() noexcept { m_impl->m_engine->reset_history(); }
+void DDMTFFT::reset_history() noexcept {
+    m_impl->m_engine->reset_history();
+    m_impl->m_beam_latch.reset();
+}
 SizeType DDMTFFT::history_state_size() const noexcept {
     return m_impl->m_engine->history_state_size();
 }
 void DDMTFFT::save_history(std::span<float> out) const {
+    m_impl->m_beam_latch.check_not_external("DDMTFFT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void DDMTFFT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
+    m_impl->m_beam_latch.on_load_history();
 }
 void DDMTFFT::save_history(DeviceSpan<float> d_out, Stream stream) const {
+    m_impl->m_beam_latch.check_not_external("DDMTFFT::save_history");
     m_impl->check_device(d_out, "DDMTFFT::save_history");
     m_impl->m_engine->save_history(d_out, stream);
 }
 void DDMTFFT::load_history(DeviceSpan<const float> d_in, Stream stream) {
     m_impl->check_device(d_in, "DDMTFFT::load_history");
     m_impl->m_engine->load_history(d_in, stream);
+    m_impl->m_beam_latch.on_load_history();
+}
+
+SizeType DDMTFFT::beam_state_bytes() const noexcept {
+    return m_impl->m_engine->beam_state_bytes();
+}
+
+BeamState DDMTFFT::create_beam_state(std::optional<BeamStorage> storage) const {
+    m_impl->require_single_beam("create_beam_state");
+    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
+    return detail::create_beam_state_impl(
+        detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
+        m_impl->m_engine->beam_state_bytes(),
+        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+}
+
+std::vector<BeamState>
+DDMTFFT::create_beam_states(SizeType n,
+                            std::optional<BeamStorage> storage) const {
+    m_impl->require_single_beam("create_beam_states");
+    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
+    return detail::create_beam_states_impl(
+        n, detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
+        m_impl->m_engine->beam_state_bytes(),
+        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+}
+
+BeamState DDMTFFT::load_beam_state(std::span<const std::byte> data,
+                                   std::optional<BeamStorage> storage) const {
+    m_impl->require_single_beam("load_beam_state");
+    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
+    auto state    = detail::load_beam_state_impl(
+        data, detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
+        m_impl->m_engine->beam_state_bytes(), st, device(), "DDMTFFT");
+    m_impl->m_engine->validate_beam_scalars(
+        detail::BeamStateAccess::get(state)->scalars);
+    return state;
+}
+
+void DDMTFFT::reset_history(BeamState& state) {
+    m_impl->require_single_beam("reset_history");
+    detail::reset_beam_state_impl(state, m_impl->beam_layout_id(),
+                                  m_impl->m_engine->default_beam_scalars(), {},
+                                  device(), backend() != Backend::kCPU,
+                                  "DDMTFFT");
+}
+
+SizeType DDMTFFT::get_output_nsamps(const BeamState& state,
+                                    SizeType input_nsamps) const {
+    m_impl->require_single_beam("get_output_nsamps");
+    if (!state || state.layout_id() != m_impl->beam_layout_id()) {
+        throw std::invalid_argument(
+            "DDMTFFT::get_output_nsamps: invalid or mismatched BeamState");
+    }
+    const auto* impl    = detail::BeamStateAccess::get(state);
+    const SizeType hlen = static_cast<SizeType>(impl->scalars.words[1]);
+    const SizeType ctx =
+        m_impl->m_engine->max_delay() + m_impl->m_cfg.options.guard;
+    const SizeType tot = hlen + input_nsamps;
+    return tot > ctx ? tot - ctx : 0;
+}
+
+void DDMTFFT::execute(std::span<const float> waterfall,
+                      std::span<float> dmt,
+                      BeamState& state) {
+    BeamState* ptr = &state;
+    execute_batch(waterfall, dmt, std::span<BeamState* const>(&ptr, 1));
+}
+void DDMTFFT::execute(std::span<const uint8_t> waterfall_packed,
+                      SizeType nsamps,
+                      std::span<float> dmt,
+                      BeamState& state) {
+    BeamState* ptr = &state;
+    execute_batch(waterfall_packed, nsamps, dmt,
+                  std::span<BeamState* const>(&ptr, 1));
+}
+void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
+                                 SizeType nsamps,
+                                 std::span<float> dmt,
+                                 BeamState& state) {
+    BeamState* ptr = &state;
+    execute_batch_time_major(filterbank_packed, nsamps, dmt,
+                             std::span<BeamState* const>(&ptr, 1));
+}
+void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream) {
+    BeamState* ptr = &state;
+    execute_batch(d_waterfall, d_dmt, std::span<BeamState* const>(&ptr, 1),
+                  stream);
+}
+void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                      SizeType nsamps,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream) {
+    BeamState* ptr = &state;
+    execute_batch(d_waterfall_packed, nsamps, d_dmt,
+                  std::span<BeamState* const>(&ptr, 1), stream);
+}
+void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                                 SizeType nsamps,
+                                 DeviceSpan<float> d_dmt,
+                                 BeamState& state,
+                                 Stream stream) {
+    BeamState* ptr = &state;
+    execute_batch_time_major(d_filterbank_packed, nsamps, d_dmt,
+                             std::span<BeamState* const>(&ptr, 1), stream);
+}
+
+void DDMTFFT::execute_batch(std::span<const float> waterfalls,
+                            std::span<float> dmts,
+                            std::span<BeamState* const> states) {
+    m_impl->batch_float(
+        *this, waterfalls, dmts, states, m_impl->m_engine->beam_host_stream(),
+        "waterfall", "output floats",
+        [&](std::span<const float> wf, std::span<float> out, Stream /*s*/) {
+            m_impl->m_engine->execute(wf, out);
+        });
+}
+
+void DDMTFFT::execute_batch(std::span<const uint8_t> waterfalls_packed,
+                            SizeType nsamps,
+                            std::span<float> dmts,
+                            std::span<BeamState* const> states) {
+    const SizeType beam_in =
+        m_impl->m_plan.get_nchans() *
+        bit_pack_utils::packed_row_bytes(nsamps, m_impl->m_plan.get_nbits());
+    m_impl->batch_packed(
+        *this, waterfalls_packed, nsamps, beam_in, dmts, states,
+        m_impl->m_engine->beam_host_stream(), "execute_batch", "packed bytes",
+        "output floats",
+        [&](std::span<const uint8_t> wf, std::span<float> out, Stream /*s*/) {
+            m_impl->m_engine->execute(wf, nsamps, out);
+        });
+}
+
+void DDMTFFT::execute_batch_time_major(
+    std::span<const uint8_t> filterbanks_packed,
+    SizeType nsamps,
+    std::span<float> dmts,
+    std::span<BeamState* const> states) {
+    const SizeType beam_in =
+        nsamps * bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nchans(),
+                                                  m_impl->m_plan.get_nbits());
+    m_impl->batch_packed(
+        *this, filterbanks_packed, nsamps, beam_in, dmts, states,
+        m_impl->m_engine->beam_host_stream(), "execute_batch_time_major",
+        "packed bytes", "output floats",
+        [&](std::span<const uint8_t> fb, std::span<float> out, Stream /*s*/) {
+            m_impl->m_engine->execute_time_major(fb, nsamps, out);
+        });
+}
+
+void DDMTFFT::execute_batch(DeviceSpan<const float> d_waterfalls,
+                            DeviceSpan<float> d_dmts,
+                            std::span<BeamState* const> states,
+                            Stream stream) {
+    m_impl->check_device(d_waterfalls, "DDMTFFT::execute_batch");
+    m_impl->check_device(d_dmts, "DDMTFFT::execute_batch");
+    m_impl->batch_float(
+        *this, d_waterfalls, d_dmts, states, stream, "device waterfall",
+        "device output floats",
+        [&](DeviceSpan<const float> wf, DeviceSpan<float> out, Stream s) {
+            m_impl->m_engine->execute(wf, out, s);
+        });
+}
+
+void DDMTFFT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                            SizeType nsamps,
+                            DeviceSpan<float> d_dmts,
+                            std::span<BeamState* const> states,
+                            Stream stream) {
+    m_impl->check_device(d_waterfalls_packed, "DDMTFFT::execute_batch");
+    m_impl->check_device(d_dmts, "DDMTFFT::execute_batch");
+    const SizeType beam_in =
+        m_impl->m_plan.get_nchans() *
+        bit_pack_utils::packed_row_bytes(nsamps, m_impl->m_plan.get_nbits());
+    m_impl->batch_packed(
+        *this, d_waterfalls_packed, nsamps, beam_in, d_dmts, states, stream,
+        "execute_batch", "packed device bytes", "device output floats",
+        [&](DeviceSpan<const uint8_t> wf, DeviceSpan<float> out, Stream s) {
+            m_impl->m_engine->execute(wf, nsamps, out, s);
+        });
+}
+
+void DDMTFFT::execute_batch_time_major(
+    DeviceSpan<const uint8_t> d_filterbanks_packed,
+    SizeType nsamps,
+    DeviceSpan<float> d_dmts,
+    std::span<BeamState* const> states,
+    Stream stream) {
+    m_impl->check_device(d_filterbanks_packed,
+                         "DDMTFFT::execute_batch_time_major");
+    m_impl->check_device(d_dmts, "DDMTFFT::execute_batch_time_major");
+    const SizeType beam_in =
+        nsamps * bit_pack_utils::packed_row_bytes(m_impl->m_plan.get_nchans(),
+                                                  m_impl->m_plan.get_nbits());
+    m_impl->batch_packed(
+        *this, d_filterbanks_packed, nsamps, beam_in, d_dmts, states, stream,
+        "execute_batch_time_major", "packed device bytes",
+        "device output floats",
+        [&](DeviceSpan<const uint8_t> fb, DeviceSpan<float> out, Stream s) {
+            m_impl->m_engine->execute_time_major(fb, nsamps, out, s);
+        });
 }
 
 } // namespace dmt::algorithms

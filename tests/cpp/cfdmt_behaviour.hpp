@@ -1270,6 +1270,8 @@ inline void check_useful_floor_and_budget(const Exec& exec) {
     CHECK(shrunk.get_memory_usage().total() == shrunk_est.total());
     CHECK(shrunk.get_memory_usage().total() <= auto_tight.max_memory_bytes);
     CHECK(shrunk.get_block_nsamps() < free_plan.get_block_nsamps());
+    CHECK(shrunk.get_plan().get_config().max_memory_bytes ==
+          auto_tight.max_memory_bytes);
 
     // When the budget is below the engine's memory at the min_useful_fraction
     // floor, both constructor and estimate throw naming the floor.

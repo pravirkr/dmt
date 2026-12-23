@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include <fftw3.h>
@@ -431,6 +432,14 @@ double r2c_cost_per_nlogn(SizeType n) {
     if (n < 2) {
         return 1.0;
     }
+    static std::mutex cache_mu;
+    static std::unordered_map<SizeType, double> cache;
+    {
+        const std::scoped_lock lock(cache_mu);
+        if (const auto it = cache.find(n); it != cache.end()) {
+            return it->second;
+        }
+    }
     const int ni = to_fftw_int(n, "length");
     // Planning scratch with FFTVector's alignment, not an FFTVector: memory
     // estimates call this, and fft_allocation_count() counts engine storage.
@@ -445,21 +454,28 @@ double r2c_cost_per_nlogn(SizeType n) {
         // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cppcoreguidelines-no-malloc,hicpp-no-malloc)
         return std::unique_ptr<void, decltype(&std::free)>(p, &std::free);
     };
-    const auto in  = scratch(n * sizeof(float));
-    const auto out = scratch(((n / 2) + 1) * sizeof(ComplexType));
+    // Query an in-place 1D R2C plan (same pointer for in/out): engine plans
+    // are always out-of-place, so imported out-of-place wisdom never changes
+    // this deterministic cost model.
+    const auto buf = scratch(((n / 2) + 1) * sizeof(ComplexType));
     fftwf_plan raw = nullptr;
     {
         const std::scoped_lock lock(fftw_planner_mutex());
-        raw = fftwf_plan_dft_r2c_1d(ni, static_cast<float*>(in.get()),
-                                    static_cast<fftwf_complex*>(out.get()),
+        raw = fftwf_plan_dft_r2c_1d(ni, static_cast<float*>(buf.get()),
+                                    static_cast<fftwf_complex*>(buf.get()),
                                     FFTW_ESTIMATE);
     }
     if (raw == nullptr) {
         return 1.0;
     }
     const FFTWPlan plan{raw}; // destroyed under its own lock
-    const double nd = static_cast<double>(n);
-    return fftwf_estimate_cost(plan.get()) / (nd * std::log2(nd));
+    const double nd   = static_cast<double>(n);
+    const double cost = fftwf_estimate_cost(plan.get()) / (nd * std::log2(nd));
+    {
+        const std::scoped_lock lock(cache_mu);
+        cache.emplace(n, cost);
+    }
+    return cost;
 }
 
 unsigned fftw_planner_flags() noexcept {
@@ -482,8 +498,7 @@ public:
          SizeType length,
          SizeType howmany,
          SizeType in_dist,
-         SizeType out_dist)
-        : m_length(length) {
+         SizeType out_dist) {
         if (length == 0 || howmany == 0) {
             throw std::invalid_argument(
                 "FFTWRowPlan: length and howmany must be positive");
@@ -556,10 +571,8 @@ public:
     }
 
     [[nodiscard]] fftwf_plan get() const noexcept { return m_plan.get(); }
-    [[nodiscard]] SizeType length() const noexcept { return m_length; }
 
 private:
-    SizeType m_length;
     FFTWPlan m_plan{nullptr};
 };
 
@@ -586,7 +599,6 @@ void FFTWRowPlan::c2c(ComplexType* data) const noexcept {
     auto* p = reinterpret_cast<fftwf_complex*>(data);
     fftwf_execute_dft(m_impl->get(), p, p);
 }
-SizeType FFTWRowPlan::length() const noexcept { return m_impl->length(); }
 
 } // namespace dmt::utils
 

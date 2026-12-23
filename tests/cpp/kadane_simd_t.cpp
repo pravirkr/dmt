@@ -250,51 +250,6 @@ TEST_CASE("kadane_simd - bitmasks, vmax_nonneg_f32 and u32->f32",
     for (float v : out_zeros) {
         CHECK(std::bit_cast<uint32_t>(v) == 0U);
     }
-
-    // Unsigned 32-bit -> float32 conversion including high-bit `>= 2^31`
-    // values.
-    const std::array<SizeType, 8> counts = {0, 1, 3, 4, 7, 15, 16, 65};
-    for (SizeType count : counts) {
-        std::vector<uint32_t> src(count);
-        for (SizeType i = 0; i < count; ++i) {
-            switch (i % 7) {
-            case 0:
-                src[i] = 0U;
-                break;
-            case 1:
-                src[i] = 1U;
-                break;
-            case 2:
-                src[i] = 0x7FFFFFFFU;
-                break;
-            case 3:
-                src[i] = 0x80000000U;
-                break;
-            case 4:
-                src[i] = 0x80000001U;
-                break;
-            case 5:
-                src[i] = 0xFFFFFF00U;
-                break;
-            default:
-                src[i] = 0xFFFFFFFFU;
-                break;
-            }
-        }
-        std::vector<float> dst_nat(count, -1.0F);
-        std::vector<float> dst_sca(count, -2.0F);
-        kadane::convert_u32_to_f32<NativeBackend>(src.data(), dst_nat.data(),
-                                                  count);
-        kadane::convert_u32_to_f32<ScalarBackend>(src.data(), dst_sca.data(),
-                                                  count);
-        for (SizeType i = 0; i < count; ++i) {
-            const auto expected = static_cast<float>(src[i]);
-            CHECK(std::bit_cast<uint32_t>(dst_nat[i]) ==
-                  std::bit_cast<uint32_t>(expected));
-            CHECK(std::bit_cast<uint32_t>(dst_sca[i]) ==
-                  std::bit_cast<uint32_t>(expected));
-        }
-    }
 }
 
 // ============================================================================
@@ -383,11 +338,9 @@ TEST_CASE(
 
                     auto c_nat = init_c;
                     auto c_sca = init_c;
-                    auto c_ns  = init_c;
                     auto c_ref = init_c;
                     std::vector<float> m_nat(k_buckets * stride, -1.0F);
                     std::vector<float> m_sca(k_buckets * stride, -2.0F);
-                    std::vector<float> m_ns(k_buckets * stride, -3.0F);
                     std::vector<float> m_ref(k_buckets * stride, -4.0F);
 
                     const uint32_t hm_nat =
@@ -402,10 +355,6 @@ TEST_CASE(
                             bias.data(), stride, cut.data(), stride,
                             c_sca.data(), stride, fv_ptr, lag_ptr, stride,
                             m_sca.data(), stride);
-                    const uint32_t hm_ns = kadane::scalar::scan_gate_tile_f32(
-                        k_buckets, n_rows, tile_len, ptrs.data(), bias.data(),
-                        stride, cut.data(), stride, c_ns.data(), stride, fv_ptr,
-                        lag_ptr, stride, m_ns.data(), stride);
                     const uint32_t hm_ref = reference_gate_tile_f32(
                         k_buckets, n_rows, tile_len, ptrs.data(), bias.data(),
                         stride, cut.data(), stride, c_ref.data(), stride,
@@ -413,7 +362,6 @@ TEST_CASE(
 
                     REQUIRE(hm_nat == hm_ref);
                     REQUIRE(hm_sca == hm_ref);
-                    REQUIRE(hm_ns == hm_ref);
                     for (SizeType i = 0; i < k_buckets * stride; ++i) {
                         REQUIRE(std::bit_cast<uint32_t>(c_nat[i]) ==
                                 std::bit_cast<uint32_t>(c_ref[i]));
@@ -496,11 +444,9 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
 
                     auto c_nat = init_c;
                     auto c_sca = init_c;
-                    auto c_ns  = init_c;
                     auto c_ref = init_c;
                     std::vector<int32_t> m_nat(k_buckets * stride, -1);
                     std::vector<int32_t> m_sca(k_buckets * stride, -2);
-                    std::vector<int32_t> m_ns(k_buckets * stride, -3);
                     std::vector<int32_t> m_ref(k_buckets * stride, -4);
 
                     const SizeType* fv_ptr =
@@ -520,10 +466,6 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
                             ibias.data(), stride, icut.data(), stride,
                             c_sca.data(), stride, fv_ptr, lag_ptr, stride,
                             m_sca.data(), stride);
-                    const uint32_t hm_ns = kadane::scalar::scan_gate_tile_i32(
-                        k_buckets, n_rows, tile_len, ptrs.data(), shift,
-                        ibias.data(), stride, icut.data(), stride, c_ns.data(),
-                        stride, fv_ptr, lag_ptr, stride, m_ns.data(), stride);
                     const uint32_t hm_ref = reference_gate_tile_i32(
                         k_buckets, n_rows, tile_len, ptrs.data(), shift,
                         ibias.data(), stride, icut.data(), stride, c_ref.data(),
@@ -531,13 +473,10 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
 
                     REQUIRE(hm_nat == hm_ref);
                     REQUIRE(hm_sca == hm_ref);
-                    REQUIRE(hm_ns == hm_ref);
                     REQUIRE(c_nat == c_ref);
                     REQUIRE(c_sca == c_ref);
-                    REQUIRE(c_ns == c_ref);
                     REQUIRE(m_nat == m_ref);
                     REQUIRE(m_sca == m_ref);
-                    REQUIRE(m_ns == m_ref);
                 }
             }
         }

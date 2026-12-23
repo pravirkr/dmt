@@ -1,11 +1,15 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "dmt/algorithms/fdmt.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/candidate.hpp"
 
@@ -31,6 +35,8 @@ struct FDMTBoxcarMemoryUsage {
     /// The part of total() that max_memory_bytes bounds: device memory on
     /// a GPU, everything on the CPU.
     [[nodiscard]] SizeType budgeted() const noexcept { return total() - host; }
+
+    bool operator==(const FDMTBoxcarMemoryUsage&) const = default;
 };
 
 /**
@@ -43,8 +49,11 @@ struct FDMTBoxcarMemoryEstimate {
     /// Its get_chunk_nsamps().
     SizeType chunk_nsamps{0};
     /// The transform's path, as summary() shows it ("Transform: ..."; empty
-    /// for the tree path of FDMTBoxcar).
+    /// for the tree path of FDMTBoxcar). Kept for compatibility; prefer
+    /// selected_path.
     std::string search_path;
+    /// Resolved transform path (never empty, same string as selected_path()).
+    std::string selected_path;
     /// Its get_search_latency() (FDMTFFTBoxcar: get_output_latency()):
     /// samples a stream sample waits for before every row has searched it,
     /// and what drain() pads (in whole blocks).
@@ -53,6 +62,11 @@ struct FDMTBoxcarMemoryEstimate {
     /// FDMTBoxcar::estimate_minimum_memory(), the smallest that builds (at
     /// least usage.budgeted(): CPU path choices keep some headroom).
     SizeType max_memory_bytes{0};
+    /// Persistent per-beam state bytes for BeamState (create_beam_state()).
+    SizeType beam_state_bytes{0};
+    /// GPU backends: device bytes lazily allocated on the first host/pinned
+    /// BeamState swap (2 * beam_state_bytes); 0 on CPU or when payload is 0.
+    SizeType beam_swap_slots_bytes{0};
 };
 
 /**
@@ -93,8 +107,7 @@ struct FDMTBoxcarMemoryEstimate {
  * An instance is not safe for concurrent calls. CPU device calls throw.
  *
  * Memory: max_memory_bytes is the only memory setting (the block length
- * nsamps is the caller's I/O unit and does not change the FDMT's memory,
- * though a CPU kill mask copies the block into budgeted staging;
+ * nsamps is the caller's I/O unit and does not change the FDMT's memory;
  * chunk_nsamps is an expert override, 0 = automatic, and a forced
  * chunk can throw where the automatic one fits). Plan with
  * estimate_memory() (usage, chunk, path and search latency of a budget)
@@ -130,11 +143,9 @@ struct FDMTBoxcarMemoryEstimate {
  * 0 for packed input) and are left out of every row's noise model and
  * packed mean, so S/N stays calibrated on the remaining channels (a pulse
  * scores the S/N of its signal in them). Zeroing channels upstream instead
- * leaves sigma too high by sqrt(N / (N - k)). On the CPU each block is
- * copied to a staging buffer to zero its killed rows (counted in
- * get_memory_usage().staging and the memory budget); on a GPU the
- * transform reads killed rows as zero (one byte per beam and channel, no
- * copy of the block).
+ * leaves sigma too high by sqrt(N / (N - k)). On both CPU and GPU the
+ * transform reads killed rows as zero from a one-byte-per-beam-and-channel
+ * keep-flag table (no copy of the block).
  *
  * Per-call kill mask: execute(waterfall, kill_mask) also takes a mask for that
  * block (same format and convention; nonzero is active). Packed input (CPU and
@@ -341,11 +352,106 @@ public:
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
     [[nodiscard]] SizeType get_fuse_levels() const noexcept;
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    [[nodiscard]] std::string selected_path() const;
+    [[nodiscard]] SizeType direct_levels() const noexcept;
     [[nodiscard]] Backend backend() const noexcept;
     [[nodiscard]] int device() const noexcept;
     [[nodiscard]] int nthreads() const noexcept;
     [[nodiscard]] FDMTBoxcarMemoryUsage get_memory_usage() const noexcept;
     [[nodiscard]] std::string summary() const;
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    /// Persistent numeric state payload size in bytes for one BeamState.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// Allocate a freshly initialized BeamState for this engine (nbeams == 1).
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Allocate `n` freshly initialized BeamStates (nbeams == 1).
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Restore a BeamState from bytes produced by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Reset a single BeamState back to cold start (clears ended() & result()).
+    void reset_history(BeamState& state);
+
+    /// Single-beam execute using an external BeamState (also populates
+    /// state.result() and state.candidate_frontier()).
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const float> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const float> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {},
+            Stream stream                      = {});
+    [[nodiscard]] CandidateResultView
+    execute(std::span<const uint8_t> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    execute(DeviceSpan<const uint8_t> waterfall,
+            BeamState& state,
+            std::span<const uint8_t> kill_mask = {},
+            Stream stream                      = {});
+
+    /// Batched execution across independent BeamStates with 2-slot async GPU
+    /// state swapping. `kill_masks` may be empty (constructor mask), `nchans`
+    /// (shared across batch), or `states.size() * nchans` (per beam). Each
+    /// beam's candidates are stored in `states[i]->result()`.
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {});
+    void execute_batch(DeviceSpan<const float> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {},
+                       Stream stream                       = {});
+    void execute_batch(std::span<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {});
+    void execute_batch(DeviceSpan<const uint8_t> waterfalls,
+                       std::span<BeamState* const> states,
+                       std::span<const uint8_t> kill_masks = {},
+                       Stream stream                       = {});
+
+    /// Flush open excursions for a single BeamState.
+    [[nodiscard]] CandidateResultView flush(BeamState& state);
+
+    /// Drain end-of-stream for a single BeamState (marks state.ended()).
+    [[nodiscard]] CandidateResultView drain(BeamState& state);
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const float> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    drain(std::span<const uint8_t> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const float> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {},
+          Stream stream                      = {});
+    [[nodiscard]] CandidateResultView
+    drain(DeviceSpan<const uint8_t> tail,
+          SizeType n_tail,
+          BeamState& state,
+          std::span<const uint8_t> kill_mask = {},
+          Stream stream                      = {});
 
 private:
     class Impl;

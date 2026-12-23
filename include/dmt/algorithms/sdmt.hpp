@@ -53,7 +53,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /// @brief Explicit DM trial array; see the matching DDMT constructor.
     SDMT(float f_min,
@@ -65,7 +66,8 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /// @brief Lina Levin DM grid; see the matching DDMT constructor.
     SDMT(float f_min,
@@ -77,21 +79,31 @@ public:
          SizeType nbits                     = 32,
          std::span<const uint8_t> kill_mask = {},
          SizeType nbeams                    = 1,
-         std::optional<float> f_ref         = std::nullopt);
+         std::optional<float> f_ref         = std::nullopt,
+         SizeType max_memory_bytes          = kDDMTDefaultMaxMemory);
 
     /// @brief From a pre-configured DDMTPlan.
     explicit SDMT(const plans::DDMTPlan& plan,
-                  Exec exec       = {},
-                  SizeType nbeams = 1);
+                  Exec exec                 = {},
+                  SizeType nbeams           = 1,
+                  SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
 
     /// @brief DDMT::estimate_memory() for an SDMT (its shared-sum
     /// programs).
     [[nodiscard]] static DDMTMemoryEstimate
     estimate_memory(const plans::DDMTPlan& plan,
                     SizeType nsamps,
-                    Exec exec          = {},
-                    SizeType nbeams    = 1,
-                    SizeType gulp_size = 0);
+                    Exec exec                 = {},
+                    SizeType nbeams           = 1,
+                    SizeType gulp_size        = 0,
+                    SizeType max_memory_bytes = kDDMTDefaultMaxMemory);
+
+    /// @brief DDMT::estimate_minimum_memory() for an SDMT.
+    [[nodiscard]] static DDMTMemoryEstimate
+    estimate_minimum_memory(const plans::DDMTPlan& plan,
+                            SizeType nsamps,
+                            Exec exec       = {},
+                            SizeType nbeams = 1);
 };
 
 } // namespace dmt::algorithms

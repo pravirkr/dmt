@@ -83,6 +83,8 @@ struct BasebandFilterbankMemoryUsage {
     [[nodiscard]] constexpr SizeType total() const noexcept {
         return workspace;
     }
+
+    bool operator==(const BasebandFilterbankMemoryUsage&) const = default;
 };
 
 } // namespace dmt
@@ -229,6 +231,12 @@ public:
      */
     [[nodiscard]] static BasebandFilterbankMemoryUsage
     estimate_memory(const BasebandFilterbankConfig& config, Exec exec = {});
+
+    /// @brief Minimum working memory for these arguments (equal to
+    /// estimate_memory(), since BasebandFilterbank uses fixed bounded scratch).
+    [[nodiscard]] static BasebandFilterbankMemoryUsage
+    estimate_minimum_memory(const BasebandFilterbankConfig& config,
+                            Exec exec = {});
 
     /**
      * @brief Channelises one baseband block (single group, host memory).

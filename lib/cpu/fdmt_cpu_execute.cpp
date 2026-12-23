@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/bit_pack_utils.hpp"
+#include "dmt/dm_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
 #include "dmt/fdmt_chunk.hpp"
 #include "dmt/fdmt_search.hpp"
@@ -1162,7 +1164,8 @@ void fdmt_init_channel_lag(const FDMTInput& input,
                            TOut* __restrict__ buf_base,
                            const FDMTLevel0Channel& ch,
                            const FDMTBoxWeights& weights,
-                           SizeType round_bytes) noexcept {
+                           SizeType round_bytes,
+                           bool use_float_box = false) noexcept {
     const auto ndt    = ch.dt_grid->size();
     const auto nsamps = ch.nsamps;
     const auto finish = [&]([[maybe_unused]] const auto* wf) {
@@ -1171,7 +1174,7 @@ void fdmt_init_channel_lag(const FDMTInput& input,
         }
     };
     if constexpr (UseBoxSmearing) {
-        if (input.packed != nullptr) {
+        if (input.packed != nullptr && !use_float_box) {
             const auto run = [&]<typename P>() {
                 using TS =
                     std::conditional_t<sizeof(P) == 1, uint8_t, uint16_t>;
@@ -1198,7 +1201,8 @@ void fdmt_init_channel_lag(const FDMTInput& input,
             return;
         }
         if constexpr (std::is_same_v<TOut, float>) {
-            const auto* wf = input.row<float>(ch.i_sub, nsamps, nullptr);
+            const auto* wf = input.row<float>(
+                ch.i_sub, nsamps, reinterpret_cast<float*>(ch.unpack));
             fdmt_init_subband_box_lag<Mode>(
                 wf, ch.hist_sub, buf_base, ch.boxes, ch.order, ndt, ch.hist_len,
                 nsamps, ch.stride, reinterpret_cast<float*>(ch.acc_row),
@@ -1239,7 +1243,8 @@ void fdmt_init_channel(const FDMTInput& input,
                        TOut* __restrict__ buf_base,
                        const FDMTLevel0Channel& ch,
                        const FDMTBoxWeights& weights,
-                       SizeType round_bytes) noexcept {
+                       SizeType round_bytes,
+                       bool use_float_box = false) noexcept {
     const auto& dt_grid = *ch.dt_grid;
     const auto nsamps   = ch.nsamps;
     // Valid mode: advance the channel's raw-input history window by this
@@ -1251,12 +1256,12 @@ void fdmt_init_channel(const FDMTInput& input,
         }
     };
     if (ch.boxes != nullptr) {
-        fdmt_init_channel_lag<Mode, UseBoxSmearing>(input, buf_base, ch,
-                                                    weights, round_bytes);
+        fdmt_init_channel_lag<Mode, UseBoxSmearing>(
+            input, buf_base, ch, weights, round_bytes, use_float_box);
         return;
     }
     if constexpr (UseBoxSmearing) {
-        if (input.packed != nullptr) {
+        if (input.packed != nullptr && !use_float_box) {
             const auto run = [&]<typename P>() {
                 using TS =
                     std::conditional_t<sizeof(P) == 1, uint8_t, uint16_t>;
@@ -1283,7 +1288,8 @@ void fdmt_init_channel(const FDMTInput& input,
             return;
         }
         if constexpr (std::is_same_v<TOut, float>) {
-            const auto* wf = input.row<float>(ch.i_sub, nsamps, nullptr);
+            const auto* wf = input.row<float>(
+                ch.i_sub, nsamps, reinterpret_cast<float*>(ch.unpack));
             fdmt_init_subband_box<Mode>(
                 wf, ch.hist_sub, buf_base, dt_grid, ch.hist_len, nsamps,
                 ch.stride, reinterpret_cast<float*>(ch.acc_row),
@@ -1323,6 +1329,7 @@ void FDMTCpuEngine::execute(std::span<const float> waterfall,
         return;
     }
     run_block(float_input(waterfall), m_float_levels, dmt);
+    note_input_width(32, static_cast<uint64_t>(m_stream_pos));
 }
 
 void FDMTCpuEngine::execute(std::span<const uint8_t> waterfall_packed,
@@ -1332,8 +1339,10 @@ void FDMTCpuEngine::execute(std::span<const uint8_t> waterfall_packed,
         m_skew->execute(waterfall_packed, nbits, dmt);
         return;
     }
-    const auto input = packed_input(waterfall_packed, nbits);
-    run_block(input, packed_levels(nbits), dmt);
+    const auto input  = packed_input(waterfall_packed, nbits);
+    const auto& types = packed_levels(nbits);
+    run_block(input, types, dmt);
+    note_input_width(nbits, static_cast<uint64_t>(m_stream_pos));
 }
 
 void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
@@ -1342,7 +1351,9 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
         m_skew->execute_search(waterfall, sink);
         return;
     }
-    const auto input = float_input(waterfall);
+    auto input = float_input(waterfall);
+    input.keep = m_search_keep;
+    input.fill = m_search_fill;
     check_previous_block_finished();
     m_is_initialized    = false;
     const SizeType root = m_plan.get_niters();
@@ -1350,63 +1361,92 @@ void FDMTCpuEngine::execute_search(std::span<const float> waterfall,
         throw std::logic_error(
             "FDMT search requires valid mode and a separate root");
     }
+    const bool coarse = detail::fdmt_beam_slots(m_nbeams, m_nthreads) > 1;
+    const auto tree_hist_stride = m_plan.get_tree_history_size();
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         start_chunk(input, m_float_levels, {}, t0,
                     std::min(m_chunk, m_plan.get_nsamps() - t0));
-        SizeType level = m_fuse_levels;
-        if (level > 0) {
-            initialise_fused(level);
-        } else {
-            initialise();
-        }
-        const auto consume = [&](SizeType l, SizeType source) {
-            sink.consume(
-                l,
-                {
-                    .state       = level_ptr<float>(source, 0),
-                    .prev_state  = l > 0 ? level_ptr<float>(l - 1, 0) : nullptr,
-                    .history     = m_tree_history.data(),
-                    .row_stride  = m_row_len[source],
-                    .beam_stride = m_levels[source].beam_stride / sizeof(float),
-                    .history_stride = m_plan.get_tree_history_size(),
-                    .nsamps         = m_active,
-                    .sample_begin   = m_stream_pos,
-                    .history_ring   = true,
-                });
-        };
-        const auto advance_op_history = [&](SizeType l, SizeType k_begin) {
-            if (k_begin >= m_ops[l].size()) {
-                return;
+        const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
+                                  int inner_threads) {
+            const int s_slot =
+                (coarse && inner_threads == 1) ? static_cast<int>(tid) : -1;
+            SizeType level = m_fuse_levels;
+            if (level > 0) {
+                initialise_fused_beam(level, b, slot, tid, inner_threads);
+            } else {
+                initialise_beam(b, slot, tid, inner_threads);
             }
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-                const float* state = level_ptr<float>(l - 1, b);
-                float* hist =
-                    m_tree_history.data() + b * m_plan.get_tree_history_size();
-                // Each coordinate owns a disjoint ring.
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                for (SizeType k = k_begin; k < m_ops[l].size(); ++k) {
+            const auto consume = [&](SizeType l, SizeType source) {
+                sink.consume(
+                    l, {
+                           .state = level_ptr<float>(source, slot),
+                           .prev_state =
+                               l > 0 ? level_ptr<float>(l - 1, slot) : nullptr,
+                           .history =
+                               m_tree_history.data() + (b * tree_hist_stride),
+                           .row_stride     = m_row_len[source],
+                           .beam_stride    = 0,
+                           .history_stride = 0,
+                           .nsamps         = m_active,
+                           .sample_begin   = m_stream_pos,
+                           .history_ring   = true,
+                           .beam_begin     = b,
+                           .beam_count     = 1,
+                           .scratch_slot   = s_slot,
+                       });
+            };
+            const auto advance_op_history = [&](SizeType l, SizeType k_begin) {
+                if (k_begin >= m_ops[l].size()) {
+                    return;
+                }
+                const float* state = level_ptr<float>(l - 1, slot);
+                float* hist = m_tree_history.data() + (b * tree_hist_stride);
+                auto body   = [&](SizeType k) {
                     const auto& op = m_ops[l][k];
                     if (op.head == SIZE_MAX || op.delay == 0) {
-                        continue;
+                        return;
                     }
                     const SizeType keep = std::min(op.delay, m_active);
                     ring_store(hist + op.hist, op.delay,
                                m_stream_pos + m_active - keep,
                                state + op.head + m_active - keep, keep);
+                };
+                if (inner_threads > 1) {
+#pragma omp parallel for num_threads(inner_threads) schedule(static)
+                    for (SizeType k = k_begin; k < m_ops[l].size(); ++k) {
+                        body(k);
+                    }
+                } else {
+                    for (SizeType k = k_begin; k < m_ops[l].size(); ++k) {
+                        body(k);
+                    }
+                }
+            };
+            consume(level, level);
+            for (++level; level < root; ++level) {
+                execute_iter_beam(level, /*regular_only=*/true, b, slot,
+                                  inner_threads);
+                consume(level, level);
+                advance_op_history(level, detail::fdmt_regular_coords(
+                                              m_plan.get_container(), level));
+            }
+            consume(root, root - 1);
+            advance_op_history(root, 0);
+        };
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
+        if (nc > 0) {
+#pragma omp parallel num_threads(m_nthreads)
+            {
+                const SizeType tid = fdmt_thread_id();
+#pragma omp for schedule(static)
+                for (SizeType b = 0; b < nc; ++b) {
+                    run_beam(b, tid, tid, 1);
                 }
             }
-        };
-        consume(level, level);
-        for (++level; level < root; ++level) {
-            execute_iter(level, /*regular_only=*/true);
-            consume(level, level);
-            advance_op_history(level, detail::fdmt_regular_coords(
-                                          m_plan.get_container(), level));
         }
-        consume(root, root - 1);
-        // Every root coordinate owns its history slot. Save only the
-        // trailing min(delay, chunk) input samples, after all readers.
-        advance_op_history(root, 0);
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
+        }
         end_chunk();
     }
 }
@@ -1451,9 +1491,13 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
             return nullptr;
         }
     };
-    const auto input    = packed_input(waterfall, nbits);
+    auto input          = packed_input(waterfall, nbits);
+    input.keep          = m_search_keep;
+    input.fill          = m_search_fill;
     const SizeType root = m_plan.get_niters();
-    const SizeType half = m_nbeams * m_half_elems * sizeof(TInt);
+    const SizeType half = m_state_slots * m_half_elems * sizeof(TInt);
+    const bool coarse   = detail::fdmt_beam_slots(m_nbeams, m_nthreads) > 1;
+    const auto tree_hist_stride = m_plan.get_tree_history_size();
     for (SizeType t0 = 0; t0 < m_plan.get_nsamps(); t0 += m_chunk) {
         m_input    = input;
         m_input.t0 = t0;
@@ -1464,26 +1508,7 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                                Elem::kF32, // private path uses level_ptr<TInt>
                            .beam_stride = m_half_elems * sizeof(TInt)};
         }
-        const SizeType fuse = m_fuse_levels;
-        if (fuse > 0) {
-            // Levels 0..fuse in per-thread tiles; their merges advance
-            // their own rings (as the unfused loop below does after the
-            // sink), and the sink reads no level below fuse.
-            initialise_fused_search<TInt>(fuse, history);
-        } else {
-            const auto& grids = m_plan.get_container().grids[0];
-            for (SizeType b = 0; b < m_nbeams; ++b) {
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                for (SizeType c = 0; c < grids.size(); ++c) {
-                    init_channel<TInt>(beam_input(b),
-                                       level_ptr<TInt>(0, b) +
-                                           grids[c].coord_offset * m_row_len[0],
-                                       c, b, fdmt_thread_id());
-                }
-            }
-        }
-        // Levels below m_search_narrow are uint16_t (only above fused
-        // tiles; the sink reads none of them), the rest TInt.
+        const SizeType fuse   = m_fuse_levels;
         const SizeType narrow = fuse > 0 ? m_search_narrow : 0;
         const auto by_level   = [&]<typename F>(SizeType l, F&& f) {
             if (l < narrow) {
@@ -1494,105 +1519,160 @@ void FDMTCpuEngine::execute_search_typed(std::span<const uint8_t> waterfall,
                 f.template operator()<TInt, TInt>();
             }
         };
-        for (SizeType l = fuse; l <= root; ++l) {
-            if (l > fuse && l < root) {
-                const auto reg_coords =
-                    detail::fdmt_regular_coords(m_plan.get_container(), l);
-                by_level(l, [&]<typename TIn, typename TOut>() {
-                    for (SizeType b = 0; b < m_nbeams; ++b) {
-                        const auto* in = level_ptr<TIn>(l - 1, b);
-                        auto* out      = level_ptr<TOut>(l, b);
-                        auto* hist =
-                            history + b * m_plan.get_tree_history_size();
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                        for (SizeType k = 0; k < reg_coords; ++k) {
+        const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
+                                  int inner_threads) {
+            const int s_slot =
+                (coarse && inner_threads == 1) ? static_cast<int>(tid) : -1;
+            if (fuse > 0) {
+                initialise_fused_search_beam<TInt>(fuse, history, b, slot, tid,
+                                                   inner_threads);
+            } else {
+                const auto& grids  = m_plan.get_container().grids[0];
+                const auto input_b = beam_input(b);
+                TInt* init_buf     = level_ptr<TInt>(0, slot);
+                if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
+                    {
+                        const SizeType t = fdmt_thread_id();
+#pragma omp for schedule(static)
+                        for (SizeType c = 0; c < grids.size(); ++c) {
+                            init_channel<TInt>(
+                                input_b,
+                                init_buf + grids[c].coord_offset * m_row_len[0],
+                                c, b, t);
+                        }
+                    }
+                } else {
+                    for (SizeType c = 0; c < grids.size(); ++c) {
+                        init_channel<TInt>(input_b,
+                                           init_buf + grids[c].coord_offset *
+                                                          m_row_len[0],
+                                           c, b, tid);
+                    }
+                }
+            }
+            TInt* hist_b = history + (b * tree_hist_stride);
+            for (SizeType l = fuse; l <= root; ++l) {
+                if (l > fuse && l < root) {
+                    const auto reg_coords =
+                        detail::fdmt_regular_coords(m_plan.get_container(), l);
+                    by_level(l, [&]<typename TIn, typename TOut>() {
+                        const auto* in = level_ptr<TIn>(l - 1, slot);
+                        auto* out      = level_ptr<TOut>(l, slot);
+                        auto merge_k   = [&](SizeType k) {
                             const auto& op  = m_ops[l][k];
                             const TIn* tail = in + op.tail;
                             TOut* dst       = out + op.out;
                             if (op.head == SIZE_MAX) {
                                 std::copy_n(tail, m_active, dst);
-                                continue;
+                                return;
                             }
-                            // Samples before the delay read the ring (slot
-                            // = stream position mod delay, wrapping once);
-                            // the rest read the head row. The sink reads no
-                            // ring of a regular coordinate, so its ring
-                            // advances here, as the float search's does.
                             const SizeType split = std::min(op.delay, m_active);
                             if (split > 0) {
-                                const auto slot = static_cast<SizeType>(
+                                const auto rp = static_cast<SizeType>(
                                     m_stream_pos % op.delay);
                                 if (split == m_active) {
                                     ring_swap_add(tail, in + op.head,
-                                                  hist + op.hist, op.delay,
-                                                  slot, dst, split);
+                                                  hist_b + op.hist, op.delay,
+                                                  rp, dst, split);
                                 } else {
-                                    ring_add(tail, hist + op.hist, op.delay,
-                                             slot, dst, split);
-                                    ring_store(hist + op.hist, op.delay,
+                                    ring_add(tail, hist_b + op.hist, op.delay,
+                                             rp, dst, split);
+                                    ring_store(hist_b + op.hist, op.delay,
                                                m_stream_pos + m_active - split,
                                                in + op.head + m_active - split,
                                                split);
                                 }
                             }
-                            // Sample t >= split reads head row sample
-                            // t - delay (split == delay here, so the head
-                            // pointer starts at the row). Streamed, like
-                            // the transform's levels (fdmt_stream_merge).
                             if (split < m_active) {
                                 fdmt_stream_merge<TOut>(
                                     tail + split, in + op.head, dst + split,
                                     m_active - split, 1.0F);
-                                // Before the loop's barrier, on this thread.
+                            }
+                        };
+                        if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
+                            {
+#pragma omp for schedule(static) nowait
+                                for (SizeType k = 0; k < reg_coords; ++k) {
+                                    merge_k(k);
+                                }
                                 fdmt_stream_fence();
                             }
+                        } else {
+                            for (SizeType k = 0; k < reg_coords; ++k) {
+                                merge_k(k);
+                            }
+                            fdmt_stream_fence();
                         }
-                    }
-                });
-            }
-            const SizeType source = l == root ? root - 1 : l;
-            sink.consume(
-                l, {.row_stride     = m_row_len[source],
-                    .beam_stride    = m_half_elems,
-                    .history_stride = m_plan.get_tree_history_size(),
-                    .nsamps         = m_active,
-                    .sample_begin   = m_stream_pos,
-                    .history_ring   = true,
-                    .integer_state  = as_u64(level_ptr<TInt>(source, 0)),
-                    .integer_prev_state =
-                        l > 0 ? as_u64(level_ptr<TInt>(l - 1, 0)) : nullptr,
-                    .integer_history = as_u64(history),
-                    .integer32_state = as_u32(level_ptr<TInt>(source, 0)),
-                    .integer32_prev_state =
-                        l > 0 ? as_u32(level_ptr<TInt>(l - 1, 0)) : nullptr,
-                    .integer32_history = as_u32(history)});
-            // The rings of the coordinates the sink reads (root and
-            // staggered subbands) advance only after it has read them.
-            // Each coordinate owns a disjoint ring.
-            if (l > fuse) {
-                const SizeType k_begin =
-                    l < root
-                        ? detail::fdmt_regular_coords(m_plan.get_container(), l)
-                        : 0;
-                by_level(l, [&]<typename TIn, typename>() {
-                    for (SizeType b = 0; b < m_nbeams; ++b) {
-                        const auto* in = level_ptr<TIn>(l - 1, b);
-                        auto* hist =
-                            history + b * m_plan.get_tree_history_size();
-#pragma omp parallel for num_threads(m_nthreads) schedule(static)
-                        for (SizeType k = k_begin; k < m_ops[l].size(); ++k) {
+                    });
+                }
+                const SizeType source = l == root ? root - 1 : l;
+                sink.consume(
+                    l,
+                    {.row_stride     = m_row_len[source],
+                     .beam_stride    = 0,
+                     .history_stride = 0,
+                     .nsamps         = m_active,
+                     .sample_begin   = m_stream_pos,
+                     .history_ring   = true,
+                     .beam_begin     = b,
+                     .beam_count     = 1,
+                     .integer_state  = as_u64(level_ptr<TInt>(source, slot)),
+                     .integer_prev_state =
+                         l > 0 ? as_u64(level_ptr<TInt>(l - 1, slot)) : nullptr,
+                     .integer_history = as_u64(hist_b),
+                     .integer32_state = as_u32(level_ptr<TInt>(source, slot)),
+                     .integer32_prev_state =
+                         l > 0 ? as_u32(level_ptr<TInt>(l - 1, slot)) : nullptr,
+                     .integer32_history = as_u32(hist_b),
+                     .scratch_slot      = s_slot});
+                if (l > fuse) {
+                    const SizeType k_begin =
+                        l < root ? detail::fdmt_regular_coords(
+                                       m_plan.get_container(), l)
+                                 : 0;
+                    by_level(l, [&]<typename TIn, typename>() {
+                        const auto* in = level_ptr<TIn>(l - 1, slot);
+                        auto adv_k     = [&](SizeType k) {
                             const auto& op = m_ops[l][k];
                             if (op.head == SIZE_MAX || op.delay == 0) {
-                                continue;
+                                return;
                             }
                             const SizeType keep = std::min(op.delay, m_active);
-                            ring_store(hist + op.hist, op.delay,
+                            ring_store(hist_b + op.hist, op.delay,
                                        m_stream_pos + m_active - keep,
                                        in + op.head + m_active - keep, keep);
+                        };
+                        if (inner_threads > 1) {
+#pragma omp parallel for num_threads(inner_threads) schedule(static)
+                            for (SizeType k = k_begin; k < m_ops[l].size();
+                                 ++k) {
+                                adv_k(k);
+                            }
+                        } else {
+                            for (SizeType k = k_begin; k < m_ops[l].size();
+                                 ++k) {
+                                adv_k(k);
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
+        };
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
+        if (nc > 0) {
+#pragma omp parallel num_threads(m_nthreads)
+            {
+                const SizeType tid = fdmt_thread_id();
+#pragma omp for schedule(static)
+                for (SizeType b = 0; b < nc; ++b) {
+                    run_beam(b, tid, tid, 1);
+                }
+            }
+        }
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
         }
         m_stream_pos += m_active;
     }
@@ -1656,9 +1736,11 @@ void FDMTCpuEngine::check_previous_block_finished() const {
 
 void FDMTCpuEngine::layout_levels(const std::vector<Elem>& types,
                                   std::span<float> dmt,
-                                  SizeType t0) {
+                                  SizeType t0,
+                                  SizeType state_slots) {
     const SizeType niters = m_plan.get_niters();
-    const SizeType half   = m_nbeams * m_half_elems * sizeof(float);
+    const SizeType slots  = state_slots > 0 ? state_slots : m_state_slots;
+    const SizeType half   = slots * m_half_elems * sizeof(float);
     for (SizeType l = 0; l < niters; ++l) {
         const SizeType elem = (types[l] == Elem::kF32)   ? sizeof(float)
                               : (types[l] == Elem::kU16) ? sizeof(uint16_t)
@@ -1681,11 +1763,12 @@ void FDMTCpuEngine::start_chunk(const FDMTInput& input,
                                 const std::vector<Elem>& types,
                                 std::span<float> dmt,
                                 SizeType t0,
-                                SizeType n) {
+                                SizeType n,
+                                SizeType state_slots) {
     m_input    = input;
     m_input.t0 = t0;
     m_active   = n;
-    layout_levels(types, dmt, t0);
+    layout_levels(types, dmt, t0, state_slots);
 }
 
 void FDMTCpuEngine::run_block(const FDMTInput& input,
@@ -1698,19 +1781,36 @@ void FDMTCpuEngine::run_block(const FDMTInput& input,
     const SizeType niters = m_plan.get_niters();
     for (SizeType t0 = 0; t0 < nsamps; t0 += m_chunk) {
         start_chunk(input, types, dmt, t0, std::min(m_chunk, nsamps - t0));
-        SizeType level = 0;
-        if (m_fuse_levels > 0) {
-            initialise_fused(m_fuse_levels);
-            level = m_fuse_levels;
-        } else {
-            initialise();
+        const auto run_beam = [&](SizeType b, SizeType slot, SizeType tid,
+                                  int inner_threads) {
+            SizeType level = 0;
+            if (m_fuse_levels > 0) {
+                initialise_fused_beam(m_fuse_levels, b, slot, tid,
+                                      inner_threads);
+                level = m_fuse_levels;
+            } else {
+                initialise_beam(b, slot, tid, inner_threads);
+            }
+            for (SizeType l = level + 1; l <= niters; ++l) {
+                execute_iter_beam(l, /*regular_only=*/false, b, slot,
+                                  inner_threads);
+            }
+        };
+        const SizeType nc = detail::fdmt_coarse_beams(m_nbeams, m_nthreads);
+        if (nc > 0) {
+#pragma omp parallel num_threads(m_nthreads)
+            {
+                const SizeType tid = fdmt_thread_id();
+#pragma omp for schedule(static)
+                for (SizeType b = 0; b < nc; ++b) {
+                    run_beam(b, tid, tid, 1);
+                }
+            }
         }
-        for (SizeType l = level + 1; l <= niters; ++l) {
-            execute_iter(l);
+        for (SizeType b = nc; b < m_nbeams; ++b) {
+            run_beam(b, 0, 0, m_nthreads);
         }
-        if (m_fuse_levels == niters) {
-            end_chunk();
-        }
+        end_chunk();
     }
 }
 
@@ -1721,30 +1821,48 @@ FDMTInput FDMTCpuEngine::beam_input(SizeType beam) const noexcept {
     } else {
         input_b.f32 += beam * m_input_beam_stride;
     }
+    if (input_b.keep != nullptr) {
+        input_b.keep += beam * m_plan.get_nchans();
+    }
     return input_b;
 }
 
-void FDMTCpuEngine::initialise() {
-    const auto& grids_init = m_plan.get_container().grids[0];
-    const auto nsubs       = grids_init.size();
-    const auto len         = m_row_len[0];
+void FDMTCpuEngine::initialise_beam(SizeType b,
+                                    SizeType slot,
+                                    SizeType tid,
+                                    int inner_threads) {
+    const auto& grids_init  = m_plan.get_container().grids[0];
+    const auto nsubs        = grids_init.size();
+    const auto len          = m_row_len[0];
+    const FDMTInput input_b = beam_input(b);
     with_elem(m_levels[0].type, [&]<typename T>() {
-        for (SizeType b = 0; b < m_nbeams; ++b) {
-            const FDMTInput input_b = beam_input(b);
-            T* init_buffer_b        = level_ptr<T>(0, b);
-#pragma omp parallel num_threads(m_ws.nthreads)
+        T* init_buffer_b = level_ptr<T>(0, slot);
+        if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
             {
-                const SizeType tid = fdmt_thread_id();
+                const SizeType t = fdmt_thread_id();
 #pragma omp for
                 for (SizeType c = 0; c < nsubs; ++c) {
                     init_channel(input_b,
                                  init_buffer_b +
                                      (grids_init[c].coord_offset * len),
-                                 c, b, tid);
+                                 c, b, t);
                 }
+            }
+        } else {
+            for (SizeType c = 0; c < nsubs; ++c) {
+                init_channel(input_b,
+                             init_buffer_b + (grids_init[c].coord_offset * len),
+                             c, b, tid);
             }
         }
     });
+}
+
+void FDMTCpuEngine::initialise() {
+    for (SizeType b = 0; b < m_nbeams; ++b) {
+        initialise_beam(b, b, 0, m_nthreads);
+    }
 }
 
 template <typename T>
@@ -1781,16 +1899,33 @@ void FDMTCpuEngine::init_channel(const FDMTInput& input_b,
                         ? nullptr
                         : pc.level0_order.data() + pc.grids[0][c].coord_offset,
     };
-    const SizeType round_bytes =
-        m_box_round_bytes[input_b.packed != nullptr ? input_b.nbits
-                                                    : SizeType{0}];
+    SizeType round_bytes = 0;
+    bool use_float_box   = false;
+    if (input_b.packed != nullptr && m_use_box_smearing) {
+        const SizeType eff = effective_nbits(input_b.nbits);
+        if (eff <= 16) {
+            round_bytes = m_box_round_bytes[eff];
+        } else {
+            if (valid && ch.hist_sub != nullptr) {
+                for (SizeType i = 0; i < ch.hist_len; ++i) {
+                    const float v = ch.hist_sub[i];
+                    if (!utils::is_finite_bits(v) || v < 0.0F || v > 65535.0F ||
+                        v != std::nearbyint(v)) {
+                        use_float_box = true;
+                        break;
+                    }
+                }
+            }
+            round_bytes = use_float_box ? 0 : m_box_round_bytes[16];
+        }
+    }
     const auto go = [&]<FDMTMode Mode>() {
         if (m_use_box_smearing) {
             fdmt_init_channel<Mode, true>(input_b, rows, ch, m_box_weights,
-                                          round_bytes);
+                                          round_bytes, use_float_box);
         } else {
             fdmt_init_channel<Mode, false>(input_b, rows, ch, m_box_weights,
-                                           round_bytes);
+                                           round_bytes, false);
         }
     };
     if (m_mode == FDMTMode::kFull) {
@@ -1867,61 +2002,67 @@ void FDMTCpuEngine::fused_init_group(const FDMTInput& input_b,
     }
 }
 
-void FDMTCpuEngine::initialise_fused(SizeType fuse) {
+void FDMTCpuEngine::initialise_fused_beam(
+    SizeType fuse, SizeType b, SizeType slot, SizeType tid, int inner_threads) {
     if (m_fuse_tile > 0) {
-        initialise_fused_tiled(fuse);
+        initialise_fused_tiled_beam(fuse, b, slot, tid, inner_threads);
         return;
     }
     const auto& pc              = m_plan.get_container();
     const SizeType ngroups      = pc.state_shape[fuse].nchans;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
-
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        const FDMTInput input_b = beam_input(b);
-        float* hist_b = (m_mode == FDMTMode::kValid)
-                            ? m_tree_history.data() + (b * tree_hist_stride)
-                            : nullptr;
-        std::byte* final_out = level_ptr<std::byte>(fuse, b);
-#pragma omp parallel num_threads(m_ws.nthreads)
+    const FDMTInput input_b     = beam_input(b);
+    float* hist_b = (m_mode == FDMTMode::kValid)
+                        ? m_tree_history.data() + (b * tree_hist_stride)
+                        : nullptr;
+    const SizeType out_slot = (fuse == m_plan.get_niters()) ? b : slot;
+    std::byte* final_out    = level_ptr<std::byte>(fuse, out_slot);
+    auto run_group          = [&](SizeType g, SizeType t) {
+        std::byte* buf_a        = m_ws.fused_a(t);
+        std::byte* buf_b        = m_ws.fused_b(t);
+        const auto channels     = detail::fdmt_group_channels(pc, fuse, g);
+        const SizeType ch_begin = channels.first;
+        const SizeType ch_end   = channels.second;
+        const SizeType c0b      = fused_coord_range(0, g, fuse).first;
+        std::byte* cur          = buf_a;
+        std::byte* nxt          = buf_b;
+        with_elem(m_levels[0].type, [&]<typename T0>() {
+            fused_init_group<T0>(input_b, reinterpret_cast<T0*>(cur), c0b,
+                                 ch_begin, ch_end, b, t);
+        });
+        SizeType in_base = c0b;
+        for (SizeType l = 1; l <= fuse; ++l) {
+            const auto l_range = fused_coord_range(l, g, fuse);
+            const SizeType cb  = l_range.first;
+            const SizeType ce  = l_range.second;
+            const bool last    = (l == fuse);
+            std::byte* out     = last ? final_out : nxt;
+            if (m_mode == FDMTMode::kFull) {
+                fused_merge_dispatch<FDMTMode::kFull>(cur, in_base, out, cb,
+                                                      last, hist_b, l, cb, ce);
+            } else if (m_mode == FDMTMode::kRoll) {
+                fused_merge_dispatch<FDMTMode::kRoll>(cur, in_base, out, cb,
+                                                      last, hist_b, l, cb, ce);
+            } else {
+                fused_merge_dispatch<FDMTMode::kValid>(cur, in_base, out, cb,
+                                                       last, hist_b, l, cb, ce);
+            }
+            std::swap(cur, nxt);
+            in_base = cb;
+        }
+    };
+    if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
         {
-            const SizeType tid = fdmt_thread_id();
-            std::byte* buf_a   = m_ws.fused_a(tid);
-            std::byte* buf_b   = m_ws.fused_b(tid);
-            // Groups at the bottom of the band carry more dt rows than
-            // those at the top, so hand them out dynamically.
+            const SizeType t = fdmt_thread_id();
 #pragma omp for schedule(dynamic)
             for (SizeType g = 0; g < ngroups; ++g) {
-                const auto channels = detail::fdmt_group_channels(pc, fuse, g);
-                const SizeType ch_begin = channels.first;
-                const SizeType ch_end   = channels.second;
-                const SizeType c0b      = fused_coord_range(0, g, fuse).first;
-                std::byte* cur          = buf_a;
-                std::byte* nxt          = buf_b;
-                with_elem(m_levels[0].type, [&]<typename T0>() {
-                    fused_init_group<T0>(input_b, reinterpret_cast<T0*>(cur),
-                                         c0b, ch_begin, ch_end, b, tid);
-                });
-                SizeType in_base = c0b;
-                for (SizeType l = 1; l <= fuse; ++l) {
-                    const auto l_range = fused_coord_range(l, g, fuse);
-                    const SizeType cb  = l_range.first;
-                    const SizeType ce  = l_range.second;
-                    const bool last    = (l == fuse);
-                    std::byte* out     = last ? final_out : nxt;
-                    if (m_mode == FDMTMode::kFull) {
-                        fused_merge_dispatch<FDMTMode::kFull>(
-                            cur, in_base, out, cb, last, hist_b, l, cb, ce);
-                    } else if (m_mode == FDMTMode::kRoll) {
-                        fused_merge_dispatch<FDMTMode::kRoll>(
-                            cur, in_base, out, cb, last, hist_b, l, cb, ce);
-                    } else {
-                        fused_merge_dispatch<FDMTMode::kValid>(
-                            cur, in_base, out, cb, last, hist_b, l, cb, ce);
-                    }
-                    std::swap(cur, nxt);
-                    in_base = cb;
-                }
+                run_group(g, t);
             }
+        }
+    } else {
+        for (SizeType g = 0; g < ngroups; ++g) {
+            run_group(g, tid);
         }
     }
 }
@@ -1937,11 +2078,12 @@ void FDMTCpuEngine::fused_merge_tile(const TIn* __restrict__ in,
                                      SizeType c_begin,
                                      SizeType c_end,
                                      SizeType ts,
-                                     SizeType n) noexcept {
+                                     SizeType n,
+                                     SizeType slot) noexcept {
     const SizeType tile = m_fuse_tile;
     const auto& ops     = m_ops[l];
     const SizeType pos  = m_stream_pos + ts;
-    SizeType* ring_pos  = m_tile_ring_pos[l].data();
+    SizeType* ring_pos  = m_tile_ring_pos[l].data() + (slot * ops.size());
     for (SizeType k = c_begin; k < c_end; ++k) {
         const auto& op  = ops[k];
         const TIn* tail = in + ((op.tail_row - in_base) * tile);
@@ -1993,7 +2135,8 @@ void FDMTCpuEngine::fused_tile_dispatch(const std::byte* in,
                                         SizeType c_begin,
                                         SizeType c_end,
                                         SizeType ts,
-                                        SizeType n) noexcept {
+                                        SizeType n,
+                                        SizeType slot) noexcept {
     with_elem(m_levels[l - 1].type, [&]<typename TIn>() {
         with_elem(m_levels[l].type, [&]<typename TOut>() {
             if constexpr (sizeof(TIn) <= sizeof(TOut) &&
@@ -2001,62 +2144,72 @@ void FDMTCpuEngine::fused_tile_dispatch(const std::byte* in,
                             !std::is_floating_point_v<TOut>)) {
                 fused_merge_tile(reinterpret_cast<const TIn*>(in), in_base,
                                  reinterpret_cast<TOut*>(out), c_begin,
-                                 to_level, hist_b, l, c_begin, c_end, ts, n);
+                                 to_level, hist_b, l, c_begin, c_end, ts, n,
+                                 slot);
             }
         });
     });
 }
 
-void FDMTCpuEngine::initialise_fused_tiled(SizeType fuse) {
+void FDMTCpuEngine::initialise_fused_tiled_beam(
+    SizeType fuse, SizeType b, SizeType slot, SizeType tid, int inner_threads) {
     const auto& pc              = m_plan.get_container();
     const SizeType ngroups      = pc.state_shape[fuse].nchans;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
     const auto& grids0          = pc.grids[0];
     const SizeType tile         = m_fuse_tile;
     const SizeType n_active     = m_active;
-
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        const FDMTInput input_b = beam_input(b);
-        float* hist_b        = m_tree_history.data() + (b * tree_hist_stride);
-        std::byte* final_out = level_ptr<std::byte>(fuse, b);
-#pragma omp parallel num_threads(m_ws.nthreads)
+    const FDMTInput input_b     = beam_input(b);
+    float* hist_b           = m_tree_history.data() + (b * tree_hist_stride);
+    const SizeType out_slot = (fuse == m_plan.get_niters()) ? b : slot;
+    std::byte* final_out    = level_ptr<std::byte>(fuse, out_slot);
+    auto run_group          = [&](SizeType g, SizeType t) {
+        const auto channels     = detail::fdmt_group_channels(pc, fuse, g);
+        const SizeType ch_begin = channels.first;
+        const SizeType ch_end   = channels.second;
+        const SizeType c0b      = fused_coord_range(0, g, fuse).first;
+        for (SizeType ts = 0; ts < n_active; ts += tile) {
+            const SizeType n  = std::min(tile, n_active - ts);
+            FDMTInput input_t = input_b;
+            input_t.t0 += ts;
+            std::byte* cur = m_ws.fused_a(t);
+            std::byte* nxt = m_ws.fused_b(t);
+            with_elem(m_levels[0].type, [&]<typename T0>() {
+                auto* rows0 = reinterpret_cast<T0*>(cur);
+                for (SizeType c = ch_begin; c < ch_end; ++c) {
+                    init_channel(input_t,
+                                 rows0 +
+                                     ((grids0[c].coord_offset - c0b) * tile),
+                                 c, b, t, n, tile);
+                }
+            });
+            SizeType in_base = c0b;
+            for (SizeType l = 1; l <= fuse; ++l) {
+                const auto [cb, ce] = fused_coord_range(l, g, fuse);
+                const bool last     = (l == fuse);
+                std::byte* out      = last ? final_out : nxt;
+                fused_tile_dispatch(cur, in_base, out, last, hist_b, l, cb, ce,
+                                    ts, n, slot);
+                std::swap(cur, nxt);
+                in_base = cb;
+            }
+        }
+    };
+    if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
         {
-            const SizeType tid = fdmt_thread_id();
+            const SizeType t = fdmt_thread_id();
 #pragma omp for schedule(dynamic) nowait
             for (SizeType g = 0; g < ngroups; ++g) {
-                const auto channels = detail::fdmt_group_channels(pc, fuse, g);
-                const SizeType ch_begin = channels.first;
-                const SizeType ch_end   = channels.second;
-                const SizeType c0b      = fused_coord_range(0, g, fuse).first;
-                for (SizeType ts = 0; ts < n_active; ts += tile) {
-                    const SizeType n  = std::min(tile, n_active - ts);
-                    FDMTInput input_t = input_b;
-                    input_t.t0 += ts;
-                    std::byte* cur = m_ws.fused_a(tid);
-                    std::byte* nxt = m_ws.fused_b(tid);
-                    with_elem(m_levels[0].type, [&]<typename T0>() {
-                        auto* rows0 = reinterpret_cast<T0*>(cur);
-                        for (SizeType c = ch_begin; c < ch_end; ++c) {
-                            init_channel(
-                                input_t,
-                                rows0 + ((grids0[c].coord_offset - c0b) * tile),
-                                c, b, tid, n, tile);
-                        }
-                    });
-                    SizeType in_base = c0b;
-                    for (SizeType l = 1; l <= fuse; ++l) {
-                        const auto [cb, ce] = fused_coord_range(l, g, fuse);
-                        const bool last     = (l == fuse);
-                        std::byte* out      = last ? final_out : nxt;
-                        fused_tile_dispatch(cur, in_base, out, last, hist_b, l,
-                                            cb, ce, ts, n);
-                        std::swap(cur, nxt);
-                        in_base = cb;
-                    }
-                }
+                run_group(g, t);
             }
             fdmt_stream_fence();
         }
+    } else {
+        for (SizeType g = 0; g < ngroups; ++g) {
+            run_group(g, tid);
+        }
+        fdmt_stream_fence();
     }
 }
 
@@ -2070,10 +2223,11 @@ void FDMTCpuEngine::fused_merge_tile_search(const TIn* __restrict__ in,
                                             SizeType c_begin,
                                             SizeType c_end,
                                             SizeType ts,
-                                            SizeType n) noexcept {
+                                            SizeType n,
+                                            SizeType slot) noexcept {
     const SizeType tile = m_fuse_tile;
     const auto& ops     = m_ops[l];
-    SizeType* ring_pos  = m_tile_ring_pos[l].data();
+    SizeType* ring_pos  = m_tile_ring_pos[l].data() + (slot * ops.size());
     for (SizeType k = c_begin; k < c_end; ++k) {
         const auto& op  = ops[k];
         const TIn* tail = in + ((op.tail_row - in_base) * tile);
@@ -2083,11 +2237,8 @@ void FDMTCpuEngine::fused_merge_tile_search(const TIn* __restrict__ in,
             std::copy_n(tail, n, o);
             continue;
         }
-        const TIn* head  = in + ((op.head_row - in_base) * tile);
-        const SizeType d = op.delay;
-        // Samples j < split read stream time pos + j - d from the ring (slot
-        // = time mod d, as the unfused search and ring_store use); the rest
-        // read the tile's head row.
+        const TIn* head      = in + ((op.head_row - in_base) * tile);
+        const SizeType d     = op.delay;
         const SizeType split = std::min(d, n);
         if (split > 0) {
             SizeType& rp = ring_pos[k];
@@ -2099,8 +2250,6 @@ void FDMTCpuEngine::fused_merge_tile_search(const TIn* __restrict__ in,
                 ring_swap_add(tail, head, ring, d, rp, o, n);
             } else {
                 ring_add(tail, ring, d, rp, o, split);
-                // Then keep this tile's last `split` head samples (stream
-                // times pos + n - split ..) for the next tile or block.
                 ring_store(ring, d, m_stream_pos + ts + n - split,
                            head + n - split, split);
             }
@@ -2127,10 +2276,12 @@ void FDMTCpuEngine::fused_merge_tile_search(const TIn* __restrict__ in,
 }
 
 template <typename TInt>
-void FDMTCpuEngine::initialise_fused_search(SizeType fuse, TInt* history) {
-    if (m_fuse_tile == 0) {
-        throw std::logic_error("FDMT integer search: fusion needs time tiles");
-    }
+void FDMTCpuEngine::initialise_fused_search_beam(SizeType fuse,
+                                                 TInt* history,
+                                                 SizeType b,
+                                                 SizeType slot,
+                                                 SizeType tid,
+                                                 int inner_threads) {
     const auto& pc              = m_plan.get_container();
     const SizeType ngroups      = pc.state_shape[fuse].nchans;
     const auto tree_hist_stride = m_plan.get_tree_history_size();
@@ -2138,115 +2289,127 @@ void FDMTCpuEngine::initialise_fused_search(SizeType fuse, TInt* history) {
     const SizeType tile         = m_fuse_tile;
     const SizeType n_active     = m_active;
     const SizeType narrow       = m_search_narrow;
-
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        const FDMTInput input_b = beam_input(b);
-        TInt* hist_b            = history + (b * tree_hist_stride);
-        TInt* final_out         = level_ptr<TInt>(fuse, b);
-#pragma omp parallel num_threads(m_ws.nthreads)
+    const FDMTInput input_b     = beam_input(b);
+    TInt* hist_b                = history + (b * tree_hist_stride);
+    TInt* final_out             = level_ptr<TInt>(fuse, slot);
+    auto run_group              = [&](SizeType g, SizeType t) {
+        const auto channels = detail::fdmt_group_channels(pc, fuse, g);
+        const SizeType c0b  = fused_coord_range(0, g, fuse).first;
+        for (SizeType ts = 0; ts < n_active; ts += tile) {
+            const SizeType n  = std::min(tile, n_active - ts);
+            FDMTInput input_t = input_b;
+            input_t.t0 += ts;
+            std::byte* cur  = m_ws.fused_a(t);
+            std::byte* nxt  = m_ws.fused_b(t);
+            const auto init = [&]<typename T0>() {
+                for (SizeType c = channels.first; c < channels.second; ++c) {
+                    init_channel<T0>(
+                        input_t,
+                        reinterpret_cast<T0*>(cur) +
+                            ((grids0[c].coord_offset - c0b) * tile),
+                        c, b, t, n, tile);
+                }
+            };
+            if (narrow > 0) {
+                init.template operator()<uint16_t>();
+            } else {
+                init.template operator()<TInt>();
+            }
+            SizeType in_base = c0b;
+            for (SizeType l = 1; l <= fuse; ++l) {
+                const auto range  = fused_coord_range(l, g, fuse);
+                const SizeType cb = range.first;
+                const SizeType ce = range.second;
+                const bool last   = (l == fuse);
+                const auto merge  = [&]<typename TIn, typename TOut>() {
+                    fused_merge_tile_search<TIn, TOut, TInt>(
+                        reinterpret_cast<const TIn*>(cur), in_base,
+                        last ? reinterpret_cast<TOut*>(final_out)
+                             : reinterpret_cast<TOut*>(nxt),
+                        last, hist_b, l, cb, ce, ts, n, slot);
+                };
+                if (l < narrow) {
+                    merge.template operator()<uint16_t, uint16_t>();
+                } else if (l - 1 < narrow) {
+                    merge.template operator()<uint16_t, TInt>();
+                } else {
+                    merge.template operator()<TInt, TInt>();
+                }
+                std::swap(cur, nxt);
+                in_base = cb;
+            }
+        }
+    };
+    if (inner_threads > 1) {
+#pragma omp parallel num_threads(inner_threads)
         {
-            const SizeType tid = fdmt_thread_id();
+            const SizeType t = fdmt_thread_id();
 #pragma omp for schedule(dynamic) nowait
             for (SizeType g = 0; g < ngroups; ++g) {
-                const auto channels = detail::fdmt_group_channels(pc, fuse, g);
-                const SizeType c0b  = fused_coord_range(0, g, fuse).first;
-                for (SizeType ts = 0; ts < n_active; ts += tile) {
-                    const SizeType n  = std::min(tile, n_active - ts);
-                    FDMTInput input_t = input_b;
-                    input_t.t0 += ts;
-                    std::byte* cur  = m_ws.fused_a(tid);
-                    std::byte* nxt  = m_ws.fused_b(tid);
-                    const auto init = [&]<typename T0>() {
-                        for (SizeType c = channels.first; c < channels.second;
-                             ++c) {
-                            init_channel<T0>(
-                                input_t,
-                                reinterpret_cast<T0*>(cur) +
-                                    ((grids0[c].coord_offset - c0b) * tile),
-                                c, b, tid, n, tile);
-                        }
-                    };
-                    if (narrow > 0) {
-                        init.template operator()<uint16_t>();
-                    } else {
-                        init.template operator()<TInt>();
-                    }
-                    SizeType in_base = c0b;
-                    for (SizeType l = 1; l <= fuse; ++l) {
-                        // Not a structured binding: Clang cannot capture
-                        // one inside an OpenMP region.
-                        const auto range  = fused_coord_range(l, g, fuse);
-                        const SizeType cb = range.first;
-                        const SizeType ce = range.second;
-                        const bool last   = (l == fuse);
-                        const auto merge  = [&]<typename TIn, typename TOut>() {
-                            fused_merge_tile_search<TIn, TOut, TInt>(
-                                reinterpret_cast<const TIn*>(cur), in_base,
-                                last ? reinterpret_cast<TOut*>(final_out)
-                                     : reinterpret_cast<TOut*>(nxt),
-                                last, hist_b, l, cb, ce, ts, n);
-                        };
-                        // Levels below `narrow` are uint16_t (the sink
-                        // reads none of them).
-                        if (l < narrow) {
-                            merge.template operator()<uint16_t, uint16_t>();
-                        } else if (l - 1 < narrow) {
-                            merge.template operator()<uint16_t, TInt>();
-                        } else {
-                            merge.template operator()<TInt, TInt>();
-                        }
-                        std::swap(cur, nxt);
-                        in_base = cb;
-                    }
-                }
+                run_group(g, t);
             }
             fdmt_stream_fence();
         }
+    } else {
+        for (SizeType g = 0; g < ngroups; ++g) {
+            run_group(g, tid);
+        }
+        fdmt_stream_fence();
     }
 }
 
 template <FDMTMode Mode, typename TIn, typename TOut>
-void FDMTCpuEngine::execute_iter_typed(SizeType i_iter, bool regular_only) {
+void FDMTCpuEngine::execute_iter_typed_beam(SizeType i_iter,
+                                            bool regular_only,
+                                            SizeType b,
+                                            SizeType slot,
+                                            int inner_threads) {
     const auto hist_beam_stride = m_plan.get_tree_history_size();
     const auto ops_span = regular_only
                               ? std::span<const FDMTMergeOp>(m_ops[i_iter])
                                     .first(detail::fdmt_regular_coords(
                                         m_plan.get_container(), i_iter))
                               : std::span<const FDMTMergeOp>(m_ops[i_iter]);
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        float* __restrict__ hist_b =
-            (Mode == FDMTMode::kValid)
-                ? m_tree_history.data() + (b * hist_beam_stride)
-                : nullptr;
-        fdmt_iter<Mode>(level_ptr<TIn>(i_iter - 1, b),
-                        level_ptr<TOut>(i_iter, b), hist_b, ops_span,
-                        row_lengths(), m_int_unit, m_stream_pos, m_nthreads);
-    }
+    float* __restrict__ hist_b =
+        (Mode == FDMTMode::kValid)
+            ? m_tree_history.data() + (b * hist_beam_stride)
+            : nullptr;
+    const SizeType out_slot = (i_iter == m_plan.get_niters()) ? b : slot;
+    fdmt_iter<Mode>(level_ptr<TIn>(i_iter - 1, slot),
+                    level_ptr<TOut>(i_iter, out_slot), hist_b, ops_span,
+                    row_lengths(), m_int_unit, m_stream_pos, inner_threads);
 }
 
-void FDMTCpuEngine::execute_iter(SizeType i_iter, bool regular_only) {
+void FDMTCpuEngine::execute_iter_beam(SizeType i_iter,
+                                      bool regular_only,
+                                      SizeType b,
+                                      SizeType slot,
+                                      int inner_threads) {
+    // Levels never narrow: checked at construction.
     with_elem(m_levels[i_iter - 1].type, [&]<typename TIn>() {
         with_elem(m_levels[i_iter].type, [&]<typename TOut>() {
-            // Levels only ever widen (see int_tree_level_types()).
             if constexpr (sizeof(TIn) <= sizeof(TOut) &&
                           !(std::is_floating_point_v<TIn> &&
                             !std::is_floating_point_v<TOut>)) {
                 if (m_mode == FDMTMode::kFull) {
-                    execute_iter_typed<FDMTMode::kFull, TIn, TOut>(
-                        i_iter, regular_only);
+                    execute_iter_typed_beam<FDMTMode::kFull, TIn, TOut>(
+                        i_iter, regular_only, b, slot, inner_threads);
                 } else if (m_mode == FDMTMode::kRoll) {
-                    execute_iter_typed<FDMTMode::kRoll, TIn, TOut>(
-                        i_iter, regular_only);
+                    execute_iter_typed_beam<FDMTMode::kRoll, TIn, TOut>(
+                        i_iter, regular_only, b, slot, inner_threads);
                 } else {
-                    execute_iter_typed<FDMTMode::kValid, TIn, TOut>(
-                        i_iter, regular_only);
+                    execute_iter_typed_beam<FDMTMode::kValid, TIn, TOut>(
+                        i_iter, regular_only, b, slot, inner_threads);
                 }
-            } else {
-                throw std::logic_error(
-                    "FDMT: invalid narrowing level transition");
             }
         });
     });
+}
+
+void FDMTCpuEngine::execute_iter(SizeType i_iter) {
+    for (SizeType b = 0; b < m_nbeams; ++b) {
+        execute_iter_beam(i_iter, /*regular_only=*/false, b, b, m_nthreads);
+    }
     if (i_iter == m_plan.get_niters()) {
         end_chunk();
     }

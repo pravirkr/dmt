@@ -1,15 +1,19 @@
 #include "dmt/algorithms/baseband_dechirp.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <numbers>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "dmt/common/types.hpp"
 
 #include "dmt/baseband_dechirp_common.hpp"
+#include "dmt/baseband_decode.cuh"
 #include "dmt/baseband_layout.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/fft_cuda.cuh"
@@ -29,6 +33,10 @@ using fourier_gpu::kBlock;
 // Fixed GPU scratch target (64 MiB): bounds working memory regardless of
 // subband count or block length, independent of free device memory.
 constexpr SizeType kScratchBytes = SizeType{64} << 20;
+// Precomputed float2 chirp table caps: cache all subbands permanently up to
+// 32 MiB; otherwise tile subbands up to 16 MiB when nfft > 1.
+constexpr SizeType kChirpCacheMaxBytes = SizeType{32} << 20;
+constexpr SizeType kChirpTileMaxBytes  = SizeType{16} << 20;
 
 template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
     return {span.data(), span.size()};
@@ -38,9 +46,12 @@ cudaStream_t to_cuda(Stream stream) {
     return static_cast<cudaStream_t>(stream.native);
 }
 
-unsigned grid_for(uint64_t n) {
-    return static_cast<unsigned>(
-        std::clamp<uint64_t>((n + kBlock - 1) / kBlock, 1, uint64_t{1} << 20));
+__device__ __forceinline__ double strict_ddiv(double a, double b) {
+#if defined(__CUDA_ARCH__)
+    return __ddiv_rn(a, b);
+#else
+    return a / b;
+#endif
 }
 
 struct SubbandDesc {
@@ -57,143 +68,191 @@ struct SubbandChirp {
     double r_s;
 };
 
-__device__ __forceinline__ float decode(const uint8_t* data,
-                                        uint64_t e,
-                                        unsigned nbits,
-                                        bool is_signed,
-                                        const float* lut) {
-    if (nbits == 32) {
-        return __ldg(reinterpret_cast<const float*>(data) + e);
+// Build float2 chirp table for ns subbands [sub_begin, sub_begin + ns) x nbin.
+__global__ void __launch_bounds__(kBlock)
+    dechirp_build_chirp_kernel(const SubbandChirp* __restrict__ chirps,
+                               uint64_t sub_begin,
+                               uint64_t ns,
+                               uint64_t nbin,
+                               uint64_t half,
+                               double bw_bin,
+                               double inv_bw_sub,
+                               float inv_nbin,
+                               float2* __restrict__ chirp_tbl) {
+    const auto nbin_d = static_cast<double>(nbin);
+    for (uint64_t ls = blockIdx.y; ls < ns; ls += gridDim.y) {
+        const SubbandChirp c = chirps[sub_begin + ls];
+        float2* dst          = chirp_tbl + (ls * nbin);
+        for (uint64_t b =
+                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+             b < nbin; b += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+            const double kk  = b < half ? static_cast<double>(b)
+                                        : static_cast<double>(b) - nbin_d;
+            const double fp  = kk * bw_bin;
+            const double phi = strict_ddiv(c.coeff * fp * fp, c.fc + fp) -
+                               (fp * inv_bw_sub * c.r_s);
+            const auto turn  = static_cast<float>(phi - rint(phi));
+            float sn         = 0.0F;
+            float cs         = 0.0F;
+            sincospif(2.0F * turn, &sn, &cs);
+            dst[b] = {cs * inv_nbin, sn * inv_nbin};
+        }
     }
-    if (nbits == 8) {
-        const uint8_t b = data[e];
-        return is_signed ? static_cast<float>(static_cast<int8_t>(b))
-                         : static_cast<float>(b) - 128.0F;
-    }
-    const unsigned per = 8U / nbits;
-    return lut[(static_cast<unsigned>(data[e / per]) * 4U) +
-               static_cast<unsigned>(e % per)];
 }
 
-// Unpack ns subbands x nbin samples (both pols, undoing descending and
-// lower_sideband) into contiguous scratch (ls, pol, nbin).
+// Flattened (s, j) unpack: 2D grid (i tiles, batch block lb) eliminates
+// per-element divisions and saturates cuFFT with up to 64 MiB batches.
 __global__ void __launch_bounds__(kBlock)
-    dechirp_unpack_kernel(const SubbandDesc* __restrict__ desc,
-                          const float* __restrict__ lut,
-                          unsigned nbits,
-                          bool is_signed,
-                          float im_sign,
-                          uint64_t sub_begin,
-                          uint64_t ns,
-                          uint64_t in_start,
-                          uint64_t nbin,
-                          float2* __restrict__ scratch) {
-    const uint64_t total  = ns * nbin;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t elem =
-             (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-         elem < total; elem += stride) {
-        const uint64_t ls     = elem / nbin;
-        const uint64_t i      = elem - (ls * nbin);
-        const SubbandDesc d   = desc[sub_begin + ls];
-        const uint64_t sample = in_start + i;
-        const uint64_t e0     = d.base + (sample * d.time);
-        float a0              = 0.0F;
-        float b0              = 0.0F;
-        float a1              = 0.0F;
-        float b1              = 0.0F;
-        if (nbits == 8 && d.ri == 1 && d.pol == 2) {
-            const uint8_t* p = d.data + e0;
-            if (is_signed) {
-                a0 = static_cast<float>(static_cast<int8_t>(p[0]));
-                b0 = static_cast<float>(static_cast<int8_t>(p[1]));
-                a1 = static_cast<float>(static_cast<int8_t>(p[2]));
-                b1 = static_cast<float>(static_cast<int8_t>(p[3]));
-            } else {
-                a0 = static_cast<float>(p[0]) - 128.0F;
-                b0 = static_cast<float>(p[1]) - 128.0F;
-                a1 = static_cast<float>(p[2]) - 128.0F;
-                b1 = static_cast<float>(p[3]) - 128.0F;
+    dechirp_unpack_flat_kernel(const SubbandDesc* __restrict__ desc,
+                               utils::BasebandDecodeParams dec,
+                               float im_sign,
+                               uint64_t sub_begin,
+                               uint64_t b0,
+                               uint64_t nb,
+                               uint64_t nfft,
+                               uint64_t step,
+                               uint64_t block_nsamps,
+                               uint64_t nbin,
+                               float2* __restrict__ scratch) {
+    for (uint64_t lb = blockIdx.y; lb < nb; lb += gridDim.y) {
+        const uint64_t b_idx    = b0 + lb;
+        const uint64_t ls       = b_idx / nfft;
+        const uint64_t j        = b_idx - (ls * nfft);
+        const bool last         = (j + 1 == nfft);
+        const uint64_t in_start = last ? (block_nsamps - nbin) : (j * step);
+        const SubbandDesc d     = desc[sub_begin + ls];
+        float2* dst0            = scratch + (lb * 2 * nbin);
+        float2* dst1            = dst0 + nbin;
+        for (uint64_t i =
+                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+             i < nbin; i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+            const uint64_t e0 = d.base + ((in_start + i) * d.time);
+            float a0          = 0.0F;
+            float b0v         = 0.0F;
+            float a1          = 0.0F;
+            float b1v         = 0.0F;
+            utils::decode_baseband_sample(d.data, e0, d.pol, d.ri, dec, a0, b0v,
+                                          a1, b1v);
+            dst0[i] = {a0, im_sign * b0v};
+            dst1[i] = {a1, im_sign * b1v};
+        }
+    }
+}
+
+// Multiply flattened batch blocks by cached/tiled float2 chirp table.
+__global__ void __launch_bounds__(kBlock)
+    dechirp_mul_flat_kernel(const float2* __restrict__ chirp_tbl,
+                            uint64_t chirp_sub_base,
+                            uint64_t b0,
+                            uint64_t nb,
+                            uint64_t nfft,
+                            uint64_t nbin,
+                            float2* __restrict__ scratch) {
+    for (uint64_t lb = blockIdx.y; lb < nb; lb += gridDim.y) {
+        const uint64_t ls = (b0 + lb) / nfft;
+        const float2* __restrict__ hrow =
+            chirp_tbl + ((chirp_sub_base + ls) * nbin);
+        float2* row0 = scratch + (lb * 2 * nbin);
+        float2* row1 = row0 + nbin;
+        for (uint64_t b =
+                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+             b < nbin; b += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+            const float2 h  = __ldg(hrow + b);
+            const float2 x0 = row0[b];
+            const float2 x1 = row1[b];
+            row0[b]         = fourier_gpu::cmul(x0, h);
+            row1[b]         = fourier_gpu::cmul(x1, h);
+        }
+    }
+}
+
+// Direct 2D chirp multiply (used when the full table > 32 MiB and either
+// nfft == 1 or a single subband's chirp row > 16 MiB).
+__global__ void __launch_bounds__(kBlock)
+    dechirp_chirp_2d_kernel(const SubbandChirp* __restrict__ chirps,
+                            uint64_t sub_begin,
+                            uint64_t b0,
+                            uint64_t nb,
+                            uint64_t nfft,
+                            uint64_t nbin,
+                            uint64_t half,
+                            double bw_bin,
+                            double inv_bw_sub,
+                            float inv_nbin,
+                            float2* __restrict__ scratch) {
+    const auto nbin_d = static_cast<double>(nbin);
+    for (uint64_t lb = blockIdx.y; lb < nb; lb += gridDim.y) {
+        const uint64_t ls    = (b0 + lb) / nfft;
+        const SubbandChirp c = chirps[sub_begin + ls];
+        float2* row0         = scratch + (lb * 2 * nbin);
+        float2* row1         = row0 + nbin;
+        for (uint64_t b =
+                 (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+             b < nbin; b += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+            const double kk  = b < half ? static_cast<double>(b)
+                                        : static_cast<double>(b) - nbin_d;
+            const double fp  = kk * bw_bin;
+            const double phi = strict_ddiv(c.coeff * fp * fp, c.fc + fp) -
+                               (fp * inv_bw_sub * c.r_s);
+            const auto turn  = static_cast<float>(phi - rint(phi));
+            float sn         = 0.0F;
+            float cs         = 0.0F;
+            sincospif(2.0F * turn, &sn, &cs);
+            const float2 h  = {cs * inv_nbin, sn * inv_nbin};
+            const float2 x0 = row0[b];
+            const float2 x1 = row1[b];
+            row0[b]         = fourier_gpu::cmul(x0, h);
+            row1[b]         = fourier_gpu::cmul(x1, h);
+        }
+    }
+}
+
+// Pack valid [keep_offset, keep_offset + keep) of flattened batch blocks into
+// ascending-frequency FTPRI output using 16-byte coalesced float4 stores when
+// output is 16-byte aligned, or two 8-byte float2 stores for 8-byte-aligned
+// complex64 device slices.
+__global__ void __launch_bounds__(kBlock)
+    dechirp_pack_flat_kernel(const float2* __restrict__ scratch,
+                             uint64_t sub_begin,
+                             uint64_t b0,
+                             uint64_t nb,
+                             uint64_t nfft,
+                             uint64_t nbin,
+                             uint64_t noverlap,
+                             uint64_t step,
+                             uint64_t output_nsamps,
+                             float2* __restrict__ out) {
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(out) & 15U) == 0U;
+    for (uint64_t lb = blockIdx.y; lb < nb; lb += gridDim.y) {
+        const uint64_t b_idx       = b0 + lb;
+        const uint64_t ls          = b_idx / nfft;
+        const uint64_t j           = b_idx - (ls * nfft);
+        const uint64_t out_start   = j * step;
+        const bool last            = (j + 1 == nfft);
+        const uint64_t keep        = last ? (output_nsamps - out_start) : step;
+        const uint64_t keep_offset = last ? (nbin - noverlap - keep) : noverlap;
+        const uint64_t s           = sub_begin + ls;
+        const float2* row0         = scratch + (lb * 2 * nbin) + keep_offset;
+        const float2* row1         = row0 + nbin;
+        const uint64_t off         = (s * output_nsamps) + out_start;
+        if (aligned16) {
+            float4* dst = reinterpret_cast<float4*>(out) + off;
+            for (uint64_t t = (static_cast<uint64_t>(blockIdx.x) * blockDim.x) +
+                              threadIdx.x;
+                 t < keep; t += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+                const float2 y0 = row0[t];
+                const float2 y1 = row1[t];
+                dst[t]          = {y0.x, y0.y, y1.x, y1.y};
             }
         } else {
-            const uint64_t e1 = e0 + d.pol;
-            a0                = decode(d.data, e0, nbits, is_signed, lut);
-            b0 = decode(d.data, e0 + d.ri, nbits, is_signed, lut);
-            a1 = decode(d.data, e1, nbits, is_signed, lut);
-            b1 = decode(d.data, e1 + d.ri, nbits, is_signed, lut);
+            float2* dst2 = out + (off * 2);
+            for (uint64_t t = (static_cast<uint64_t>(blockIdx.x) * blockDim.x) +
+                              threadIdx.x;
+                 t < keep; t += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+                dst2[2 * t]       = row0[t];
+                dst2[(2 * t) + 1] = row1[t];
+            }
         }
-        float2* dst   = scratch + (ls * 2 * nbin);
-        dst[i]        = {a0, im_sign * b0};
-        dst[nbin + i] = {a1, im_sign * b1};
-    }
-}
-
-// In-place phase-only dispersion chirp + 1/nbin IFFT scaling across both pols.
-__global__ void __launch_bounds__(kBlock)
-    dechirp_chirp_kernel(const SubbandChirp* __restrict__ chirps,
-                         uint64_t sub_begin,
-                         uint64_t ns,
-                         uint64_t nbin,
-                         uint64_t half,
-                         double bw_bin,
-                         double inv_bw_sub,
-                         float inv_nbin,
-                         float2* __restrict__ scratch) {
-    const uint64_t total  = ns * nbin;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    const auto nbin_d     = static_cast<double>(nbin);
-    for (uint64_t elem =
-             (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-         elem < total; elem += stride) {
-        const uint64_t ls    = elem / nbin;
-        const uint64_t b     = elem - (ls * nbin);
-        const SubbandChirp c = chirps[sub_begin + ls];
-        const double kk =
-            b < half ? static_cast<double>(b) : static_cast<double>(b) - nbin_d;
-        const double fp = kk * bw_bin;
-        const double phi =
-            (c.coeff * fp * fp / (c.fc + fp)) - (fp * inv_bw_sub * c.r_s);
-        const auto turn = static_cast<float>(phi - rint(phi));
-        float sn        = 0.0F;
-        float cs        = 0.0F;
-        sincospif(2.0F * turn, &sn, &cs);
-        const float hr = cs * inv_nbin;
-        const float hi = sn * inv_nbin;
-
-        float2* row0    = scratch + (ls * 2 * nbin);
-        float2* row1    = row0 + nbin;
-        const float2 x0 = row0[b];
-        const float2 x1 = row1[b];
-        row0[b] = {(x0.x * hr) - (x0.y * hi), (x0.x * hi) + (x0.y * hr)};
-        row1[b] = {(x1.x * hr) - (x1.y * hi), (x1.x * hi) + (x1.y * hr)};
-    }
-}
-
-// Pack valid [keep_offset, keep_offset + keep) of scratch (ls, pol, nbin) into
-// ascending-frequency FTPRI output (s, out_start + t, pol).
-__global__ void __launch_bounds__(kBlock)
-    dechirp_pack_kernel(const float2* __restrict__ scratch,
-                        uint64_t sub_begin,
-                        uint64_t ns,
-                        uint64_t nbin,
-                        uint64_t keep_offset,
-                        uint64_t keep,
-                        uint64_t out_start,
-                        uint64_t output_nsamps,
-                        float2* __restrict__ out) {
-    const uint64_t total  = ns * keep;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t elem =
-             (static_cast<uint64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-         elem < total; elem += stride) {
-        const uint64_t ls  = elem / keep;
-        const uint64_t t   = elem - (ls * keep);
-        const uint64_t s   = sub_begin + ls;
-        const float2* row0 = scratch + (ls * 2 * nbin);
-        const float2* row1 = row0 + nbin;
-        float2* dst        = out + (((s * output_nsamps) + out_start + t) * 2);
-        dst[0]             = row0[keep_offset + t];
-        dst[1]             = row1[keep_offset + t];
     }
 }
 
@@ -203,12 +262,21 @@ public:
                               const detail::BasebandDechirpEngineConfig& cfg)
         : m_geom(geom),
           m_device_id(cfg.exec.device),
+          m_desc_stage(cfg.exec.device),
           m_host(cfg.exec.device),
           m_allocated(!cfg.defer_allocation) {
         const gpu_utils::ScopedDevice dev(m_device_id);
-        const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
-                                                               : nullptr);
-        initialise();
+        {
+            const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
+                                                                   : nullptr);
+            initialise();
+        }
+        if (!cfg.defer_allocation) {
+            if (m_chirp_all) {
+                upload_chirp_table();
+            }
+            create_fft_plans();
+        }
     }
 
     ~BasebandDechirpCudaEngine() override {
@@ -232,10 +300,23 @@ public:
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto planned = memory_usage();
         const auto before  = gpu_utils::device_memory_info();
+        constexpr std::string_view kAdvice =
+            "free device memory before constructing BasebandDechirp";
         gpu_utils::check_free_memory("BasebandDechirp (" DMT_GPU_NAME ")",
-                                     planned.total(), before,
-                                     gpu_utils::kAdviceBlocks);
-        m_deferred.materialize();
+                                     planned.total(), before, kAdvice);
+        try {
+            m_deferred.materialize();
+            if (m_chirp_all) {
+                upload_chirp_table();
+            }
+            create_fft_plans();
+        } catch (const std::logic_error&) {
+            throw;
+        } catch (const std::exception& e) {
+            throw gpu_utils::allocation_failure(
+                "BasebandDechirp (" DMT_GPU_NAME ")", planned.total(), before,
+                e, kAdvice);
+        }
         m_allocated    = true;
         const auto got = memory_usage();
         if (got.workspace != planned.workspace) {
@@ -251,7 +332,7 @@ public:
         const gpu_utils::ScopedDevice dev(m_device_id);
         allocate_host_staging();
         cudaStream_t stream = m_host.stream();
-        m_fence.order(stream);
+        gpu_utils::ScopedDeviceWork work(m_fence, stream);
 
         std::vector<cuda::std::span<const uint8_t>> d_groups;
         d_groups.reserve(groups.size());
@@ -263,6 +344,7 @@ public:
         }
 
         run(d_groups, m_out.data(), stream);
+        work.mark();
 
         const gpu_host::ChunkedStager::Segment seg{
             out.data(), m_out.data(), m_geom.output_size * sizeof(ComplexType)};
@@ -291,22 +373,17 @@ public:
 
     [[nodiscard]] BasebandDechirpMemoryUsage
     memory_usage() const noexcept override {
-        SizeType workspace = m_scratch.bytes() + m_chirps.bytes() +
-                             m_lut.bytes() + m_desc.bytes() +
-                             m_fft_fwd_full->workspace_bytes() +
-                             m_fft_inv_full->workspace_bytes();
-        if (m_fft_fwd_rem) {
-            workspace += m_fft_fwd_rem->workspace_bytes() +
-                         m_fft_inv_rem->workspace_bytes();
-        }
-        SizeType staging = m_out.bytes();
+        const SizeType workspace = m_scratch.bytes() + m_fft_work.bytes() +
+                                   m_chirp_tbl.bytes() + m_chirps.bytes() +
+                                   m_desc.bytes();
+        SizeType staging         = m_out.bytes();
         for (const auto& r : m_raw) {
             staging += r.bytes();
         }
         const SizeType output_bytes = m_geom.output_size * sizeof(ComplexType);
-        return {.workspace    = workspace + staging,
-                .output       = output_bytes,
-                .pinned       = m_host.pinned_bytes(),
+        return {.workspace = workspace + staging,
+                .output    = output_bytes,
+                .pinned = m_host.pinned_bytes() + m_desc_stage.pinned_bytes(),
                 .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
                 .host_staging = staging == 0 ? host_staging_bytes() : 0};
     }
@@ -323,19 +400,22 @@ private:
     // them: a pending buffer leaves the list when it is destroyed).
     gpu_utils::PendingList m_deferred;
 
-    SizeType m_batch_sub{1};
-    SizeType m_rem_sub{0};
+    SizeType m_batch_blocks{1};
+    SizeType m_tile_subs{1};
+    bool m_chirp_all{false};
+    bool m_use_chirp_tbl{false};
     float m_im_sign{1.0F};
+    std::vector<SizeType> m_fft_batches;
 
     DevBuf<ComplexTypeGPU> m_scratch;
+    DevBuf<uint8_t> m_fft_work;
+    DevBuf<float2> m_chirp_tbl; // cached all (<=32 MiB) or tile (<=16 MiB)
     DevBuf<SubbandChirp> m_chirps;
-    DevBuf<float> m_lut;
     DevBuf<SubbandDesc> m_desc;
     std::vector<SubbandDesc> m_desc_h;
-    std::unique_ptr<utils::CUFFTManager> m_fft_fwd_full;
-    std::unique_ptr<utils::CUFFTManager> m_fft_inv_full;
-    std::unique_ptr<utils::CUFFTManager> m_fft_fwd_rem;
-    std::unique_ptr<utils::CUFFTManager> m_fft_inv_rem;
+    gpu_utils::PinnedStage<SubbandDesc> m_desc_stage;
+    std::vector<std::pair<SizeType, std::unique_ptr<utils::CUFFTManager>>>
+        m_ffts;
 
     // Lazy device copies for host-memory execute() calls (never allocated by
     // device-only callers).
@@ -354,60 +434,145 @@ private:
     }
 
     void allocate_host_staging() {
-        for (SizeType g = 0; g < m_raw.size(); ++g) {
-            if (m_raw[g].capacity() == 0) {
-                m_raw[g].reserve(m_geom.input_bytes[g]);
-            }
-        }
-        if (m_out.capacity() == 0) {
-            m_out.reserve(m_geom.output_size);
-        }
+        gpu_host::allocate_staged_buffers(
+            m_raw, [&](SizeType g) { return m_geom.input_bytes[g]; }, &m_out,
+            m_geom.output_size,
+            "BasebandDechirp (" DMT_GPU_NAME ") host staging",
+            "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
+            "shorter block_nsamps");
     }
 
     void initialise() {
         m_im_sign = m_geom.config.format.lower_sideband ? -1.0F : 1.0F;
         const SizeType nsub = m_geom.config.nsub;
         const SizeType nbin = m_geom.nbin;
+        const SizeType nfft = m_geom.nfft;
 
-        const SizeType sub_bytes = 2 * nbin * sizeof(ComplexTypeGPU);
-        m_batch_sub = std::clamp<SizeType>(kScratchBytes / sub_bytes, 1, nsub);
-        m_rem_sub   = nsub % m_batch_sub;
+        const SizeType block_bytes  = 2 * nbin * sizeof(ComplexTypeGPU);
+        const SizeType total_blocks = nsub * nfft;
+        m_batch_blocks =
+            std::clamp<SizeType>(kScratchBytes / block_bytes, 1, total_blocks);
+        m_scratch.reserve(m_batch_blocks * 2 * nbin);
 
-        m_scratch.reserve(m_batch_sub * 2 * nbin);
-
-        std::vector<SubbandChirp> chirps_h(nsub);
-        for (SizeType s = 0; s < nsub; ++s) {
-            chirps_h[s] = {m_geom.f_sub[s], m_geom.chirp_coeff[s],
-                           m_geom.r_sub[s]};
+        const SizeType chirp_sub_bytes = nbin * sizeof(float2);
+        const SizeType all_chirp_bytes = nsub * chirp_sub_bytes;
+        if (all_chirp_bytes <= kChirpCacheMaxBytes) {
+            m_chirp_all     = true;
+            m_use_chirp_tbl = true;
+            m_tile_subs     = nsub;
+            m_chirp_tbl.reserve(nsub * nbin);
+        } else if (nfft > 1 && chirp_sub_bytes <= kChirpTileMaxBytes) {
+            m_chirp_all     = false;
+            m_use_chirp_tbl = true;
+            m_tile_subs     = std::clamp<SizeType>(
+                kChirpTileMaxBytes / chirp_sub_bytes, 1, nsub);
+            m_chirp_tbl.reserve(m_tile_subs * nbin);
+        } else {
+            m_chirp_all     = false;
+            m_use_chirp_tbl = false;
+            m_tile_subs     = nsub;
         }
-        m_chirps.upload(chirps_h);
 
-        const auto& fmt = m_geom.config.format;
-        if (fmt.nbits != 8 && fmt.nbits != 32) {
-            const auto tbl = utils::make_decode_table(fmt);
-            std::vector<float> lut_flat(256 * 4);
-            for (SizeType i = 0; i < 256; ++i) {
-                for (SizeType j = 0; j < 4; ++j) {
-                    lut_flat[(i * 4) + j] = tbl.value[i][j];
-                }
+        // Collect all distinct cuFFT batch counts across tiles; every plan
+        // shares the single external workspace m_fft_work.
+        auto add_batch = [&](SizeType nb) {
+            if (nb == 0) {
+                return;
             }
-            m_lut.upload(lut_flat);
+            if (std::ranges::find(m_fft_batches, nb) == m_fft_batches.end()) {
+                m_fft_batches.push_back(nb);
+            }
+        };
+        for (SizeType s0 = 0; s0 < nsub; s0 += m_tile_subs) {
+            const SizeType ns     = std::min(m_tile_subs, nsub - s0);
+            const SizeType tile_b = ns * nfft;
+            if (tile_b >= m_batch_blocks) {
+                add_batch(m_batch_blocks);
+            }
+            add_batch(tile_b % m_batch_blocks);
+        }
+        SizeType max_ws = 0;
+        for (const SizeType nb : m_fft_batches) {
+            max_ws =
+                std::max(max_ws, utils::CUFFTManager::query_workspace_bytes(
+                                     utils::FFTKind::kC2CForward, nbin, 2 * nb,
+                                     m_device_id));
+        }
+        if (max_ws > 0) {
+            m_fft_work.reserve(max_ws);
+        }
+
+        if (!m_chirp_all) {
+            std::vector<SubbandChirp> chirps_h(nsub);
+            for (SizeType s = 0; s < nsub; ++s) {
+                chirps_h[s] = {m_geom.f_sub[s], m_geom.chirp_coeff[s],
+                               m_geom.r_sub[s]};
+            }
+            m_chirps.upload(chirps_h);
         }
 
         m_desc.reserve(nsub);
         m_desc_h.resize(nsub);
         m_raw.resize(m_geom.groups.size());
+    }
 
-        m_fft_fwd_full = std::make_unique<utils::CUFFTManager>(
-            utils::FFTKind::kC2CForward, nbin, 2 * m_batch_sub, m_device_id);
-        m_fft_inv_full = std::make_unique<utils::CUFFTManager>(
-            utils::FFTKind::kC2CBackward, nbin, 2 * m_batch_sub, m_device_id);
-        if (m_rem_sub != 0) {
-            m_fft_fwd_rem = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CForward, nbin, 2 * m_rem_sub, m_device_id);
-            m_fft_inv_rem = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CBackward, nbin, 2 * m_rem_sub, m_device_id);
+    // Strict host FP64 chirp table (immune to device -ffast-math at |phi|~1e7).
+    void upload_chirp_table() {
+        const SizeType nsub     = m_geom.config.nsub;
+        const SizeType nbin     = m_geom.nbin;
+        const SizeType half     = (nbin + 1) / 2;
+        const double nbin_d     = static_cast<double>(nbin);
+        const double bw_sub     = static_cast<double>(m_geom.config.bw_sub);
+        const double bw_bin     = bw_sub / nbin_d;
+        const double inv_bw_sub = 1.0 / bw_sub;
+        const double inv_nbin   = 1.0 / nbin_d;
+        std::vector<float2> tbl(nsub * nbin);
+        for (SizeType s = 0; s < nsub; ++s) {
+            const double fc    = m_geom.f_sub[s];
+            const double coeff = m_geom.chirp_coeff[s];
+            const double r_s   = m_geom.r_sub[s];
+            float2* row        = tbl.data() + (s * nbin);
+            for (SizeType b = 0; b < nbin; ++b) {
+                const double kk = b < half ? static_cast<double>(b)
+                                           : static_cast<double>(b) - nbin_d;
+                const double fp = kk * bw_bin;
+                const double phi =
+                    (coeff * fp * fp / (fc + fp)) - (fp * inv_bw_sub * r_s);
+                const double ang =
+                    2.0 * std::numbers::pi * (phi - std::rint(phi));
+                row[b] = {static_cast<float>(std::cos(ang) * inv_nbin),
+                          static_cast<float>(std::sin(ang) * inv_nbin)};
+            }
         }
+        m_chirp_tbl.upload(tbl);
+    }
+
+    void create_fft_plans() {
+        if (!m_ffts.empty()) {
+            return;
+        }
+        void* ws_ptr        = m_fft_work.data();
+        const SizeType ws   = m_fft_work.bytes();
+        const SizeType nbin = m_geom.nbin;
+        m_ffts.reserve(m_fft_batches.size());
+        for (const SizeType nb : m_fft_batches) {
+            auto plan = std::make_unique<utils::CUFFTManager>(
+                utils::FFTKind::kC2CForward, nbin, 2 * nb, m_device_id,
+                /*external_workspace=*/true);
+            if (plan->workspace_bytes() > 0) {
+                plan->set_work_area(ws_ptr, ws);
+            }
+            m_ffts.emplace_back(nb, std::move(plan));
+        }
+    }
+
+    [[nodiscard]] const utils::CUFFTManager& fft_for(SizeType nb) const {
+        for (const auto& [b, plan] : m_ffts) {
+            if (b == nb) {
+                return *plan;
+            }
+        }
+        throw std::logic_error("BasebandDechirp: missing cuFFT batch plan");
     }
 
     void
@@ -423,11 +588,8 @@ private:
                                 (m - m_geom.group_offset[g]) * st.freq, st.pol,
                                 st.ri, st.time};
         }
-        gpu_utils::check_gpu_call(
-            cudaMemcpyAsync(m_desc.data(), m_desc_h.data(),
-                            nsub * sizeof(SubbandDesc), cudaMemcpyHostToDevice,
-                            stream),
-            "BasebandDechirp: subband descriptors H2D");
+        m_desc_stage.upload(m_desc.data(), m_desc_h.data(), nsub, stream,
+                            "BasebandDechirp: subband descriptors H2D");
     }
 
     void run(std::span<const cuda::std::span<const uint8_t>> d_groups,
@@ -443,52 +605,69 @@ private:
         const SizeType block_nsamps  = m_geom.block_nsamps;
         const SizeType output_nsamps = m_geom.output_nsamps;
         const SizeType nfft          = m_geom.nfft;
-        const auto nbits = static_cast<unsigned>(m_geom.config.format.nbits);
-        const bool is_signed    = m_geom.config.format.is_signed;
-        const double bw_sub     = static_cast<double>(m_geom.config.bw_sub);
-        const double bw_bin     = bw_sub / static_cast<double>(nbin);
+        const auto dec      = utils::make_decode_params(m_geom.config.format);
+        const double bw_sub = static_cast<double>(m_geom.config.bw_sub);
+        const double bw_bin = bw_sub / static_cast<double>(nbin);
         const double inv_bw_sub = 1.0 / bw_sub;
         const float inv_nbin    = 1.0F / static_cast<float>(nbin);
 
-        auto* scratch_f2 = reinterpret_cast<float2*>(m_scratch.data());
-        auto* out_f2     = reinterpret_cast<float2*>(d_out);
+        auto* scratch_f2        = reinterpret_cast<float2*>(m_scratch.data());
+        auto* out_f2            = reinterpret_cast<float2*>(d_out);
+        const unsigned blocks_b = std::min<unsigned>(
+            fourier_gpu::blocks_for(static_cast<int64_t>(nbin), kBlock),
+            65535U);
+        const SizeType max_keep = std::min(step, output_nsamps);
+        const unsigned blocks_k = std::min<unsigned>(
+            fourier_gpu::blocks_for(static_cast<int64_t>(max_keep), kBlock),
+            65535U);
 
-        for (SizeType s0 = 0; s0 < nsub; s0 += m_batch_sub) {
-            const SizeType ns = std::min(m_batch_sub, nsub - s0);
-            const auto& fft_fwd =
-                (ns == m_batch_sub) ? *m_fft_fwd_full : *m_fft_fwd_rem;
-            const auto& fft_inv =
-                (ns == m_batch_sub) ? *m_fft_inv_full : *m_fft_inv_rem;
-            const cuda::std::span<ComplexTypeGPU> span(m_scratch.data(),
-                                                       ns * 2 * nbin);
+        for (SizeType s0 = 0; s0 < nsub; s0 += m_tile_subs) {
+            const SizeType ns = std::min(m_tile_subs, nsub - s0);
+            if (m_use_chirp_tbl && !m_chirp_all) {
+                const dim3 cgrid(blocks_b,
+                                 fourier_gpu::grid_y(static_cast<int64_t>(ns)));
+                dechirp_build_chirp_kernel<<<cgrid, kBlock, 0, stream>>>(
+                    m_chirps.data(), s0, ns, nbin, half, bw_bin, inv_bw_sub,
+                    inv_nbin, m_chirp_tbl.data());
+                gpu_utils::check_last_gpu_error("BasebandDechirp chirp table");
+            }
 
-            for (SizeType j = 0; j < nfft; ++j) {
-                const SizeType out_start = j * step;
-                const bool last          = (j + 1 == nfft);
-                const SizeType keep = last ? (output_nsamps - out_start) : step;
-                const SizeType in_start =
-                    last ? (block_nsamps - nbin) : out_start;
-                const SizeType keep_offset =
-                    last ? (nbin - noverlap - keep) : noverlap;
+            const SizeType tile_blocks = ns * nfft;
+            for (SizeType b0 = 0; b0 < tile_blocks; b0 += m_batch_blocks) {
+                const SizeType nb = std::min(m_batch_blocks, tile_blocks - b0);
+                const auto& fft   = fft_for(nb);
+                const cuda::std::span<ComplexTypeGPU> span(m_scratch.data(),
+                                                           nb * 2 * nbin);
+                const dim3 bgrid(blocks_b,
+                                 fourier_gpu::grid_y(static_cast<int64_t>(nb)));
 
-                dechirp_unpack_kernel<<<grid_for(ns * nbin), kBlock, 0,
-                                        stream>>>(
-                    m_desc.data(), m_lut.data(), nbits, is_signed, m_im_sign,
-                    s0, ns, in_start, nbin, scratch_f2);
+                dechirp_unpack_flat_kernel<<<bgrid, kBlock, 0, stream>>>(
+                    m_desc.data(), dec, m_im_sign, s0, b0, nb, nfft, step,
+                    block_nsamps, nbin, scratch_f2);
                 gpu_utils::check_last_gpu_error("BasebandDechirp unpack");
 
-                fft_fwd.execute(span, stream);
+                fft.execute_c2c(span, /*inverse=*/false, stream);
 
-                dechirp_chirp_kernel<<<grid_for(ns * nbin), kBlock, 0,
-                                       stream>>>(m_chirps.data(), s0, ns, nbin,
-                                                 half, bw_bin, inv_bw_sub,
-                                                 inv_nbin, scratch_f2);
+                if (m_use_chirp_tbl) {
+                    const SizeType chirp_base = m_chirp_all ? s0 : SizeType{0};
+                    dechirp_mul_flat_kernel<<<bgrid, kBlock, 0, stream>>>(
+                        m_chirp_tbl.data(), chirp_base, b0, nb, nfft, nbin,
+                        scratch_f2);
+                } else {
+                    // Direct 2D chirp fallback (full table > 32 MiB and either
+                    // nfft == 1 or a single chirp row > 16 MiB).
+                    dechirp_chirp_2d_kernel<<<bgrid, kBlock, 0, stream>>>(
+                        m_chirps.data(), s0, b0, nb, nfft, nbin, half, bw_bin,
+                        inv_bw_sub, inv_nbin, scratch_f2);
+                }
                 gpu_utils::check_last_gpu_error("BasebandDechirp chirp");
 
-                fft_inv.execute(span, stream);
+                fft.execute_c2c(span, /*inverse=*/true, stream);
 
-                dechirp_pack_kernel<<<grid_for(ns * keep), kBlock, 0, stream>>>(
-                    scratch_f2, s0, ns, nbin, keep_offset, keep, out_start,
+                const dim3 kgrid(blocks_k,
+                                 fourier_gpu::grid_y(static_cast<int64_t>(nb)));
+                dechirp_pack_flat_kernel<<<kgrid, kBlock, 0, stream>>>(
+                    scratch_f2, s0, b0, nb, nfft, nbin, noverlap, step,
                     output_nsamps, out_f2);
                 gpu_utils::check_last_gpu_error("BasebandDechirp pack");
             }

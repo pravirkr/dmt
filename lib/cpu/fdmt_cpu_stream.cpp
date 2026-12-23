@@ -22,13 +22,18 @@ namespace dmt::algorithms::detail::fdmt_cpu {
 void FDMTCpuEngine::reset(std::span<const float> waterfall,
                           std::span<float> dmt) {
     start_stepper(float_input(waterfall), m_float_levels, dmt);
+    note_input_width(32, static_cast<uint64_t>(m_stream_pos) +
+                             static_cast<uint64_t>(m_plan.get_nsamps()));
 }
 
 void FDMTCpuEngine::reset(std::span<const uint8_t> waterfall_packed,
                           SizeType nbits,
                           std::span<float> dmt) {
-    const auto input = packed_input(waterfall_packed, nbits);
-    start_stepper(input, packed_levels(nbits), dmt);
+    const auto input  = packed_input(waterfall_packed, nbits);
+    const auto& types = packed_levels(nbits);
+    start_stepper(input, types, dmt);
+    note_input_width(nbits, static_cast<uint64_t>(m_stream_pos) +
+                                static_cast<uint64_t>(m_plan.get_nsamps()));
 }
 
 void FDMTCpuEngine::advance(SizeType levels, Stream /*stream*/) {
@@ -114,6 +119,7 @@ void FDMTCpuEngine::reset_history() noexcept {
     std::ranges::fill(m_integer32_history, uint32_t{0});
     m_stream_pos    = 0;
     m_hist_pos_base = 0;
+    m_width_until.fill(0);
     // Abandons any unfinished stepper block along with its stream.
     m_is_initialized = false;
 }
@@ -166,9 +172,151 @@ void FDMTCpuEngine::load_history(std::span<const float> in) {
                         static_cast<std::ptrdiff_t>(m_history.size()),
                     m_tree_history.size(), m_tree_history.begin());
     }
-    m_stream_pos     = 0;
-    m_hist_pos_base  = pos_base;
+    m_stream_pos    = 0;
+    m_hist_pos_base = pos_base;
+    m_width_until.fill(0);
+    if (!in.empty()) {
+        m_width_until[5] = wide_reach();
+    }
     m_is_initialized = false;
+}
+
+SizeType FDMTCpuEngine::beam_state_bytes() const noexcept {
+    if (m_skew) {
+        return m_skew->beam_state_bytes();
+    }
+    if (m_mode != FDMTMode::kValid) {
+        return 0;
+    }
+    const SizeType l0_bytes = (m_planned.history / m_nbeams) * sizeof(float);
+    const SizeType tree_elem =
+        m_search_nbits == 32
+            ? sizeof(float)
+            : (m_search_u32 ? sizeof(uint32_t) : sizeof(uint64_t));
+    const SizeType tree_bytes = (m_planned.tree_history / m_nbeams) * tree_elem;
+    return l0_bytes + tree_bytes;
+}
+
+detail::BeamScalars FDMTCpuEngine::default_beam_scalars() const noexcept {
+    return {};
+}
+
+uint64_t FDMTCpuEngine::beam_state_layout_hash() const noexcept {
+    detail::BeamLayoutHasher h;
+    h.mix_u64(m_skew ? 1ULL : 0ULL);
+    h.mix_u64(m_skew ? m_skew->beam_layout_hash() : m_hist_hash);
+    h.mix_u64(m_search_nbits);
+    h.mix_u64(m_search_u32 ? 1ULL : 0ULL);
+    h.mix_u64(m_use_box_smearing ? 1ULL : 0ULL);
+    h.mix_u64(static_cast<uint64_t>(m_mode));
+    return h.h;
+}
+
+void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
+    if (m_skew) {
+        m_skew->validate_beam_scalars(sc.words[3]);
+        return;
+    }
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    const uint64_t pos   = sc.words[0];
+    const uint64_t reach = wide_reach();
+    for (const SizeType idx : detail::kFDMTWidthWords) {
+        const uint64_t w = sc.words[idx];
+        if (w > pos && w - pos > reach) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
+                "(max reach {})",
+                w, pos, reach));
+        }
+    }
+}
+
+std::span<std::byte> FDMTCpuEngine::tree_ring_bytes() noexcept {
+    if (m_search_nbits == 32) {
+        return {reinterpret_cast<std::byte*>(m_tree_history.data()),
+                m_tree_history.size() * sizeof(float)};
+    }
+    if (m_search_u32) {
+        return {reinterpret_cast<std::byte*>(m_integer32_history.data()),
+                m_integer32_history.size() * sizeof(uint32_t)};
+    }
+    return {reinterpret_cast<std::byte*>(m_integer_history.data()),
+            m_integer_history.size() * sizeof(uint64_t)};
+}
+
+std::span<const std::byte> FDMTCpuEngine::tree_ring_bytes() const noexcept {
+    if (m_search_nbits == 32) {
+        return {reinterpret_cast<const std::byte*>(m_tree_history.data()),
+                m_tree_history.size() * sizeof(float)};
+    }
+    if (m_search_u32) {
+        return {reinterpret_cast<const std::byte*>(m_integer32_history.data()),
+                m_integer32_history.size() * sizeof(uint32_t)};
+    }
+    return {reinterpret_cast<const std::byte*>(m_integer_history.data()),
+            m_integer_history.size() * sizeof(uint64_t)};
+}
+
+void FDMTCpuEngine::import_beam_state(const void* src,
+                                      const detail::BeamScalars& sc,
+                                      Stream /*s*/) {
+    if (m_skew) {
+        m_skew->import_beam_state(src, sc.words[0], sc.words[1], sc.words[2],
+                                  sc.words[3]);
+        m_is_initialized = false;
+        return;
+    }
+    if (m_mode != FDMTMode::kValid) {
+        m_is_initialized = false;
+        return;
+    }
+    const auto* p         = static_cast<const std::byte*>(src);
+    const SizeType l0_byt = m_history.size() * sizeof(float);
+    if (l0_byt > 0) {
+        std::memcpy(m_history.data(), p, l0_byt);
+        p += l0_byt;
+    }
+    const auto tree = tree_ring_bytes();
+    if (!tree.empty()) {
+        std::memcpy(tree.data(), p, tree.size());
+    }
+    m_stream_pos    = static_cast<SizeType>(sc.words[0]);
+    m_hist_pos_base = sc.words[1];
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        m_width_until[i] = sc.words[detail::kFDMTWidthWords[i]];
+    }
+    m_is_initialized = false;
+}
+
+void FDMTCpuEngine::export_beam_state(void* dst,
+                                      detail::BeamScalars& sc,
+                                      Stream /*s*/) const {
+    sc = {};
+    if (m_skew) {
+        m_skew->export_beam_state(dst, sc.words[0], sc.words[1], sc.words[2],
+                                  sc.words[3]);
+        return;
+    }
+    if (m_mode != FDMTMode::kValid) {
+        return;
+    }
+    auto* p               = static_cast<std::byte*>(dst);
+    const SizeType l0_byt = m_history.size() * sizeof(float);
+    if (l0_byt > 0) {
+        std::memcpy(p, m_history.data(), l0_byt);
+        p += l0_byt;
+    }
+    const auto tree = tree_ring_bytes();
+    if (!tree.empty()) {
+        std::memcpy(p, tree.data(), tree.size());
+    }
+    sc.words[0] = static_cast<uint64_t>(m_stream_pos);
+    sc.words[1] = m_hist_pos_base;
+    for (SizeType i = 0; i < m_width_until.size(); ++i) {
+        sc.words[detail::kFDMTWidthWords[i]] = m_width_until[i];
+    }
 }
 
 void FDMTCpuEngine::start_stepper(const FDMTInput& input,
@@ -184,7 +332,27 @@ void FDMTCpuEngine::start_stepper(const FDMTInput& input,
     }
     check_dmt_size(dmt);
     check_previous_block_finished();
-    start_chunk(input, types, dmt, 0, m_plan.get_nsamps());
+    if (m_nbeams > m_state_slots) {
+        const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
+        if (m_state_internal.size() < need) {
+            const SizeType extra =
+                need > m_planned.state ? need - m_planned.state : SizeType{0};
+            const SizeType projected = get_memory_usage().total() + extra;
+            if (!detail::fits_memory_budget(projected, m_max_memory)) {
+                detail::throw_memory_budget_error(
+                    fmt::format("FDMT: multi-beam stepper requires {:.2f} GiB, "
+                                "over max_memory_bytes ({:.2f} GiB)",
+                                detail::bytes_to_gib(projected),
+                                detail::bytes_to_gib(m_max_memory)),
+                    projected, m_max_memory);
+            }
+            FDMTLargeArray<std::byte> grown;
+            grown.assign(need, m_nthreads);
+            m_state_internal.swap(grown);
+            m_planned.state = need;
+        }
+    }
+    start_chunk(input, types, dmt, 0, m_plan.get_nsamps(), m_nbeams);
     initialise();
     m_current_level  = 0;
     m_is_initialized = true;

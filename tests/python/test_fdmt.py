@@ -1440,3 +1440,30 @@ def test_execute_tail_matches_one_pass(nbits: int | None) -> None:
     stream.reset_history()
     with pytest.raises(ValueError, match="n_tail"):
         stream.execute_tail(block, 0, **kw)
+
+
+def _check_observability_and_min_memory(backend: str) -> None:
+    plan = libdmt.FDMTPlan(700.0, 1400.0, 128, 512, 0.001, 600, mode="valid")
+    assert plan.memory_usage > 0
+    min_est = libdmt.FDMT.estimate_minimum_memory(plan, backend=backend)
+    assert min_est.max_memory_bytes == min_est.usage.total
+    assert min_est.max_memory_bytes > 0
+    assert isinstance(min_est.selected_path, str) and min_est.selected_path
+    fdmt = libdmt.FDMT(plan, backend=backend, max_memory_bytes=min_est.max_memory_bytes)
+    assert fdmt.selected_path == min_est.selected_path
+    assert isinstance(fdmt.direct_levels, int) and fdmt.direct_levels >= 0
+    assert fdmt.max_memory_bytes == min_est.max_memory_bytes
+    assert f"Path: {fdmt.selected_path}" in fdmt.summary()
+    with pytest.raises(libdmt.MemoryBudgetError):
+        libdmt.FDMT(
+            plan, backend=backend, max_memory_bytes=min_est.max_memory_bytes - 1
+        )
+    assert issubclass(libdmt.MemoryBudgetError, ValueError)
+
+
+def test_observability_and_min_memory_cpu() -> None:
+    _check_observability_and_min_memory("cpu")
+
+
+def test_observability_and_min_memory_gpu(gpu_backend: str) -> None:
+    _check_observability_and_min_memory(gpu_backend)

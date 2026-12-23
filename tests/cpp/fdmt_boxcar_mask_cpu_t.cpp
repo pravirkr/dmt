@@ -675,7 +675,7 @@ TEST_CASE("FDMTBoxcar per-call mask: memory is accounted and reset clears the "
     (void)search.execute(std::span<const float>(input[0]),
                          std::span<const uint8_t>(m));
     const auto after = search.get_memory_usage();
-    CHECK(after.staging == plan.get_nchans() * plan.get_nsamps() * 4);
+    CHECK(after.staging == plan.get_nchans());
     CHECK(after.plan > before.plan);
     CHECK(after.workspace > before.workspace);
     CHECK(after.total() <= algorithms::kFDMTDefaultMaxMemory);
@@ -1489,8 +1489,8 @@ TEST_CASE("FDMTBoxcar packed per-call mask: rejected calls and memory",
         (void)search.execute(std::span<const uint8_t>(input.packed[0]),
                              std::span<const uint8_t>(masks[0]));
         const auto after = search.get_memory_usage();
-        // The staging block and the mean-code row.
-        CHECK(after.staging == (32 * 400) + 400);
+        // Per-channel keep-flag vector (no full-waterfall copy).
+        CHECK(after.staging == plan.get_nchans());
         CHECK(after.workspace > before.workspace);
         search.reset_history();
         compare_exact(run_packed(search, input.packed, masks), want);

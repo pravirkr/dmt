@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -12,6 +14,7 @@
 #include <thrust/copy.h>
 #include <thrust/device_vector.h>
 
+#include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
@@ -30,6 +33,7 @@
 
 namespace dmt {
 
+using algorithms::DDMT;
 using algorithms::DDMTFFT;
 using algorithms::DDMTFFTMethod;
 using algorithms::DDMTFFTOptions;
@@ -93,7 +97,58 @@ struct NonBlockingStream {
     [[nodiscard]] Stream stream() const { return Stream{s}; }
 };
 
+void CUDART_CB hold_stream_cb(void* /*user_data*/) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
+// Saves on one stream, held back by a host callback, and loads the same
+// buffer on another without a synchronisation in between.
+template <typename Engine> void check_save_then_load_streams(Engine& eng) {
+    const NonBlockingStream s1;
+    const NonBlockingStream s2;
+    std::vector<float> want(eng.history_state_size());
+    eng.save_history(std::span<float>(want));
+    thrust::device_vector<float> hist(eng.history_state_size(), 0.0F);
+    REQUIRE(cudaLaunchHostFunc(s1.s, hold_stream_cb, nullptr) == cudaSuccess);
+    eng.save_history(dspan(hist), s1.stream());
+    REQUIRE_NOTHROW(eng.load_history(dcspan(hist), s2.stream()));
+    REQUIRE(cudaStreamSynchronize(s2.s) == cudaSuccess);
+    std::vector<float> got(eng.history_state_size());
+    eng.save_history(std::span<float>(got));
+    CHECK(got == want);
+}
+
 } // namespace
+
+TEST_CASE("GPU load_history on one stream waits for a save on another",
+          "[ddmt_gpu][ddmt_fft_gpu][fdmt_fft_gpu][gpu]") {
+    const SizeType nch = 32;
+    const SizeType ns  = 512;
+    const auto wf      = noise(nch * ns, 77);
+    SECTION("DDMT") {
+        DDMT eng(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
+                 test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dm_arr().size() *
+                               eng.get_output_nsamps(ns));
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+    SECTION("DDMTFFT") {
+        DDMTFFT eng(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
+                    test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dm_arr().size() *
+                               eng.get_output_nsamps(ns));
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+    SECTION("FDMTFFT") {
+        FDMTFFT eng(kFMin, kFMax, nch, ns, kTsamp, 40, 0, 1, true, "valid",
+                    test::gpu_exec());
+        std::vector<float> out(eng.get_plan().get_dmt_size());
+        eng.execute(wf, out);
+        check_save_then_load_streams(eng);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // FDMTFFT
@@ -697,6 +752,16 @@ TEST_CASE("FDMTFFT GPU execute_tail ends the stream", "[fdmt_fft_gpu][gpu]") {
         CHECK(to_host(out_a) == to_host(out_b));
         CHECK_THROWS_AS(a.execute(dcspan(d_zero), dspan(out_a)),
                         std::logic_error);
+        // reset_history() clears the tail EOF position so a new stream matches
+        // a fresh engine.
+        a.reset_history();
+        b.reset_history();
+        const auto fresh = noise(64 * 1024, 17);
+        thrust::device_vector<float> d_fresh(fresh.begin(), fresh.end());
+        a.execute(dcspan(d_fresh), dspan(out_a));
+        b.execute(dcspan(d_fresh), dspan(out_b));
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(to_host(out_a) == to_host(out_b));
     }
 }
 
@@ -736,10 +801,9 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
               total + e.host_staging + e.device_staging);
     }
     SECTION("nothing is allocated") {
-        // 2^16 beams: hundreds of GB of buffers and cuFFT work areas, sized
-        // (the plans are made), never allocated (an allocation would throw),
-        // under no budget.
-        const SizeType beams = SizeType{1} << 16;
+        // 2^18 beams in valid mode: >100 GiB of history alone, sized without
+        // allocating under no budget.
+        const SizeType beams = SizeType{1} << 18;
         const auto e         = FDMTFFT::estimate_memory(
             1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true, "valid", gpu,
             beams, true, {}, kNoBudget);
@@ -748,16 +812,29 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
         CHECK(e.usage.total() > (SizeType{100} << 30));
     }
     SECTION("a configuration the device cannot hold fails clearly") {
-        // Terabytes under no budget: the free-memory check fails before
-        // anything is allocated.
-        // A std::bad_alloc (Python MemoryError), with the requirement.
+        // >100 GiB of valid-mode history and oversize full-mode transform
+        // buffers under no budget: the free-memory check fails before anything
+        // is allocated (std::bad_alloc / Python MemoryError).
         CHECK_THROWS_AS(FDMTFFT(1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1,
-                                true, "full", gpu, SizeType{1} << 16, true, {},
+                                true, "valid", gpu, SizeType{1} << 18, true, {},
                                 kNoBudget),
                         std::bad_alloc);
         CHECK_THROWS_WITH(
             FDMTFFT(1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true,
-                    "full", gpu, SizeType{1} << 16, true, {}, kNoBudget),
+                    "valid", gpu, SizeType{1} << 18, true, {}, kNoBudget),
+            Catch::Matchers::ContainsSubstring("this configuration needs") &&
+                Catch::Matchers::ContainsSubstring(
+                    "is free on the device (nothing allocated)") &&
+                Catch::Matchers::ContainsSubstring("estimate_memory()"));
+        // Oversize full-mode configuration (no history, >128 GiB spectrum:
+        // dt_max forces n_fft >= 2^23 even with overlap-save segmentation).
+        const std::vector<IndexType> huge_dt{0, 4'000'000};
+        CHECK_THROWS_AS(FDMTFFT(1000.0F, 1500.0F, 4096, 4096, 0.001F, huge_dt,
+                                true, "full", gpu, 1, true, {}, kNoBudget),
+                        std::bad_alloc);
+        CHECK_THROWS_WITH(
+            FDMTFFT(1000.0F, 1500.0F, 4096, 4096, 0.001F, huge_dt, true, "full",
+                    gpu, 1, true, {}, kNoBudget),
             Catch::Matchers::ContainsSubstring("this configuration needs") &&
                 Catch::Matchers::ContainsSubstring(
                     "is free on the device (nothing allocated)") &&
@@ -838,11 +915,13 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
             CHECK(got1[i] == Catch::Approx(ref1[i]).margin(1e-4F));
         }
 
-        // Deferred reset_history() produces zero saved history and cold output.
+        // Deferred reset_history() produces valid header + zero payload.
         eng.reset_history();
         std::vector<float> h_zero(eng.history_state_size(), 1.0F);
         eng.save_history(std::span<float>(h_zero));
-        CHECK(std::ranges::all_of(h_zero, [](float v) { return v == 0.0F; }));
+        REQUIRE(h_zero.size() > 16);
+        CHECK(std::all_of(h_zero.begin() + 16, h_zero.end(),
+                          [](float v) { return v == 0.0F; }));
         thrust::device_vector<float> d_hist(eng.history_state_size(), 1.0F);
         eng.save_history(
             DeviceSpan<float>(thrust::raw_pointer_cast(d_hist.data()),
@@ -851,8 +930,7 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
         REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
         std::vector<float> h_dev_zero(eng.history_state_size());
         thrust::copy(d_hist.begin(), d_hist.end(), h_dev_zero.begin());
-        CHECK(
-            std::ranges::all_of(h_dev_zero, [](float v) { return v == 0.0F; }));
+        CHECK(h_dev_zero == h_zero);
 
         std::vector<float> cold(out_n);
         eng.execute(wf0, cold);
@@ -950,6 +1028,84 @@ TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
         const auto got = to_host(d_out);
         CHECK(got == host_out);
     }
+}
+
+TEST_CASE("FDMTFFT GPU level view recovers after failed allocation",
+          "[fdmt_fft_gpu][gpu][oom]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const Exec exec = test::gpu_exec();
+    const plans::FDMTPlan plan(1100.0F, 1500.0F, 256, 16384, 1e-3F, 256, 0, 1,
+                               "valid");
+    const SizeType wf_n  = plan.get_nchans() * plan.get_nsamps();
+    const SizeType out_n = plan.get_dmt_size();
+    std::vector<float> wf(wf_n);
+    for (SizeType i = 0; i < wf_n; ++i) {
+        wf[i] = static_cast<float>((i * 17) % 13) * 0.1F;
+    }
+    const thrust::device_vector<float> d_wf(wf.begin(), wf.end());
+    thrust::device_vector<float> d_out(out_n, 0.0F);
+    thrust::device_vector<float> d_out_ref(out_n, 0.0F);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    FDMTFFT ref(plan, true, exec);
+    ref.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
+                                      d_wf.size()),
+              DeviceSpan<float>(thrust::raw_pointer_cast(d_out_ref.data()),
+                                d_out_ref.size()));
+    const auto ref_view_span = ref.view_level_data();
+    const std::vector<float> ref_view(ref_view_span.begin(),
+                                      ref_view_span.end());
+    ref.advance_until_remaining(0);
+    ref.finalize();
+
+    FDMTFFT eng(plan, true, exec);
+    eng.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
+                                      d_wf.size()),
+              DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
+                                d_out.size()));
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+
+    // Exhaust device VRAM down to ~40 MiB free so CUFFTManager + m_view_spec
+    // can allocate while m_view_time.reserve() fails with OOM.
+    struct VramFiller {
+        std::vector<void*> ptrs;
+        ~VramFiller() { free_all(); }
+        void free_all() noexcept {
+            for (void* p : ptrs) {
+                cudaFree(p);
+            }
+            ptrs.clear();
+            (void)cudaGetLastError();
+        }
+    } filler;
+    constexpr SizeType kTargetFree = SizeType{40} << 20;
+    for (SizeType chunk = SizeType{1} << 30; chunk >= (SizeType{4} << 20);
+         chunk /= 2) {
+        for (;;) {
+            std::size_t free_b  = 0;
+            std::size_t total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+                free_b <= kTargetFree + chunk) {
+                break;
+            }
+            void* p = nullptr;
+            if (cudaMalloc(&p, chunk) != cudaSuccess) {
+                (void)cudaGetLastError();
+                break;
+            }
+            filler.ptrs.push_back(p);
+        }
+    }
+    REQUIRE_THROWS(eng.view_level_data());
+    filler.free_all();
+
+    const auto got_view_span = eng.view_level_data();
+    REQUIRE(got_view_span.size() == ref_view.size());
+    const std::vector<float> got_view(got_view_span.begin(),
+                                      got_view_span.end());
+    REQUIRE(got_view == ref_view);
 }
 
 } // namespace dmt

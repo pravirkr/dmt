@@ -42,6 +42,15 @@ inline void set_float_bits(float& x, std::uint32_t bits) noexcept {
     std::memcpy(&x, &raw, sizeof(x));
 }
 
+/// Finite by exponent bits, read through a volatile: -ffast-math folds
+/// std::isfinite.
+[[nodiscard]] inline bool finite_bits(float x) noexcept {
+    std::uint32_t raw = 0;
+    std::memcpy(&raw, &x, sizeof(raw));
+    const volatile std::uint32_t bits = raw;
+    return (bits & 0x7F800000U) != 0x7F800000U;
+}
+
 // Default observation parameters reused across FDMT-family tests.
 inline constexpr float kFMin          = 1000.0F;
 inline constexpr float kFMax          = 1500.0F;

@@ -882,3 +882,62 @@ class TestPhaseEContracts:
                 out=dbuf[dc_in - 8 : dc_in - 8 + dc_out].view(np.complex64),
             )
         dc.execute(dbuf[:dc_in], out=dbuf[dc_in : dc_in + dc_out].view(np.complex64))
+
+
+def test_api_and_validation_regressions() -> None:
+    """Verify shape validation, memory estimates, and public API properties."""
+    # compute_fdmt / compute_fdmt_fft / add_frb_track reject transposed shapes
+    nchans, nsamps = 16, 64
+    transposed = np.zeros((nsamps, nchans), dtype=np.float32)
+    for fn in (libdmt.compute_fdmt, libdmt.compute_fdmt_fft):
+        with pytest.raises(ValueError, match="expected"):
+            fn(transposed, 1000.0, 1500.0, nchans, nsamps, 0.001, 8)
+        with pytest.raises(ValueError, match="expected"):
+            fn(transposed, 1000.0, 1500.0, nchans, nsamps, 0.001, dt_grid=[0, 4, 8])
+    plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, 8)
+    with pytest.raises(ValueError, match="expected"):
+        libdmt.add_frb_track(transposed, plan, 0)
+
+    # Bad list items in dt_grid / dm_grid and negative stream raise ValueError
+    with pytest.raises(ValueError, match="dt_grid must hold integers"):
+        dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, dt_grid=[0.5, 1.5])
+    with pytest.raises(ValueError, match="dm_grid must hold numbers"):
+        dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, dm_grid=["bad"])
+    box = dmtlib.FDMTBoxcar(plan, dmtlib.BoxcarConfig(8))
+    with pytest.raises(ValueError, match="non-negative"):
+        box.reset_history(stream=-1)
+
+    # DDMT/SDMT estimate_minimum_memory & selected_path
+    dplan = dmtlib.DDMTPlan(1200.0, 1500.0, 16, 1e-3, 20.0, 2.0)
+    for cls in (dmtlib.DDMT, dmtlib.SDMT):
+        emin = cls.estimate_minimum_memory(dplan, 128)
+        assert emin.selected_path
+        eng = cls(dplan, max_memory_bytes=emin.usage.total)
+        assert eng.selected_path == emin.selected_path
+        with pytest.raises(dmtlib.MemoryBudgetError):
+            cls(dplan, max_memory_bytes=emin.usage.total - 1)
+
+    # selected_path & candidate_frontier property on FDMTBoxcar and FDMTFFTBoxcar
+    for cls in (dmtlib.FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+        est = cls.estimate_memory(plan, dmtlib.BoxcarConfig(8))
+        assert est.selected_path
+        eng = cls(plan, dmtlib.BoxcarConfig(8))
+        assert eng.selected_path == est.selected_path
+        assert eng.candidate_frontier == eng.get_candidate_frontier()
+
+    # CohFDMT.config, CohFDMTBoxcarPlanEstimate, and execute_tail error naming
+    coh_cfg = dmtlib.CohFDMTConfig(
+        400.0, 1.0, 4, 4.0e-6, 1.0, 2.0, block_nsamps=1 << 14
+    )
+    coh = dmtlib.CohFDMT(coh_cfg, nthreads=1)
+    assert coh.config.nsub == 4
+    assert coh_cfg.max_memory_bytes > 0
+    assert coh.config.max_memory_bytes == coh_cfg.max_memory_bytes
+    raw = np.zeros(coh.input_size(), dtype=np.uint8)
+    with pytest.raises(ValueError, match="CohFDMT\\.execute_tail"):
+        coh.execute_tail(raw, 64, out=np.zeros(3, dtype=np.float32))
+    box_est = dmtlib.CohFDMTBoxcar.estimate_plan(
+        dmtlib.CohFDMTBoxcarConfig(coh_cfg, dmtlib.BoxcarConfig(8))
+    )
+    assert isinstance(box_est, dmtlib.CohFDMTBoxcarPlanEstimate)
+    assert box_est.plan.config.max_memory_bytes == coh_cfg.max_memory_bytes

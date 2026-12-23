@@ -19,6 +19,12 @@
 #include <thread>
 
 #include <benchmark/benchmark.h>
+#include <thrust/device_vector.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/random.h>
+#include <thrust/transform.h>
+
+#include "dmt/common/types.hpp"
 
 #include "dmt/gpu_compat.cuh"
 
@@ -103,5 +109,39 @@ struct GpuPeakMemory {
         device.report(state);
     }
 };
+
+/// Generate `nbytes` of 8-bit (127 + 12x) or LSB-first packed 4-bit (7 + 2x)
+/// Gaussian noise directly on the GPU.
+inline thrust::device_vector<uint8_t> make_gpu_packed_noise(SizeType nbytes,
+                                                            SizeType nbits) {
+    thrust::device_vector<uint8_t> v(nbytes);
+    if (nbits == 4) {
+        thrust::transform(
+            thrust::counting_iterator<SizeType>(0),
+            thrust::counting_iterator<SizeType>(nbytes), v.begin(),
+            [] __device__(SizeType i) {
+                thrust::default_random_engine rng(1234);
+                rng.discard(4 * i);
+                thrust::normal_distribution<float> dist;
+                const auto lo = static_cast<uint8_t>(
+                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
+                const auto hi = static_cast<uint8_t>(
+                    fminf(fmaxf(rintf(7.0F + 2.0F * dist(rng)), 0.0F), 15.0F));
+                return static_cast<uint8_t>(lo | (hi << 4U));
+            });
+        return v;
+    }
+    thrust::transform(
+        thrust::counting_iterator<SizeType>(0),
+        thrust::counting_iterator<SizeType>(nbytes), v.begin(),
+        [] __device__(SizeType i) {
+            thrust::default_random_engine rng(1234);
+            rng.discard(2 * i);
+            thrust::normal_distribution<float> dist;
+            return static_cast<uint8_t>(
+                fminf(fmaxf(rintf(127.0F + 12.0F * dist(rng)), 0.0F), 255.0F));
+        });
+    return v;
+}
 
 } // namespace dmt::bench_suite

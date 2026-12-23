@@ -128,7 +128,8 @@ void FDMTBoxcarCpuEngine::prefix_tile(const FDMTSearchInput& input,
         };
         if (!(row.unmaterialized || root) || input.materialized_root) {
             const auto* s = state_base + (beam * input.beam_stride) +
-                            (row.row * input.row_stride) + t0;
+                            ((row.row - input.row_begin) * input.row_stride) +
+                            t0;
             for (SizeType i = 0; i < n; ++i) {
                 out[i + 1] = out[i] + static_cast<Prefix>(value(s[i]));
             }
@@ -181,21 +182,18 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
                                 SizeType dm,
                                 SizeType beam,
                                 const FDMTSearchInput& input) {
-    const auto tid = static_cast<SizeType>(omp_get_thread_num());
+    const auto tid = input.scratch_slot >= 0
+                         ? static_cast<SizeType>(input.scratch_slot)
+                         : static_cast<SizeType>(omp_get_thread_num());
     using Prefix = std::conditional_t<std::is_integral_v<T>, uint64_t, double>;
-    Prefix* prefix       = nullptr;
-    C* carry             = nullptr;
     const SizeType index = (beam * m_rows.size()) + row_idx;
-    if constexpr (std::is_same_v<C, uint32_t>) {
+    Prefix* prefix       = nullptr;
+    if constexpr (std::is_integral_v<T>) {
         prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry32.data() + (index * m_width);
-    } else if constexpr (std::is_integral_v<T>) {
-        prefix = m_integer_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_integer_carry.data() + (index * m_width);
     } else {
         prefix = m_prefix.data() + (tid * (m_width + m_tile + 1));
-        carry  = m_carry.data() + (index * m_width);
     }
+    C* carry             = carry_of<T, C>(index);
     auto* peaks          = m_peaks.data() + (index * m_peak_count);
     const auto& row      = m_rows[row_idx];
     const bool root      = plane.level == m_plan.get_niters();
@@ -217,7 +215,10 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
         const uint64_t first = input.sample_begin;
         prefix[0]            = 0;
         const SizeType cold =
-            first >= lookback ? 0 : lookback - static_cast<SizeType>(first);
+            carry == nullptr
+                ? lookback
+                : (first >= lookback ? 0
+                                     : lookback - static_cast<SizeType>(first));
         for (SizeType j = 0; j < cold; ++j) {
             prefix[j + 1] = prefix[j];
         }
@@ -333,7 +334,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
             }
             screened = true;
         }
-        if (!hit && !screened) {
+        if (!hit && !screened && !open) {
             if constexpr (std::is_integral_v<T>) {
                 hit = check_width_range(plane, tables.screen_ithr, row, prefix,
                                         lookback, start, n, cold,
@@ -346,7 +347,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
         }
         if (hit || open) {
             score_tile<T, Prefix, Noise>(plane, dm, row, beam, prefix, lookback,
-                                         start, n, peaks, row_idx, tables);
+                                         start, n, peaks, row_idx, tables, tid);
             open = any_open();
         }
         // Slide the last lookback prefixes in front of the next tile.
@@ -362,7 +363,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
     }
     // Carry the last max_width - 1 samples (at most) to the next call.
     const SizeType keep = std::min(input.nsamps, lookback);
-    if (keep > 0) {
+    if (keep > 0 && carry != nullptr) {
         const SizeType t_first = input.nsamps - keep;
         auto slot =
             static_cast<SizeType>((input.sample_begin + t_first) % m_width);
@@ -487,8 +488,8 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
                                      SizeType n,
                                      BoxcarPeak* peaks,
                                      SizeType row_idx,
-                                     const TileTables& tables) {
-    const auto tid        = static_cast<SizeType>(omp_get_thread_num());
+                                     const TileTables& tables,
+                                     SizeType tid) {
     float* best           = m_best.data() + (tid * m_tile);
     uint32_t* best_filter = m_best_filter.data() + (tid * m_tile);
     const auto emit_peak  = [&](const BoxcarPeak& peak) {
@@ -505,8 +506,7 @@ void FDMTBoxcarCpuEngine::score_tile(const plans::BoxcarPlanePlan& plane,
         // Float rows and packed rows under per-call masks (Noise) take
         // the tile's tables; other packed rows the planes'. Mixed tiles go
         // in runs of samples with one table each; otherwise the tile is one
-        // run. The per-sample body stays inline here: moved into a lambda
-        // the scorer ran 35% slower, even forced inline.
+        // run. The per-sample body stays inline to avoid closure overhead.
         constexpr bool kInt = std::is_integral_v<T>;
         const float* thr_row =
             kInt && !Noise ? plane.raw_thresh_lut.data() + (dm * m_filters)
@@ -683,7 +683,8 @@ FDMTBoxcarCpuEngine::score_tile<float, double>(const plans::BoxcarPlanePlan&,
                                                SizeType,
                                                BoxcarPeak*,
                                                SizeType,
-                                               const TileTables&);
+                                               const TileTables&,
+                                               SizeType);
 template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t>(
     const plans::BoxcarPlanePlan&,
     SizeType,
@@ -695,7 +696,8 @@ template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t>(
     SizeType,
     BoxcarPeak*,
     SizeType,
-    const TileTables&);
+    const TileTables&,
+    SizeType);
 template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t, true>(
     const plans::BoxcarPlanePlan&,
     SizeType,
@@ -707,6 +709,7 @@ template void FDMTBoxcarCpuEngine::score_tile<uint64_t, uint64_t, true>(
     SizeType,
     BoxcarPeak*,
     SizeType,
-    const TileTables&);
+    const TileTables&,
+    SizeType);
 
 } // namespace dmt::algorithms::detail::fdmt_boxcar_cpu

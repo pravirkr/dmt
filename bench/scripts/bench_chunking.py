@@ -67,6 +67,7 @@ def run_one(nsamps: int, chunk: int | None, nthreads: int, repeats: int) -> dict
         fdmt.execute(x, out=out)
         times.append(time.perf_counter() - t0)
     mem = fdmt.memory_usage
+    rss_scale = 2**30 if sys.platform == "darwin" else 2**20
     return {
         "chunk": int(fdmt.chunk_nsamps),
         "time_s": min(times),
@@ -75,7 +76,7 @@ def run_one(nsamps: int, chunk: int | None, nthreads: int, repeats: int) -> dict
         "state_gib": mem.state / 2**30,
         "history_gib": mem.history / 2**30,
         "output_gib": mem.output / 2**30,
-        "peak_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30,
+        "peak_rss_gib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / rss_scale,
         "checksum": float(np.sum(out, dtype=np.float64)),
     }
 

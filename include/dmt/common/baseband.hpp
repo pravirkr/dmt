@@ -202,7 +202,8 @@ struct CohFDMTBlockStats {
     /// Number of live channels.
     SizeType nlive{};
     /// (nsub, 2): real elements (re and im each count) at the lowest or
-    /// highest level of the encoding.
+    /// highest level of integer encodings, or non-finite real components
+    /// sanitized to zero for nbits == 32 (complex64).
     std::vector<uint64_t> clip_count;
     /// (nsub, 2): mean complex voltage.
     std::vector<std::complex<float>> dc_mean;

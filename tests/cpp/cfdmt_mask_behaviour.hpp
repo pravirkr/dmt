@@ -49,12 +49,7 @@ inline std::vector<float> run_masked(const CohFDMT& search,
     return dmt;
 }
 
-// Finite by its exponent bits, read through a volatile: -ffast-math folds
-// std::isfinite.
-inline bool finite_bits(float x) {
-    const volatile uint32_t bits = std::bit_cast<uint32_t>(x);
-    return (bits & 0x7F800000U) != 0x7F800000U;
-}
+inline bool finite_bits(float x) { return dmt::test::finite_bits(x); }
 
 struct VarianceRatio {
     double ratio; // mean over rows of measured / predicted variance

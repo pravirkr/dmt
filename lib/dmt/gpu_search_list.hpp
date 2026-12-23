@@ -21,20 +21,14 @@ struct GPUSearchEntry {
                            const GPUSearchEntry&) = default;
 };
 
-/// Longest automatic chunk of a GPU subband search (8192 is 14-16% faster
-/// on UWL above 18 GiB; not worth the memory).
+/// Longest automatic chunk of a GPU subband search.
 inline constexpr SizeType kGPUSearchMaxChunk = 4096;
 
 /// Shortest chunk at which a GPU subband search prefers the direct path to
-/// the skewed one: max_boxcar / 8 as a power of two, in [256, 4096]. The
-/// boxcar's per-chunk cost grows with max_boxcar, so short direct chunks
-/// lose to long skewed ones on wide boxcars and win on narrow ones (L40,
-/// 8-bit, x real time; UWL depth 4): max_boxcar 4096, DM 100-1100: direct
-/// 256 0.92 vs skewed 4096 2.79; max_boxcar 1562, DM 0-2000, dmt grid:
-/// direct 256 2.68 vs skewed 4096 1.85. On the UWL plans measured
-/// (2026-11-19) the pick is the fastest that fits at 10 GiB and within
-/// about 30% of it at any budget (worst in narrow windows where a larger
-/// budget first fits a short direct chunk).
+/// the skewed one: max_boxcar / 8 rounded up to a power of two, in
+/// [256, kGPUSearchMaxChunk]. The boxcar's per-chunk cost grows with
+/// max_boxcar, so short direct chunks lose to long skewed ones on wide
+/// boxcars and win on narrow ones.
 inline SizeType gpu_direct_min_chunk(SizeType max_boxcar) {
     const SizeType eighth = std::max<SizeType>(1, max_boxcar / 8);
     return std::clamp<SizeType>(std::bit_ceil(eighth), 256, kGPUSearchMaxChunk);

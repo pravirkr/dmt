@@ -595,11 +595,12 @@ class TestDDMT:
             assert tuple(got.shape) == want.shape
             np.testing.assert_allclose(xp.get(got), want, rtol=1e-5, atol=1e-4)
 
-    def test_packed_and_time_major(self, cuda: str, xp: Lib) -> None:
+    @pytest.mark.parametrize("cls", [DDMT, SDMT])
+    def test_packed_and_time_major(self, cls: type, cuda: str, xp: Lib) -> None:
         rng = np.random.default_rng(8)
         packed = rng.integers(0, 256, (64, 1024), dtype=np.uint8)
-        host = DDMT(*DDMT_ARGS, nbits=8, backend=cuda)
-        dev = DDMT(*DDMT_ARGS, nbits=8, backend=cuda)
+        host = cls(*DDMT_ARGS, nbits=8, backend=cuda)
+        dev = cls(*DDMT_ARGS, nbits=8, backend=cuda)
         got = dev.execute(xp.asarray(packed), nsamps=1024)
         assert xp.get(got).dtype == np.int32
         np.testing.assert_array_equal(xp.get(got), host.execute(packed, nsamps=1024))
@@ -615,9 +616,10 @@ class TestDDMT:
         with pytest.raises(TypeError):
             dev.execute_time_major(xp.asarray(tm), 1024)
 
+    @pytest.mark.parametrize("cls", [DDMT, SDMT])
     @pytest.mark.parametrize(("nbits", "dtype"), [(32, np.float32), (8, np.uint8)])
     def test_history_round_trip(
-        self, nbits: int, dtype: type, cuda: str, xp: Lib
+        self, cls: type, nbits: int, dtype: type, cuda: str, xp: Lib
     ) -> None:
         rng = np.random.default_rng(9)
         if nbits == 32:
@@ -626,15 +628,15 @@ class TestDDMT:
         else:
             blocks = [rng.integers(0, 256, (64, 512), dtype=np.uint8) for _ in "ab"]
             run = lambda e, b: e.execute(b, nsamps=512)  # noqa: E731
-        host = DDMT(*DDMT_ARGS, nbits=nbits, backend=cuda)
+        host = cls(*DDMT_ARGS, nbits=nbits, backend=cuda)
         run(host, blocks[0])
         want = run(host, blocks[1])
 
-        first = DDMT(*DDMT_ARGS, nbits=nbits, backend=cuda)
+        first = cls(*DDMT_ARGS, nbits=nbits, backend=cuda)
         run(first, xp.asarray(blocks[0]))
         hist = xp.empty(first.history_state_size(), dtype)
         first.save_history(hist)
-        second = DDMT(*DDMT_ARGS, nbits=nbits, backend=cuda)
+        second = cls(*DDMT_ARGS, nbits=nbits, backend=cuda)
         second.load_history(hist)
         np.testing.assert_allclose(
             xp.get(run(second, xp.asarray(blocks[1]))), want, rtol=1e-5, atol=1e-4
@@ -642,8 +644,9 @@ class TestDDMT:
         with pytest.raises(TypeError, match=np.dtype(dtype).name):
             first.save_history(xp.empty(first.history_state_size(), np.int16))
 
-    def test_errors(self, cuda: str, xp: Lib) -> None:
-        dev = DDMT(*DDMT_ARGS, backend=cuda)
+    @pytest.mark.parametrize("cls", [DDMT, SDMT])
+    def test_errors(self, cls: type, cuda: str, xp: Lib) -> None:
+        dev = cls(*DDMT_ARGS, backend=cuda)
         with pytest.raises(ValueError, match="shape"):
             dev.execute(xp.asarray(np.zeros((32, 128), dtype=np.float32)))
         with pytest.raises(ValueError, match="shape"):
@@ -1918,3 +1921,33 @@ def test_generic_and_copied_dlpack_deferred_release_async(cp: Any) -> None:  # n
     nb.synchronize()
     assert copied_out.deleter_calls == 1
     assert not live_handles
+
+
+@pytest.mark.parametrize("nbits", [1, 4])
+def test_fdmt_boxcar_subbyte_dlpack_parity(nbits: int, cuda: str, xp: Lib) -> None:
+    """1-bit and 4-bit GPU DLPack FDMTBoxcar with kill mask matches CPU."""
+    plan = dmtlib.FDMTPlan(
+        1100.0, 1500.0, 32, 256, 0.001, 64, mode="valid", subband_depth=1
+    )
+    rng = np.random.default_rng(17 + nbits)
+    maxv = (1 << nbits) - 1
+    codes = rng.integers(0, maxv + 1, size=(32, 256), dtype=np.uint8)
+    packed = pack_lsb_first(codes, nbits)
+    kill = np.ones(32, dtype=np.uint8)
+    kill[4:8] = 0
+    cfg = dmtlib.BoxcarConfig(
+        max_boxcar=16,
+        detect_thresh=3.5,
+        noise_sigma=0.5 if nbits == 1 else 2.0,
+        input_nbits=nbits,
+        input_mean=0.5 * maxv,
+    )
+    cpu = dmtlib.FDMTBoxcar(plan, cfg, backend="cpu", kill_mask=kill)
+    gpu = dmtlib.FDMTBoxcar(plan, cfg, backend=cuda, kill_mask=kill)
+    want = cpu.execute(packed)
+    d_packed = xp.asarray(packed)
+    got = gpu.execute(d_packed)
+    assert isinstance(got, dmtlib.BoxcarResult)
+    assert got.emitted_count == want.emitted_count
+    _same_candidates(got.candidates, want.candidates)
+    _same_candidates(gpu.flush().candidates, cpu.flush().candidates)

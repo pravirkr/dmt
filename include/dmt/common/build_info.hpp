@@ -3,6 +3,8 @@
 #include <string>
 #include <string_view>
 
+#include "dmt/common/version.hpp"
+
 namespace dmt {
 
 /**

@@ -6,8 +6,10 @@
  * (FDMT-FFT).
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,6 +18,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/backend.hpp"
+#include "dmt/common/beam_state.hpp"
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
@@ -54,13 +57,12 @@ namespace dmt::algorithms {
  * timing of the head's channels with the tail's at the node's DM, given the
  * integer delay grids of the children (a least-squares alignment the
  * integer tree approximates by rounding). The shift is band-limited
- * interpolation, which needs a guard of fdmt_fft::kFractionalGuard (64)
- * samples of context on both sides: the overlap-save history grows by the
- * exact support plus the guard, and in valid mode the output lags the input
- * by the guard (get_output_latency()), so that the newest samples of a block
- * serve as look-ahead and streaming equals one long call. Level 0 (the
- * per-channel delay grid) keeps whole-sample boxcars. Output shapes are
- * unchanged.
+ * interpolation, which needs a guard of 64 samples of context on both sides:
+ * the overlap-save history grows by the exact support plus the guard, and in
+ * valid mode the output lags the input by the guard (get_output_latency()), so
+ * that the newest samples of a block serve as look-ahead and streaming equals
+ * one long call. Level 0 (the per-channel delay grid) keeps whole-sample
+ * boxcars. Output shapes are unchanged.
  *
  * `fractional_delays = false` rounds every merge shift as the time-domain
  * FDMT does. That mode exists only for equivalence tests against FDMT
@@ -104,8 +106,8 @@ public:
      * Fourier-domain tree: every merge shifts its head by a real-valued,
      * least-squares delay (a phase ramp, i.e. band-limited interpolation)
      * instead of the rounded integer delay of the time-domain FDMT tree.
-     * Valid mode then lags the input by fdmt_fft::kFractionalGuard samples
-     * (get_output_latency()). `false` rounds the shifts like FDMT and exists
+     * Valid mode then lags the input by 64 samples (get_output_latency()).
+     * `false` rounds the shifts like FDMT and exists
      * only for equivalence tests against FDMT. See the class notes.
      * @param kill_mask Optional per-channel mask (size nchans, 1 = keep,
      * 0 = kill; empty keeps every channel). Killed channels read as zero.
@@ -255,6 +257,60 @@ public:
                     std::span<const uint8_t> kill_mask = {},
                     SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
 
+    /**
+     * @brief Smallest configuration for these arguments: estimate_memory() at
+     * the smallest max_memory_bytes an instance can be built with (the
+     * result's max_memory_bytes; one byte less throws MemoryBudgetError).
+     */
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            IndexType dt_max,
+                            IndexType dt_min                   = 0,
+                            SizeType dt_step                   = 1,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<IndexType>& dt_grid,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(float f_min,
+                            float f_max,
+                            SizeType nchans,
+                            SizeType nsamps,
+                            float tsamp,
+                            const std::vector<float>& dm_grid,
+                            bool use_box_smearing              = true,
+                            std::string_view mode              = "valid",
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+    [[nodiscard]] static FDMTMemoryEstimate
+    estimate_minimum_memory(const plans::FDMTPlan& plan,
+                            bool use_box_smearing              = true,
+                            Exec exec                          = {},
+                            SizeType nbeams                    = 1,
+                            bool fractional_delays             = true,
+                            std::span<const uint8_t> kill_mask = {});
+
     ~FDMTFFT();
     FDMTFFT(FDMTFFT&&) noexcept;
     FDMTFFT& operator=(FDMTFFT&&) noexcept;
@@ -266,6 +322,12 @@ public:
     /// @brief Engine-owned buffers, in bytes. Excludes the caller's input
     /// and DM-time output.
     [[nodiscard]] FDMTMemoryUsage get_memory_usage() const noexcept;
+    /// @brief Memory budget this instance was constructed with (0 = unlimited).
+    [[nodiscard]] SizeType get_max_memory_bytes() const noexcept;
+    /// @brief Output samples per overlap-save segment of execute().
+    [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
+    /// @brief Transform path chosen for this instance.
+    [[nodiscard]] std::string selected_path() const;
     /// @brief Number of beams processed together
     [[nodiscard]] SizeType get_nbeams() const noexcept;
     /// @brief Backend this instance runs on.
@@ -277,10 +339,9 @@ public:
     /// @brief True if merges use fractional delays (the default; false is
     /// the FDMT-equivalence test mode).
     [[nodiscard]] bool fractional_delays() const noexcept;
-    /// @brief Samples the output lags the input: fdmt_fft::kFractionalGuard
-    /// in valid mode with fractional delays (the interpolation look-ahead),
-    /// else 0. Output sample o of a block is stream time
-    /// block_start - latency + o.
+    /// @brief Samples the output lags the input: 64 samples in valid mode
+    /// with fractional delays (the interpolation look-ahead), else 0. Output
+    /// sample o of a block is stream time block_start - latency + o.
     [[nodiscard]] SizeType get_output_latency() const noexcept;
     /// @brief Leading outputs after construction or reset_history() whose
     /// input history is incomplete (zero-filled), in "valid" and "full"
@@ -492,21 +553,124 @@ public:
     /// @brief Resets cross-block streaming history to cold start
     void reset_history() noexcept;
 
-    /// @brief Floats of the valid-mode streaming history (nbeams * nchans *
-    /// overlap; 0 in full and roll mode), as used by save_history() and
-    /// load_history(). The layout is [beam][channel][sample] on every
-    /// backend, so a history can move between backends.
+    /// @brief Floats of the valid-mode streaming history (16-float validated
+    /// header + nbeams * nchans * overlap; 0 in full and roll mode), as used
+    /// by save_history() and load_history(). The layout is portable across
+    /// backends.
     [[nodiscard]] SizeType history_state_size() const noexcept;
-    /// @brief Copies the streaming history out (e.g. to multiplex several
-    /// streams through one instance). @throws std::invalid_argument if
-    /// out.size() != history_state_size().
+    /// @brief Copies the streaming history (with its 64-byte header) out
+    /// (e.g. to multiplex several streams through one instance).
+    /// @throws std::invalid_argument if out.size() != history_state_size().
     void save_history(std::span<float> out) const;
-    /// @brief Restores a history saved by save_history(), resuming that
-    /// stream. @throws std::invalid_argument on a size mismatch.
+    /// @brief Restores a history saved by save_history(), validating its
+    /// header and plan compatibility before resuming that stream.
+    /// @throws std::invalid_argument on a size mismatch or invalid/incompatible
+    /// header.
     void load_history(std::span<const float> in);
     /// @brief Device-memory analogues (GPU backends), enqueued on @p stream.
     void save_history(DeviceSpan<float> d_out, Stream stream = {}) const;
     void load_history(DeviceSpan<const float> d_in, Stream stream = {});
+
+    // =========================================================================
+    // Swappable per-beam streaming state API (requires nbeams == 1)
+    // =========================================================================
+
+    /// Persistent numeric state payload size in bytes for one BeamState.
+    [[nodiscard]] SizeType beam_state_bytes() const noexcept;
+
+    /// Allocate a freshly initialized BeamState for this engine (nbeams == 1).
+    [[nodiscard]] BeamState
+    create_beam_state(std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Allocate `n` freshly initialized BeamStates (nbeams == 1).
+    [[nodiscard]] std::vector<BeamState>
+    create_beam_states(SizeType n,
+                       std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Restore a BeamState from bytes produced by BeamState::save().
+    [[nodiscard]] BeamState
+    load_beam_state(std::span<const std::byte> data,
+                    std::optional<BeamStorage> storage = std::nullopt) const;
+
+    /// Reset a single BeamState back to cold start (clears ended()).
+    void reset_history(BeamState& state);
+
+    /// Single-beam execute overloads using an external BeamState.
+    void execute(std::span<const float> waterfall,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(DeviceSpan<const float> d_waterfall,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute(std::span<const uint8_t> waterfall_packed,
+                 SizeType nbits,
+                 std::span<float> dmt,
+                 BeamState& state);
+    void execute(DeviceSpan<const uint8_t> d_waterfall_packed,
+                 SizeType nbits,
+                 DeviceSpan<float> d_dmt,
+                 BeamState& state,
+                 Stream stream = {});
+    void execute_time_major(std::span<const uint8_t> filterbank_packed,
+                            SizeType nbits,
+                            std::span<float> dmt,
+                            BeamState& state);
+    void execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
+                            SizeType nbits,
+                            DeviceSpan<float> d_dmt,
+                            BeamState& state,
+                            Stream stream = {});
+
+    /// Single-beam execute_tail overloads using an external BeamState.
+    void execute_tail(std::span<const float> waterfall,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(std::span<const uint8_t> waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      std::span<float> dmt,
+                      BeamState& state);
+    void execute_tail(DeviceSpan<const float> d_waterfall,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+    void execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
+                      SizeType nbits,
+                      SizeType n_tail,
+                      DeviceSpan<float> d_dmt,
+                      BeamState& state,
+                      Stream stream = {});
+
+    /// Batched execution across independent BeamStates.
+    void execute_batch(std::span<const float> waterfalls,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const float> d_waterfalls,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch(std::span<const uint8_t> waterfalls_packed,
+                       SizeType nbits,
+                       std::span<float> dmts,
+                       std::span<BeamState* const> states);
+    void execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
+                       SizeType nbits,
+                       DeviceSpan<float> d_dmts,
+                       std::span<BeamState* const> states,
+                       Stream stream = {});
+    void execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
+                                  SizeType nbits,
+                                  std::span<float> dmts,
+                                  std::span<BeamState* const> states);
+    void
+    execute_batch_time_major(DeviceSpan<const uint8_t> d_filterbanks_packed,
+                             SizeType nbits,
+                             DeviceSpan<float> d_dmts,
+                             std::span<BeamState* const> states,
+                             Stream stream = {});
 
 private:
     class Impl;

@@ -318,9 +318,8 @@ TEST_CASE("parity: DDMT and SDMT (gpu) kernels match CPU, "
                         sc.mask ? make_mask(sc.nchans) : std::vector<uint8_t>{};
                     const DDMTPlan plan(test::kFMin, test::kFMax, sc.nchans,
                                         test::kTsamp, sc.dms, nbits, mask);
-                    const auto max_delay = *std::ranges::max_element(
-                        plan.get_container().delay_table);
-                    const auto nsamps = max_delay + 1001;
+                    const auto max_delay = plan.get_max_delay();
+                    const auto nsamps    = max_delay + 1001;
                     const auto in = Input::random(nbits, sc.nbeams * sc.nchans,
                                                   nsamps, 7 + nbits);
 
@@ -388,11 +387,10 @@ TEST_CASE("parity: DDMT and SDMT (gpu) time-major streaming matches CPU "
                                 << (on_device ? ", device" : ", host")) {
                     const DDMTPlan plan(test::kFMin, test::kFMax, nchans,
                                         test::kTsamp, dms, nbits);
-                    const auto max_delay = *std::ranges::max_element(
-                        plan.get_container().delay_table);
-                    const auto nsamps = max_delay + 777;
-                    const auto in     = Input::random(nbits, nbeams * nchans,
-                                                      nsamps, 99 + nbits);
+                    const auto max_delay = plan.get_max_delay();
+                    const auto nsamps    = max_delay + 777;
+                    const auto in        = Input::random(nbits, nbeams * nchans,
+                                                         nsamps, 99 + nbits);
                     DDMT cpu(plan, Exec::cpu(), nbeams);
                     const auto ref = run_host(cpu, plan, nbeams, in);
 
@@ -425,8 +423,7 @@ TEST_CASE("parity: DDMT (gpu) device history save/load resumes a stream",
         DYNAMIC_SECTION("nbits = " << nbits) {
             const DDMTPlan plan(test::kFMin, test::kFMax, 32, test::kTsamp, dms,
                                 nbits);
-            const auto max_delay =
-                *std::ranges::max_element(plan.get_container().delay_table);
+            const auto max_delay = plan.get_max_delay();
             const auto in =
                 Input::random(nbits, 32, (2 * max_delay) + 300, 5 + nbits);
             const auto part1 = in.slice(0, max_delay + 150);

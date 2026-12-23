@@ -162,7 +162,7 @@ def _masks(backend: str) -> None:
     plain.reset_history()
     with pytest.raises(ValueError, match="mask"):
         plain.execute(raw, mask=np.ones(nchans - 1, dtype=np.uint8))
-    with pytest.raises(TypeError, match="CohFDMTBoxcar.execute: notch"):
+    with pytest.raises(ValueError, match="CohFDMTBoxcar.execute: notch"):
         plain.execute(raw, notch=[1.0, 2.0, 3.0])
     with pytest.raises(ValueError, match="kill_mask"):
         CohFDMTBoxcar(cfg, backend=backend, kill_mask=kill[:-1])
@@ -235,7 +235,7 @@ def _memory(backend: str) -> None:
     assert planned.plan.lead_in_nsamps == search.plan.lead_in_nsamps
     assert planned.plan.useful_fraction == pytest.approx(search.plan.useful_fraction)
     assert planned.memory.budgeted == est.budgeted == got.budgeted
-    assert "CohFDMTBoxcarPlan" in repr(planned)
+    assert "CohFDMTBoxcarPlanEstimate" in repr(planned)
     assert est.total == got.total > 0
     assert est.budgeted == got.budgeted == est.total - est.host
     assert est.transform == got.transform

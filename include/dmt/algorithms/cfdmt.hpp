@@ -178,6 +178,18 @@ public:
                   std::span<const uint8_t> kill_mask = {});
 
     /**
+     * @brief Memory of the smallest configuration that builds for these
+     * arguments (ignoring config.max_memory_bytes, honoring
+     * config.block_nsamps and config.min_useful_fraction): any positive
+     * max_memory_bytes >= total() succeeds on this backend.
+     * @throws std::invalid_argument as the constructor would (except budget).
+     */
+    [[nodiscard]] static plans::CohFDMTMemoryUsage
+    estimate_minimum_memory(const CohFDMTConfig& config,
+                            Exec exec                          = {},
+                            std::span<const uint8_t> kill_mask = {});
+
+    /**
      * @brief Statistics of the last block searched (zeros before the
      * first): channel powers, live channels and raw-sample counts (see
      * CohFDMTBlockStats). Waits for a device call's work to finish.

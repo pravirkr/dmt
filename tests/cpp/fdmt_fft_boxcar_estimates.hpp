@@ -67,8 +67,14 @@ inline void check_fft_boxcar_estimates(const dmt::Exec& exec) {
     const auto e = FDMTFFTBoxcar::estimate_memory(long_plan, small, true, exec,
                                                   4, true, budget);
     check(e, FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, budget));
-    CHECK(e.chunk_nsamps < full.chunk_nsamps);
     CHECK(e.usage.budgeted() <= budget);
+    const SizeType tight =
+        full.usage.staging + ((full.usage.budgeted() - full.usage.staging) / 2);
+    const auto e_tight = FDMTFFTBoxcar::estimate_memory(long_plan, small, true,
+                                                        exec, 4, true, tight);
+    check(e_tight, FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, tight));
+    CHECK(e_tight.chunk_nsamps < full.chunk_nsamps);
+    CHECK(e_tight.usage.budgeted() <= tight);
     CHECK_THROWS_AS(
         FDMTFFTBoxcar::estimate_memory(plan, cfg, true, exec, 1, true, 1024),
         std::invalid_argument);

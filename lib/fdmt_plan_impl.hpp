@@ -126,6 +126,8 @@ public:
                       SizeType coord_idx,
                       std::span<float> out) const noexcept;
     std::vector<float> get_smearing_grid_final() const;
+    SizeType get_startup_samples() const;
+
     /**
      * @brief Per-channel input-sample shift needed to *place* a synthetic
      * pulse so it reconstructs at a given DM/dt trial, i.e. the inverse of
@@ -154,8 +156,6 @@ public:
      * `fdmt_init_channel` in lib/cpu/fdmt_cpu_execute.cpp), so the running
      * target is reduced by `|dt|` once more at the leaf itself.
      */
-    SizeType get_startup_samples() const;
-
     std::vector<IndexType> trace_dm(SizeType dm_idx) const;
     /**
      * @brief variance of a boxcar matched filter of
@@ -351,6 +351,12 @@ private:
     void make_plan(SizeType i_iter,
                    const std::vector<std::vector<TreeNode>>& tree,
                    const std::vector<std::vector<IndexType>>& active_level);
+
+    std::vector<double> variance_dp(float box_w_f,
+                                    std::span<const uint8_t> kill_mask,
+                                    SizeType chan_begin,
+                                    SizeType chan_end,
+                                    SizeType top_level) const;
 };
 
 } // namespace dmt::plans

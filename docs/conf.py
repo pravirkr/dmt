@@ -549,6 +549,13 @@ Compute Engines (``dmt::algorithms``)
    :project: dmt
    :members:
 
+.. doxygenenum:: dmt::BeamStorage
+   :project: dmt
+
+.. doxygenclass:: dmt::BeamState
+   :project: dmt
+   :members:
+
 .. doxygenstruct:: dmt::algorithms::FDMTMemoryEstimate
    :project: dmt
    :members:
@@ -595,7 +602,7 @@ Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``, ``CohFDMTBoxcar``)
    :project: dmt
    :members:
 
-.. doxygenstruct:: dmt::CohFDMTBoxcarPlan
+.. doxygenstruct:: dmt::CohFDMTBoxcarPlanEstimate
    :project: dmt
    :members:
 

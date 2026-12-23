@@ -78,7 +78,8 @@ struct KadaneGatePlan {
                    std::span<const double> integer_mean_lut     = {},
                    std::span<const uint64_t> integer_thresh_lut = {},
                    bool enable_int32_gate                       = false,
-                   uint64_t max_int_sample                      = 0);
+                   uint64_t max_int_sample                      = 0,
+                   int nthreads                                 = 1);
 
     [[nodiscard]] float row_bias(SizeType k, SizeType r) const noexcept {
         return bias[k * row_stride + r];
@@ -135,6 +136,7 @@ make_kadane_gate_plan(std::span<const uint32_t> widths,
                       std::span<const double> integer_mean_lut     = {},
                       std::span<const uint64_t> integer_thresh_lut = {},
                       bool enable_int32_gate                       = false,
-                      uint64_t max_int_sample                      = 0);
+                      uint64_t max_int_sample                      = 0,
+                      int nthreads                                 = 1);
 
 } // namespace dmt::kadane

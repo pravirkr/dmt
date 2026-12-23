@@ -32,7 +32,8 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
                   const BoxcarConfig& config,
                   bool smear,
                   std::span<const uint8_t> kill_mask = {},
-                  uint64_t extra_warmup              = 0);
+                  uint64_t extra_warmup              = 0,
+                  int nthreads                       = 1);
 
 /// Channels whose input FDMTBoxcar zeroes (kill_mask[c] == 0), as runs
 /// [begin, end) of consecutive channels; none for an empty mask.
@@ -198,7 +199,7 @@ DMT_HD inline float boxcar_sample(const FDMTSearchInput& input,
                                   SizeType ring0 = SIZE_MAX) noexcept {
     if (!(row.unmaterialized || root) || input.materialized_root) {
         const float* state = input.state + beam * input.beam_stride;
-        return state[row.row * input.row_stride + t];
+        return state[(row.row - input.row_begin) * input.row_stride + t];
     }
     const float* prev =
         (input.prev_state != nullptr ? input.prev_state : input.state) +
@@ -281,7 +282,8 @@ boxcar_integer_sample_typed(const TInt* state_base,
                             SizeType ring0 = SIZE_MAX) noexcept {
     if (!(row.unmaterialized || root) || input.materialized_root) {
         const TInt* state = state_base + beam * input.beam_stride;
-        return static_cast<uint64_t>(state[row.row * input.row_stride + t]);
+        return static_cast<uint64_t>(
+            state[(row.row - input.row_begin) * input.row_stride + t]);
     }
     const TInt* prev = (prev_base != nullptr ? prev_base : state_base) +
                        beam * input.beam_stride;
@@ -550,10 +552,10 @@ template <typename It, typename Proj = std::identity>
 
 /// The transform feeding a boxcar engine: FDMT (merged root rows) or
 /// FDMT-FFT (materialized root rows per overlap-save segment).
-class BoxcarDriver {
+class BoxcarDriver : public BeamStateEngine {
 public:
     BoxcarDriver()                               = default;
-    virtual ~BoxcarDriver()                      = default;
+    ~BoxcarDriver() override                     = default;
     BoxcarDriver(const BoxcarDriver&)            = delete;
     BoxcarDriver& operator=(const BoxcarDriver&) = delete;
     BoxcarDriver(BoxcarDriver&&)                 = delete;
@@ -582,11 +584,21 @@ public:
     /// FDMTEngine::allocate(): the transform's deferred buffers.
     virtual void allocate() = 0;
     /// GPU: the host-memory search() overloads stage the input inside the
-    /// transform's own (budgeted) memory, chunk by chunk. Otherwise the
-    /// boxcar engine copies the block to the device first.
+    /// transform's own (budgeted) memory, chunk by chunk.
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
+    /// GPU: pre-reserved host-input staging bytes held inside the transform
+    /// (counted in FDMTBoxcarMemoryUsage::staging rather than workspace).
+    [[nodiscard]] virtual SizeType host_staging_bytes() const noexcept {
+        return 0;
+    }
+    /// True when the driver accepts packed uint8 input directly for a float
+    /// search (FDMTFFTBoxcar fusing `code - input_mean` into FFT fill).
+    [[nodiscard]] virtual bool packed_float_search() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
     /// FDMTEngine::set_search_keep(): kill-mask rows read as zero by the
     /// transform itself, without a staging copy. False where unsupported.
     virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {
@@ -608,6 +620,15 @@ public:
         return FDMTPath::kTree;
     }
     [[nodiscard]] virtual std::string search_path() const { return {}; }
+    [[nodiscard]] virtual std::string selected_path() const {
+        auto p = search_path();
+        if (!p.empty()) {
+            return p;
+        }
+        const SizeType f = fuse_levels();
+        return f > 0 ? ("fused 0-" + std::to_string(f)) : std::string("tree");
+    }
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept { return 0; }
     /// Input samples a searched sample waits for (FDMTEngine::search_latency).
     [[nodiscard]] virtual uint64_t search_latency() const noexcept { return 0; }
 };
@@ -626,9 +647,9 @@ using BoxcarDriverWrap =
     std::unique_ptr<BoxcarDriver> (*)(std::unique_ptr<BoxcarDriver>);
 inline BoxcarDriverWrap g_boxcar_driver_wrap = nullptr; // NOLINT
 
-/// Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
+// Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
 
-class FDMTBoxcarEngine : public FDMTSearchSink {
+class FDMTBoxcarEngine : public FDMTSearchSink, public BeamStateEngine {
 public:
     virtual CandidateResultView execute(std::span<const float>)   = 0;
     virtual CandidateDeviceResultView execute(DeviceSpan<const float>,
@@ -639,11 +660,26 @@ public:
     virtual CandidateResultView flush()                           = 0;
     virtual CandidateDeviceResultView flush_device(Stream)        = 0;
     virtual CandidateResultView copy_result(Stream)               = 0;
-    virtual void reset_history(Stream)                            = 0;
-    virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept   = 0;
+    /// Batched async result collector (GPU stateless_scorer): stash up to
+    /// result_batch_slots() consecutive trials on-device and drain them with a
+    /// single host sync. Returns 0 when batching is not enabled.
+    [[nodiscard]] virtual SizeType result_batch_slots() const noexcept {
+        return 0;
+    }
+    virtual void begin_result_batch(SizeType /*nslots*/, Stream /*stream*/) {}
+    virtual void stash_result(SizeType /*slot*/, Stream /*stream*/) {}
+    virtual bool drain_result_batch(SizeType /*nslots*/,
+                                    Stream /*stream*/,
+                                    std::vector<CandidateCounts>& /*counts*/,
+                                    std::vector<uint32_t>& /*offsets*/,
+                                    std::vector<RawCandidate>& /*cands*/) {
+        return false;
+    }
+    virtual void reset_history(Stream)                          = 0;
+    virtual FDMTBoxcarMemoryUsage memory_usage() const noexcept = 0;
     /// Allocates what a construction with
     /// FDMTEngineConfig::defer_allocation planned (the transform's too);
-    /// `extra_budgeted` adds companion budgeted bytes (e.g. a packed stager)
+    /// `extra_budgeted` adds companion budgeted bytes
     /// to the pre-allocation device-memory check. memory_usage() is
     /// unchanged. A no-op once allocated.
     void allocate() { allocate(0); }
@@ -683,26 +719,18 @@ public:
                                                      uint64_t emit_from,
                                                      Stream)       = 0;
 
-    virtual SizeType chunk_nsamps() const noexcept       = 0;
-    virtual SizeType fuse_levels() const noexcept        = 0;
-    [[nodiscard]] virtual FDMTPath path() const noexcept = 0;
-    virtual std::string search_path() const              = 0;
+    virtual SizeType chunk_nsamps() const noexcept                = 0;
+    virtual SizeType fuse_levels() const noexcept                 = 0;
+    [[nodiscard]] virtual FDMTPath path() const noexcept          = 0;
+    virtual std::string search_path() const                       = 0;
+    [[nodiscard]] virtual std::string selected_path() const       = 0;
+    [[nodiscard]] virtual SizeType direct_levels() const noexcept = 0;
     /// drain(): endpoints at or after `stop` are not searched (UINT64_MAX:
     /// none); reset_history() clears it.
     virtual void set_search_stop(uint64_t stop) noexcept = 0;
     /// drain(tail, n_tail): valid samples per channel row of `tail`
     /// (SIZE_MAX: all nsamps).
     virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
-    /// The engine's own float (nbeams, nchans, nsamps) device block (GPU
-    /// FDMT-FFT search: host input is copied there, killed rows zeroed
-    /// there), planned at construction: test has_float_staging() before
-    /// allocate(), read float_staging() after it. A caller may write a block
-    /// there, after the search that last read it, and execute() it: killed
-    /// rows are then zeroed in place. None on the CPU.
-    [[nodiscard]] virtual bool has_float_staging() const noexcept {
-        return false;
-    }
-    [[nodiscard]] virtual float* float_staging() noexcept { return nullptr; }
     /// Stream samples consumed so far (the next block's first sample).
     [[nodiscard]] virtual uint64_t stream_position() const noexcept = 0;
     /// Input samples a sample waits for before every row has searched it.
@@ -752,7 +780,64 @@ public:
     [[nodiscard]] virtual uint64_t noise_catch_all_begin() const noexcept {
         return UINT64_MAX;
     }
+    [[nodiscard]] virtual const BlockNoiseRing* noise_ring() const noexcept {
+        return nullptr;
+    }
+    /// Packed per-width peaks loaded from a state saved before any per-call
+    /// mask: fill S/N from the constructor tables on `stream`.
+    virtual void rescore_open_peaks(Stream /*stream*/) {}
+    virtual void
+    restore_noise_ring(std::vector<BlockNoise> entries,
+                       bool has_catch_all,
+                       std::shared_ptr<const NoiseTables> catch_all) = 0;
 };
+
+/// Hashes the boxcar configuration inputs that determine carries, thresholds,
+/// peak indices, and mask rings (computed tables are omitted so fast-math
+/// rounding differences never invalidate checkpoints).
+inline void mix_boxcar_config(BeamLayoutHasher& h,
+                              const plans::FDMTPlan& plan,
+                              const BoxcarConfig& c,
+                              std::span<const plans::BoxcarPlanePlan> planes,
+                              std::span<const uint8_t> mask01) {
+    h.mix_u64(std::bit_cast<uint32_t>(c.detect_thresh));
+    h.mix_u64(std::bit_cast<uint32_t>(c.noise_sigma));
+    h.mix_u64(std::bit_cast<uint32_t>(c.input_mean));
+    h.mix_u64(c.input_nbits);
+    h.mix_u64(static_cast<uint64_t>(c.peak_mode));
+    h.mix_u64(c.use_trapezoid ? 1ULL : 0ULL);
+    h.mix_u64(c.skip_cold_prefix ? 1ULL : 0ULL);
+    h.mix_u64(plan.get_nchans());
+    h.mix_u64(plan.get_nsamps());
+    h.mix_u64(plan.get_subband_depth());
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_f_min()));
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_f_max()));
+    h.mix_u64(std::bit_cast<uint32_t>(plan.get_tsamp()));
+    if (!planes.empty()) {
+        h.mix_u64(planes.front().widths.size());
+        for (const SizeType w : planes.front().widths) {
+            h.mix_u64(static_cast<uint32_t>(w));
+        }
+    } else {
+        h.mix_u64(0ULL);
+    }
+    const auto grid = plan.get_dt_grid_final();
+    h.mix_u64(grid.size());
+    for (const IndexType dt : grid) {
+        h.mix_u64(static_cast<uint64_t>(static_cast<int64_t>(dt)));
+    }
+    const SizeType nchans = plan.get_nchans();
+    h.mix_u64(nchans);
+    if (mask01.empty()) {
+        for (SizeType i = 0; i < nchans; ++i) {
+            h.mix_u64(1ULL);
+        }
+    } else {
+        for (const uint8_t m : mask01) {
+            h.mix_u64(m != 0 ? 1ULL : 0ULL);
+        }
+    }
+}
 
 /// BoxcarScreenMode::kAuto resolved for a backend: kKadane on the CPU (its
 /// gate beats the prefix screen there), kPrefix on a GPU (where the gate's
@@ -773,9 +858,9 @@ resolve_screen_mode(BoxcarScreenMode mode, bool gpu) noexcept {
 }
 
 /// The boxcar engines own `driver`, which calls them back per chunk.
-/// Input rows of the `kill_runs` channels (boxcar_kill_runs()) are zeroed
-/// in a staging copy of each block before the driver reads it (FDMTBoxcar's
-/// kill mask; FDMT-FFT drivers mask inside the transform and pass none).
+/// Drivers read `kill_runs` channels as zero directly inside the transform
+/// without making a staging copy of the block (FDMT-FFT drivers mask inside
+/// the transform and pass none).
 std::unique_ptr<FDMTBoxcarEngine>
 make_fdmt_boxcar_cpu(const plans::FDMTPlan& /*plan*/,
                      const BoxcarConfig& /*config*/,

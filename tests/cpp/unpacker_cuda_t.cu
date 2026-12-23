@@ -1,13 +1,16 @@
 #include "dmt/unpacker_cuda.cuh"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <thrust/device_vector.h>
@@ -185,6 +188,95 @@ TEST_CASE("BasebandUnpackerCUDA subband ranges equal one full unpack",
             FAIL("mismatch at element " << i);
         }
     }
+}
+
+TEST_CASE("BasebandUnpackerCUDA stats match CPU on tail, partial unpack, and "
+          "nbits=32 non-finite sanitization",
+          "[unpacker][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    const SizeType nsub     = 4;
+    const SizeType nbin     = 128;
+    const SizeType nfft     = 3;
+    const SizeType noverlap = 16;
+    const SizeType step     = nbin - (2 * noverlap);
+    const SizeType nsamps   = ((nfft - 1) * step) + nbin;
+
+    // Complex float32 (nbits=32) with injected NaN/Inf + tail truncation.
+    const BasebandFormat fmt{.order = "FTPRI", .nbits = 32};
+    std::vector<ComplexType> raw(nsub * nsamps * 2);
+    std::mt19937 rng(99);
+    for (auto& z : raw) {
+        z = {static_cast<float>(static_cast<int>(rng() % 9) - 4),
+             static_cast<float>(static_cast<int>(rng() % 9) - 4)};
+    }
+    // Inject non-finite elements inside valid region of subband 1 & 2.
+    {
+        auto* p1 =
+            reinterpret_cast<float*>(&raw[(1 * nsamps * 2) + (5 * 2) + 0]);
+        test::set_float_bits(p1[0], 0x7FC00000U); // quiet NaN
+        p1[1] = 2.0F;
+        auto* p2 =
+            reinterpret_cast<float*>(&raw[(2 * nsamps * 2) + (12 * 2) + 1]);
+        test::set_float_bits(p2[0], 0xFF800000U); // -Inf
+        test::set_float_bits(p2[1], 0x7F800000U); // +Inf
+    }
+
+    const std::vector<SizeType> groups{nsub};
+    const std::vector<SizeType> valid{nsamps, nsamps - 20, nsamps - 40, nsamps};
+    const auto* raw_bytes = reinterpret_cast<const uint8_t*>(raw.data());
+    const SizeType nbytes = raw.size() * sizeof(ComplexType);
+    const std::span<const uint8_t> hspan(raw_bytes, nbytes);
+
+    BasebandUnpackerCPU cpu(fmt, groups, nbin, nfft, noverlap);
+    std::vector<ComplexType> cpu_out(cpu.output_size());
+    std::vector<utils::BasebandRawStats> cpu_stats(nsub);
+    cpu.validate(std::span(&hspan, 1));
+    for (SizeType s = 0; s < nsub; ++s) {
+        for (SizeType j = 0; j < nfft; ++j) {
+            ComplexType* p0 = cpu_out.data() + (((s * nfft) + j) * 2 * nbin);
+            cpu.unpack_block(std::span(&hspan, 1), s, j, p0, p0 + nbin,
+                             &cpu_stats[s], valid[s]);
+        }
+    }
+
+    BasebandUnpackerCUDA gpu(fmt, groups, nbin, nfft, noverlap);
+    thrust::device_vector<uint8_t> d_in(raw_bytes, raw_bytes + nbytes);
+    const cuda::std::span<const uint8_t> dspan(
+        thrust::raw_pointer_cast(d_in.data()), d_in.size());
+    thrust::device_vector<ComplexTypeGPU> d_out(gpu.output_size());
+    const cuda::std::span<ComplexTypeGPU> dout(
+        thrust::raw_pointer_cast(d_out.data()), d_out.size());
+    gpu.prepare(std::span(&dspan, 1), nullptr, valid);
+    // Partial subband unpack in two disjoint chunks.
+    gpu.unpack(dout, 0, 2);
+    gpu.unpack(dout, 2, nsub);
+    const double* d_stats = gpu.stats(nullptr);
+    std::vector<double> h_stats(nsub * 8);
+    REQUIRE(cudaMemcpy(h_stats.data(), d_stats, h_stats.size() * sizeof(double),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    const thrust::host_vector<ComplexTypeGPU> got = d_out;
+    for (SizeType i = 0; i < cpu_out.size(); ++i) {
+        CHECK(test::finite_bits(got[i].real()));
+        CHECK(test::finite_bits(got[i].imag()));
+        CHECK(got[i].real() == Catch::Approx(cpu_out[i].real()).margin(1e-6F));
+        CHECK(got[i].imag() == Catch::Approx(cpu_out[i].imag()).margin(1e-6F));
+    }
+    for (SizeType s = 0; s < nsub; ++s) {
+        CHECK(static_cast<uint64_t>(h_stats[(s * 8) + 0]) ==
+              cpu_stats[s].clips[0]);
+        CHECK(static_cast<uint64_t>(h_stats[(s * 8) + 1]) ==
+              cpu_stats[s].clips[1]);
+        CHECK(h_stats[(s * 8) + 6] ==
+              Catch::Approx(cpu_stats[s].power[0]).epsilon(1e-5));
+        CHECK(h_stats[(s * 8) + 7] ==
+              Catch::Approx(cpu_stats[s].power[1]).epsilon(1e-5));
+    }
+    // Verify non-finite elements were sanitized and counted as clips.
+    CHECK(cpu_stats[1].clips[0] == 1);
+    CHECK(cpu_stats[2].clips[1] == 2);
 }
 
 } // namespace dmt

@@ -39,13 +39,13 @@ pulse's own width, and the best boxcar width with the noise it adds. So:
 **`generate_levin_dm_grid`.** The classic Levin (2012) rule, as in Heimdall,
 kept exactly as it is: smearing and sweep are both taken at the band centre,
 with the sweep as a straight line (its slope there), and pulses may broaden
-by at most `tol` (default 1.25). The benchmarks use it, so their grids stay
-fixed.
+by at most `tol` (default 1.25).
 
 Both take `piecewise=True`: uniform segments, split where the step halves or
 doubles, each at the smallest step inside it and at least `min_run`
 trials long. That is the grid `DDMTFFT` needs for its NUFFT path
-([Fourier-domain variants](fourier_variants.md)). It never spaces trials
+([Fourier-domain variants](fourier_variants.md)), and the benchmark suite
+uses `generate_dm_grid(..., piecewise=True)`. It never spaces trials
 wider than the plain grid, but its trials sit at different DMs, so near a
 coherent `chan_dm` (below) on plans with far fewer channels than Parkes UWL
 its worst-case S/N loss can slightly exceed the plain grid's.

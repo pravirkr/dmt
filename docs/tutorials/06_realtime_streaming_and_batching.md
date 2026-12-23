@@ -189,8 +189,8 @@ print("Batch output shape:", batch_output.shape)
 ```
 
 The plan is built once and shared by all beams; only the state and history
-buffers grow with `nbeams`. On CUDA all beams of a level run in one kernel
-launch. See [multi-beam batching](../pipeline_guide/multibeam.md).
+buffers grow with `nbeams`. On a GPU the beams share one set of transform
+buffers and run in turn. See [multi-beam batching](../pipeline_guide/multibeam.md).
 
 ```{code-cell} ipython3
 nbeams = 4

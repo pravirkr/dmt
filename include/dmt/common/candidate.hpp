@@ -116,6 +116,11 @@ struct BoxcarConfig {
     bool per_call_masks = false;
 };
 
+/// Bitmask constants for RawCandidate::flags.
+inline constexpr uint32_t kCandidateFlagStaggered      = 1U << 0;
+inline constexpr uint32_t kCandidateFlagMaskTransition = 1U << 1;
+inline constexpr uint32_t kCandidateFlagTrapezoid      = 1U << 2;
+
 /**
  * @brief A raw matched-filter detection, without astrophysical selection.
  *
@@ -138,11 +143,6 @@ struct BoxcarConfig {
  * subbands. A carried peak can refer to a previous execute() block. Parallel
  * output order is unspecified.
  */
-/// Bitmask constants for RawCandidate::flags.
-inline constexpr uint32_t kCandidateFlagStaggered      = 1U << 0;
-inline constexpr uint32_t kCandidateFlagMaskTransition = 1U << 1;
-inline constexpr uint32_t kCandidateFlagTrapezoid      = 1U << 2;
-
 struct RawCandidate {
     uint64_t peak_sample   = 0;
     uint64_t begin_sample  = 0;

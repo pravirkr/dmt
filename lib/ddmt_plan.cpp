@@ -23,6 +23,19 @@
 
 namespace dmt::plans {
 
+namespace {
+
+// Single source of truth for converting (dm, precomputed double rate, offset)
+// into an integer sample delay. Non-inline callers live in this translation
+// unit so CPU and GPU engines always see identical ties-to-even rounding.
+[[nodiscard]] SizeType
+delay_from_rate(double dm, double rate, SizeType offset) noexcept {
+    const auto rel = static_cast<int64_t>(std::nearbyint(dm * rate));
+    return static_cast<SizeType>(static_cast<int64_t>(offset) + rel);
+}
+
+} // namespace
+
 class DDMTPlan::Impl {
 public:
     Impl(float f_min,
@@ -65,7 +78,7 @@ public:
         validate_inputs(dm_arr, kill_mask);
         configure_plan(std::vector<float>(dm_arr.begin(), dm_arr.end()),
                        kill_mask);
-        logging::debug("DDMT: dm_count={}", m_container.dm_arr.size());
+        logging::debug("DDMT: dm_count={}", m_container->dm_arr.size());
     }
 
     Impl(float f_min,
@@ -93,36 +106,40 @@ public:
         validate_inputs(dm_arr, kill_mask);
         configure_plan(std::move(dm_arr), kill_mask);
         logging::debug("DDMT Levin: dm_start={}, dm_end={}, count={}",
-                       levin.dm_start, levin.dm_end, m_container.dm_arr.size());
+                       levin.dm_start, levin.dm_end,
+                       m_container->dm_arr.size());
     }
 
     ~Impl()                                = default;
     Impl(Impl&& other) noexcept            = default;
     Impl& operator=(Impl&& other) noexcept = default;
-    Impl(const Impl& other)                = default;
-    Impl& operator=(const Impl& other)     = default;
+    // Copying shares immutable rates and container (copy-on-write in
+    // set_kill_mask) and preserves the sealed state.
+    Impl(const Impl& other)            = default;
+    Impl& operator=(const Impl& other) = default;
 
     float get_f_min() const noexcept { return m_f_min; }
     float get_f_max() const noexcept { return m_f_max; }
     float get_f_ref() const noexcept { return m_f_ref; }
     SizeType get_time_offset() const noexcept {
-        return m_container.time_offset;
+        return m_container->time_offset;
     }
+    SizeType get_max_delay() const noexcept { return m_container->max_delay; }
     SizeType get_nchans() const noexcept { return m_nchans; }
     float get_tsamp() const noexcept { return m_tsamp; }
-    std::vector<float> get_dm_arr() const { return m_container.dm_arr; }
+    std::vector<float> get_dm_arr() const { return m_container->dm_arr; }
     const DDMTPlanContainer& get_container() const noexcept {
-        return m_container;
+        return *m_container;
     }
     [[nodiscard]] std::vector<float> get_dm_grid() const {
-        return m_container.dm_arr;
+        return m_container->dm_arr;
     }
     [[nodiscard]] std::vector<float> get_fractional_delay_table() const {
-        return m_container.fractional_delay_table;
+        return m_container->fractional_delay_table;
     }
     SizeType get_nbits() const noexcept { return m_nbits; }
     [[nodiscard]] std::vector<uint8_t> get_kill_mask() const {
-        return m_container.kill_mask;
+        return m_container->kill_mask;
     }
     void seal() noexcept { m_sealed = true; }
     void set_kill_mask(std::span<const uint8_t> kill_mask) {
@@ -136,11 +153,124 @@ public:
                 fmt::format("DDMT: kill_mask size={} must equal nchans={}",
                             kill_mask.size(), m_nchans));
         }
-        m_container.kill_mask.resize(kill_mask.size());
+        auto next = std::make_shared<DDMTPlanContainer>(*m_container);
+        next->kill_mask.resize(kill_mask.size());
         for (SizeType i = 0; i < kill_mask.size(); ++i) {
-            m_container.kill_mask[i] = kill_mask[i] == 0 ? 0 : 1;
+            next->kill_mask[i] = kill_mask[i] == 0 ? 0 : 1;
+        }
+        m_container = std::move(next);
+    }
+
+    [[nodiscard]] SizeType delay(SizeType idm, SizeType chan) const {
+        if (idm >= m_container->dm_arr.size() || chan >= m_nchans) {
+            throw std::out_of_range(fmt::format(
+                "DDMTPlan::delay: (idm={}, chan={}) out of bounds ({} x {})",
+                idm, chan, m_container->dm_arr.size(), m_nchans));
+        }
+        return delay_from_rate(static_cast<double>(m_container->dm_arr[idm]),
+                               (*m_rates)[chan], m_container->time_offset);
+    }
+
+    void fill_delays(SizeType idm0,
+                     SizeType ndm,
+                     SizeType c0,
+                     SizeType nc,
+                     std::span<int32_t> out) const {
+        const auto total_dm = m_container->dm_arr.size();
+        if (idm0 > total_dm || ndm > total_dm - idm0 || c0 > m_nchans ||
+            nc > m_nchans - c0) {
+            throw std::out_of_range(fmt::format(
+                "DDMTPlan::fill_delays: range [{}+{}, {}+{}) out of bounds "
+                "({} x {})",
+                idm0, ndm, c0, nc, total_dm, m_nchans));
+        }
+        if (ndm > 0 && nc > 0 && out.size() < ndm * nc) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTPlan::fill_delays: output span size {} < {} * {}",
+                out.size(), ndm, nc));
+        }
+        constexpr auto kIntMax =
+            static_cast<SizeType>(std::numeric_limits<int32_t>::max());
+        if (m_container->max_delay > kIntMax) {
+            throw std::overflow_error(fmt::format(
+                "DDMTPlan::fill_delays: max_delay {} exceeds int32_t ({})",
+                m_container->max_delay, kIntMax));
+        }
+        const auto offset = m_container->time_offset;
+        const auto* dms   = m_container->dm_arr.data();
+        const auto* rates = m_rates->data();
+        for (SizeType d = 0; d < ndm; ++d) {
+            const auto dm = static_cast<double>(dms[idm0 + d]);
+            auto* row     = out.data() + (d * nc);
+            for (SizeType j = 0; j < nc; ++j) {
+                row[j] = static_cast<int32_t>(
+                    delay_from_rate(dm, rates[c0 + j], offset));
+            }
         }
     }
+
+    void fill_delays_indexed(std::span<const SizeType> dm_indices,
+                             std::span<const int> chans,
+                             std::span<int32_t> out) const {
+        const auto ndm = dm_indices.size();
+        const auto nc  = chans.size();
+        if (ndm > 0 && nc > 0 && out.size() < ndm * nc) {
+            throw std::invalid_argument(fmt::format(
+                "DDMTPlan::fill_delays_indexed: output span size {} < {} * {}",
+                out.size(), ndm, nc));
+        }
+        constexpr auto kIntMax =
+            static_cast<SizeType>(std::numeric_limits<int32_t>::max());
+        if (m_container->max_delay > kIntMax) {
+            throw std::overflow_error(fmt::format(
+                "DDMTPlan::fill_delays_indexed: max_delay {} exceeds int32_t "
+                "({})",
+                m_container->max_delay, kIntMax));
+        }
+        const auto total_dm = m_container->dm_arr.size();
+        for (const auto idm : dm_indices) {
+            if (idm >= total_dm) {
+                throw std::out_of_range(fmt::format(
+                    "DDMTPlan::fill_delays_indexed: dm index {} >= {}", idm,
+                    total_dm));
+            }
+        }
+        for (const int c : chans) {
+            if (c < 0 || std::cmp_greater_equal(c, m_nchans)) {
+                throw std::out_of_range(fmt::format(
+                    "DDMTPlan::fill_delays_indexed: channel {} out of [0, {})",
+                    c, m_nchans));
+            }
+        }
+        const auto offset = m_container->time_offset;
+        const auto* dms   = m_container->dm_arr.data();
+        const auto* rates = m_rates->data();
+        for (SizeType d = 0; d < ndm; ++d) {
+            const auto dm = static_cast<double>(dms[dm_indices[d]]);
+            auto* row     = out.data() + (d * nc);
+            for (SizeType j = 0; j < nc; ++j) {
+                row[j] = static_cast<int32_t>(delay_from_rate(
+                    dm, rates[static_cast<SizeType>(chans[j])], offset));
+            }
+        }
+    }
+
+    [[nodiscard]] std::vector<SizeType> compute_delay_table() const {
+        const auto ndm    = m_container->dm_arr.size();
+        const auto offset = m_container->time_offset;
+        const auto* dms   = m_container->dm_arr.data();
+        const auto* rates = m_rates->data();
+        std::vector<SizeType> table(ndm * m_nchans);
+        for (SizeType d = 0; d < ndm; ++d) {
+            const auto dm = static_cast<double>(dms[d]);
+            auto* row     = table.data() + (d * m_nchans);
+            for (SizeType c = 0; c < m_nchans; ++c) {
+                row[c] = delay_from_rate(dm, rates[c], offset);
+            }
+        }
+        return table;
+    }
+
     [[nodiscard]] float get_effective_variance() const noexcept {
         return static_cast<float>(count_active_chans());
     }
@@ -148,11 +278,11 @@ public:
         return std::sqrt(get_effective_variance());
     }
     [[nodiscard]] std::vector<float> get_effective_variance_grid() const {
-        return std::vector<float>(m_container.dm_arr.size(),
+        return std::vector<float>(m_container->dm_arr.size(),
                                   get_effective_variance());
     }
     [[nodiscard]] std::vector<float> get_effective_sigma_grid() const {
-        return std::vector<float>(m_container.dm_arr.size(),
+        return std::vector<float>(m_container->dm_arr.size(),
                                   get_effective_sigma());
     }
 
@@ -164,7 +294,8 @@ private:
     float m_tsamp;
     SizeType m_nbits;
 
-    DDMTPlanContainer m_container;
+    std::shared_ptr<const std::vector<double>> m_rates;
+    std::shared_ptr<const DDMTPlanContainer> m_container;
     bool m_sealed{false};
 
     static void canonicalize_mask(std::vector<uint8_t>& mask) {
@@ -174,8 +305,8 @@ private:
     }
 
     [[nodiscard]] SizeType count_active_chans() const noexcept {
-        return static_cast<SizeType>(
-            std::ranges::count(m_container.kill_mask, static_cast<uint8_t>(1)));
+        return static_cast<SizeType>(std::ranges::count(
+            m_container->kill_mask, static_cast<uint8_t>(1)));
     }
 
     void validate_inputs(std::span<const float> dm_arr,
@@ -240,29 +371,50 @@ private:
             }
         }
     }
+
     void configure_plan(std::vector<float> dm_arr,
                         std::span<const uint8_t> kill_mask) {
-        m_container.nchans = m_nchans;
-        m_container.dm_arr = std::move(dm_arr);
-        m_container.nbits  = m_nbits;
-        m_container.kill_mask =
+        auto c    = std::make_shared<DDMTPlanContainer>();
+        c->nchans = m_nchans;
+        c->dm_arr = std::move(dm_arr);
+        c->nbits  = m_nbits;
+        c->kill_mask =
             kill_mask.empty()
                 ? std::vector<uint8_t>(m_nchans, 1)
                 : std::vector<uint8_t>(kill_mask.begin(), kill_mask.end());
-        canonicalize_mask(m_container.kill_mask);
+        canonicalize_mask(c->kill_mask);
         // Channel c is centred at f_min + (c + 1/2) df; output times refer
         // to f_ref (get_f_ref(), get_time_offset()).
         const double df =
             (static_cast<double>(m_f_max) - static_cast<double>(m_f_min)) /
             static_cast<double>(m_nchans);
-        const auto f_ref        = static_cast<double>(m_f_ref);
-        m_container.time_offset = utils::generate_delay_offset(
-            m_container.dm_arr, m_nchans, m_f_min, df, m_tsamp, f_ref);
-        m_container.delay_table = utils::generate_delay_table(
-            m_container.dm_arr, m_nchans, m_f_min, df, m_tsamp, f_ref);
-        m_container.fractional_delay_table =
-            utils::generate_fractional_delay_table(m_nchans, m_f_min, df,
-                                                   m_tsamp, f_ref);
+        const auto f_ref = static_cast<double>(m_f_ref);
+        c->time_offset   = utils::generate_delay_offset(
+            c->dm_arr, m_nchans, m_f_min, df, m_tsamp, f_ref);
+        auto rates = std::make_shared<std::vector<double>>(
+            utils::generate_delay_rates(m_nchans, m_f_min, df, m_tsamp, f_ref));
+        c->fractional_delay_table.resize(m_nchans);
+        for (SizeType ch = 0; ch < m_nchans; ++ch) {
+            c->fractional_delay_table[ch] = static_cast<float>((*rates)[ch]);
+        }
+        // Delay is monotone in DM (>= 0) and strictly decreasing in channel
+        // index, so checking the four extreme corners validates every entry
+        // and yields the exact max_delay in O(ndm + nchans).
+        const auto [dm_lo, dm_hi] = std::ranges::minmax(c->dm_arr);
+        const double r0           = rates->front();
+        const double r1           = rates->back();
+        const SizeType d00        = utils::compute_delay_checked(
+            static_cast<double>(dm_lo), r0, c->time_offset);
+        const SizeType d01 = utils::compute_delay_checked(
+            static_cast<double>(dm_lo), r1, c->time_offset);
+        const SizeType d10 = utils::compute_delay_checked(
+            static_cast<double>(dm_hi), r0, c->time_offset);
+        const SizeType d11 = utils::compute_delay_checked(
+            static_cast<double>(dm_hi), r1, c->time_offset);
+        c->max_delay = std::max({d00, d01, d10, d11});
+
+        m_rates     = std::move(rates);
+        m_container = std::move(c);
     }
 
     static std::vector<float>
@@ -372,6 +524,27 @@ std::vector<float> DDMTPlan::get_dm_grid() const {
 SizeType DDMTPlan::get_time_offset() const noexcept {
     return m_impl->get_time_offset();
 }
+SizeType DDMTPlan::get_max_delay() const noexcept {
+    return m_impl->get_max_delay();
+}
+SizeType DDMTPlan::delay(SizeType idm, SizeType chan) const {
+    return m_impl->delay(idm, chan);
+}
+void DDMTPlan::fill_delays(SizeType idm0,
+                           SizeType ndm,
+                           SizeType c0,
+                           SizeType nc,
+                           std::span<int32_t> out) const {
+    m_impl->fill_delays(idm0, ndm, c0, nc, out);
+}
+void DDMTPlan::fill_delays_indexed(std::span<const SizeType> dm_indices,
+                                   std::span<const int> chans,
+                                   std::span<int32_t> out) const {
+    m_impl->fill_delays_indexed(dm_indices, chans, out);
+}
+std::vector<SizeType> DDMTPlan::compute_delay_table() const {
+    return m_impl->compute_delay_table();
+}
 std::vector<float> DDMTPlan::get_fractional_delay_table() const {
     return m_impl->get_fractional_delay_table();
 }
@@ -380,10 +553,8 @@ std::vector<uint8_t> DDMTPlan::get_kill_mask() const {
     return m_impl->get_kill_mask();
 }
 std::string DDMTPlan::summary() const {
-    const auto dms     = get_dm_arr();
-    const auto& delays = get_container().delay_table;
-    const auto max_delay =
-        delays.empty() ? SizeType{0} : *std::ranges::max_element(delays);
+    const auto dms       = get_dm_arr();
+    const auto max_delay = get_max_delay();
     const auto kill_mask = get_kill_mask();
     const auto n_masked  = static_cast<SizeType>(
         std::ranges::count(kill_mask, static_cast<uint8_t>(0)));

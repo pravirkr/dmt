@@ -1636,4 +1636,13 @@ TEST_CASE("Packed FDMTBoxcar takes the skewed path first only from the "
     }
 }
 
+TEST_CASE("fdmt_coarse_beams selects the coarse beam split",
+          "[fdmt_cpu][cpu][skew]") {
+    using algorithms::detail::fdmt_coarse_beams;
+    REQUIRE(fdmt_coarse_beams(9, 8) == 8);
+    REQUIRE(fdmt_coarse_beams(12, 8) == 12);
+    REQUIRE(fdmt_coarse_beams(16, 8) == 16);
+    REQUIRE(fdmt_coarse_beams(8, 1) == 0);
+}
+
 } // namespace dmt

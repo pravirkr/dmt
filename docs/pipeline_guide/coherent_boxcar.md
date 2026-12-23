@@ -118,17 +118,20 @@ auto-killed by a notch, and not dead in the data
 A block whose live channels differ from the constructor's gets its own noise
 tables. They are computed the first time that set of channels is seen, and
 the last three sets are kept. A new set refills the fine FDMT tree once across
-all widths (typically under a millisecond on large plans). Set
+all widths (a few milliseconds on large plans). Set
 `BoxcarConfig.per_call_masks` to reserve the memory for per-block tables at
 construction.
 
 ## Memory
 
 `CohFDMTBoxcar.estimate_plan(cfg, backend=...)` resolves the budget-fitted
-plan and memory estimate (`CohFDMTBoxcarPlan`, with `.plan` and `.memory`)
+plan and memory estimate (`CohFDMTBoxcarPlanEstimate`, with `.plan` and
+`.memory`)
 without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
 returns the memory breakdown alone, and `search.memory_usage` reports the same
-right after construction. Both give a
+right after construction. `CohFDMTBoxcar.estimate_minimum_memory(cfg, ...)`
+gives the exact minimum budget that builds (`any max_memory_bytes >= budgeted`
+succeeds monotonically with no gaps). Both give a
 `CohFDMTBoxcarMemoryUsage`: the transform (`transform`, a
 `CohFDMTMemoryUsage`), the search (`search`), the per-block noise tables
 (`tables`) and the candidate store (`candidates`). On a GPU, `host` is the part
@@ -153,7 +156,7 @@ and the candidates are in host memory.
 
 At high DM and very fine time resolution (`n_p <= 4`, sub-2 µs on GBT 820 MHz),
 each subband's intra-channel dispersion at `dm_min` makes `CohFDMT`'s channel
-FFT length `mbin` exceed the 4096-bin fused GPU kernel limit, falling back to
+FFT length `mbin` exceed the 8192-bin fused GPU kernel limit, falling back to
 cuFFT with multi-GiB spectrum buffers.
 
 `BasebandDechirp` splits the work into two stages:
@@ -170,30 +173,30 @@ cuFFT with multi-GiB spectrum buffers.
    `n_p = 2` (0.68 µs on GBT 820 MHz).
 
 On a GPU backend, `BasebandDechirp.execute` returns a device `complex64` array
-that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. For
-coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
+that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. When
+sizing VRAM for two-stage runs, budget for `BasebandDechirp.memory_usage.total`
+(bounded scratch + chirp cache) plus the intermediate `complex64` buffer
+(`output_size * 8` bytes) plus Stage 2's `CohFDMTBoxcar.memory_usage.budgeted`.
+For coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
 single-stage skewed `CohFDMTBoxcar` is faster. Two-stage is 1.4× faster at
-`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.7–5.4× faster and
-uses 3.7–10× less engine memory.
+`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.0–4.6× faster and
+uses 3.5–10× less engine memory.
 
-## Measured GUPPI 820 MHz runtime matrix
+## Pre-search RFI inspection (`BasebandFilterbank`)
 
-Measured via `bench/scripts/run_suite.py --suite cfdmt_boxcar` on synthetic
-noise in the stitched GBT 820 MHz GUPPI configuration (96 × 2.93 MHz,
-660.84–942.09 MHz, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`, 10 GiB
-budget):
-
-:::{dropdown} Full runtime and memory tables
-:icon: table
-
-```{include} ../../bench/results/cfdmt_boxcar/plots/cfdmt_boxcar_summary.md
-```
-:::
+`BasebandFilterbank` channelises raw baseband blocks directly into detected
+float32 dynamic spectra (`(output_nsamps, nchans)` Stokes I, or `(2, output_nsamps,
+nchans)` with `per_pol=True`) on the exact same ascending channel frequency grid
+as `CohFDMTPlan.channel_frequencies`. Use it ahead of `CohFDMTBoxcar` to build
+per-block `mask=` / `notch=` RFI masks on host or device arrays without leaving
+the GPU; power-of-two `n_v` up to 4096 and `n_v == 1` run in zero-scratch fused
+kernels on the GPU.
 
 ```{seealso}
 - [Coherent hybrid search](coherent_hybrid.md) for the transform, the DM grid
   and the input formats.
 - [Boxcar search](fdmt_boxcar.md) for the scorer and its settings.
 - [Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt) for
-  benchmark reproduction and machine details.
+  the measured GUPPI 820 MHz runtime matrix, reproduction commands, and machine
+  details.
 ```

@@ -1,6 +1,7 @@
 #include "dmt/unpacker.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <complex>
 #include <cstring>
 #include <limits>
@@ -9,22 +10,10 @@
 
 #include <fmt/format.h>
 
+#include "dmt/baseband_decode.hpp"
 #include "dmt/baseband_layout.hpp"
 
 namespace dmt::utils {
-
-namespace {
-
-// 8-bit decoding by arithmetic (vectorises; no table gather).
-template <bool Signed> inline float decode8(uint8_t b) noexcept {
-    if constexpr (Signed) {
-        return static_cast<float>(static_cast<int8_t>(b));
-    } else {
-        return static_cast<float>(b) - 128.0F;
-    }
-}
-
-} // namespace
 
 class BasebandUnpackerCPU::Impl {
 public:
@@ -64,6 +53,11 @@ public:
         m_nsamps        = (m_nfft * m_step) + (2 * m_noverlap);
         SizeType offset = 0;
         for (const auto g : m_groups) {
+            if (g == 0) {
+                throw std::invalid_argument(
+                    "BasebandUnpackerCPU: subband_groups entries must be "
+                    "positive");
+            }
             for (SizeType s = 0; s < g; ++s) {
                 m_sub_group.push_back(m_group_offset.size());
             }
@@ -120,11 +114,19 @@ public:
             valid > start ? std::min(m_nbin, valid - start) : 0;
         std::fill(pol0 + have, pol0 + m_nbin, ComplexType{});
         std::fill(pol1 + have, pol1 + m_nbin, ComplexType{});
+        const SizeType own =
+            std::min(ifft + 1 == m_nfft ? m_nbin : m_step, have);
+        if (m_format.nbits == 32) {
+            const uint64_t c0 = sanitize_f32(pol0, have, own);
+            const uint64_t c1 = sanitize_f32(pol1, have, own);
+            if (stats != nullptr) {
+                stats->clips[0] += c0;
+                stats->clips[1] += c1;
+            }
+        }
         if (stats != nullptr) {
-            const SizeType n =
-                std::min(ifft + 1 == m_nfft ? m_nbin : m_step, have);
-            accumulate(pol0, n, *stats, 0);
-            accumulate(pol1, n, *stats, 1);
+            accumulate(pol0, own, *stats, 0);
+            accumulate(pol1, own, *stats, 1);
         }
         if (m_format.lower_sideband) {
             // Lower sideband: conjugating the voltages turns the spectrum
@@ -136,6 +138,36 @@ public:
         }
     }
 
+    // Replace non-finite float32 samples with 0 across [0, have) so FFTs are
+    // never poisoned, and count non-finite components within [0, own) as clips.
+    static uint64_t
+    sanitize_f32(ComplexType* x, SizeType have, SizeType own) noexcept {
+        uint64_t clips = 0;
+        for (SizeType i = 0; i < have; ++i) {
+            float a       = x[i].real();
+            float b       = x[i].imag();
+            bool modified = false;
+            if ((std::bit_cast<uint32_t>(a) & 0x7F800000U) == 0x7F800000U) {
+                a        = 0.0F;
+                modified = true;
+                if (i < own) {
+                    ++clips;
+                }
+            }
+            if ((std::bit_cast<uint32_t>(b) & 0x7F800000U) == 0x7F800000U) {
+                b        = 0.0F;
+                modified = true;
+                if (i < own) {
+                    ++clips;
+                }
+            }
+            if (modified) {
+                x[i] = {a, b};
+            }
+        }
+        return clips;
+    }
+
     // Float sums over chunks of kStatsChunk samples (exact for 8-bit data:
     // 256 x 2 x 128^2 < 2^24; vectorises 16 wide), double across chunks.
     static constexpr SizeType kStatsChunk = 256;
@@ -144,35 +176,58 @@ public:
                     SizeType n,
                     BasebandRawStats& st,
                     SizeType p) const noexcept {
-        const auto* v  = reinterpret_cast<const float*>(x);
-        const float lo = m_level_lo;
-        const float hi = m_level_hi;
-        double clips   = 0.0;
-        double re      = 0.0;
-        double im      = 0.0;
-        double pw      = 0.0;
-        for (SizeType k0 = 0; k0 < n; k0 += kStatsChunk) {
-            const float* __restrict__ c = v + (2 * k0);
-            const SizeType len          = std::min(kStatsChunk, n - k0);
-            float fc                    = 0.0F;
-            float fr                    = 0.0F;
-            float fi                    = 0.0F;
-            float fp                    = 0.0F;
-#pragma omp simd reduction(+ : fc, fr, fi, fp)
-            for (SizeType i = 0; i < len; ++i) {
-                const float a = c[2 * i];
-                const float b = c[(2 * i) + 1];
-                fc += static_cast<float>(a <= lo) +
-                      static_cast<float>(a >= hi) +
-                      static_cast<float>(b <= lo) + static_cast<float>(b >= hi);
-                fr += a;
-                fi += b;
-                fp += (a * a) + (b * b);
+        const auto* v     = reinterpret_cast<const float*>(x);
+        const float lo    = m_level_lo;
+        const float hi    = m_level_hi;
+        const bool is_f32 = m_format.nbits == 32;
+        double clips      = 0.0;
+        double re         = 0.0;
+        double im         = 0.0;
+        double pw         = 0.0;
+        if (is_f32) {
+            for (SizeType k0 = 0; k0 < n; k0 += kStatsChunk) {
+                const float* __restrict__ c = v + (2 * k0);
+                const SizeType len          = std::min(kStatsChunk, n - k0);
+                float fr                    = 0.0F;
+                float fi                    = 0.0F;
+                float fp                    = 0.0F;
+#pragma omp simd reduction(+ : fr, fi, fp)
+                for (SizeType i = 0; i < len; ++i) {
+                    const float a = c[2 * i];
+                    const float b = c[(2 * i) + 1];
+                    fr += a;
+                    fi += b;
+                    fp += (a * a) + (b * b);
+                }
+                re += static_cast<double>(fr);
+                im += static_cast<double>(fi);
+                pw += static_cast<double>(fp);
             }
-            clips += static_cast<double>(fc);
-            re += static_cast<double>(fr);
-            im += static_cast<double>(fi);
-            pw += static_cast<double>(fp);
+        } else {
+            for (SizeType k0 = 0; k0 < n; k0 += kStatsChunk) {
+                const float* __restrict__ c = v + (2 * k0);
+                const SizeType len          = std::min(kStatsChunk, n - k0);
+                float fc                    = 0.0F;
+                float fr                    = 0.0F;
+                float fi                    = 0.0F;
+                float fp                    = 0.0F;
+#pragma omp simd reduction(+ : fc, fr, fi, fp)
+                for (SizeType i = 0; i < len; ++i) {
+                    const float a = c[2 * i];
+                    const float b = c[(2 * i) + 1];
+                    fc += static_cast<float>(a <= lo) +
+                          static_cast<float>(a >= hi) +
+                          static_cast<float>(b <= lo) +
+                          static_cast<float>(b >= hi);
+                    fr += a;
+                    fi += b;
+                    fp += (a * a) + (b * b);
+                }
+                clips += static_cast<double>(fc);
+                re += static_cast<double>(fr);
+                im += static_cast<double>(fi);
+                pw += static_cast<double>(fp);
+            }
         }
         st.clips[p] += static_cast<uint64_t>(clips);
         st.sum_re[p] += re;
@@ -185,32 +240,8 @@ public:
                       const BasebandStrides& st,
                       ComplexType* pol0,
                       ComplexType* pol1) const noexcept {
-        const bool interleaved = st.ri == 1 && st.pol == 2 && st.time == 4;
-        if (m_format.nbits == 32) {
-            strided32(data, base, st, pol0, pol1);
-            return;
-        }
-        if (m_format.nbits == 8) {
-            if (interleaved) {
-                // T-inner, (P, RI) interleaved (GUPPI FTPRI): 4 bytes per
-                // sample, contiguous in time.
-                if (m_format.is_signed) {
-                    interleaved8<true>(data + base, pol0, pol1);
-                } else {
-                    interleaved8<false>(data + base, pol0, pol1);
-                }
-            } else if (m_format.is_signed) {
-                strided8<true>(data, base, st, pol0, pol1);
-            } else {
-                strided8<false>(data, base, st, pol0, pol1);
-            }
-            return;
-        }
-        if (m_table.per_byte == 2) {
-            strided_lut<2>(data, base, st, pol0, pol1);
-        } else {
-            strided_lut<4>(data, base, st, pol0, pol1);
-        }
+        decode_baseband_block(m_format, m_table, data, base, st, m_nbin, 1.0F,
+                              pol0, pol1);
     }
 
     void execute(std::span<const std::span<const uint8_t>> groups,
@@ -247,74 +278,6 @@ private:
     BasebandDecodeTable m_table;
     float m_level_lo{};
     float m_level_hi{};
-
-    template <bool Signed>
-    void interleaved8(const uint8_t* __restrict__ src,
-                      ComplexType* __restrict__ pol0,
-                      ComplexType* __restrict__ pol1) const noexcept {
-        auto* d0 = reinterpret_cast<float*>(pol0);
-        auto* d1 = reinterpret_cast<float*>(pol1);
-#pragma omp simd
-        for (SizeType i = 0; i < m_nbin; ++i) {
-            d0[2 * i]       = decode8<Signed>(src[4 * i]);
-            d0[(2 * i) + 1] = decode8<Signed>(src[(4 * i) + 1]);
-            d1[2 * i]       = decode8<Signed>(src[(4 * i) + 2]);
-            d1[(2 * i) + 1] = decode8<Signed>(src[(4 * i) + 3]);
-        }
-    }
-
-    // float32 elements (nbits 32; RI innermost, so re and im are adjacent).
-    void strided32(const uint8_t* __restrict__ data,
-                   SizeType base,
-                   const BasebandStrides& st,
-                   ComplexType* __restrict__ pol0,
-                   ComplexType* __restrict__ pol1) const noexcept {
-        const SizeType ts = st.time;
-        for (SizeType i = 0; i < m_nbin; ++i) {
-            std::memcpy(pol0 + i, data + (4 * (base + (i * ts))),
-                        sizeof(ComplexType));
-            std::memcpy(pol1 + i, data + (4 * (base + st.pol + (i * ts))),
-                        sizeof(ComplexType));
-        }
-    }
-
-    template <bool Signed>
-    void strided8(const uint8_t* __restrict__ data,
-                  SizeType base,
-                  const BasebandStrides& st,
-                  ComplexType* __restrict__ pol0,
-                  ComplexType* __restrict__ pol1) const noexcept {
-        auto* d0          = reinterpret_cast<float*>(pol0);
-        auto* d1          = reinterpret_cast<float*>(pol1);
-        const uint8_t* p0 = data + base;
-        const uint8_t* p1 = data + base + st.pol;
-        const SizeType ts = st.time;
-        const SizeType ri = st.ri;
-        for (SizeType i = 0; i < m_nbin; ++i) {
-            d0[2 * i]       = decode8<Signed>(p0[i * ts]);
-            d0[(2 * i) + 1] = decode8<Signed>(p0[(i * ts) + ri]);
-            d1[2 * i]       = decode8<Signed>(p1[i * ts]);
-            d1[(2 * i) + 1] = decode8<Signed>(p1[(i * ts) + ri]);
-        }
-    }
-
-    template <SizeType PerByte>
-    void strided_lut(const uint8_t* __restrict__ data,
-                     SizeType base,
-                     const BasebandStrides& st,
-                     ComplexType* __restrict__ pol0,
-                     ComplexType* __restrict__ pol1) const noexcept {
-        const auto& v = m_table.value;
-        const auto at = [&](SizeType e) {
-            return v[data[e / PerByte]][e % PerByte];
-        };
-        for (SizeType i = 0; i < m_nbin; ++i) {
-            const SizeType e0 = base + (i * st.time);
-            const SizeType e1 = e0 + st.pol;
-            pol0[i]           = {at(e0), at(e0 + st.ri)};
-            pol1[i]           = {at(e1), at(e1 + st.ri)};
-        }
-    }
 };
 
 BasebandUnpackerCPU::BasebandUnpackerCPU(

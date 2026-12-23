@@ -79,21 +79,21 @@ if(DMT_ENABLE_COVERAGE)
   message(STATUS "Code coverage enabled.")
 endif()
 
+# Public version macros (DMT_VERSION_MAJOR/MINOR/PATCH)
+configure_file(
+  ${PROJECT_SOURCE_DIR}/cmake/dmt_version.hpp.in
+  ${PROJECT_BINARY_DIR}/generated/include/dmt/common/version.hpp
+  @ONLY
+)
+
 # Set include directories
 target_include_directories(
   ${DMT_LIBRARY_NAME}
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/>
+         $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated/include/>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )
-
-# CUDA headers are needed by the library's own GPU sources only.
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-    target_include_directories(${DMT_LIBRARY_NAME} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl")
-  endif()
-  target_include_directories(${DMT_LIBRARY_NAME} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-endif()
 
 # Header-only internal deps (not part of the installed export set, so even a
 # static dmt does not ask consumers for these targets).

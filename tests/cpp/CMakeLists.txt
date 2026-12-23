@@ -117,12 +117,6 @@ function(dmt_configure_test_target target_name include_lib)
     )
   endif()
   target_compile_definitions(${target_name} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-  if(DMT_GPU_BACKEND STREQUAL "CUDA")
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0")
-      target_include_directories(${target_name} PRIVATE "${CUDAToolkit_INCLUDE_DIRS}/cccl")
-    endif()
-    target_include_directories(${target_name} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-  endif()
   # DMT_COMPILE_OPTIONS (the CPM fmt) before Catch2, so a system fmt installed
   # next to Catch2 cannot shadow it (see bench/CMakeLists.txt).
   target_link_libraries(
@@ -197,12 +191,26 @@ function(dmt_register_catch_tests target_name)
     catch_discover_tests(
       ${target_name}
       TEST_SPEC
-      "[gpu]"
+      "[gpu]~[oom]"
       TEST_PREFIX
       "${_dmt_gpu_name}:"
       PROPERTIES
       LABELS
       "gpu"
+      ENVIRONMENT
+      "OMP_NUM_THREADS=1"
+    )
+    catch_discover_tests(
+      ${target_name}
+      TEST_SPEC
+      "[gpu][oom]"
+      TEST_PREFIX
+      "${_dmt_gpu_name}:"
+      PROPERTIES
+      LABELS
+      "gpu"
+      RUN_SERIAL
+      TRUE
       ENVIRONMENT
       "OMP_NUM_THREADS=1"
     )

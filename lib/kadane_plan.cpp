@@ -1,8 +1,6 @@
 #include "dmt/kadane_plan.hpp"
 
 #include <algorithm>
-#include <bit>
-#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -20,7 +18,7 @@ namespace dmt::kadane {
 
 namespace {
 
-constexpr float kDeadThreshFloor = 1.0e35F;
+constexpr float kDeadThreshFloor = std::numeric_limits<float>::max();
 
 bool is_dead_row(std::span<const float> row_thr) noexcept {
     if (row_thr.empty()) {
@@ -174,7 +172,8 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
                                std::span<const double> integer_mean_lut,
                                std::span<const uint64_t> integer_thresh_lut,
                                bool enable_int32_gate,
-                               uint64_t max_int_sample)
+                               uint64_t max_int_sample,
+                               int nthreads)
     : use_trapezoid(use_trapezoid_in),
       widths(widths_in.begin(), widths_in.end()) {
     validate_gate_widths(widths_in);
@@ -330,25 +329,34 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
     bias.assign(num_buckets * row_stride, 0.0F);
     cut.assign(num_buckets * row_stride, std::numeric_limits<float>::max());
 
-    for (const SizeType r : active_rows) {
-        const auto row_thr =
-            raw_thresh_lut.subspan(r * num_filters, num_filters);
-        for (SizeType k = 0; k < num_buckets; ++k) {
-            const auto& bkt = buckets[k];
-            hull.reset(bkt.f_hi - bkt.f_lo);
-            for (uint32_t f = bkt.f_lo; f < bkt.f_hi; ++f) {
-                hull.push(static_cast<double>(tilde_w[f]),
-                          static_cast<double>(row_thr[f]) * thr_scale[f]);
+    const int omp_threads = std::max(1, nthreads);
+#pragma omp parallel num_threads(                                              \
+        omp_threads) if (omp_threads > 1 && active_rows.size() >= 1024)
+    {
+        decltype(hull) local_hull;
+#pragma omp for schedule(static)
+        for (SizeType ai = 0; ai < active_rows.size(); ++ai) {
+            const SizeType r = active_rows[ai];
+            const auto row_thr =
+                raw_thresh_lut.subspan(r * num_filters, num_filters);
+            for (SizeType k = 0; k < num_buckets; ++k) {
+                const auto& bkt = buckets[k];
+                local_hull.reset(bkt.f_hi - bkt.f_lo);
+                for (uint32_t f = bkt.f_lo; f < bkt.f_hi; ++f) {
+                    local_hull.push(static_cast<double>(tilde_w[f]),
+                                    static_cast<double>(row_thr[f]) *
+                                        thr_scale[f]);
+                }
+                const double b_opt = local_hull.solve().bias;
+                float b_f32        = static_cast<float>(b_opt);
+                if (!utils::is_finite_bits(b_f32) || b_f32 <= 0.0F) {
+                    b_f32 = std::numeric_limits<float>::min();
+                }
+                bias[(k * row_stride) + r] = b_f32;
+                cut[(k * row_stride) + r]  = compute_bucket_cut_hd_f32(
+                    bkt, widths.data(), num_filters, use_trapezoid, b_f32,
+                    [&](SizeType f) { return row_thr[f]; });
             }
-            const double b_opt = hull.solve().bias;
-            float b_f32        = static_cast<float>(b_opt);
-            if (!utils::is_finite_bits(b_f32) || b_f32 <= 0.0F) {
-                b_f32 = std::numeric_limits<float>::min();
-            }
-            bias[(k * row_stride) + r] = b_f32;
-            cut[(k * row_stride) + r]  = compute_bucket_cut_hd_f32(
-                bkt, widths.data(), num_filters, use_trapezoid, b_f32,
-                [&](SizeType f) { return row_thr[f]; });
         }
     }
 
@@ -589,10 +597,11 @@ make_kadane_gate_plan(std::span<const uint32_t> widths,
                       std::span<const double> integer_mean_lut,
                       std::span<const uint64_t> integer_thresh_lut,
                       bool enable_int32_gate,
-                      uint64_t max_int_sample) {
+                      uint64_t max_int_sample,
+                      int nthreads) {
     return KadaneGatePlan(widths, use_trapezoid, n_rows, raw_thresh_lut,
                           integer_mean_lut, integer_thresh_lut,
-                          enable_int32_gate, max_int_sample);
+                          enable_int32_gate, max_int_sample, nthreads);
 }
 
 } // namespace dmt::kadane
