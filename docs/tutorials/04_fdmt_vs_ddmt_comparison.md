@@ -16,8 +16,9 @@ kernelspec:
 `dmt` has two families of incoherent dedispersion:
 
 - **FDMT** builds the DM–time plane with a tree. It merges neighbouring
-  sub-bands level by level and reuses partial sums across DMs, so its cost
-  grows as $N_t N_f \log_2 N_f$, almost independent of the number of DMs.
+  sub-bands level by level and reuses partial sums across DMs. Its cost is
+  $O(2 N_t N_f + N_t N_{\Delta t} \log_2 N_f)$, where $N_{\Delta t}$ is the
+  maximum delay in samples: it grows with the delay range.
 - **DDMT** (direct dedispersion) shifts every channel by its own delay for
   every DM and adds them up. Its cost grows as $N_t N_f N_\text{DM}$. `SDMT`
   computes exactly the same sums faster by sharing sub-band partial sums
@@ -150,16 +151,9 @@ print(f"input {waterfall_u8.dtype} {waterfall_u8.shape} -> output {out_u8.dtype}
 
 FDMT takes the same layout through `execute(packed, nbits=...)`. Its tree stays in
 narrow integers where the value range allows, which makes 1-bit FDMT up to
-about 1.5× faster than float input on 8 CPU threads (see
+about 1.4× faster than float input on 8 CPU threads (see
 [Benchmarks](../benchmarks.md)).
 
 ## Which one to use
 
-:::{admonition} Takeaways
-:class: dmt-summary
-
-- **Many DMs** (hundreds or more): FDMT. It is much faster, and the gap grows
-  with the number of DMs.
-- **A handful of DMs**, for example re-checking candidates: DDMT or SDMT.
-- **Signal near Nyquist** in a periodicity search: FDMT-FFT or DDMT-FFT.
-:::
+See {ref}`Which engine <which-engine>`.

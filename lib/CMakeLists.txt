@@ -52,21 +52,10 @@ dmt_add_build_info(${DMT_LIBRARY_NAME})
 # The backend macros are private: they only select which engines the facades
 # can build. The installed headers are identical in every build; callers ask
 # dmt::available_backends() at run time. The tests reuse the same list.
+# DMT_GPU_BACKEND is CUDA, HIP or empty: DMT_ENABLE_CUDA or DMT_ENABLE_HIP.
 set(DMT_BACKEND_DEFINITIONS "")
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  list(
-    APPEND
-    DMT_BACKEND_DEFINITIONS
-    DMT_ENABLE_CUDA
-    DMT_ENABLE_GPU
-  )
-elseif(DMT_GPU_BACKEND STREQUAL "HIP")
-  list(
-    APPEND
-    DMT_BACKEND_DEFINITIONS
-    DMT_ENABLE_HIP
-    DMT_ENABLE_GPU
-  )
+if(DMT_GPU_BACKEND)
+  set(DMT_BACKEND_DEFINITIONS DMT_ENABLE_${DMT_GPU_BACKEND} DMT_ENABLE_GPU)
 endif()
 set(DMT_BACKEND_DEFINITIONS
     ${DMT_BACKEND_DEFINITIONS}

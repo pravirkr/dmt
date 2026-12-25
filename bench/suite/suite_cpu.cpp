@@ -167,8 +167,7 @@ void bench_ddmt(benchmark::State& state, Point p, int nthreads) {
     set_ddmt_rate(state, plan, p);
 }
 
-/// DDMT-FFT (NUFFT) on the FDMT plan's DM grid (uniform, so the NUFFT
-/// applies), exact fractional delays.
+/// DDMT-FFT (NUFFT) on the FDMT plan's DM grid, exact fractional delays.
 void bench_ddmt_fft(benchmark::State& state, Point p, int nthreads) {
     PeakRss mem;
     mem.begin();

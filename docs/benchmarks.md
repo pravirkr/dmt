@@ -24,7 +24,9 @@ differently.
   (`generate_dm_grid`, `max_snr_loss = 0.05`, box smearing); the FDMT engines
   round it to integer delays and keep every trial.
 - **Reading the figures.** Colour is the engine. The grey line is real time
-  (the duration of one block); below it, or above 1×, keeps up.
+  (the duration of one block); below it, or above 1×, keeps up. The figures
+  show the conclusions; every measured point is in the JSON files
+  ([Reproducing](#reproducing)).
 
 :::{dropdown} Measurement details
 :icon: info
@@ -41,85 +43,83 @@ differently.
   timed blocks.
 - **Memory budget.** Every engine runs with a 10 GiB budget for the memory it
   owns (`max_memory_bytes`, the library default; the caller's input and
-  output are not counted) and picks its path or chunk to fit it. A point
-  whose engine would exceed it is skipped and listed under the tables, on
-  the CPU and the GPU alike.
+  output are not counted) and picks its path or chunk to fit it, on the CPU
+  and the GPU alike. Every point of the four presets fits.
 :::
 
 ## Key results
 
 ```{image} ../bench/results/plots/light/reference_rtf.png
 :class: only-light
-:alt: Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on three presets, on 8 CPU threads and on the GPU
+:alt: Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on 8 CPU threads and on the GPU
 ```
 ```{image} ../bench/results/plots/dark/reference_rtf.png
 :class: only-dark
-:alt: Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on three presets, on 8 CPU threads and on the GPU
+:alt: Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on 8 CPU threads and on the GPU
 ```
 
-- **Every engine keeps up** on both backends at the reference point, and all
-  points across the three presets (up to DM 5000 and 65 536 samples) fit
-  within the 10 GiB memory budget.
-- **FDMT leads on `meerkat_lband`** (4096 channels), where it is fastest on
-  both backends (296 ms / 68× real time on CPU; 48.1 ms / 417× on GPU), ahead
-  of FDMT-FFT (383 ms CPU, 51.6 ms GPU) and DDMT-FFT (420 ms CPU, 64.7 ms
-  GPU). Brute-force DDMT takes 23× FDMT's time on the CPU with 4096 channels,
-  6.5× with 1152 and 1.4× with 512. On `dsa_full` (10 752 channels), FDMT
-  leads on the CPU (429 ms against 605 ms for FDMT-FFT) while FDMT-FFT leads
-  on the GPU (67.7 ms against 78.5 ms for FDMT).
-- **With fewer channels the engines converge and trade places.** On
-  `cryopaf_lband` (1152 channels), FDMT (139 ms) and DDMT-FFT (143 ms) lead
-  on the CPU, while FDMT-FFT (18.6 ms) and DDMT-FFT (19.9 ms) lead on the GPU
-  ahead of FDMT (23.6 ms) and SDMT (23.8 ms). On `cryopaf_low` (512 channels),
-  long dispersion sweeps make every tree level large and memory-bound while
-  direct engines reuse each input window from cache: DDMT-FFT is fastest on
-  the CPU (all five within 2.7×) and SDMT/DDMT are fastest on the GPU (all
-  five within 2.6×).
+- **Every engine keeps up with real time** on both backends, up to DM 5000 and
+  65 536-sample blocks.
+- **Many channels favour the FDMT tree.** On `meerkat_lband` FDMT is the fastest
+  engine on both backends, and brute-force DDMT takes 23× as long on the CPU
+  and 7× on the GPU. On `dsa_full` FDMT leads on the CPU and FDMT-FFT on the
+  GPU.
+- **With few channels the order changes.** On `cryopaf_low` (512 channels)
+  DDMT-FFT is fastest on the CPU, and SDMT and DDMT on the GPU. Its long sweeps
+  make every FDMT tree level large, while direct engines reuse each input
+  window from cache. `cryopaf_lband` lies between the two.
 
-:::::{dropdown} Exact numbers (time per block, memory, input widths)
-:icon: table
+Peak memory at the same point, with the input and output blocks:
+
+```{image} ../bench/results/plots/light/reference_memory.png
+:class: only-light
+:alt: Peak memory of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on the CPU and on the GPU
+```
+```{image} ../bench/results/plots/dark/reference_memory.png
+:class: only-dark
+:alt: Peak memory of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on the CPU and on the GPU
+```
+
+DDMT and SDMT need the least memory on every preset. FDMT-FFT needs the most
+with many channels.
+
+## Time per block vs DM range
 
 ::::{tab-set}
 :::{tab-item} meerkat_lband
-:sync: meerkat
-
-```{include} ../bench/results/meerkat_lband/plots/summary.md
-:start-after: "<!-- results -->"
-:end-before: "**FDMTBoxcar**"
-```
-:::
-:::{tab-item} cryopaf_low
-:sync: cryopaf_low
-
-```{include} ../bench/results/cryopaf_low/plots/summary.md
-:start-after: "<!-- results -->"
-:end-before: "**FDMTBoxcar**"
-```
-:::
-:::{tab-item} cryopaf_lband
-:sync: lband
-
-```{include} ../bench/results/cryopaf_lband/plots/summary.md
-:start-after: "<!-- results -->"
-:end-before: "**FDMTBoxcar**"
-```
-:::
-::::
-:::::
-
-## Time per block vs number of DM trials
-
-::::{tab-set}
-:::{tab-item} meerkat_lband
-:sync: meerkat
+:sync: meerkat_lband
 
 ```{image} ../bench/results/meerkat_lband/plots/light/runtime_vs_ndms.png
 :class: only-light
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/meerkat_lband/plots/dark/runtime_vs_ndms.png
 :class: only-dark
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} dsa_full
+:sync: dsa_full
+
+```{image} ../bench/results/dsa_full/plots/light/runtime_vs_ndms.png
+:class: only-light
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/dsa_full/plots/dark/runtime_vs_ndms.png
+:class: only-dark
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} cryopaf_lband
+:sync: cryopaf_lband
+
+```{image} ../bench/results/cryopaf_lband/plots/light/runtime_vs_ndms.png
+:class: only-light
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/cryopaf_lband/plots/dark/runtime_vs_ndms.png
+:class: only-dark
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 :::{tab-item} cryopaf_low
@@ -127,48 +127,64 @@ differently.
 
 ```{image} ../bench/results/cryopaf_low/plots/light/runtime_vs_ndms.png
 :class: only-light
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/cryopaf_low/plots/dark/runtime_vs_ndms.png
 :class: only-dark
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
-```
-:::
-:::{tab-item} cryopaf_lband
-:sync: lband
-
-```{image} ../bench/results/cryopaf_lband/plots/light/runtime_vs_ndms.png
-:class: only-light
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
-```
-```{image} ../bench/results/cryopaf_lband/plots/dark/runtime_vs_ndms.png
-:class: only-dark
-:alt: Time per 32K-sample block against the number of DM trials, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per 32K-sample block against the maximum DM, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 ::::
 
-- **FDMT** follows the tree's row count, which grows with the maximum delay
-  as well as the trial count.
-- **DDMT** is linear in the trial count. **SDMT** shares partial sums within
-  subbands: most on dense grids; on the GPU none where the grid gets sparse
-  (`cryopaf_low` above DM 1000), where it runs the DDMT kernel.
-- **The Fourier-domain engines** are dominated by their FFTs and grow slowly
-  with the trial count. DDMT-FFT wins where there are many trials per channel.
+- **FDMT** follows the maximum delay as well as the trial count, so its time
+  grows faster than the number of trials. FDMT-FFT does too, except on
+  `dsa_full`.
+- **DDMT** on the GPU is close to linear in the trial count (up to 1.3× more per
+  trial on `cryopaf_low`). On the CPU a trial costs 1.2–2.4× more at DM 5000
+  than at DM 250.
+- **SDMT** shares partial sums within subbands, which helps most on dense
+  grids. On the GPU it runs the DDMT kernel where the grid gets sparse
+  (`cryopaf_low` above DM 1000).
+- **DDMT-FFT** is the fastest CPU engine where few channels meet a long sweep:
+  `cryopaf_low` from DM 1000 and `cryopaf_lband` at DM 5000.
 
 ## Time per block vs block length
 
 ::::{tab-set}
 :::{tab-item} meerkat_lband
-:sync: meerkat
+:sync: meerkat_lband
 
 ```{image} ../bench/results/meerkat_lband/plots/light/runtime_vs_nsamps.png
 :class: only-light
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/meerkat_lband/plots/dark/runtime_vs_nsamps.png
 :class: only-dark
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} dsa_full
+:sync: dsa_full
+
+```{image} ../bench/results/dsa_full/plots/light/runtime_vs_nsamps.png
+:class: only-light
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/dsa_full/plots/dark/runtime_vs_nsamps.png
+:class: only-dark
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} cryopaf_lband
+:sync: cryopaf_lband
+
+```{image} ../bench/results/cryopaf_lband/plots/light/runtime_vs_nsamps.png
+:class: only-light
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/cryopaf_lband/plots/dark/runtime_vs_nsamps.png
+:class: only-dark
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 :::{tab-item} cryopaf_low
@@ -176,31 +192,17 @@ differently.
 
 ```{image} ../bench/results/cryopaf_low/plots/light/runtime_vs_nsamps.png
 :class: only-light
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/cryopaf_low/plots/dark/runtime_vs_nsamps.png
 :class: only-dark
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
-```
-:::
-:::{tab-item} cryopaf_lband
-:sync: lband
-
-```{image} ../bench/results/cryopaf_lband/plots/light/runtime_vs_nsamps.png
-:class: only-light
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
-```
-```{image} ../bench/results/cryopaf_lband/plots/dark/runtime_vs_nsamps.png
-:class: only-dark
-:alt: Time per block against block length for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+:alt: Time per block against block length, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 ::::
 
-- **FDMT** is linear in the block length (within 2%; 13% more per sample at
-  8192 on `cryopaf_lband`, CPU), and **DDMT and SDMT** stay within 8% on the
-  CPU and 20% on the GPU: their distance to real time stays nearly constant,
-  so choose the block for latency.
+- **FDMT, DDMT and SDMT** are close to linear in the block length, so their
+  distance to real time stays nearly constant: choose the block for latency.
 - **The Fourier-domain engines** get cheaper per sample with longer blocks,
   which amortise the overlap (the dispersion sweep).
 
@@ -208,15 +210,39 @@ differently.
 
 ::::{tab-set}
 :::{tab-item} meerkat_lband
-:sync: meerkat
+:sync: meerkat_lband
 
 ```{image} ../bench/results/meerkat_lband/plots/light/throughput_nbits.png
 :class: only-light
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/meerkat_lband/plots/dark/throughput_nbits.png
 :class: only-dark
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} dsa_full
+:sync: dsa_full
+
+```{image} ../bench/results/dsa_full/plots/light/throughput_nbits.png
+:class: only-light
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/dsa_full/plots/dark/throughput_nbits.png
+:class: only-dark
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+:::
+:::{tab-item} cryopaf_lband
+:sync: cryopaf_lband
+
+```{image} ../bench/results/cryopaf_lband/plots/light/throughput_nbits.png
+:class: only-light
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
+```
+```{image} ../bench/results/cryopaf_lband/plots/dark/throughput_nbits.png
+:class: only-dark
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 :::{tab-item} cryopaf_low
@@ -224,87 +250,45 @@ differently.
 
 ```{image} ../bench/results/cryopaf_low/plots/light/throughput_nbits.png
 :class: only-light
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 ```{image} ../bench/results/cryopaf_low/plots/dark/throughput_nbits.png
 :class: only-dark
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
-```
-:::
-:::{tab-item} cryopaf_lband
-:sync: lband
-
-```{image} ../bench/results/cryopaf_lband/plots/light/throughput_nbits.png
-:class: only-light
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
-```
-```{image} ../bench/results/cryopaf_lband/plots/dark/throughput_nbits.png
-:class: only-dark
-:alt: Real-time factor against input sample width for FDMT, DDMT, SDMT, FDMT-FFT and DDMT-FFT
+:alt: Real-time factor against input sample width, for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT
 ```
 :::
 ::::
 
-- **FDMT on packed 1–4-bit input** runs its early tree levels in narrow
-  integer lanes, 1.2–1.4× faster than float32 on 8 CPU threads (1.17–1.44×;
-  1.00–1.01× on `dsa_full`) and 1.3–1.5× faster on the GPU (1.30–1.49×)
-  across the L-band and low-band presets.
-- **16-bit** input is within a few per cent of float32 for FDMT (0.97–1.02×
-  across both backends) and 0.94–1.28× for DDMT and SDMT.
-- **DDMT and SDMT on low-bit input** use bit-parallel and narrow integer
-  kernels: 1–4-bit input accelerates DDMT by 2.6–8.9× on the CPU and 1.5–11×
-  on the GPU (SDMT by 2.6–3.0× on the CPU and 1.5–5.9× on the GPU), making
-  1-bit GPU DDMT and SDMT the fastest engines on all three presets. **The
-  Fourier-domain engines** transform complex floats whatever the input, so
-  their curves are flat.
+- **FDMT** runs its early tree levels in narrow integer lanes on 1–4-bit input:
+  1.2–1.4× faster than float32 on the CPU and 1.3–1.5× on the GPU. `dsa_full`
+  gains nothing on the CPU and up to 1.8× on the GPU. 16-bit input runs at about
+  float32 speed.
+- **DDMT and SDMT** use bit-parallel and narrow integer kernels and gain most:
+  1-bit DDMT is 6–9× faster than float32 on the CPU and 6–12× on the GPU. On
+  1-bit input they are the fastest GPU engines on every preset except
+  `dsa_full`.
+- **The Fourier-domain engines** transform floats whatever the input, so their
+  curves are flat.
 
 ## Operation count
 
-::::{tab-set}
-:::{tab-item} meerkat_lband
-:sync: meerkat
-
 ```{image} ../bench/results/meerkat_lband/plots/light/ops_theory.png
 :class: only-light
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
+:alt: Operations per output sample against the maximum DM and against channels, for FDMT, FDMT-FFT and DDMT on meerkat_lband
 ```
 ```{image} ../bench/results/meerkat_lband/plots/dark/ops_theory.png
 :class: only-dark
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
+:alt: Operations per output sample against the maximum DM and against channels, for FDMT, FDMT-FFT and DDMT on meerkat_lband
 ```
-:::
-:::{tab-item} cryopaf_low
-:sync: cryopaf_low
-
-```{image} ../bench/results/cryopaf_low/plots/light/ops_theory.png
-:class: only-light
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
-```
-```{image} ../bench/results/cryopaf_low/plots/dark/ops_theory.png
-:class: only-dark
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
-```
-:::
-:::{tab-item} cryopaf_lband
-:sync: lband
-
-```{image} ../bench/results/cryopaf_lband/plots/light/ops_theory.png
-:class: only-light
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
-```
-```{image} ../bench/results/cryopaf_lband/plots/dark/ops_theory.png
-:class: only-dark
-:alt: Operations per output sample against DM trials and against channels, for FDMT, FDMT-FFT and DDMT
-```
-:::
-::::
 
 Additions per output sample, summed over all DM trials: `nchans × ndm` for
 DDMT, the plan's exact count for FDMT (`FDMTPlan.total_operations`), and a
 flop model for FDMT-FFT (channel and row FFTs plus one complex multiply-add
 per tree node and bin). SDMT's count depends on the grid and is not drawn.
 
-FDMT's advantage grows with both channels and trials. Less of it shows in
+FDMT's advantage grows with the number of channels: at the reference point DDMT
+needs 6.9× as many operations with 512 channels (`cryopaf_low`) and 150× with
+4096 (`meerkat_lband`). Less of it shows in
 wall-clock time: each FDMT operation is a memory access, while brute force
 is compute-bound and reuses its input from cache.
 
@@ -326,84 +310,63 @@ exceeds the 10 GiB budget).
 :alt: Real-time factor of the Parkes UWL depth-4 search against time resolution, GPU and 8 CPU threads, uint8 and float32
 ```
 
-- **The GPU keeps up at the native 64 µs on 8-bit input** (1.72× real time,
-  8.88 GiB peak device memory). Float32 fits the budget only at 512-sample
-  chunks and runs at 0.55× real time.
-- **From 256 µs on, each halving of the resolution is 3.0–4.1× cheaper on
-  the GPU and 2.7–4.2× on the CPU.** From 256 µs, 8 CPU threads keep up
-  (4.2–5.0×). At high DM the bottom channels are smeared far beyond 256 µs
-  anyway, so a real-time system can search at 256–512 µs and keep the 64 µs
-  data around triggers.
-- **On the CPU, 64 µs** is for offline processing (0.44× uint8, 0.10×
-  float32). From 512 µs on, 8-bit and float32 run at comparable speed on the
-  CPU (0.88–0.94×).
-
-:::{dropdown} Exact numbers
-:icon: table
-
-```{include} ../bench/results/parkes_uwl/plots/summary.md
-```
-:::
+- **The GPU keeps up at the native 64 µs on 8-bit input** (1.7× real time).
+  Float32 fits the budget only with 512-sample chunks and runs at 0.55×.
+- **From 256 µs on, 8 CPU threads keep up** too. At high DM the bottom channels
+  are smeared far beyond 256 µs anyway, so a real-time system can search at
+  256–512 µs and keep the 64 µs data around triggers.
+- **On the CPU, 64 µs** is for offline processing. From 512 µs on, 8-bit and
+  float32 input run at similar speed.
 
 ## Coherent hybrid search (CohFDMT)
 
 CohFDMT searches baseband voltages, so it has its own configuration: one GUPPI
 node (64 × 2.93 MHz at 1.31–1.50 GHz, int8), t_p = 10 µs, DM 50–60 pc cm⁻³.
-Each sweep passes through that point and varies one of the target
-resolution, input width, DM range or block length. The real-time factor
-counts one stride per block (excluding the overlap).
+Each panel passes through that point and varies one parameter. The real-time
+factor counts one stride per block (excluding the overlap).
 
 ```{image} ../bench/results/cfdmt/plots/light/cfdmt_rtf.png
 :class: only-light
-:alt: CohFDMT real-time factor against t_p, input bits, DM range width and block length
+:alt: CohFDMT real-time factor against target resolution, DM range width and block length, on the GPU and on 8 CPU threads
 ```
 ```{image} ../bench/results/cfdmt/plots/dark/cfdmt_rtf.png
 :class: only-dark
-:alt: CohFDMT real-time factor against t_p, input bits, DM range width and block length
+:alt: CohFDMT real-time factor against target resolution, DM range width and block length, on the GPU and on 8 CPU threads
 ```
 
 At L-band a DM range of a few tens of pc cm⁻³ needs a single coherent trial,
 and on the GPU the forward transform shared by all trials is the largest
-stage. Each extra
-coarse trial for a wider range adds its own inverse transforms and one fine
-FDMT.
+stage. Each extra coarse trial for a wider range adds its own inverse
+transforms and one fine FDMT. 2-bit and 4-bit input run at the speed of 8-bit
+on the GPU and about 15–20% slower on the CPU.
 
-:::{dropdown} Exact numbers (CohFDMT reference point)
-:icon: table
+### High-DM baseband search (GBT 820 MHz)
 
-```{include} ../bench/results/cfdmt/plots/cfdmt_summary.md
+A synthetic GUPPI band (96 × 2.93 MHz, 661–942 MHz, int8, noise only) searched
+from DM 500 up to 520, 505 or 502 with boxcars to 128 samples
+(`run_suite.py --suite cfdmt_boxcar`).
+
+```{image} ../bench/results/cfdmt_boxcar/plots/light/cfdmt_boxcar.png
+:class: only-light
+:alt: Real-time factor and engine memory of the baseband search against time resolution, for one and two stages and three DM ranges, on the GPU and on 8 CPU threads
 ```
-:::
-
-### GUPPI 820 MHz baseband search matrix
-
-The `cfdmt_boxcar` suite (`run_suite.py --suite cfdmt_boxcar`) measures the
-end-to-end baseband building blocks on synthetic noise in the layout of a
-stitched GBT 820 MHz GUPPI band (96 × 2.93 MHz, 660.84–942.09 MHz, int8 FTPRI
-descending + lower sideband, DM 500 + ΔDM, `dt_step = 1`, `max_boxcar = 128`,
-10 GiB budget). The noise gives no candidates above the threshold:
-
-- **Single-stage skewed `CohFDMTBoxcar`** runs at 7.0–24.7× real time on the
-  GPU at 21.8 µs (`n_p = 64`), 5.1–20.8× at 10.9 µs (`n_p = 32`), 2.2–15.2× at
-  5.5 µs (`n_p = 16`), and 2.2–4.8× at 2.7 µs (`n_p = 8`, ΔDM = 2–5), all in
-  1.4–1.6 GiB of engine memory on the fused kernel. Eight CPU threads run above
-  real time at 21.8 µs and 10.9 µs for ΔDM ≤ 5 (1.4–1.9× RT) and at 5.5 µs for
-  ΔDM = 2 (1.27× RT).
-- **Two-stage `BasebandDechirp(500)` + `CohFDMTBoxcar(0, ΔDM)`** avoids the
-  long channel FFT at high DM for `n_p <= 4`: at 1.37 µs (`n_p = 4`), it is
-  4.0–4.6× faster than single-stage (1.75× real time at ΔDM = 2) with 3.5–10×
-  less engine memory (0.54–1.53 GiB vs 5.34–5.35 GiB; peak device memory
-  1.8–4.4× lower), and stays on the fused GPU kernel down to 0.68 µs (`n_p = 2`).
-- **`BasebandFilterbank`** produces diagnostic and RFI views of a 179 ms raw
-  block in 1.4–3.9 ms on the GPU (46–127× real time, < 1 MiB fused workspace)
-  and 31–41 ms on 8 CPU threads (4.4–5.7× real time).
-
-:::{dropdown} Exact numbers (GUPPI 820 MHz matrix)
-:icon: table
-
-```{include} ../bench/results/cfdmt_boxcar/plots/cfdmt_boxcar_summary.md
+```{image} ../bench/results/cfdmt_boxcar/plots/dark/cfdmt_boxcar.png
+:class: only-dark
+:alt: Real-time factor and engine memory of the baseband search against time resolution, for one and two stages and three DM ranges, on the GPU and on 8 CPU threads
 ```
-:::
+
+- **One stage** is `CohFDMTBoxcar` with `skewed_input`. **Two stages** first
+  remove DM 500 with `BasebandDechirp`, then search the remaining range.
+- **On the GPU, one stage** is faster at 5.5 µs and coarser. At 1.4 µs it needs
+  very long channel FFTs: two stages are 4–4.6× faster there and need 3.5–10×
+  less engine memory.
+- **Eight CPU threads** keep up at 10.9 µs and coarser for DM ranges up to 5, and
+  at 5.5 µs for a range of 2.
+- **`BasebandFilterbank`** makes a spectrogram of a 179 ms block in 1.4–3.9 ms
+  on the GPU and 31–41 ms on 8 CPU threads.
+
+The one-stage search was not run at 0.7 µs, and the CPU only down to 5.5 µs
+(one stage) and 2.7 µs (two stages).
 
 ## Reproducing
 

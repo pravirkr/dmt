@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, BinaryIO
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Sequence
 
 CARD = 80
 DIRECTIO_ALIGN = 512
@@ -80,10 +80,6 @@ class Block:
     @property
     def npol(self) -> int:
         return 2 if int(self.header.get("NPOL", "4")) >= 2 else 1
-
-    @property
-    def nbits(self) -> int:
-        return int(self.header["NBITS"])
 
     @property
     def blocsize(self) -> int:
@@ -195,6 +191,11 @@ class Scan:
         return self.blocks[0].tbin
 
     @property
+    def header(self) -> dict[str, str]:
+        """Header of the first block."""
+        return self.blocks[0].header
+
+    @property
     def start(self) -> int:
         """First sample of the first block."""
         return self._starts[0]
@@ -228,22 +229,9 @@ class Scan:
         Returns int8 (len(chans), n, npol, 2). Raises if the span leaves the
         scan or crosses a gap.
         """
-        return self.read_spans(chans, [start] * len(chans), n)
-
-    def read_spans(
-        self, chans: Sequence[int], starts: Sequence[int], n: int
-    ) -> np.ndarray:
-        """Read samples [starts[i], starts[i] + n) of channel chans[i].
-
-        Each channel has its own start (skewed reads). Returns int8
-        (len(chans), n, npol, 2).
-        """
-        if len(chans) != len(starts):
-            msg = "chans and starts differ in length"
-            raise ValueError(msg)
         out = np.empty((len(chans), n, self.npol, 2), dtype=np.int8)
-        for i, (c, s) in enumerate(zip(chans, starts, strict=True)):
-            self._copy(c, s, n, out[i])
+        for i, c in enumerate(chans):
+            self._copy(c, start, n, out[i])
         return out
 
     def _copy(self, chan: int, start: int, n: int, dst: np.ndarray) -> None:
@@ -262,10 +250,6 @@ class Scan:
             data = self.blocks[ib].data()
             dst[done : done + take] = data[chan, s - b0 : s - b0 + take]
             done += take
-
-    def iter_blocks(self) -> Iterator[tuple[Block, np.ndarray]]:
-        for b in self.blocks:
-            yield b, b.data()
 
 
 class BankPair:
@@ -299,32 +283,23 @@ class BankPair:
     def nchan(self) -> int:
         return len(self.chans[0]) + len(self.chans[1])
 
+    @property
+    def ntime(self) -> int:
+        return self.banks[0].ntime
+
+    @property
+    def tbin(self) -> float:
+        return self.banks[0].tbin
+
+    @property
+    def header(self) -> dict[str, str]:
+        """Header of the first bank's first block."""
+        return self.banks[0].header
+
     def freqs(self) -> np.ndarray:
         return np.concatenate(
             [s.freqs()[c] for s, c in zip(self.banks, self.chans, strict=True)]
         )
-
-    def read_spans(self, starts: Sequence[int], n: int) -> np.ndarray:
-        """Per merged channel i, samples [starts[i], starts[i] + n).
-
-        Returns int8 (nchan, n, npol, 2).
-        """
-        if len(starts) != self.nchan:
-            msg = f"need {self.nchan} starts, got {len(starts)}"
-            raise ValueError(msg)
-        if min(starts) < self.start or max(starts) + n > self.stop:
-            msg = f"spans leave the common range [{self.start}, {self.stop})"
-            raise ValueError(msg)
-        n0 = len(self.chans[0])
-        return np.concatenate(
-            [
-                self.banks[0].read_spans(self.chans[0], starts[:n0], n),
-                self.banks[1].read_spans(self.chans[1], starts[n0:], n),
-            ]
-        )
-
-    def read(self, start: int, n: int) -> np.ndarray:
-        return self.read_spans([start] * self.nchan, n)
 
 
 def main() -> None:

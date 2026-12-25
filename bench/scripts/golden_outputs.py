@@ -204,25 +204,11 @@ def _beam_state(out: dict, backend: str, rng: np.random.Generator) -> None:
                 res = eng.execute_batch(wf, states=states)
             for r in res:
                 parts.append(r.candidates)
-                counts.append(
-                    (
-                        r.emitted_count,
-                        r.total_detected,
-                        r.dropped_global,
-                        r.dropped_per_dm,
-                    )
-                )
+                counts.append(_counts(r))
         for st in states:
             r = eng.drain(st)
             parts.append(r.candidates)
-            counts.append(
-                (
-                    r.emitted_count,
-                    r.total_detected,
-                    r.dropped_global,
-                    r.dropped_per_dm,
-                )
-            )
+            counts.append(_counts(r))
         _store_candidates(out, f"beam_state/fdmt_boxcar/{tag}", parts, counts)
 
 
@@ -263,6 +249,25 @@ _CAND_ORDER = (
 )
 
 
+def _counts(result: dmtlib.BoxcarResult) -> tuple[int, int, int, int]:
+    """Return (emitted, detected, dropped global, dropped per DM) of one call."""
+    return (
+        result.emitted_count,
+        result.total_detected,
+        result.dropped_global,
+        result.dropped_per_dm,
+    )
+
+
+def _config(kind: str, *args: float, **kw: object) -> dmtlib.BoxcarConfig:
+    """Build a BoxcarConfig for float input, or for uint8 codes (`kind` "u8")."""
+    cfg = dmtlib.BoxcarConfig(*args, **kw)
+    if kind == "u8":
+        cfg.input_nbits = 8
+        cfg.input_mean = 2.0
+    return cfg
+
+
 def _store_candidates(out: dict, key: str, parts: list, counts: list) -> None:
     """Store a candidate stream field by field, in a fixed order.
 
@@ -284,14 +289,7 @@ def _run_search(search: dmtlib.FDMTBoxcar, blocks: list[np.ndarray], end: str) -
         else:
             result = search.execute(block)
         parts.append(result.candidates)
-        counts.append(
-            (
-                result.emitted_count,
-                result.total_detected,
-                result.dropped_global,
-                result.dropped_per_dm,
-            )
-        )
+        counts.append(_counts(result))
     return parts, counts
 
 
@@ -331,7 +329,8 @@ def _fdmt_boxcar(out: dict, backend: str) -> None:
         )
         tag = f"w{max_boxcar}_s{wtsp}/d{depth}/{mode}/t{int(trap)}/b{nbeams}/{end}"
         for kind in ("float", "u8"):
-            cfg = dmtlib.BoxcarConfig(
+            cfg = _config(
+                kind,
                 max_boxcar,
                 wtsp=wtsp,
                 detect_thresh=4.0,
@@ -340,9 +339,6 @@ def _fdmt_boxcar(out: dict, backend: str) -> None:
                 max_cands_per_dm=0,
                 use_trapezoid=trap,
             )
-            if kind == "u8":
-                cfg.input_nbits = 8
-                cfg.input_mean = 2.0
             search = dmtlib.FDMTBoxcar(
                 plan, cfg, nbeams=nbeams, chunk_nsamps=128, backend=backend
             )
@@ -413,7 +409,8 @@ def _boxcar_features(out: dict, backend: str) -> None:  # noqa: PLR0915
     plan = dmtlib.FDMTPlan(F_MIN, F_MAX, nchans, nsamps, TSAMP, 96, subband_depth=1)
     for name, screen in screens.items():
         for kind in ("float", "u8"):
-            cfg = dmtlib.BoxcarConfig(
+            cfg = _config(
+                kind,
                 32,
                 wtsp=1.0,
                 detect_thresh=4.0,
@@ -422,9 +419,6 @@ def _boxcar_features(out: dict, backend: str) -> None:  # noqa: PLR0915
                 max_cands_per_dm=0,
                 screen_mode=screen,
             )
-            if kind == "u8":
-                cfg.input_nbits = 8
-                cfg.input_mean = 2.0
             search = dmtlib.FDMTBoxcar(plan, cfg, chunk_nsamps=128, backend=backend)
             parts, counts = _run_search(
                 search, u8_blocks if kind == "u8" else blocks, "drain"
@@ -453,24 +447,23 @@ def _boxcar_features(out: dict, backend: str) -> None:  # noqa: PLR0915
     # A box wider than 4096 samples (few widths): long blocks, a wide burst.
     # On the L40 (~100 KB of shared memory per block) the GPU runs it on the
     # device-memory ring.
-    for width, long_n in ((5000, 6144),):
-        wide = rng.integers(0, 5, size=(nchans, 2 * long_n)).astype(np.int32)
-        wide[:, long_n // 2 : long_n // 2 + width] += 1
-        wide_f = (wide - 2).astype(np.float32)
-        plan = dmtlib.FDMTPlan(F_MIN, F_MAX, nchans, long_n, TSAMP, 96)
-        cfg = dmtlib.BoxcarConfig(
-            width, wtsp=4.0, detect_thresh=5.0, noise_sigma=sigma, peak_mode=pw
-        )
-        search = dmtlib.FDMTBoxcar(plan, cfg, backend=backend)
-        wide_blocks = [
-            np.ascontiguousarray(wide_f[:, k * long_n : (k + 1) * long_n])
-            for k in range(2)
-        ]
-        parts, counts = _run_search(search, wide_blocks, "drain")
-        _store_candidates(out, f"boxcar_x/wide{width}", parts, counts)
-        out[f"boxcar_x/wide{width}/widths"] = np.asarray(
-            search.search_plans[0].widths, dtype=np.int64
-        )
+    width, long_n = 5000, 6144
+    wide = rng.integers(0, 5, size=(nchans, 2 * long_n)).astype(np.int32)
+    wide[:, long_n // 2 : long_n // 2 + width] += 1
+    wide_f = (wide - 2).astype(np.float32)
+    plan = dmtlib.FDMTPlan(F_MIN, F_MAX, nchans, long_n, TSAMP, 96)
+    cfg = dmtlib.BoxcarConfig(
+        width, wtsp=4.0, detect_thresh=5.0, noise_sigma=sigma, peak_mode=pw
+    )
+    search = dmtlib.FDMTBoxcar(plan, cfg, backend=backend)
+    wide_blocks = [
+        np.ascontiguousarray(wide_f[:, k * long_n : (k + 1) * long_n]) for k in range(2)
+    ]
+    parts, counts = _run_search(search, wide_blocks, "drain")
+    _store_candidates(out, f"boxcar_x/wide{width}", parts, counts)
+    out[f"boxcar_x/wide{width}/widths"] = np.asarray(
+        search.search_plans[0].widths, dtype=np.int64
+    )
 
     # chan_dm: level-0 boxes for coherently dedispersed channels.
     plan = dmtlib.FDMTPlan(
@@ -480,12 +473,9 @@ def _boxcar_features(out: dict, backend: str) -> None:  # noqa: PLR0915
     out["boxcar_x/chan_dm/fdmt/block0"] = f.execute(blocks[0])
     out["boxcar_x/chan_dm/fdmt/block1"] = f.execute(blocks[1])
     for kind in ("float", "u8"):
-        cfg = dmtlib.BoxcarConfig(
-            17, wtsp=1.5, detect_thresh=4.0, noise_sigma=sigma, peak_mode=pw
+        cfg = _config(
+            kind, 17, wtsp=1.5, detect_thresh=4.0, noise_sigma=sigma, peak_mode=pw
         )
-        if kind == "u8":
-            cfg.input_nbits = 8
-            cfg.input_mean = 2.0
         search = dmtlib.FDMTBoxcar(plan, cfg, chunk_nsamps=128, backend=backend)
         parts, counts = _run_search(
             search, u8_blocks if kind == "u8" else blocks, "drain"
@@ -701,10 +691,7 @@ def _baseband(out: dict, backend: str) -> None:
         out,
         "baseband/cfdmt_boxcar/masked_tail",
         [r0.candidates, r1.candidates],
-        [
-            (r0.emitted_count, r0.total_detected, r0.dropped_global, r0.dropped_per_dm),
-            (r1.emitted_count, r1.total_detected, r1.dropped_global, r1.dropped_per_dm),
-        ],
+        [_counts(r0), _counts(r1)],
     )
 
     # BasebandDechirp: standard and mirrored multi-group.

@@ -51,8 +51,8 @@ fdmt = dmtlib.FDMT(f_min, f_max, nchans, nsamps, tsamp,
 After a cold start the first `fdmt.startup_samples` outputs are partial sums
 (see [streaming](streaming_and_history.md)). On real data, which has a nonzero
 mean, they form a ramp that grows with DM. In tutorial 7 a mean of 1 per
-sample put several thousand times the white level into bins 1–4. Dropping
-them once per observation removes it. DDMT withholds these samples itself.
+sample put hundreds to thousands of times the white level into bins 1–4.
+Dropping them once per observation removes it. DDMT withholds these samples itself.
 
 ## Time zero of each engine
 
@@ -92,7 +92,8 @@ headers.
 Channel timing errors become phase errors at high Fourier frequency, so
 engines keep different amounts of signal there. `bench/scripts/tone_recovery.py`
 injects smeared sinusoids (1024 channels, 400–800 MHz, 1 ms sampling) and
-plots each engine's S/N as a fraction of a perfectly aligned sum:
+plots each engine's S/N in the power spectrum as a fraction of that of a
+perfectly aligned sum:
 
 ```{image} ../_static/periodicity/light/tone_recovery.png
 :class: only-light
@@ -103,15 +104,19 @@ plots each engine's S/N as a fraction of a perfectly aligned sum:
 :alt: Recovered S/N of smeared sinusoids against Fourier frequency at DM 50 and DM 200, for DDMT, FDMT, FDMT with box smearing, FDMT-FFT and DDMT-FFT
 ```
 
-- **Below ~0.1 cycles per sample** all engines agree within a few per cent.
+- **Below about 0.03 cycles per sample** all engines agree within 5%. At
+  DM 200 the tree engines without box smearing already lose about 15% at 0.06.
+- **DDMT-FFT** keeps the most at DM 50, nearly everything up to Nyquist. At
+  DM 200, where the channels themselves are smeared, **FDMT-FFT** keeps the
+  most from about 0.25. Use one of them for millisecond pulsars or high DM;
+  FDMT-FFT is much faster with many DMs.
 - **Integer FDMT** falls behind DDMT toward Nyquist: its per-merge rounding
   scatters channel phases more than DDMT's single rounding.
-- **DDMT-FFT and FDMT-FFT keep the most** at high frequency. Use one of them
-  for millisecond pulsars or high DM; FDMT-FFT is much faster with many DMs.
-- **Box-smeared FDMT**, with its noise spectrum divided out, is competitive up
-  to about a quarter of the sampling rate and falls off fastest above it.
+- **Box-smeared FDMT**, with its noise spectrum divided out, keeps the most at
+  DM 200 up to about 0.2 and falls off fastest above it.
 
-No engine recovers what the channel smearing itself has removed.
+No engine recovers what the channel smearing itself has removed. For other
+kinds of search see {ref}`which engine <which-engine>`.
 
 ```{seealso}
 {doc}`Tutorial 7 <../tutorials/07_fdmt_noise_statistics>` and

@@ -25,7 +25,7 @@ Why FDMT noise varies with DM, how to get the exact sigma of every trial, and wh
 :link: quirks_and_gotchas
 :link-type: doc
 
-Output lengths per mode, output buffers, stepper rules, array layout, logging.
+Output lengths per mode, output buffers, the memory budget, stepper rules, time references, logging.
 :::
 
 :::{grid-item-card} Periodicity searches
@@ -35,11 +35,11 @@ Output lengths per mode, output buffers, stepper rules, array layout, logging.
 White output, the cold start, each engine's time reference, `dmtlib.dedisperse`, and which engine keeps signal at high spin frequencies.
 :::
 
-:::{grid-item-card} Multi-beam batching
+:::{grid-item-card} Multi-beam searches
 :link: multibeam
 :link-type: doc
 
-Several beams through one plan, on CPU and GPU.
+Several beams per call, or hundreds of beams through one engine.
 :::
 
 :::{grid-item-card} Fourier-domain variants
@@ -53,7 +53,7 @@ FDMT-FFT and DDMT-FFT, fractional delays, NUFFT options and FFT settings.
 :link: direct_dedispersion
 :link-type: doc
 
-Exact brute-force and subband-shared kernels, bit-sliced 1/2-bit execution, lazy plans, and memory budgets.
+Exact delay-and-sum on any DM grid, and when to use it.
 :::
 
 ::::

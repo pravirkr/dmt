@@ -60,7 +60,9 @@ INK_D, ACCENT_D, MUTED_D = "#EDF0F4", "#7196FF", "#8A94A3"
 TILE_L, TILE_D = "#FFFFFF", "#0E1117"
 
 # Mark geometry, in a box 100 units tall with the centre stroke at x=0.
-REACH = 32  # sideways swing of each sweep, top to bottom
+# Sideways swing of each sweep, top to bottom. Above about 38 the gap between a
+# sweep tip and the centre stroke falls below 1.5 px in a 16 px favicon.
+REACH = 32
 STROKE = 13.5
 NU_LO = 0.25  # lowest frequency as a fraction of the highest; sets the kick
 

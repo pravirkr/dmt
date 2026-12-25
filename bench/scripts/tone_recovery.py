@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -135,17 +136,14 @@ def plot(outdir: Path, dms: list[float], **kwargs: float) -> None:
     Each panel is one DM; each line is an engine's S/N as a fraction of the
     ideal, perfectly aligned sum.
     """
-    import matplotlib as mpl  # noqa: PLC0415 - plotting is optional
-
-    mpl.use("Agg")
-    import matplotlib.pyplot as plt  # noqa: PLC0415
+    import matplotlib.pyplot as plt  # noqa: PLC0415 - plotting is optional
 
     sys.path.insert(0, str(Path(__file__).parent))
-    from plot_suite import THEMES, style  # noqa: PLC0415
+    from plot_suite import save_themed  # noqa: PLC0415
 
     data = {dm: recovery(dm=dm, freqs=PLOT_FREQS, **kwargs) for dm in dms}
-    for name, theme in THEMES.items():
-        style(theme)
+
+    def make(theme: dict[str, Any]) -> dict[str, Any]:
         fig, axes = plt.subplots(
             1, len(dms), figsize=(4.6 * len(dms), 3.9), sharey=True, squeeze=False
         )
@@ -168,7 +166,7 @@ def plot(outdir: Path, dms: list[float], **kwargs: float) -> None:
             ax.set_xlabel("Fourier frequency (cycles per sample)")
             ax.set_yscale("log")
             ax.set_xlim(0, 0.5)
-        axes[0][0].set_ylabel("S/N / ideal aligned sum")
+        axes[0][0].set_ylabel("power S/N / ideal sum")
         handles, labels = axes[0][0].get_legend_handles_labels()
         fig.legend(
             handles,
@@ -177,18 +175,10 @@ def plot(outdir: Path, dms: list[float], **kwargs: float) -> None:
             ncols=len(labels),
             bbox_to_anchor=(0.5, -0.04),
         )
-        fig.suptitle("Recovered power of a smeared sinusoid", fontweight="bold")
         fig.tight_layout(rect=(0, 0.06, 1, 1))
-        out = outdir / name
-        out.mkdir(parents=True, exist_ok=True)
-        fig.savefig(
-            out / "tone_recovery.png",
-            dpi=150,
-            facecolor=theme["surface"],
-            bbox_inches="tight",
-        )
-        plt.close(fig)
-    print(f"wrote tone_recovery.png x {len(THEMES)} themes to {outdir}")
+        return {"tone_recovery": fig}
+
+    save_themed(outdir, make)
 
 
 def main() -> None:

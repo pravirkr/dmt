@@ -160,11 +160,3 @@ exclude_lines = ['raise AssertionError', 'raise NotImplementedError']
 
 [tool.coverage.paths]
 source = ["src/dmtlib", "*/site-packages/dmtlib", "*/dmtlib"]
-
-[tool.gcovr]
-filter = ["lib/.*", "include/.*", "src/.*"]
-exclude = ["tests/.*", "build/_deps/.*", "bench/.*"]
-
-[tool.numpydoc_validation]
-checks = ["all", "GL01", "GL08", "EX01", "SA01", "ES01", "SS02", "SA04"]
-exclude = ['\.undocumented_method$', '\.__repr__$']

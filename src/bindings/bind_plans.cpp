@@ -497,8 +497,9 @@ void bind_plans(py::module_& mod) {
             :attr:`box_weights`) is rounded half up to ``f(L)`` fractional
             bits, the smallest ``f`` with ``3 * 4**f >= 50 * L``, and stored in
             units of ``2**-F``, ``F = f(L_max)``. The rounding noise is at most
-            2% of the box-mean noise for input with ``sigma >= 0.5`` LSB (S/N
-            loss <= 0.5%), and the integer tree (``int_tree``) stays narrow.
+            2% of the box-mean variance for input with ``sigma >= 0.5`` LSB
+            (S/N loss about 1% at worst), and the integer tree (``int_tree``)
+            stays narrow.
             Packed results are bit-identical with ``int_tree`` on and off, and
             within ``2**-(f + 1)`` per channel of float input with the same
             values. Float input (and FDMT-FFT) uses the exact dyadic mean.

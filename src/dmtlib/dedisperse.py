@@ -145,7 +145,7 @@ def dedisperse(
     dms : array_like
         Requested DM trials (pc cm^-3).
     engine : {'fdmt', 'fdmt_fft', 'ddmt', 'sdmt', 'ddmt_fft'}
-        Transform. ``'fdmt'`` is fastest; ``'fdmt_fft'`` (fractional tree
+        Transform. ``'fdmt'`` is the default; ``'fdmt_fft'`` (fractional tree
         delays) and ``'ddmt_fft'`` (exact fractional channel delays) keep
         more signal at high Fourier frequencies.
     f_ref : float, optional

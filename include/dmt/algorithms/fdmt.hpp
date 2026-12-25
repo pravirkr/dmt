@@ -203,10 +203,11 @@ public:
      * merge node that needs one keeps a small cross-block history slot (see
      *   FDMTCoord::hist_offset), so repeated calls to execute() (or the
      *   reset()/advance()/finalize() stepper) on consecutive, non-overlapping
-     *   blocks reproduce monolithic full-mode execution bit-exactly for
-     *   every trial, not just dt=0 -- an overlap-save scheme applied inside
-     *   the tree rather than to the raw input. Call reset_history() to
-     *   restart streaming from a cold state (e.g. for a new observation).
+     *   blocks reproduce monolithic full-mode execution for every trial (bit
+     *   for bit, except where fuse_levels says within float rounding) -- an
+     *   overlap-save scheme applied inside the tree rather than to the raw
+     *   input. Call reset_history() to restart streaming from a cold state
+     *   (e.g. for a new observation).
      * - "roll": Roll FDMT transform using rotation of the input waterfall.
      * (default: "valid").
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
@@ -320,7 +321,7 @@ public:
      * @brief Constructs an FDMT instance with a custom delay trial grid.
      *
      * @param dt_grid Explicit list of delay trials in samples (or pass DMs,
-     * e.g. from plans::generate_dm_grid(), to the plan).
+     * e.g. plans::generate_dm_grid() trials converted to float, to the plan).
      * @param f_min, f_max, nchans, nsamps, tsamp, use_box_smearing, mode,
      * exec, nbeams, fuse_levels, int_tree, chunk_nsamps, max_memory_bytes See
      * the first constructor.

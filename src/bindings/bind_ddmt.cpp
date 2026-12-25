@@ -268,6 +268,8 @@ void bind_ddmt(py::module_& mod) {
             at the end. Only the delay table changes; speed and history are
             the same.
 
+        Notes
+        -----
         NumPy (host) arrays work on every backend; a GPU backend pipelines
         the host transfers and blocks until the result is on the host. On a
         GPU backend the execute and history methods also take device arrays

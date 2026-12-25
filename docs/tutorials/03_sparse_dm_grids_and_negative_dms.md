@@ -53,12 +53,12 @@ You can pass your own non-uniform grid:
 The planner sorts the grid, removes duplicates, and maps it onto the tree.
 ```
 
-`dmtlib.generate_dm_grid` builds such a grid from a target S/N loss. This
-tutorial builds one by hand.
+`dmtlib.generate_dm_grid` builds such a grid from a target S/N loss.
 
 ```{code-cell} ipython3
 import numpy as np
 import matplotlib.pyplot as plt
+import dmtlib
 from dmtlib import FDMTPlan, FDMT
 
 f_min = 800.0    # Low-frequency band (high dispersion smearing)
@@ -79,9 +79,9 @@ plan_dense = FDMTPlan(
     dt_step=1,
 )
 
-# 2. Optimal sparse grid: geometric / quadratic spacing matching smearing width
-# Fine steps at low delay, geometrically expanding steps at high delay
-dt_sparse = np.unique(np.round(np.geomspace(1, 501, 120) - 1).astype(int))
+# 2. Sparse grid over the same DM range: at most 5% S/N loss between trials
+dm_max = plan_dense.dm_grid_final[-1]
+dms = dmtlib.generate_dm_grid(f_min, f_max, nchans, tsamp, 0.0, dm_max, max_snr_loss=0.05)
 
 plan_sparse = FDMTPlan(
     f_min=f_min,
@@ -89,28 +89,20 @@ plan_sparse = FDMTPlan(
     nchans=nchans,
     nsamps=nsamps,
     tsamp=tsamp,
-    dt_grid=dt_sparse,
+    dm_grid=dms,
 )
 
 print("Grid Comparison:")
 print(f"  Dense linear grid trials:  {len(plan_dense.dt_grid_final)}")
-print(f"  Sparse adaptive grid trials: {len(plan_sparse.dt_grid_final)}")
-print(f"  Reduction in output trials:  {len(plan_dense.dt_grid_final) / len(plan_sparse.dt_grid_final):.2f}x")
+print(f"  Sparse grid trials:        {len(plan_sparse.dt_grid_final)}")
+print(f"  Reduction in trials:       {len(plan_dense.dt_grid_final) / len(plan_sparse.dt_grid_final):.2f}x")
 ```
 
 ```{code-cell} ipython3
-# Compare tree memory consumption
-mem_dense_kb = plan_dense.container.memory_usage / 1024.0
-mem_sparse_kb = plan_sparse.container.memory_usage / 1024.0
-
-print(f"Plan buffer memory:")
-print(f"  Dense plan:  {mem_dense_kb:.1f} KB")
-print(f"  Sparse plan: {mem_sparse_kb:.1f} KB ({(1.0 - mem_sparse_kb / mem_dense_kb) * 100:.1f}% reduction)")
-
 # Plot trial spacing comparison
 plt.figure(figsize=(10, 4))
 plt.plot(plan_dense.dt_grid_final, label="Dense linear trials", color="#94a3b8", lw=1.5)
-plt.plot(plan_sparse.dt_grid_final, label="Sparse adaptive trials", color="#2563eb", lw=2)
+plt.plot(plan_sparse.dt_grid_final, label="Sparse trials (5% S/N loss)", color="#2563eb", lw=2)
 plt.title("Delay Trial Distribution Comparison", fontsize=13)
 plt.xlabel("Trial Index", fontsize=11)
 plt.ylabel("Delay (samples)", fontsize=11)
@@ -215,8 +207,9 @@ plt.show()
 
 - Intra-channel smearing grows linearly with DM, so at high DM fine uniform
   steps give heavily overlapping trials.
-- Pass `dt_grid` or `dm_grid` for a non-uniform grid; the planner sorts it,
-  removes duplicates and maps it onto the tree.
+- `dmtlib.generate_dm_grid` spaces the trials for a target S/N loss. Pass its
+  result, or any grid of your own, as `dm_grid` (or delays as `dt_grid`); the
+  planner sorts it, removes duplicates and maps it onto the tree.
 - `dt_min < 0` or negative `dm_grid` values search negative delays, a control
   against swept RFI.
 :::

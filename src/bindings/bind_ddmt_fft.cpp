@@ -173,6 +173,8 @@ void bind_ddmt_fft(py::module_& mod) {
         backend, device, f_ref
             Keyword-only, as for :class:`DDMT`.
 
+        Notes
+        -----
         On a GPU backend :meth:`execute` and the history methods also take
         device arrays without a copy, asynchronously on ``stream``, as for
         :class:`DDMT`.

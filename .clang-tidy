@@ -106,4 +106,3 @@ CheckOptions:
   readability-identifier-naming.StructCase: "CamelCase"
   readability-identifier-naming.TemplateParameterCase: "CamelCase"
   readability-simplify-boolean-expr.SimplifyDeMorgan: false
-  readability-trailing-comma.SingleLineCommaPolicy: Ignore

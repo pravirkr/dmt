@@ -7,7 +7,6 @@ import ctypes
 import ctypes.util
 import pickle
 
-import dmtlib
 import numpy as np
 import pytest
 

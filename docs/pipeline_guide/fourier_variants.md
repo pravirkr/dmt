@@ -14,8 +14,8 @@ smears narrow pulses by up to half a sample per channel.
 | Stepper / level views | yes | no |
 
 Both take float32 and packed 1–16-bit input (channel- or time-major), a kill
-mask, and `save_history` / `load_history`, on the CPU and CUDA/HIP (same
-results to float rounding). Each follows its time-domain counterpart's
+mask, and `save_history` / `load_history`, on the CPU and GPU (CUDA/HIP; CPU
+and CUDA agree to float rounding). Each follows its time-domain counterpart's
 conventions: DM constant, native time resolution, `plan.f_ref` (`f_min` by
 default; `DDMTFFT` also takes `f_max`), and for `DDMTFFT` channel-centre
 delays and `plan.time_offset` (see [periodicity](periodicity.md)).
@@ -30,7 +30,9 @@ state = fdmt.save_history()                     # same layout on every backend
 
 **When to use them:** float waterfalls, and searches where fractional delays
 matter (narrow pulses, high Fourier frequencies). Packed input only saves
-reading bytes; the transforms run on complex floats either way.
+reading bytes; the transforms run on complex floats either way. For speed
+against the other engines see the [benchmarks](../benchmarks.md), and for a
+choice by science case see {ref}`which engine <which-engine>`.
 
 ## Look-ahead, latency and startup
 
@@ -50,20 +52,9 @@ per-sample noise.
   are the stream's. A tail longer than `nsamps - 64` leaves its last samples
   past that block: run it, zero padded, through `execute()` and end with
   `execute_tail()` of a zero block and `n_tail + 64 - nsamps`.
-- **Memory.** `max_memory_bytes` (default 10 GiB; `0` means unlimited) bounds
-  working memory across `FDMTFFT`, `FDMTFFTBoxcar` and `DDMTFFT`, raising
-  `MemoryBudgetError` if even the minimum floor cannot fit. Use
-  `estimate_memory()` and `estimate_minimum_memory()` to inspect planned
-  usage and `selected_path` before allocating. On the CPU, `FDMTFFT` and
-  `FDMTFFTBoxcar` shorten the overlap-save segments first, and cap DM batches
-  and tree threads only if that is not enough. On a GPU they first cap DM
-  batches, bin slabs and FFT strip width, then try shorter segments at full
-  width, and combine both only as a last step. `DDMTFFT` slabs channels in the
-  time domain and caps NUFFT sub-runs before shortening segments, keeping
-  commercial 6–10 GiB GPUs and CPU hosts within budget.
-  Packed `DDMTFFT` and `FDMTFFTBoxcar` keep compact 8/16-bit circular history
-  rings (`uint8_t` for ≤ 8-bit, `uint16_t` for 16-bit). The `FDMTFFT` stepper's
-  state is allocated on its first use, outside the budget.
+- **Memory.** Over the {ref}`budget <memory-budget>` the engines use shorter
+  overlap-save segments or process channels and DMs in parts, which is slower.
+  The stepper's state is allocated on first use, outside the budget.
 - **Box smearing.** `FDMTFFT` uses the FDMT's dyadic box-mean weights
   ({ref}`box means <box-mean>`) but never rounds the means, for packed input
   too.
@@ -77,11 +68,8 @@ After a cold start, drop or mask the first `startup_samples` outputs of
 
 Every call transforms the block plus its context (the overlap history for
 `FDMTFFT`, `get_max_delay() + guard` for `DDMTFFT`). Short blocks waste most
-of each FFT on context:
-
-| block / context | 0.5 | 1 | 4 | 8 |
-| :--- | ---: | ---: | ---: | ---: |
-| useful output | 33% | 50% | 80% | 89% |
+of each FFT on context: with a block $r$ times the context, the useful share is
+$r / (1 + r)$, so 80% at $r = 4$.
 
 `get_suggested_nsamps()` (Python `suggested_nsamps`) gives an FFT-friendly
 block length that keeps at least 80%. Debug logging warns below 60%.
@@ -186,10 +174,3 @@ idempotent). `FDMTFFT` in valid and full mode transforms long blocks in
 overlap-save segments sized by a portable radix-weighted cost model, so
 memory stays bounded and the result is the same linear convolution.
 :::
-
-## Performance
-
-On the CPU, `DDMTFFT` with the NUFFT is the fastest engine at high DM on
-bands of about 1000 channels or fewer (with 4096 channels and more, `FDMT`
-leads), and `FDMTFFT` costs up to about twice FDMT. On the GPU both stay
-within a small factor of FDMT. See the [benchmarks](../benchmarks.md).

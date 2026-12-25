@@ -30,14 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import guppi_raw
 import numpy as np
 
 import dmtlib
-
-try:
-    from . import guppi_raw
-except ImportError:
-    import guppi_raw  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -419,33 +415,21 @@ def _bank_meta(
     bank: guppi_raw.BankPair | guppi_raw.Scan, chans: Sequence[int] | None
 ) -> _BankMeta:
     if isinstance(bank, guppi_raw.BankPair):
-        freqs = bank.freqs()
-        hdr = bank.banks[0].blocks[0].header
-        chan_bw = float(hdr["CHAN_BW"])
-        return _BankMeta(
-            f_center=float(0.5 * (freqs[0] + freqs[-1])),
-            bw_sub=abs(chan_bw),
-            nsub=bank.nchan,
-            tbin=bank.banks[0].tbin,
-            raw_ntime=bank.banks[0].ntime,
-            descending=chan_bw < 0.0,
-            base_sample=bank.start,
-            total_raw_blocks=(bank.stop - bank.start) // bank.banks[0].ntime,
-            sel_chans=None,
-        )
-    sel = list(range(bank.nchan)) if chans is None else list(chans)
-    freqs = bank.freqs()[sel]
-    chan_bw = float(bank.blocks[0].header["CHAN_BW"])
+        freqs, sel_chans = bank.freqs(), None
+    else:
+        sel_chans = list(range(bank.nchan)) if chans is None else list(chans)
+        freqs = bank.freqs()[sel_chans]
+    chan_bw = float(bank.header["CHAN_BW"])
     return _BankMeta(
         f_center=float(0.5 * (freqs[0] + freqs[-1])),
         bw_sub=abs(chan_bw),
-        nsub=len(sel),
+        nsub=len(freqs),
         tbin=bank.tbin,
         raw_ntime=bank.ntime,
         descending=chan_bw < 0.0,
         base_sample=bank.start,
         total_raw_blocks=(bank.stop - bank.start) // bank.ntime,
-        sel_chans=sel,
+        sel_chans=sel_chans,
     )
 
 

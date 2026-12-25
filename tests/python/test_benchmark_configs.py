@@ -54,7 +54,7 @@ def test_reference_point_joins_every_sweep(
     tmp_path: Path, plot_suite: ModuleType
 ) -> None:
     # The suite measures the reference point once ("ref"); the plotter draws
-    # it in each sweep, and lists a skipped point once.
+    # it in each sweep, and names a skipped point once.
     machine = tmp_path / "machine"
     machine.mkdir()
     point = "nsamps:32768/dmmax:2000/nbits:32/real_time"
@@ -73,5 +73,4 @@ def test_reference_point_joins_every_sweep(
     fdmt = [r for r in results if r.algo == "FDMT"]
     assert sorted(r.sweep for r in fdmt) == ["nbits", "ndms", "nsamps"]
     assert all(r.time == 2 for r in fdmt)
-    skipped = [line for line in plot_suite._skipped_list(results) if "DDMT" in line]
-    assert len(skipped) == 1
+    assert plot_suite.skipped_note(results).count("DDMT") == 1

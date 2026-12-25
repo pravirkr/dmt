@@ -31,17 +31,16 @@
 // - transform: FDMT alone, writing the DM-time plane (the floor to beat);
 // - separate: FDMT to the plane, then the boxcar scorer over the
 //   materialised root (full band only);
-// - fused: FDMTBoxcar, float32 or uint8 input, at subband depth 0 and the
-//   preset's depth;
+// - fused: FDMTBoxcar at subband depths 0..max, float32, 8-bit and 4-bit;
 // - fft_transform / fft_fused: FDMT-FFT (fractional delays) to the plane,
 //   and FDMTFFTBoxcar searching its segments (not on parkes_uwl, where
-//   FDMT-FFT needs ~485 GiB).
-// transform and separate are reference rows of the summary table. Widths
-// follow the 100 ms rule, max_boxcar = floor(0.1 s / tsamp), at the preset's
-// spacings (wtsp_sweep()). Input is Gaussian noise at threshold 6.
-// parkes_uwl adds the real-time sweep (BM_fdmt_boxcar_rt, suite_common.hpp):
-// depth 4 at 64, 256, 512 and 1024 us on 2.097 s blocks; its 64 us point is
-// the preset-depth fused point, so that one is not registered again here.
+//   plain float32 FDMT-FFT exceeds the 10 GiB budget).
+// transform and separate are reference points. Widths follow the 100 ms rule,
+// max_boxcar = floor(0.1 s / tsamp), at the preset's spacings (wtsp_sweep()).
+// Input is Gaussian noise at threshold 6. parkes_uwl adds the real-time sweep
+// (BM_fdmt_boxcar_rt, suite_common.hpp): depth 4 at 64, 256, 512 and 1024 us
+// on 2.097 s blocks; its 64 us point is the preset-depth fused point, so that
+// one is not registered again here.
 namespace dmt::bench_suite {
 namespace {
 
@@ -469,7 +468,7 @@ void bench_rt(benchmark::State& state,
             ->UseManualTime()
             ->Unit(benchmark::kMillisecond);
     };
-    // FDMT-FFT on parkes_uwl needs ~485 GiB: those points would always skip.
+    // parkes_uwl: plain float32 FDMT-FFT exceeds the 10 GiB budget.
     const bool fft = !rt_sweep_enabled();
     reg(fmt::format("BM_fdmt_boxcar_cuda/{}/transform", cfg),
         [](benchmark::State& s) { bench_transform(s); });

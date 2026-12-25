@@ -28,36 +28,22 @@ function(dmt_add_build_info target)
     ${DMT_CXX_CONFIG_FLAGS_${build_type_uc}}
   )
   set(dmt_bi_compiler "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
-  set(dmt_bi_cxx_flags "${cxx_flags}")
-  set(dmt_bi_build_type "${CMAKE_BUILD_TYPE}")
-  if(DMT_GPU_BACKEND STREQUAL "CUDA")
-    set(archs "${CMAKE_CUDA_ARCHITECTURES}")
-    if(archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
-      set(archs "native: ${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+  if(DMT_GPU_BACKEND)
+    set(gpu_version "${hip_VERSION}")
+    set(archs "${CMAKE_${DMT_GPU_BACKEND}_ARCHITECTURES}")
+    if(DMT_GPU_BACKEND STREQUAL "CUDA")
+      set(gpu_version "${CMAKE_CUDA_COMPILER_VERSION}")
+      if(archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        set(archs "native: ${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+      endif()
     endif()
     _dmt_join_flags(
-      _gpu_flags
-      "${CMAKE_CUDA_FLAGS}"
-      "${CMAKE_CUDA_FLAGS_${build_type_uc}}"
+      gpu_flags
+      "${CMAKE_${DMT_GPU_BACKEND}_FLAGS}"
+      "${CMAKE_${DMT_GPU_BACKEND}_FLAGS_${build_type_uc}}"
       ${DMT_GPU_CONFIG_FLAGS_${build_type_uc}}
     )
-    if(_gpu_flags)
-      set(dmt_bi_gpu "CUDA ${CMAKE_CUDA_COMPILER_VERSION} (${archs}; ${_gpu_flags})")
-    else()
-      set(dmt_bi_gpu "CUDA ${CMAKE_CUDA_COMPILER_VERSION} (${archs})")
-    endif()
-  elseif(DMT_GPU_BACKEND STREQUAL "HIP")
-    _dmt_join_flags(
-      _gpu_flags
-      "${CMAKE_HIP_FLAGS}"
-      "${CMAKE_HIP_FLAGS_${build_type_uc}}"
-      ${DMT_GPU_CONFIG_FLAGS_${build_type_uc}}
-    )
-    if(_gpu_flags)
-      set(dmt_bi_gpu "HIP ${hip_VERSION} (${CMAKE_HIP_ARCHITECTURES}; ${_gpu_flags})")
-    else()
-      set(dmt_bi_gpu "HIP ${hip_VERSION} (${CMAKE_HIP_ARCHITECTURES})")
-    endif()
+    set(dmt_bi_gpu "${DMT_GPU_BACKEND} ${gpu_version} (${archs}; ${gpu_flags})")
   else()
     set(dmt_bi_gpu "none")
   endif()

@@ -43,7 +43,7 @@ repos:
       - id: cmake-lint
         additional_dependencies: [pyyaml]
         args: [--config-files=.cmake-format.yaml]
-        exclude: cmake/(CPM|FindFFTW)\.cmake$
+        exclude: cmake/CPM\.cmake$
 
   # The toolchain floor (GCC 11, nvcc 12.2 with libstdc++ 11/12) has no
   # <format>: format strings with fmt::format.

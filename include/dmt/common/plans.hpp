@@ -173,8 +173,9 @@ struct FDMTComplexity {
  * N_{\text{subband}} \to \frac{N_{\text{subband}}}{2} \to \dots \to 1
  * @f]
  * reducing computational complexity from brute-force @f$ O(N_{\text{chans}}
- * \cdot N_{\text{samps}} \cdot N_{\text{DM}}) @f$ to @f$ O(N_{\text{chans}}
- * \cdot N_{\text{samps}} \log_2 N_{\text{chans}}) @f$.
+ * \cdot N_{\text{samps}} \cdot N_{\text{DM}}) @f$ to @f$ O(2 N_{\text{samps}}
+ * N_{\text{chans}} + N_{\text{samps}} N_{\Delta t} \log_2 N_{\text{chans}})
+ * @f$, where @f$ N_{\Delta t} @f$ is the maximum delay in samples.
  */
 class FDMTPlan {
 public:
@@ -245,7 +246,7 @@ public:
      * @param nsamps Number of time samples per block.
      * @param tsamp Sampling interval in seconds.
      * @param dt_grid Explicit list of delay trials in samples (the DM-grid
-     * constructor takes generate_dm_grid() trials).
+     * constructor takes generate_dm_grid() trials, converted to float).
      * @param mode Transform mode: "valid", "full", or "roll".
      * @param subband_depth Subband search depth (see the first constructor).
      * @param chan_dm Coherent dedispersion DM (see the first constructor).

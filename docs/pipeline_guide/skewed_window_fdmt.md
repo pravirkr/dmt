@@ -1,16 +1,11 @@
 # Streaming FDMT on skewed windows
 
-A valid-mode FDMT that keeps no per-merge tree history above level 4:
-`lib/dmt/fdmt_skew.hpp` (`FDMTSkewCpu`, `compute_skew_windows`), tested
-by `tests/cpp/fdmt_skew_cpu_t.cpp` and
-measured by `bench/fdmt_skew_cpu_b.cpp`, `bench/fdmt_skew_mem_b.cpp` and
-the `parkes_uwl` boxcar suite. Both `FDMT` and `FDMTBoxcar` automatically
-select this path on the CPU (and its device counterpart in
-`lib/dmt/fdmt_direct.hpp` / `lib/cuda/fdmt_direct.cuh` on CUDA) when the
+The skewed-window path runs a valid-mode FDMT without its tree history, for
+wide bands at fine time resolution. `FDMT` and `FDMTBoxcar` select it when the
 tree path does not fit the memory budget (`max_memory_bytes`, 10 GiB by
-default; `parkes_uwl`) and, on the CPU, first for packed `FDMTBoxcar`
-input (see below), and it supports the subband search
-(`subband_depth > 0`) as well as the full band.
+default), as on `parkes_uwl`, and on the CPU also first for packed
+`FDMTBoxcar` input ([below](#memory-budget-and-chunk-length)). It supports the
+subband search (`subband_depth > 0`) as well as the full band.
 
 ## The problem
 
@@ -18,13 +13,11 @@ The streaming tree ([streaming and history](streaming_and_history.md))
 keeps, at every merge, the last `delay` samples of its head input, so the
 tree history is the sum of all merge delays (`plan.tree_history_size`). On a
 dense delay grid that grows as $0.755\,\Delta t_{\max}^2$ floats, and on
-piecewise grids as trials $\times \Delta t_{\max}$ (e.g. 9.4 GiB on an
-earlier Levin `parkes_uwl` grid with $\Delta t_{\max} = 253\,891$, 4749
-trials, and even larger on the current 12 002-trial `parkes_uwl` preset with
-$\Delta t_{\max} = 253\,706$, doubled on a GPU). The chunk state (two levels of `rows × chunk` floats) is 2.0 GiB at
-chunk 1024 and 8.0 GiB at 4096 (CPU, 8 threads; `FDMT.estimate_memory`).
-The standard streaming tree therefore does not fit a 10 GiB budget on
-`parkes_uwl` at any chunk length.
+piecewise grids as trials $\times \Delta t_{\max}$. On `parkes_uwl`
+(12 002 trials, $\Delta t_{\max} \approx 254\,000$) it is 17.9 GiB, and
+twice that on a GPU, so the tree does not fit a 10 GiB budget at any chunk
+length. The chunk state (two levels of `rows × chunk` floats) adds 2.0 GiB at
+chunk 1024 and 7.9 GiB at 4096 (CPU, 8 threads; `FDMT.estimate_memory`).
 
 ## The idea
 
@@ -45,13 +38,12 @@ last `spread` over. The per-row rings replace the per-merge histories.
 
 A row's spread is set by how many trials read it. A level-0 row (one
 channel at one box length) is read by every trial, so its spread is about
-$\Delta t_{\max}$; a row at level 4 and above is read by a narrow DM range
-and its spread is tiny (tables below). The two cannot be mixed: a level-4
-row evaluated in the past needs its children in the past. So levels 0–3 are
-never materialised. A level-4 row is the sum of its 16 leaves (channel, box
-length, accumulated delay; the tables of `fdmt_direct.hpp`, which the CUDA
-direct path also uses), each read as a difference of the channel's running
-sum.
+$\Delta t_{\max}$. The spread roughly halves with every level up the tree, so
+from level 4 on it is on average small against a chunk. Low and high levels
+cannot be mixed: a level-4 row evaluated in the past needs its children in the
+past. So levels 0–3 are never materialised. A level-4 row is the sum of its 16
+leaves (channel, box length, accumulated delay), each read as a difference of
+the channel's running sum.
 
 The *leaf level* $K$ at which rows are read from the raw ring need not be
 4. Below the fusion level $F$ every row is computed on a *local* window
@@ -85,8 +77,8 @@ too:
    `state_b_`). On `parkes_uwl` the widest full-band level drops from
    240 636 rows (level 4) to 28 284 rows (level 9), an $8.5\times$ reduction
    in full-band state memory.
-3. **Subband batching and target-ring `DirectTopD` on CUDA.** On the GPU,
-   `fdmt_direct.hpp` evaluates level $K$ on skewed windows directly from the
+3. **Subband batching and target-ring `DirectTopD` on CUDA.** The GPU
+   evaluates level $K$ on skewed windows directly from the
    sliding running-sum window, merges levels $K+1 \dots k_{\text{top}}$ one
    coordinate-weighted subband batch at a time (up to 24 batches) in a shared
    ping-pong workspace using compact per-row causal rings, and reads level
@@ -100,51 +92,18 @@ conversion.
 The merges above are the tree's additions with the tree's operand order.
 So for packed input and for float input holding integers (a filterbank),
 while the level-4 row values stay below $2^{24}$ on the plan's scale (true
-for 8-bit data on all four presets) and every level-0 box sum below
+for 8-bit data on all five presets) and every level-0 box sum below
 $2^{31}$, the output is bit-identical to the streaming tree engine for any
-chunk length and any switch level; the unit test checks this on the
-`cryopaf_lband` and `meerkat_lband` geometry over three consecutive blocks,
-float and packed, with and without box smearing, at levels 3, 4 and 5,
-at leaf levels 1 and 2 below fusion from level 4, and with uneven chunks, and the hidden `[.skew_preset]` case on the full
-presets (DM 0–2000, 32 768-sample blocks). Non-integer float input is summed
+chunk length and any switch level. Non-integer float input is summed
 in double running sums on the CPU (float on the GPU) and agrees within float
 rounding (measured: within $1.5 \times 10^{-7}$ of the output scale on the
 `cryopaf_lband` and `meerkat_lband` geometry).
-
-## Window spreads
-
-Largest and mean spread per level, in samples, for an earlier Levin grid
-(DM 0–2000):
-
-| level | `cryopaf_lband` (Δt 8877) | `meerkat_lband` (Δt 13 876) | `parkes_uwl` (Δt 253 891) |
-| ---: | ---: | ---: | ---: |
-| 1 | 2325 / 557 | 6134 / 1188 | 127 501 / 3397 |
-| 2 | 1333 / 292 | 3114 / 634 | 49 906 / 1695 |
-| 3 | 743 / 149 | 1610 / 328 | 30 103 / 837 |
-| 4 | 332 / 74 | 870 / 166 | 11 302 / 425 |
-| 5 | 168 / 36 | 514 / 83 | 6451 / 230 |
-| 6 | 86 / 17 | 278 / 41 | 3641 / 132 |
-| 8 | 23 / 2.5 | 66 / 8.9 | 909 / 43 |
-| 10 | 2 / 0.0 | 10 / 1.4 | 166 / 8.6 |
-| 12 | – | 0 | 0 |
-
-Summed over levels 4 to the root, the overlap a chunk would recompute (or,
-here, copies in and out of the rings) relative to the rows' chunk work:
-
-| chunk | `cryopaf_lband` | `meerkat_lband` | `parkes_uwl` |
-| ---: | ---: | ---: | ---: |
-| 1024 | 2.2% | 4.4% | 19.8% |
-| 4096 | 0.6% | 1.1% | 5.0% |
-
-(at level 3: 1.0% / 1.9% / 8.4% at chunk 4096; at level 5: 0.3% / 0.6% /
-3.0%).
 
 ## Subband search
 
 A subband search reads rows below the root: at depth $d$ every row of
 levels $\text{root} - d \dots \text{root} - 1$, tree and staggered, also
-the delays the full-band grid never reads. `compute_skew_windows(plan,
-level, d)` (`lib/dmt/fdmt_skew_windows.hpp`) gives each such row a window
+the delays the full-band grid never reads. Each such row gets a window
 and a fixed **lag**: at the chunk whose root samples are $[T, T + n)$, the
 row is emitted for stream samples $[T - \text{lag}, T - \text{lag} + n)$,
 a slice of its own window $[T - s_{hi}, T + n - s_{lo})$.
@@ -188,10 +147,6 @@ depend on the padding it pushes through).
   default 10 GiB budget, the depth-4 search at 64 µs on `parkes_uwl` runs at
   chunk 512 for float32 input and chunk 2048 for 8-bit input (boxcar suite).
 
-Both are tested against the tree path (`tests/cpp/fdmt_skew_cpu_t.cpp`,
-`[skew][boxcar]`): identical candidates and S/N at depths 1, 3 and 5,
-float and packed, CPU and GPU.
-
 ## Memory budget and chunk length
 
 `FDMT` and `FDMTBoxcar` choose their path and chunk within
@@ -216,8 +171,7 @@ float and packed, CPU and GPU.
   packed blocks, which is slower on them than $K = 2$.
 - **GPU:** by building engines (deferred: sized, not allocated) and
   measuring them. A subband search (`FDMTBoxcar`, `subband_depth > 0`)
-  takes the first that fits of (`detail::gpu_search_list`,
-  `lib/dmt/gpu_search_list.hpp`): direct at the plan's 96 MiB cache-target
+  takes the first that fits of: direct at the plan's 96 MiB cache-target
   chunk when it has one; direct from chunk 4096 down to `max_boxcar / 8` (at
   least 256); skewed from 4096 down to 256; shorter direct chunks. This is
   a simple rule, not an optimum: a budget that just fits a short direct
@@ -232,33 +186,7 @@ float and packed, CPU and GPU.
 - **FDMTBoxcar** gives the FDMT the budget minus its own carry, peak,
   candidate and threshold buffers, and halves an automatic chunk again if
   the measured total is still over.
-
-```text
-  FDMT / FDMTBoxcar (mode="valid", max_memory_bytes)
-     │
-     ├── Tree path (default when state + tree history fit budget)
-     │     ├── GPU: cache-target chunk -> narrow u8/u16 tree intermediates
-     │     │        + direct low levels (DirectFloat2 / u32) + direct top
-     │     └── CPU: fused time-tiled tree + SIMD/SWAR sub-byte unpack
-     │
-     └── Skewed-window path (fallback when tree exceeds budget, or packed
-                             CPU when chunk >= 2048)
-           ├── Raw channel ring (narrow u8/u16 for packed; DirectFloat2/f32)
-           ├── Per-batch tight SMEM / per-subband cpass (GPU)
-           │   or smooth fused levels up to 8 with hugepage rings (CPU)
-           └── Zero-copy kill mask via set_search_keep (nbeams * nchans B)
-```
-
-## Memory and throughput
-
-When the GPU direct path or CPU tree path exceeds the default 10 GiB budget
-(for example on the `parkes_uwl` depth-4 search), both backends automatically
-select the skewed-window path; raising `max_memory_bytes` switches back to the
-zero-latency direct / tree paths when enough memory is available.
-`estimate_memory()` reports the full breakdown, with streaming history
-(`usage.history`) dominating the footprint. See
-[Benchmarks](../benchmarks.md#parkes-uwl-search) for measured `parkes_uwl`
-memory and throughput across backends and time resolutions.
+- Raising `max_memory_bytes` switches back to the tree path once it fits.
 
 ## Scope and current limits
 

@@ -10,8 +10,8 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
 # runtime, hipFFT and rocThrust); shared builds link all of them privately.
 # The installed headers never need a GPU runtime. FindFFTW.cmake is
 # installed next to this file.
-set(DMT_BUILT_GPU "@DMT_BUILT_GPU@")
-if(NOT @DMT_BUILT_AS_SHARED@)
+set(DMT_BUILT_GPU "@DMT_GPU_BACKEND@")
+if(NOT @BUILD_SHARED_LIBS@)
   find_dependency(FFTW COMPONENTS FLOAT_LIB)
   find_dependency(OpenMP COMPONENTS CXX)
   if(DMT_BUILT_GPU STREQUAL "CUDA")

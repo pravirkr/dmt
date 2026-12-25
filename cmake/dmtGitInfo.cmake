@@ -4,7 +4,6 @@
 #   -DDMT_SOURCE_DIR=<repo> -DDMT_GIT_INFO_OUT=<header>
 set(_sha "unknown")
 set(_dirty 0)
-set(_known 0)
 find_package(Git QUIET)
 if(GIT_FOUND AND EXISTS "${DMT_SOURCE_DIR}/.git")
   execute_process(
@@ -16,7 +15,6 @@ if(GIT_FOUND AND EXISTS "${DMT_SOURCE_DIR}/.git")
   )
   if(_rc EQUAL 0)
     set(_sha "${_out}")
-    set(_known 1)
     # The paths that go into a build, untracked files included (the source
     # globs pick up new files); bench/scripts/run_suite.py checks the same.
     execute_process(
@@ -39,7 +37,6 @@ set(_content
     "#define DMT_GIT_SHA \"${_sha}\"\n"
     "#define DMT_GIT_DIRTY ${_dirty}\n"
     "#define DMT_BUILD_INFO_DIRTY_STR \"${_dirty}\"\n"
-    "#define DMT_GIT_KNOWN ${_known}\n"
     "// NOLINTEND(cppcoreguidelines-macro-to-enum,modernize-macro-to-enum)\n"
 )
 string(CONCAT _content ${_content})

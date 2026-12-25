@@ -27,12 +27,6 @@ if(NOT
 )
   message(FATAL_ERROR "DMT_GPU must be AUTO, CUDA, HIP or OFF. Got: '${DMT_GPU}'.")
 endif()
-if(DEFINED DMT_CUDA)
-  message(
-    FATAL_ERROR "DMT_CUDA was replaced by DMT_GPU=AUTO|CUDA|HIP|OFF. Remove it from the cache "
-                "(cmake -UDMT_CUDA ...) and pass DMT_GPU instead."
-  )
-endif()
 option(DMT_GPU_CHECK_DEVICE
        "With DMT_GPU=CUDA or HIP, require a visible GPU at configure time (OFF for build-only CI)"
        ON
@@ -76,6 +70,12 @@ if(DMT_GPU STREQUAL "CUDA" OR DMT_GPU STREQUAL "AUTO")
   endif()
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
+    # The first CMake that knows nvcc's C++20 flag.
+    if(CMAKE_VERSION VERSION_LESS 3.25.2)
+      message(FATAL_ERROR "The CUDA backend needs CMake >= 3.25.2 (found ${CMAKE_VERSION}). "
+                          "Use a newer CMake or DMT_GPU=OFF."
+      )
+    endif()
     enable_language(CUDA)
     set(DMT_GPU_BACKEND "CUDA")
   elseif(DMT_GPU STREQUAL "CUDA")
@@ -167,12 +167,6 @@ if(DMT_GPU_BACKEND STREQUAL "CUDA")
               $<$<CONFIG:MinSizeRel>:${DMT_GPU_CONFIG_FLAGS_MINSIZEREL}>
               >
   )
-  if(DMT_CUDA_ARCHITECTURES STREQUAL "native" AND CMAKE_VERSION VERSION_LESS 3.24)
-    message(
-      FATAL_ERROR
-        "DMT_CUDA_ARCHITECTURES=native needs CMake 3.24 or newer (this is ${CMAKE_VERSION})."
-    )
-  endif()
   set(CMAKE_CUDA_ARCHITECTURES ${DMT_CUDA_ARCHITECTURES})
   # CUDA 13 dropped Maxwell, Pascal and Volta (sm_50..sm_72).
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)

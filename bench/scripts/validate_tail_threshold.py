@@ -1,7 +1,7 @@
 """Validate the up-crossing threshold fit on long synthetic search statistics.
 
-The sensitivity study (``run_sensitivity.py``) extrapolates each engine's
-false-alarm threshold from up-crossings of the best-boxcar S/N at 2-4.5 sigma
+The sensitivity study (``dmtlib.sensitivity.measure_recovery``) extrapolates each
+engine's false-alarm threshold from up-crossings of the best-boxcar S/N at 2-4.5 sigma
 in 0.7-1.0e5 noise samples per DM (``dmtlib.sensitivity.tail_fit``). This
 script checks that extrapolation against truth: it synthesizes a long
 stationary Gaussian output series with the autocorrelation of

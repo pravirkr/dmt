@@ -20,6 +20,7 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/algorithms/cfdmt_boxcar.hpp"
 
+#include "dmt/cfdmt_fused_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
 
 #include "bench_gpu_utils.cuh"
@@ -36,6 +37,14 @@ template <typename T> DeviceSpan<T> dspan(thrust::device_vector<T>& v) {
 template <typename T>
 DeviceSpan<const T> dspan_c(const thrust::device_vector<T>& v) {
     return {thrust::raw_pointer_cast(v.data()), v.size()};
+}
+
+/// Whether the engine's default path runs the fused coherent kernel: a
+/// channel FFT length it is instantiated for.
+bool runs_fused(const plans::CohFDMTPlan& plan) {
+    const int log2n = cfdmt_gpu::exact_log2(plan.get_mbin());
+    return log2n >= cfdmt_gpu::kFusedMinLog2 &&
+           log2n <= cfdmt_gpu::kFusedMaxLog2;
 }
 
 thrust::device_vector<uint8_t> make_device_packed(SizeType nbytes) {
@@ -116,7 +125,7 @@ void bench_single_gpu(benchmark::State& state, const MatrixPoint& p) {
             static_cast<double>(plan.get_stride_nsamps()) * plan.get_tbin();
         set_boxcar_counters(state, plan, p.n_p, p.dm_width,
                             search.get_memory_usage().budgeted(), cands, data_s,
-                            0);
+                            0, runs_fused(plan));
         mem.report(state);
     } catch (const std::exception& e) {
         state.SkipWithError(fmt::format("skipped: {}", e.what()));
@@ -223,7 +232,7 @@ void bench_twostage_gpu(benchmark::State& state, const MatrixPoint& p) {
         const SizeType dc_bytes = dc.get_memory_usage().total();
         const SizeType s2_bytes = stage2.get_memory_usage().budgeted();
         set_boxcar_counters(state, plan, p.n_p, p.dm_width, dc_bytes + s2_bytes,
-                            cands, data_s, 0);
+                            cands, data_s, 0, runs_fused(plan));
         state.counters["stage1_ms"] = stage1_ms;
         state.counters["stage2_ms"] = stage2_ms;
         state.counters["k_stage2"]  = static_cast<double>(k_stage2);

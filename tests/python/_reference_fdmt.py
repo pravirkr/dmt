@@ -12,7 +12,6 @@ TRUE_F_MIN, TRUE_F_MAX = 1000.0, 1500.0
 NCHANS = 64
 DT_MAX = 64
 NSAMPS = 4 * DT_MAX
-CHAN_WIDTH = (TRUE_F_MAX - TRUE_F_MIN) / NCHANS
 
 
 def _fdmt_initialization(

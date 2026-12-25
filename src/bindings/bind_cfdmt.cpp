@@ -1526,6 +1526,10 @@ void bind_cfdmt(py::module_& mod) {
         blocks by ``stride_nsamps`` raw samples tiles the stream seamlessly
         across block boundaries.
 
+        For ``n_v >= 2`` neighbouring frames share half their samples, so with
+        ``tscrunch == 1`` the noise of adjacent output rows is positively
+        correlated. Raise ``tscrunch`` to reduce it.
+
         Parameters
         ----------
         config : BasebandFilterbankConfig

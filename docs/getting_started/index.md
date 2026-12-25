@@ -1,7 +1,7 @@
 # Getting started
 
 Install the Python package or the C++ library, then dedisperse a first
-waterfall. The example below is the whole idea in a few lines.
+waterfall.
 
 ```{toctree}
 :maxdepth: 1
@@ -13,30 +13,23 @@ quickstart_cpp
 example
 ```
 
-## A first example
+(which-engine)=
+## Which engine
 
-```python
-import numpy as np
-from dmtlib import compute_fdmt
-from dmtlib.simulate import generate_frb
+- **Single-pulse search:** `FDMTBoxcar`. It runs the FDMT and a boxcar search
+  together and returns candidates.
+- **DM–time plane:** `FDMT`.
+- **Time series for a periodicity search:** `dmtlib.dedisperse` with
+  `engine="fdmt_fft"`; see
+  [periodicity searches](../pipeline_guide/periodicity.md).
+- **A few DMs, or exact sums:** `DDMT` or `SDMT`. Both give the same sums;
+  `SDMT` shares work between neighbouring DMs.
+- **Float data on a GPU:** also time `FDMTFFT` (`FDMTFFTBoxcar` for a search),
+  which is often faster than `FDMT` there.
+- **Baseband voltages:** `CohFDMT` for the DM–time plane, `CohFDMTBoxcar` for
+  candidates.
 
-# A simulated FRB in a 256-channel filterbank
-waterfall = generate_frb(
-    f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024,
-    tsamp=1e-3, dm=150.0, amp=3.0, offset=200, noise_rms=1.0,
-)
-
-# Dedisperse with FDMT
-dmt, plan = compute_fdmt(
-    waterfall, f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024,
-    tsamp=1e-3, dt_max=256, mode="valid"
-)
-
-# Find the peak in the DM-time plane
-dmt_plane = dmt.reshape(plan.dmt_ndms, plan.dmt_nsamps)
-peak_dm_idx, peak_time = np.unravel_index(np.argmax(dmt_plane), dmt_plane.shape)
-print(f"Detected FRB at DM trial: {plan.dm_grid_final[peak_dm_idx]:.2f} pc cm^-3, time: {peak_time}")
-```
+The [benchmarks](../benchmarks.md) compare the engines on several surveys.
 
 ## Next
 

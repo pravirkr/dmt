@@ -1,12 +1,7 @@
-// Peak memory of the skewed-window streaming FDMT prototype
-// (lib/dmt/fdmt_skew.hpp) against the tree engine, at the active
-// bench/suite preset's reference point (DMT_BENCH_CONFIG; 32768-sample
-// blocks, DM 0-2000, 8 threads), for float and packed 8-bit input.
-//
-// The tree engine's state and history are aligned_alloc'd, which the
-// operator new tracker does not see, so compare ProcessPeakRSS_MB, running
-// one benchmark per process (--benchmark_filter), and the engines' own
-// accounting (engine_MB).
+// Peak memory of the skewed-window CPU engine (lib/dmt/fdmt_skew.hpp) against
+// the tree engine at the reference point of the preset (DMT_BENCH_CONFIG),
+// 8 threads, float and packed 8-bit input: peak_rss_bytes (reset per
+// benchmark, suite_memory.hpp) and the engines' own accounting (engine_MB).
 
 #include <cstdint>
 #include <cstdlib>
@@ -20,8 +15,8 @@
 
 #include "dmt/fdmt_skew.hpp"
 
-#include "bench_mem_utils.hpp"
 #include "suite/suite_common.hpp"
+#include "suite/suite_memory.hpp"
 
 namespace dmt {
 namespace {
@@ -46,6 +41,8 @@ Point ref_point(SizeType nbits) {
 }
 
 void bm_tree(benchmark::State& state, SizeType nbits) {
+    PeakRss mem;
+    mem.begin();
     const auto p    = ref_point(nbits);
     const auto plan = make_plan(p);
     for (auto _ : state) {
@@ -59,16 +56,18 @@ void bm_tree(benchmark::State& state, SizeType nbits) {
             const auto wf = make_packed_input(packed_bytes(p.nsamps, nbits));
             fdmt.execute(std::span<const uint8_t>(wf), nbits, dmt);
         }
-        const auto mem = fdmt.get_memory_usage();
+        const auto usage = fdmt.get_memory_usage();
         state.counters["engine_MB"] =
-            static_cast<double>(mem.total()) / (1024.0 * 1024.0);
+            static_cast<double>(usage.total()) / (1024.0 * 1024.0);
         state.counters["history_MB"] =
-            static_cast<double>(mem.history) / (1024.0 * 1024.0);
+            static_cast<double>(usage.history) / (1024.0 * 1024.0);
     }
-    bench::report_memory_counters(state);
+    mem.report(state);
 }
 
 void bm_skew(benchmark::State& state, SizeType nbits, SizeType level) {
+    PeakRss mem;
+    mem.begin();
     const auto p    = ref_point(nbits);
     const auto plan = make_plan(p);
     for (auto _ : state) {
@@ -81,16 +80,16 @@ void bm_skew(benchmark::State& state, SizeType nbits, SizeType level) {
             const auto wf = make_packed_input(packed_bytes(p.nsamps, nbits));
             skew.execute(std::span<const uint8_t>(wf), nbits, dmt);
         }
-        const auto mem = skew.memory_usage();
+        const auto usage = skew.memory_usage();
         state.counters["engine_MB"] =
-            static_cast<double>(mem.total()) / (1024.0 * 1024.0);
+            static_cast<double>(usage.total()) / (1024.0 * 1024.0);
         state.counters["rings_MB"] =
-            static_cast<double>(mem.rings) / (1024.0 * 1024.0);
+            static_cast<double>(usage.rings) / (1024.0 * 1024.0);
         state.counters["ring_MB"] =
-            static_cast<double>(mem.ring) / (1024.0 * 1024.0);
+            static_cast<double>(usage.ring) / (1024.0 * 1024.0);
         state.counters["chunk"] = static_cast<double>(chunk_nsamps());
     }
-    bench::report_memory_counters(state);
+    mem.report(state);
 }
 
 } // namespace

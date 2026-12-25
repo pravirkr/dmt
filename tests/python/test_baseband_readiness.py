@@ -6,8 +6,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import dmtlib
-
 try:
     from ._helpers import sorted_candidates
 except ImportError:

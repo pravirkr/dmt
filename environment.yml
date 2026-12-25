@@ -12,7 +12,7 @@ dependencies:
   - python=3.12        # the version CI tests
   - compilers          # GCC on Linux, clang on macOS
   - llvm-openmp        # OpenMP runtime for clang (macOS); unused by GCC
-  - cmake>=3.21
+  - cmake>=3.25.2      # the CUDA build needs it
   - ninja
   - fftw
   - pkg-config         # so CMake finds this FFTW, not a system or Homebrew one

@@ -164,16 +164,20 @@ trial values, often $N_{\text{DM}} \sim 1000 - 10{,}000$.
 
 - **Brute force** takes
   $N_{\text{DM}} \times N_{\text{chans}} \times N_{\text{samps}}$
-  operations. At SKA or CHIME scale ($N_{\text{chans}} = 16{,}384$,
-  $N_{\text{samps}} = 10^5$) that is tens of teraflops, which easily exceeds
-  real-time compute budgets.
+  additions. At SKA or CHIME scale ($N_{\text{chans}} = 16{,}384$,
+  $N_{\text{samps}} = 10^5$) and $10{,}000$ trials that is about $10^{13}$
+  additions per block.
 - **FDMT.** The Fast Dispersion Measure Transform (FDMT) uses a recursive,
   divide-and-conquer tree, like the FFT. It combines pairs of adjacent
   sub-bands level by level, which brings the cost down to
 
-$$\mathcal{O}\left(N_{\text{samps}} \cdot N_{\text{chans}} \cdot \log_2 N_{\text{chans}}\right)$$
+$$\mathcal{O}\left(2 N_{\text{samps}} N_{\text{chans}} + N_{\text{samps}} N_{\Delta t} \log_2 N_{\text{chans}}\right)$$
 
-That is a speed-up of roughly $\frac{N_{\text{DM}}}{\log_2 N_{\text{chans}}} \sim 100\times - 1000\times$.
+where $N_{\Delta t}$ is the maximum delay in samples. Against brute force that
+is a gain of up to about $N_{\text{chans}} / \log_2 N_{\text{chans}}$, when
+$N_{\Delta t} \approx N_{\text{DM}}$. In practice FDMT needs about 7 to 400
+times fewer additions, depending on the number of channels and trials (see
+[Benchmarks](../benchmarks.md)).
 
 ## Dedispersion with DMT
 
@@ -269,7 +273,8 @@ so the peak comes later by about the 189-sample delay across the band.
   samples.
 - Brute force costs $N_{\text{DM}} \times N_{\text{chans}} \times N_{\text{samps}}$;
   FDMT costs
-  $\mathcal{O}\left(N_{\text{samps}} \cdot N_{\text{chans}} \cdot \log_2 N_{\text{chans}}\right)$.
+  $\mathcal{O}\left(2 N_{\text{samps}} N_{\text{chans}} + N_{\text{samps}} N_{\Delta t} \log_2 N_{\text{chans}}\right)$,
+  with $N_{\Delta t}$ the maximum delay in samples.
 - FDMT's time axis is the arrival time at `f_min`.
 :::
 

@@ -1,39 +1,22 @@
 from __future__ import annotations
 
 import datetime
-import importlib
-import inspect
 import os
 import re
-import shutil
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 from typing import Any
 
-# Add project source only when the installed package is not importable.
-# Prepending src/ unconditionally shadows the wheel on Read the Docs, where
-# the compiled extension lives in site-packages rather than the checkout.
 DOCS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = DOCS_DIR.parent
 SRC_DIR = PROJECT_ROOT / "src"
 
-# Prefer the checkout when its compiled extension is sitting next to the
-# sources. Otherwise (Read the Docs, plain pip install) use the installed
-# package, whose extension is not in the source tree.
+# Use the checkout only when it holds a compiled extension. Elsewhere (Read the
+# Docs, plain pip install) src/ would shadow the installed package.
 if any(SRC_DIR.glob("dmtlib/libdmt*.so")):
     sys.path.insert(0, str(SRC_DIR))
-
-try:
-    import dmtlib
-except ImportError:
-    if str(SRC_DIR) not in sys.path:
-        sys.path.insert(0, str(SRC_DIR))
-    try:
-        import dmtlib
-    except ImportError:
-        dmtlib = None  # type: ignore[assignment]
 
 # -- Project information -----------------------------------------------------
 project = "dmt"
@@ -54,33 +37,25 @@ repo_url = "https://github.com/pravirkr/dmt"
 # -- General configuration ---------------------------------------------------
 extensions = [
     "sphinx.ext.autodoc",
-    "sphinx.ext.autosummary",
     "sphinx.ext.intersphinx",
-    "sphinx.ext.linkcode",
     "sphinx.ext.viewcode",
     "sphinx.ext.mathjax",
     "numpydoc",
     "myst_nb",
     "sphinx_design",
     "sphinx_copybutton",
+    "breathe",
 ]
 
-# Breathe is registered only when Doxygen XML is actually present.
-# A missing or empty index used to abort configuration.
-
-templates_path = []
 exclude_patterns = [
     "_build",
     "Thumbs.db",
     ".DS_Store",
     "**.ipynb_checkpoints",
     "Doxyfile",
-    "Doxyfile.in",
     "CMakeLists.txt",
     # Logo generator and its exports, not documentation pages.
     "logo-src",
-    # Written by conf.py and included from api/cpp_api.md. Not a standalone page.
-    "api/_breathe_body.rst",
     # Kept in the repository but not published yet.
     "pipeline_guide/dm_grids.md",
     "pipeline_guide/fdmt_boxcar.md",
@@ -89,13 +64,6 @@ exclude_patterns = [
     "pipeline_guide/coherent_boxcar.md",
     "pipeline_guide/performance.md",
 ]
-# "any" turns ordinary RST backticks into cross-references and fails the
-# build whenever a name is not in the domain index. Leave the default role
-# unset so backticks stay literal code.
-nitpicky = False
-rst_epilog = f"""
-.. |project| replace:: {project}
-"""
 
 # -- HTML
 html_theme = "sphinx_book_theme"
@@ -115,6 +83,9 @@ html_theme_options = {
     "show_navbar_depth": 2,
     "navigation_with_keys": True,
     "toc_title": "On this page",
+    # An empty list keeps the pydata header out: it duplicates the search button
+    # and takes the sidebar toggle's click handler.
+    "navbar_persistent": [],
     # The lockup already carries the project name, so no text beside it.
     "logo": {
         "image_light": "_static/logo/dmt-logo.svg",
@@ -126,10 +97,7 @@ html_favicon = "_static/logo/favicon.svg"
 html_static_path = ["_static"]
 html_css_files = ["custom.css"]
 
-# -- Autodoc / autosummary
-# API pages use explicit autoclass/automodule directives, so do not ask
-# autosummary to generate a file that is not in the tree.
-autosummary_generate = False
+# -- Autodoc
 autoclass_content = "class"
 autodoc_member_order = "bysource"
 autodoc_typehints = "description"
@@ -137,32 +105,19 @@ autodoc_preserve_defaults = True
 autodoc_default_options = {
     "members": True,
     "undoc-members": False,
-    "show-inheritance": True,
 }
 # Breathe declares the `dmt` namespace once per `doxygenfile` that opens it
-# (backend.hpp, fft_config.hpp, types.hpp), which Sphinx reports as duplicate
+# (backend.hpp, baseband.hpp, types.hpp), which Sphinx reports as duplicate
 # `cpp:type:: dmt` declarations. The namespace is not a type; nothing is lost.
-suppress_warnings = ["autosummary.import_cycle", "duplicate_declaration.cpp"]
+suppress_warnings = ["duplicate_declaration.cpp"]
 
 
 # -- Numpydoc
 # Class members are rendered by autodoc. Leaving this on duplicates every
 # method and emits "duplicate object description" warnings.
 numpydoc_show_class_members = False
-numpydoc_show_inherited_class_members = False
-numpydoc_class_members_toctree = False
 numpydoc_xref_param_type = True
 numpydoc_xref_aliases = {
-    "bool": "bool",
-    "int": "int",
-    "str": "str",
-    "bytes": "bytes",
-    "list": "list",
-    "dict": "dict",
-    "tuple": "tuple",
-    "set": "set",
-    "None": "None",
-    "ndarray": "numpy.ndarray",
     "dtype": "numpy.dtype",
     "ArrayLike": "numpy.typing.ArrayLike",
     "NDArray": "numpy.typing.NDArray",
@@ -200,9 +155,6 @@ myst_enable_extensions = [
     "colon_fence",
     "deflist",
     "dollarmath",
-    "html_admonition",
-    "html_image",
-    "substitution",
 ]
 myst_heading_anchors = 3
 myst_links_external_new_tab = True
@@ -216,13 +168,12 @@ nb_execution_mode = os.environ.get("NB_EXECUTION_MODE", "cache")
 # Needs a CUDA GPU (PyTorch, CuPy, Numba), which a docs build doesn't have: it
 # stays an .ipynb with outputs stored from a GPU machine and is never executed.
 # getting_started/example.ipynb writes the landing-page images in _static/
-# (waterfall.png, dmt.png): it keeps its stored outputs and is run by hand.
+# (waterfall*.png, dmt*.png): it keeps its stored outputs and is run by hand.
 nb_execution_excludepatterns = [
     "tutorials/08_gpu_zero_copy_arrays.ipynb",
     "getting_started/example.ipynb",
 ]
 nb_execution_timeout = 300
-nb_execution_allow_errors = False
 nb_execution_raise_on_error = True
 
 # -- Sphinx copybutton
@@ -293,471 +244,28 @@ def setup(app: Any) -> dict[str, bool]:
     return {"parallel_read_safe": True, "parallel_write_safe": True}
 
 
-def linkcode_resolve(domain: str, info: dict[str, str]) -> str | None:
-    """Link Python objects to the matching lines on GitHub.
-
-    C++ objects are covered by Breathe and have no Python source, so they
-    resolve to ``None``. Pybind wrappers also have no inspectable source;
-    those return ``None`` instead of aborting the build.
-    """
-    if domain != "py":
-        return None
-    module_name = info.get("module")
-    fullname = info.get("fullname")
-    if not module_name or not fullname:
-        return None
-    try:
-        obj = importlib.import_module(module_name)
-        for part in fullname.split("."):
-            obj = getattr(obj, part)
-        obj = inspect.unwrap(obj)
-        file_name = inspect.getsourcefile(obj)
-        if not file_name:
-            return None
-        source, start = inspect.getsourcelines(obj)
-    except (AttributeError, ImportError, OSError, TypeError, ValueError):
-        return None
-    path = Path(file_name).resolve()
-    try:
-        rel = path.relative_to(PROJECT_ROOT)
-    except ValueError:
-        return None
-    end = start + len(source) - 1
-    return f"{repo_url}/blob/main/{rel.as_posix()}#L{start}-L{end}"
-
-
-# -- Doxygen and Breathe -----------------------------------------------------
-
-
-def _xml_has_compounds(xml_dir: Path) -> bool:
-    index = xml_dir / "index.xml"
-    if not index.is_file():
-        return False
-    # A placeholder index written when Doxygen is absent has no compounds.
-    # Treating that as success skips regeneration and makes every
-    # doxygenclass directive fail.
-    head = index.read_text(encoding="utf-8", errors="ignore")[:8000]
-    return "<compound " in head
-
-
-def _candidate_xml_dirs() -> list[Path]:
-    doxygen_out = os.environ.get("DOXYGEN_OUTPUT_DIR")
-    candidates: list[Path] = []
-    if doxygen_out:
-        candidates.append(Path(doxygen_out) / "xml")
-    candidates.extend(
-        [
-            DOCS_DIR / "_build" / "doxygen" / "xml",
-            DOCS_DIR / "doxygen" / "xml",
-            PROJECT_ROOT / "build" / "docs" / "doxygen" / "xml",
-            PROJECT_ROOT / "_build" / "doxygen" / "xml",
-        ]
-    )
-    return candidates
+# -- Doxygen and Breathe
+# api/cpp_api.rst expands the Doxygen XML of the public headers. The XML is made
+# here, when it is missing or older than the headers. Without Doxygen the site
+# still builds, with a warning for each C++ symbol.
+DOXYGEN_XML = DOCS_DIR / "_build" / "doxygen" / "xml"
+breathe_projects = {"dmt": str(DOXYGEN_XML)}
+breathe_default_project = "dmt"
+breathe_default_members = ("members", "undoc-members")
 
 
 def _run_doxygen() -> None:
-    doxyfile_path = DOCS_DIR / "Doxyfile"
-    if not shutil.which("doxygen") or not doxyfile_path.exists():
+    index = DOXYGEN_XML / "index.xml"
+    sources = [DOCS_DIR / "Doxyfile", *(PROJECT_ROOT / "include").rglob("*.hpp")]
+    newest = max(path.stat().st_mtime for path in sources)
+    if index.is_file() and index.stat().st_mtime >= newest:
         return
+    # Doxygen before 1.10 does not create a nested OUTPUT_DIRECTORY.
+    DOXYGEN_XML.parent.mkdir(parents=True, exist_ok=True)
     try:
-        print(f"Running doxygen from {DOCS_DIR}...")
-        # Doxygen before 1.10 does not create a nested OUTPUT_DIRECTORY.
-        (DOCS_DIR / "_build" / "doxygen").mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["doxygen", "Doxyfile"],
-            cwd=str(DOCS_DIR),
-            check=True,
-        )
+        subprocess.run(["doxygen", "Doxyfile"], cwd=DOCS_DIR, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"Warning: Failed to execute doxygen automatically: {exc}")
+        print(f"Warning: Doxygen did not run, no C++ API symbols: {exc}")
 
 
-def _doxygen_inputs_mtime() -> float:
-    include = PROJECT_ROOT / "include"
-    stamps = [(DOCS_DIR / "Doxyfile").stat().st_mtime]
-    stamps.extend(path.stat().st_mtime for path in include.rglob("*") if path.is_file())
-    return max(stamps)
-
-
-def _doxygen_xml_is_current(xml_dir: Path) -> bool:
-    index = xml_dir / "index.xml"
-    if not _xml_has_compounds(xml_dir):
-        return False
-    return index.stat().st_mtime >= _doxygen_inputs_mtime()
-
-
-def _prepare_breathe() -> Path | None:
-    fresh = next(
-        (path for path in _candidate_xml_dirs() if _doxygen_xml_is_current(path)),
-        None,
-    )
-    if fresh is not None:
-        return fresh
-    _run_doxygen()
-    produced = DOCS_DIR / "_build" / "doxygen" / "xml"
-    if _xml_has_compounds(produced):
-        return produced
-    return next(
-        (path for path in _candidate_xml_dirs() if _xml_has_compounds(path)), None
-    )
-
-
-def _doxygen_function(qualified_name: str, arguments: str = "") -> str:
-    """One Breathe function directive.
-
-    ``arguments`` is the Doxygen ``argsstring``, including parentheses.
-    Overloaded names do not resolve without it.
-    """
-    return f".. doxygenfunction:: {qualified_name}{arguments}\n   :project: dmt\n"
-
-
-def _convenience_functions_rst() -> str:
-    linear = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, IndexType dt_max, "
-        "IndexType dt_min=0, SizeType dt_step=1, bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1)"
-    )
-    dt_grid = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, "
-        "const std::vector< IndexType > &dt_grid, "
-        "bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1)"
-    )
-    dm_grid = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, "
-        "const std::vector< float > &dm_grid, "
-        "bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1)"
-    )
-    linear_fft = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, IndexType dt_max, "
-        "IndexType dt_min=0, SizeType dt_step=1, bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1, bool fractional_delays=true)"
-    )
-    dt_grid_fft = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, "
-        "const std::vector< IndexType > &dt_grid, "
-        "bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1, bool fractional_delays=true)"
-    )
-    dm_grid_fft = (
-        "(std::span< const float > waterfall, float f_min, float f_max, "
-        "SizeType nchans, SizeType nsamps, float tsamp, "
-        "const std::vector< float > &dm_grid, "
-        "bool use_box_smearing=true, "
-        'std::string_view mode="valid", Exec exec={}, '
-        "SizeType nbeams=1, bool fractional_delays=true)"
-    )
-    blocks = [
-        _doxygen_function("dmt::algorithms::compute_fdmt", linear),
-        _doxygen_function("dmt::algorithms::compute_fdmt", dt_grid),
-        _doxygen_function("dmt::algorithms::compute_fdmt", dm_grid),
-        _doxygen_function("dmt::algorithms::compute_fdmt_fft", linear_fft),
-        _doxygen_function("dmt::algorithms::compute_fdmt_fft", dt_grid_fft),
-        _doxygen_function("dmt::algorithms::compute_fdmt_fft", dm_grid_fft),
-        _doxygen_function("dmt::algorithms::add_frb_track"),
-    ]
-    return "\n".join(blocks)
-
-
-def _write_cpp_api_body(*, has_xml: bool) -> None:
-    """Write the Breathe fragment included by ``api/cpp_api.md``.
-
-    The fragment is reStructuredText. When Doxygen XML is missing it contains
-    only prose, so the build does not depend on the ``breathe`` extension.
-    """
-    if has_xml:
-        body = """\
-Compute Engines (``dmt::algorithms``)
---------------------------------------
-
-.. doxygenclass:: dmt::algorithms::FDMT
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::DDMT
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::SDMT
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::CohFDMT
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::BasebandDechirp
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::BasebandDechirpConfig
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::BasebandDechirpMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::BasebandFilterbank
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::BasebandFilterbankConfig
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::BasebandFilterbankMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::FDMTFFT
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::DDMTFFT
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::DDMTFFTOptions
-   :project: dmt
-   :members:
-
-.. doxygenenum:: dmt::algorithms::DDMTFFTMethod
-   :project: dmt
-
-.. doxygenstruct:: dmt::algorithms::FDMTSubbandView
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::FDMTSubbandDeviceView
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::FDMTMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenenum:: dmt::BeamStorage
-   :project: dmt
-
-.. doxygenclass:: dmt::BeamState
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::FDMTMemoryEstimate
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::DDMTMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::DDMTMemoryEstimate
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::DDMTFFTMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::DDMTFFTMemoryEstimate
-   :project: dmt
-   :members:
-
-.. doxygenvariable:: dmt::algorithms::kFDMTAutoFuse
-   :project: dmt
-
-Candidate Search (``FDMTBoxcar``, ``FDMTFFTBoxcar``, ``CohFDMTBoxcar``)
------------------------------------------------------------------------
-
-.. doxygenclass:: dmt::algorithms::FDMTBoxcar
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::FDMTFFTBoxcar
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::algorithms::CohFDMTBoxcar
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::CohFDMTBoxcarConfig
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::CohFDMTBoxcarMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::CohFDMTBoxcarPlanEstimate
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::MemoryBudgetError
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::FDMTBoxcarMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::algorithms::FDMTBoxcarMemoryEstimate
-   :project: dmt
-   :members:
-
-.. doxygenfile:: candidate.hpp
-   :project: dmt
-
-.. doxygenstruct:: dmt::plans::BoxcarPlanePlan
-   :project: dmt
-   :members:
-
-.. doxygenfunction:: dmt::plans::generate_box_width_trials
-   :project: dmt
-
-Backends (``dmt/common/backend.hpp``)
--------------------------------------
-
-.. doxygenfile:: backend.hpp
-   :project: dmt
-
-FFT settings (``dmt/common/fft_config.hpp``)
---------------------------------------------
-
-.. doxygenfile:: fft_config.hpp
-   :project: dmt
-
-Plans & Geometry (``dmt::plans``)
----------------------------------
-
-.. doxygenclass:: dmt::plans::FDMTPlan
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::plans::DDMTPlan
-   :project: dmt
-   :members:
-
-.. doxygenclass:: dmt::plans::CohFDMTPlan
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::CohFDMTConfig
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::BasebandFormat
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::CohFDMTMemoryUsage
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::FDMTComplexity
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::FDMTShape
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::FDMTCoord
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::FDMTLevel0Box
-   :project: dmt
-   :members:
-
-.. doxygenstruct:: dmt::plans::DMGridConfig
-   :project: dmt
-   :members:
-
-.. doxygenfunction:: dmt::plans::generate_dm_grid
-   :project: dmt
-
-.. doxygenfunction:: dmt::plans::generate_levin_dm_grid
-   :project: dmt
-
-.. doxygenfunction:: dmt::plans::calculate_snr_loss
-   :project: dmt
-
-High-Level Convenience Functions
---------------------------------
-
-@@FUNCTIONS@@
-
-Types (``dmt/common/types.hpp``)
---------------------------------
-
-.. doxygenfile:: types.hpp
-   :project: dmt
-
-Build information (``dmt/common/build_info.hpp``)
--------------------------------------------------
-
-.. doxygenfile:: build_info.hpp
-   :project: dmt
-
-Simulation utilities (``dmt::utils``, ``dmt/utils/simulate.hpp``)
------------------------------------------------------------------
-
-.. doxygenfile:: simulate.hpp
-   :project: dmt
-
-Logging (``dmt/common/logging.hpp``)
-------------------------------------
-
-.. doxygenenum:: dmt::LogLevel
-   :project: dmt
-
-.. doxygenfunction:: dmt::set_log_level
-   :project: dmt
-
-.. doxygenfunction:: dmt::get_log_level
-   :project: dmt
-"""
-    else:
-        body = """\
-Doxygen XML was not available when this site was built, so the C++ symbols
-are not expanded on this page.
-
-Generate the XML, then rebuild the HTML docs:
-
-.. code-block:: bash
-
-   cd docs && doxygen Doxyfile
-"""
-    target = DOCS_DIR / "api" / "_breathe_body.rst"
-    target.write_text(
-        body.replace("@@FUNCTIONS@@", _convenience_functions_rst()),
-        encoding="utf-8",
-    )
-
-
-breathe_xml_dir = _prepare_breathe()
-_write_cpp_api_body(has_xml=breathe_xml_dir is not None)
-if breathe_xml_dir is not None:
-    extensions.append("breathe")
-    breathe_projects = {"dmt": str(breathe_xml_dir)}
-    breathe_default_project = "dmt"
-    breathe_default_members = ("members", "undoc-members")
-else:
-    print(
-        "Warning: Doxygen XML not found. The C++ API page will describe how "
-        "to generate it instead of embedding Breathe directives."
-    )
+_run_doxygen()

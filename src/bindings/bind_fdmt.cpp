@@ -646,7 +646,8 @@ void bind_fdmt(py::module_& mod) {
             periodicity / power-spectrum searches need.
         mode : {'valid', 'full', 'roll'}, optional
             ``'valid'`` (default): ``nsamps`` outputs per block, streaming
-            history kept across calls (bit-exact with one long call).
+            history kept across calls (equal to one long call; see
+            ``fuse_levels`` for when bit for bit).
             ``'full'``: ``nsamps + dt_max`` outputs. ``'roll'``: circular.
         nthreads : int, optional
             OpenMP threads on the CPU backend (default 1); GPU backends
@@ -705,6 +706,8 @@ void bind_fdmt(py::module_& mod) {
         dt_grid, dt_arr, dm_grid, dm_arr : array_like, optional
             Keyword-only custom trial grid. Provide exactly one of these.
 
+        Notes
+        -----
         NumPy (host) arrays work on every backend; a GPU backend copies the
         input to the device and the result back, and blocks until it is on
         the host. On a GPU backend :meth:`execute`, :meth:`reset` and the
@@ -1615,6 +1618,8 @@ void bind_fdmt(py::module_& mod) {
             unpack buffer and GPU host-call staging are allocated on first use,
             outside the budget.
 
+        Notes
+        -----
         On a GPU backend :meth:`execute`, :meth:`reset` and the history
         methods also take device arrays without a copy, as for :class:`FDMT`.
 

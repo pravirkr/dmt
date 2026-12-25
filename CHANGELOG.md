@@ -8,75 +8,57 @@ All notable changes to `dmt` are listed here. The format follows
 
 ### Added
 
-- **Multi-beam `BeamState`:** swappable per-beam streaming state
-  (`BeamState`, `BeamStorage::kHost` / `kPinnedHost` / `kDevice`) with
-  `create_beam_state(s)`, `execute_batch()`, checksummed `save()` /
-  `load_beam_state()`, and 2-slot async GPU state swapping across all seven
-  intensity engines (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
-- **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
-  `estimate_minimum_memory()`, `DMT_VERSION_*` macros, `CohFDMT.config`,
-  `BeamState.candidate_frontier`, `stepper_state` on `FDMTMemoryUsage`, plan
-  `memory_usage`, `buffer_size` in Python, and equality for
+- **Many beams on one engine:** a `BeamState` holds one beam's streaming
+  state, in device, pinned host or host memory (`BeamStorage`), so a single
+  `nbeams = 1` engine serves any number of beams. On all seven intensity
+  engines, C++ and Python: `create_beam_state(s)`, `execute_batch()`,
+  `save()` and `load_beam_state()`.
+- **Memory:** `estimate_minimum_memory()` on every engine except
+  `BasebandFilterbank` and `BasebandDechirp`, `stepper_state` in
+  `FDMTMemoryEstimate`, plan `memory_usage`, and `==` on
   `FDMTBoxcarMemoryUsage`, `CohFDMTBoxcarMemoryUsage`,
   `BasebandFilterbankMemoryUsage` and `BasebandDechirpMemoryUsage`.
-- **Intensity path reporting:** `selected_path` on intensity engines and
-  estimates (`DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`, `FDMTBoxcar`,
-  `FDMTFFTBoxcar`), plus `direct_levels()` on `FDMT` and `FDMTBoxcar`.
-- **Benchmarks and docs:** unified 5-preset suite on piecewise
-  `generate_dm_grid` (adding `dsa_full`, native 4-bit `FDMTBoxcar`,
-  multi-beam `BeamState` scaling, and boxcar screening/trapezoid studies),
-  plus `direct_dedispersion.md` and `multibeam.md` pipeline guides.
+- **Path reporting:** `selected_path` on the intensity engines and their
+  estimates; `direct_levels()` on `FDMT` and `FDMTBoxcar`.
+- `DMT_VERSION_*` macros, `CohFDMT.config` and
+  `BeamState.candidate_frontier`.
+- **Benchmarks and docs:** the `dsa_full` preset, 4-bit `FDMTBoxcar` points,
+  and guide pages on direct dedispersion and multi-beam searches.
 
 ### Changed
 
-- **Breaking — `CohFDMTBoxcarPlan` renamed to `CohFDMTBoxcarPlanEstimate`:**
-  returned by `CohFDMTBoxcar::estimate_plan()` (C++ and Python).
-- **Breaking — `DDMTPlanContainer::delay_table`:** removed the eager full
-  delay table field; use `delay()`, `fill_delays()`, or
-  `compute_delay_table()`.
-- **Breaking — default memory budgets (`DDMT`, `SDMT`, `DDMTFFT`):**
-  `max_memory_bytes` now defaults to 10 GiB (was unlimited) and raises
-  `MemoryBudgetError` when exceeded; pass `max_memory_bytes=0` for the
-  previous unbounded behaviour.
-- **Breaking — saved history format:** unified 64-byte validated headers
-  replace the 0.9.5 layout for `DDMT`, `SDMT`, `DDMTFFT`, and `FDMTFFT`
-  (supporting cold and partial-warmup snapshots and compact 8/16-bit
-  packed Fourier rings); snapshots saved by 0.9.5 are rejected by
-  `load_history()`.
-- **Input validation (Python):** `compute_fdmt`, `compute_fdmt_fft`, and
-  `add_frb_track` reject mismatched shapes; invalid notch inputs,
-  non-numeric `dt_grid` / `dm_grid` items and a negative or overflowing
-  `stream` now raise `ValueError`.
-- **Multi-beam intensity slabbing:** GPU intensity engines slab transient
-  buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
-  `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines
-  run coarse beam-parallel OpenMP with `O(min(nbeams, nthreads))` scratch.
-- **Direct and Fourier engine performance:** lazy on-demand `DDMTPlan`
-  delays; faster low-bit `DDMT`/`SDMT` kernels on CPU and GPU; faster
-  Fourier-domain transforms in `FDMTFFT` and `DDMTFFT` (real-FFT folding,
-  near 5-smooth length selection, deterministic fixed-point GPU NUFFT
-  spreading, and vectorized CPU `DDMTFFT`), which change their float output
-  at rounding level.
-- **FDMT, boxcar and baseband performance:** narrower integer GPU
-  `FDMTBoxcar` intermediates, faster CPU packed-input unpacking and
-  zero-copy kill-mask staging, faster GPU/CPU boxcar screening and
-  scoring, memoized `CohFDMT` plan tables, stateless `CohFDMTBoxcar`
-  scoring, and direct `BasebandFilterbank` kernels.
+- **Breaking — `DDMT`, `SDMT` and `DDMTFFT` memory:** `max_memory_bytes`
+  defaults to 10 GiB (was unlimited) and raises `MemoryBudgetError` over it.
+  Pass `0` for no limit.
+- **Breaking — saved histories:** `DDMT`, `SDMT`, `DDMTFFT` and `FDMTFFT` use
+  a new validated format. `load_history()` rejects histories saved by 0.9.5.
+- **Breaking — `CohFDMTBoxcarPlan`** (returned by
+  `CohFDMTBoxcar::estimate_plan()`) is renamed `CohFDMTBoxcarPlanEstimate`.
+- **Breaking — `DDMTPlanContainer::delay_table`** is removed; use `delay()`,
+  `fill_delays()` or `compute_delay_table()`.
+- **CMake:** CUDA builds need CMake 3.25.2 or newer (older versions cannot
+  compile C++20 with nvcc). `find_package(dmt 0.x)` accepts only the same
+  minor version. The installed `FindFFTW.cmake` finds the float library only
+  (`FLOAT_LIB`). `RelWithDebInfo` uses the Release math and CPU flags.
+- **Python errors:** `compute_fdmt`, `compute_fdmt_fft` and `add_frb_track`
+  reject mismatched shapes; bad notches, non-numeric grids and a negative or
+  overflowing `stream` raise `ValueError`.
+- **`nbeams > 1`:** GPU working memory no longer grows with the number of
+  beams (the history still does); CPU engines run beams in parallel.
+- **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, the
+  `FDMTBoxcar` search, `CohFDMTBoxcar` and `BasebandFilterbank`. `FDMTFFT` and
+  `DDMTFFT` outputs change at the float rounding level.
 
 ### Fixed
 
-- **GPU and numeric safety:** accurate float32 running sums under
-  `-ffast-math`, NaN/Inf input sanitization and Kadane gate recovery,
-  GPU `BeamState` stream ordering and packed open-peak rescoring, skewed
-  `execute_tail()` padding and DM-grid history hashing, `FDMTFFT` tail
-  history reset and GPU-to-CPU history rotation, `DDMTFFT` zero-output
-  host sync and async geometry-cache eviction, `FDMT` integer-tree width
-  tracking across mid-stream narrowing, odd-aligned 16-bit `DDMT` reads,
-  and transactional host staging / deferred DLPack owner release.
-- **Planning and edge cases:** GPU sorting for unsorted `DDMT` grids,
-  budget-aware `CohFDMT` auto-block fitting, strict notch and mask
-  validation, overflow and zero-sample guards, and dead-code/helper
-  deduplication across engines, Python bindings, and CMake.
+- **`FDMT`:** padding in `execute_tail()` and histories from a different DM
+  grid, both on the low-memory path for very large plans.
+- **`DDMT` / `DDMTFFT`:** unsorted DM grids on the GPU, and outputs left
+  unsynchronised when a call returns no samples.
+- **`CohFDMT`:** automatic block length under a tight memory budget, notch and
+  mask checks, and NaN samples in complex float input.
+- **Boxcar search:** searches that stayed off after a NaN or Inf in the input.
+- **Python:** device arrays released before the GPU had read them.
 
 ## [0.9.5] - 2026-12-10
 

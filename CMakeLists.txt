@@ -131,7 +131,7 @@ elseif(DMT_ENABLE_NATIVE_ARCH)
 else()
   set(DMT_MARCH_FLAG "")
 endif()
-message(STATUS "CPU target (Release): ${DMT_MARCH_FLAG}")
+message(STATUS "CPU target (Release, RelWithDebInfo): ${DMT_MARCH_FLAG}")
 
 # Compiler flags (Interface target to hold global compile options)
 set(DMT_COMPILE_OPTIONS ${PROJECT_NAME}_COMPILE_OPTIONS)
@@ -160,12 +160,11 @@ set(DMT_DEBUG_OPT_LEVEL
     CACHE STRING "Optimization flag for Debug builds (also coverage builds)"
 )
 set(DMT_CXX_CONFIG_FLAGS_DEBUG ${DMT_DEBUG_OPT_LEVEL} -g)
-set(DMT_CXX_CONFIG_FLAGS_RELEASE -O3 -DNDEBUG -ffast-math)
-if(DMT_MARCH_FLAG)
-  list(APPEND DMT_CXX_CONFIG_FLAGS_RELEASE "${DMT_MARCH_FLAG}")
-endif()
-set(DMT_CXX_CONFIG_FLAGS_RELWITHDEBINFO -O2 -DNDEBUG -g)
-set(DMT_CXX_CONFIG_FLAGS_MINSIZEREL -Os -DNDEBUG)
+# RelWithDebInfo takes the Release math and CPU flags, so that a profile shows
+# the same SIMD kernels.
+set(DMT_CXX_CONFIG_FLAGS_RELEASE -O3 -DNDEBUG -ffast-math ${DMT_MARCH_FLAG})
+set(DMT_CXX_CONFIG_FLAGS_RELWITHDEBINFO -O2 -DNDEBUG -g -ffast-math ${DMT_MARCH_FLAG})
+set(DMT_CXX_CONFIG_FLAGS_MINSIZEREL -Os -DNDEBUG -ffast-math)
 target_compile_options(
   ${DMT_COMPILE_OPTIONS}
   INTERFACE
@@ -190,12 +189,6 @@ set(CPM_USE_LOCAL_PACKAGES
     ${DMT_USE_SYSTEM_DEPS}
     CACHE BOOL "Try to find packages locally before downloading" FORCE
 )
-if(DEFINED ENV{CPM_SOURCE_CACHE})
-  set(CPM_SOURCE_CACHE
-      $ENV{CPM_SOURCE_CACHE}
-      CACHE PATH "Directory to cache downloaded CPM sources"
-  )
-endif()
 
 # Target naming: library target is `dmt`, exported alias is `dmt::dmt`.
 set(DMT_LIBRARY_NAME ${PROJECT_NAME})
@@ -246,15 +239,9 @@ endif()
 if(NOT DEFINED SKBUILD)
   include(CMakePackageConfigHelpers)
 
-  set(DMT_BUILT_GPU "${DMT_GPU_BACKEND}")
   set(DMT_BUILT_WITH_LIBHIPCXX OFF)
   if(DMT_GPU_BACKEND STREQUAL "HIP" AND libhipcxx_FOUND)
     set(DMT_BUILT_WITH_LIBHIPCXX ON)
-  endif()
-
-  set(DMT_BUILT_AS_SHARED OFF)
-  if(BUILD_SHARED_LIBS)
-    set(DMT_BUILT_AS_SHARED ON)
   endif()
 
   # Install targets
@@ -268,14 +255,7 @@ if(NOT DEFINED SKBUILD)
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
   )
 
-  # Generate public version header (DMT_VERSION_MAJOR/MINOR/PATCH)
-  configure_file(
-    ${PROJECT_SOURCE_DIR}/cmake/dmt_version.hpp.in
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/include/dmt/common/version.hpp
-    @ONLY
-  )
-
-  # Install headers
+  # Install headers (lib/CMakeLists.txt generates version.hpp)
   install(
     DIRECTORY ${PROJECT_SOURCE_DIR}/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
@@ -304,7 +284,7 @@ if(NOT DEFINED SKBUILD)
   write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/dmtConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
+    COMPATIBILITY SameMinorVersion
   )
 
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/dmtConfig.cmake

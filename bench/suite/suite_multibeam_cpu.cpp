@@ -51,8 +51,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     PeakRss mem;
     mem.begin();
     const auto& cfg = suite_config();
-    const Point point{Sweep::kNdms, cfg.nsamps_ref, cfg.dm_max_ref,
-                      input_nbits};
+    const Point point{Sweep::kNdms, kNsampsRef, cfg.dm_max_ref, input_nbits};
     auto plan         = make_plan(point, subband_depth);
     const auto config = make_suite_boxcar_config(kRtWtsp, input_nbits, 4096);
 
@@ -68,11 +67,11 @@ void bench_multibeam_cpu(benchmark::State& state,
     }
 
     const SizeType per_beam_bytes =
-        cfg.nchans * (((cfg.nsamps_ref * input_nbits) + 7) / 8);
+        cfg.nchans * (((kNsampsRef * input_nbits) + 7) / 8);
     const SizeType slab_beams =
         use_beam_state ? std::min<SizeType>(nbeams, 8) : nbeams;
-    auto slab = make_cpu_packed_slab(slab_beams, cfg.nchans, cfg.nsamps_ref,
-                                     input_nbits);
+    auto slab =
+        make_cpu_packed_slab(slab_beams, cfg.nchans, kNsampsRef, input_nbits);
 
     std::vector<BeamState> states;
     std::vector<BeamState*> ptrs;
@@ -105,7 +104,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     };
 
     const uint64_t warmup = boxcar_warmup_samples(search->get_search_plans());
-    for (uint64_t filled = 0; filled < warmup; filled += cfg.nsamps_ref) {
+    for (uint64_t filled = 0; filled < warmup; filled += kNsampsRef) {
         run_once();
     }
 
@@ -116,8 +115,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     const auto usage = search->get_memory_usage();
     const SizeType state_bytes =
         use_beam_state ? search->beam_state_bytes() : 0;
-    const double block_seconds =
-        static_cast<double>(cfg.nsamps_ref) * cfg.tsamp;
+    const double block_seconds = static_cast<double>(kNsampsRef) * cfg.tsamp;
     set_counters(state, search->get_plan(), point, threads);
     state.counters["nbeams"]           = static_cast<double>(nbeams);
     state.counters["subband_depth"]    = static_cast<double>(subband_depth);
@@ -134,7 +132,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     mem.report(state);
     state.SetItemsProcessed(
         state.iterations() *
-        static_cast<int64_t>(nbeams * cfg.nchans * cfg.nsamps_ref));
+        static_cast<int64_t>(nbeams * cfg.nchans * kNsampsRef));
 }
 
 [[maybe_unused]] const bool kMultibeamCpuRegistered = [] {

@@ -1,7 +1,7 @@
 // CPU half of the boxcar suite (run_suite.py --suite boxcar): streaming
 // FDMTBoxcar at the reference point of the selected configuration
-// (DMT_BENCH_CONFIG), float32 and packed 8-bit, at the preset's subband
-// depth, boxcars to 100 ms at the preset's width spacings. parkes_uwl runs
+// (DMT_BENCH_CONFIG) at subband depths 0..max, float32, 8-bit and 4-bit,
+// boxcars to 100 ms at the preset's width spacings. parkes_uwl runs
 // only the real-time sweep (BM_fdmt_boxcar_rt, suite_common.hpp): depth 4 at
 // 64, 256, 512 and 1024 us on 2.097 s blocks; its 64 us point is the
 // reference point.
@@ -103,13 +103,13 @@ void bench_fdmt_boxcar_stream(
     bool trapezoid               = false,
     float detect_thresh          = 6.0F) {
     const auto& cfg = suite_config();
-    const Point point{Sweep::kNdms, cfg.nsamps_ref, kDmMaxRef, input_nbits};
+    const Point point{Sweep::kNdms, kNsampsRef, kDmMaxRef, input_nbits};
     auto plan = make_plan(point, subband_depth);
     // The GPU benchmark's width sets (boxcars up to 100 ms), default threshold
     // 6, per-width peaks. Input preparation and construction are not timed.
     const BoxcarConfig boxcar = make_suite_boxcar_config(
         wtsp, input_nbits, 4096, screen_mode, trapezoid, detect_thresh);
-    const auto input_size = cfg.nchans * cfg.nsamps_ref;
+    const auto input_size = cfg.nchans * kNsampsRef;
     auto ctx = cpu_context(fmt::format("stream/{}/{}/{}/{}/{}/{}/{}/{}", wtsp,
                                        subband_depth, threads, input_nbits,
                                        screen_mode_name(screen_mode), trapezoid,
@@ -131,12 +131,11 @@ void bench_fdmt_boxcar_stream(
         }
     }
     set_counters(state, search.get_plan(), point, threads);
-    const auto memory = search.get_memory_usage();
-    const double block_seconds =
-        static_cast<double>(cfg.nsamps_ref) * cfg.tsamp;
-    const SizeType input_bytes        = input_nbits != 32
-                                            ? ctx->packed_input.size()
-                                            : ctx->input.size() * sizeof(float);
+    const auto memory          = search.get_memory_usage();
+    const double block_seconds = static_cast<double>(kNsampsRef) * cfg.tsamp;
+    const SizeType input_bytes = input_nbits != 32
+                                     ? ctx->packed_input.size()
+                                     : ctx->input.size() * sizeof(float);
     state.counters["realtime_factor"] = benchmark::Counter(
         block_seconds, benchmark::Counter::kIsIterationInvariantRate);
     state.counters["working_bytes"] =

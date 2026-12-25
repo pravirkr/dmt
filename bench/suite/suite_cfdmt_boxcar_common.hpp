@@ -11,7 +11,7 @@
 //   3. filterbank : BasebandFilterbank RFI/diagnostic views on a 2^19 block
 //   4. dense_ref  : CohFDMT dt_step = 1 reference points (L-band & GBT 820)
 //
-// Names (parsed by bench/scripts/summarize_cfdmt_boxcar.py):
+// Names (parsed by bench/scripts/plot_cfdmt_boxcar.py):
 //   "cfdmt_boxcar/single/<backend>/np:<n>/dmw:<w>"
 //   "cfdmt_boxcar/twostage/<backend>/np:<n>/dmw:<w>"
 //   "cfdmt_boxcar/filterbank/<backend>/view:<name>"
@@ -265,6 +265,7 @@ inline std::vector<ComplexType> make_complex_input(SizeType n) {
     return v;
 }
 
+/// `fused`: the engine runs the fused coherent kernel (GPU only).
 inline void set_boxcar_counters(benchmark::State& state,
                                 const plans::CohFDMTPlan& plan,
                                 SizeType n_p,
@@ -272,7 +273,8 @@ inline void set_boxcar_counters(benchmark::State& state,
                                 SizeType engine_bytes,
                                 SizeType cands,
                                 double data_s,
-                                int nthreads) {
+                                int nthreads,
+                                bool fused = false) {
     state.counters["rtf"] = benchmark::Counter(
         data_s, benchmark::Counter::kIsIterationInvariantRate);
     state.counters["data_s"] = data_s;
@@ -292,7 +294,7 @@ inline void set_boxcar_counters(benchmark::State& state,
     state.counters["mbin"]     = static_cast<double>(plan.get_mbin());
     state.counters["nbin"]     = static_cast<double>(plan.get_nbin());
     state.counters["nfft"]     = static_cast<double>(plan.get_nfft());
-    state.counters["fused"]    = plan.get_mbin() <= 4096 ? 1.0 : 0.0;
+    state.counters["fused"]    = fused ? 1.0 : 0.0;
     state.counters["cands"]    = static_cast<double>(cands);
     state.counters["engine_mib"] =
         static_cast<double>(engine_bytes) / (1024.0 * 1024.0);

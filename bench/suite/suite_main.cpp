@@ -1,12 +1,7 @@
 // main() of dmt_bench_suite: one iteration and one repetition per point by
-// default.
-//
-// The published suite runs each point's timing loop once. A CPU point is one
-// measurement: the only untimed work before it is the benchmark's streaming
-// history fill, which defines steady state. A GPU point is the median of
-// three timed calls after a warm-up (gpu_timed_loop, bench_gpu_utils.cuh).
-// These defaults go first on the command line, so a developer run can still
+// default. They go first on the command line, so a developer run can still
 // pass --benchmark_min_time / --benchmark_repetitions, which override them.
+// Method: bench/README.md.
 
 #include <vector>
 
