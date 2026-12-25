@@ -57,7 +57,6 @@ TEST_CASE("CohFDMTPlan lead-in keeps the automatic stride",
     const auto plain = CohFDMTPlan(cfg);
     SECTION("no lead-in is the public plan") {
         const auto p = Access::make(cfg, 0);
-        CHECK(Access::lead_nsamps(p) == 0);
         CHECK(p.get_lead_in_nsamps() == 0);
         CHECK(plain.get_lead_in_nsamps() == 0);
         CHECK(p.get_block_nsamps() == plain.get_block_nsamps());
@@ -70,7 +69,6 @@ TEST_CASE("CohFDMTPlan lead-in keeps the automatic stride",
         CAPTURE(lead);
         const auto p     = Access::make(cfg, lead);
         const auto extra = ceil_div(lead, fft_step(p) / p.get_n_p());
-        CHECK(Access::lead_nsamps(p) == lead);
         CHECK(p.get_lead_in_nsamps() == lead);
         CHECK(p.get_nbin() == plain.get_nbin());
         CHECK(p.get_nfft() == plain.get_nfft() + extra);

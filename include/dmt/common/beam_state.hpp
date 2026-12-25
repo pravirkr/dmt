@@ -37,9 +37,8 @@ struct BeamStateAccess;
  * swappable into a single shared intensity engine (`nbeams == 1`).
  *
  * Created via `engine.create_beam_state()`, `engine.create_beam_states(n)`, or
- * `engine.load_beam_state(bytes)`. Scales a single shared engine to thousands
- * of independent beams within a fixed VRAM budget (e.g. < 6 GiB) via
- * host-resident or pinned-host states swapped asynchronously across GPU slots.
+ * `engine.load_beam_state(bytes)`. On a GPU, host and pinned states are swapped
+ * through two device slots.
  */
 class BeamState {
 public:

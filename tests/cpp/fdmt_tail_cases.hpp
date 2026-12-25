@@ -495,7 +495,7 @@ inline void check_boxcar_tail(const Exec& exec) {
 
         const auto min_est =
             FDMTBoxcar::estimate_minimum_memory(splan, scfg, true, exec);
-        REQUIRE(min_est.search_path.find("skewed") != std::string::npos);
+        REQUIRE(min_est.selected_path.find("skewed") != std::string::npos);
         REQUIRE(min_est.search_latency > 0);
 
         const auto raw_i = test_random::uniform_int<int>(

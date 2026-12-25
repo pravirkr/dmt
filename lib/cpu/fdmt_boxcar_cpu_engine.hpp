@@ -167,6 +167,59 @@ private:
                             : t->integer_thresh.data() + (row * filters);
     }
 
+    /// Calls f.operator()<T, C, Noise>() for this engine's row, carry and
+    /// noise-ring types (as score()).
+    template <typename F> void with_row_types(const F& f) const {
+        if (m_config.input_nbits == 32) {
+            f.template operator()<float, float, false>();
+        } else if (m_noise_ring.enabled()) {
+            if (m_carry32) {
+                f.template operator()<uint64_t, uint32_t, true>();
+            } else {
+                f.template operator()<uint64_t, uint64_t, true>();
+            }
+        } else if (m_carry32) {
+            f.template operator()<uint64_t, uint32_t, false>();
+        } else {
+            f.template operator()<uint64_t, uint64_t, false>();
+        }
+    }
+    /// Runs task(0..ntasks) over rows [row_lo, row_hi): on the calling thread
+    /// when the search gave it a scratch slot, statically shared for the rows
+    /// of one plane, else in chunks of `chunk`.
+    template <typename F>
+    void run_row_tasks(SizeType ntasks,
+                       SizeType row_lo,
+                       SizeType row_hi,
+                       bool serial,
+                       int chunk,
+                       const F& task) const {
+        if (serial) {
+            for (SizeType t = 0; t < ntasks; ++t) {
+                task(t);
+            }
+        } else if (m_row_plane[row_lo] == m_row_plane[row_hi - 1]) {
+#pragma omp parallel for num_threads(m_threads) schedule(static)
+            for (SizeType t = 0; t < ntasks; ++t) {
+                task(t);
+            }
+        } else {
+#pragma omp parallel for num_threads(m_threads) schedule(dynamic, chunk)
+            for (SizeType t = 0; t < ntasks; ++t) {
+                task(t);
+            }
+        }
+    }
+    /// One block: commits its noise entry, runs `search`, moves the stream
+    /// from `first` to first + n and returns the result. A throw restores
+    /// the noise ring and the position.
+    template <typename Search>
+    CandidateResultView run_search(uint64_t first,
+                                   SizeType n,
+                                   const Search& search,
+                                   bool flush_end     = false,
+                                   uint64_t emit_from = 0);
+
     // Core result, noise-ring, and staging helpers (fdmt_boxcar_cpu.cpp)
     void begin_result(SizeType samples);
     [[nodiscard]] CandidateResultView view() const;
@@ -383,9 +436,9 @@ private:
     uint64_t m_emit_from      = 0;          // lead-in emission filter
     uint64_t m_result_begin   = 0;
     SizeType m_result_samples = 0;
+    uint64_t m_open_begin     = UINT64_MAX; ///< see open_begin_min()
     // Per-call kill masks: off until the first one (then the per-block
     // tables below replace the planes' tables).
-    uint64_t m_open_begin = UINT64_MAX; ///< see open_begin_min()
     std::shared_ptr<const std::vector<uint64_t>> m_support;
     BlockNoiseRing m_noise_ring;
     std::vector<float> m_screen_thr; ///< per thread: min thresholds of a tile

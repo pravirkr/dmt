@@ -16,8 +16,8 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
 #include "dmt/engines.hpp"
+#include "dmt/facade_batch.hpp"
 
 namespace dmt::algorithms {
 
@@ -107,6 +107,20 @@ public:
     [[nodiscard]] const char* engine_name() const noexcept {
         return m_shared_sums ? "SDMT" : "DDMT";
     }
+    /// Full call names for the error messages.
+    struct Tags {
+        const char* execute;
+        const char* execute_time_major;
+        const char* save_history;
+        const char* load_history;
+    };
+    [[nodiscard]] const Tags& tags() const noexcept {
+        static constexpr Tags kDDMT{"DDMT::execute", "DDMT::execute_time_major",
+                                    "DDMT::save_history", "DDMT::load_history"};
+        static constexpr Tags kSDMT{"SDMT::execute", "SDMT::execute_time_major",
+                                    "SDMT::save_history", "SDMT::load_history"};
+        return m_shared_sums ? kSDMT : kDDMT;
+    }
     [[nodiscard]] uint64_t beam_layout_id() const noexcept {
         detail::BeamLayoutHasher h;
         h.mix_u64(static_cast<uint64_t>(beam_kind()));
@@ -121,78 +135,16 @@ public:
                 engine_name(), where, m_cfg.nbeams));
         }
     }
-    template <typename ExecFn>
-    void run_beam_batch(std::span<BeamState* const> states,
-                        Stream compute_stream,
-                        SizeType nsamps,
-                        std::string_view where,
-                        const ExecFn& exec_fn) {
-        require_single_beam(where);
-        const bool is_gpu = (m_cfg.exec.backend != Backend::kCPU);
-        detail::BeamBatchGuard guard(
-            states, beam_layout_id(), is_gpu ? m_cfg.exec.device : -1, is_gpu,
-            fmt::format("{}::{}", engine_name(), where));
-        m_beam_latch.enter_external(fmt::format("{}::{}", engine_name(), where),
-                                    m_cfg.nbeams);
-        if (states.empty()) {
-            return;
-        }
-        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
-                             Stream s) {
-            m_engine->import_beam_state(src, st.scalars, s);
-        };
-        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
-            m_engine->export_beam_state(dst, st.scalars, s);
-            st.stream_position += nsamps;
-        };
-        detail::run_beam_states(m_swapper.get(), states, compute_stream,
-                                import_fn, exec_fn, export_fn);
-    }
-
     template <typename T>
     void check_device(const DeviceSpan<T>& span, std::string_view what) const {
         detail::check_device(span.device, m_cfg.exec.backend, m_cfg.exec.device,
                              what);
     }
 
-    template <typename RunFn>
-    void dispatch_batch(const DDMT& owner,
-                        std::span<BeamState* const> states,
-                        SizeType nsamps,
-                        SizeType out_size,
-                        Stream stream,
-                        std::string_view method,
-                        std::string_view out_desc,
-                        const RunFn& run_fn) {
-        if (states.empty()) {
-            return;
-        }
-        const auto tag = fmt::format("{}::{}", engine_name(), method);
-        for (SizeType i = 0; i < states.size(); ++i) {
-            if (states[i] == nullptr) {
-                throw std::invalid_argument(
-                    fmt::format("{}: beam state {} is null or empty", tag, i));
-            }
-        }
-        const SizeType n_out = owner.get_output_nsamps(*states[0], nsamps);
-        for (SizeType i = 1; i < states.size(); ++i) {
-            const SizeType cur = owner.get_output_nsamps(*states[i], nsamps);
-            if (cur != n_out) {
-                throw std::invalid_argument(fmt::format(
-                    "{}: execute_batch requires uniform output length across "
-                    "BeamStates (beam 0: {}, beam {}: {})",
-                    tag, n_out, i, cur));
-            }
-        }
-        const SizeType beam_out = m_plan.get_container().dm_arr.size() * n_out;
-        if (out_size != states.size() * beam_out) {
-            throw std::invalid_argument(
-                fmt::format("{}: expected {} {}, got {}", tag,
-                            states.size() * beam_out, out_desc, out_size));
-        }
-        run_beam_batch(states, stream, nsamps, method,
-                       [&](SizeType i, Stream s) { run_fn(i, beam_out, s); });
-    }
+    // Hooks of facade_batch.hpp: the engines check the input type.
+    void check_batch_input(std::string_view /*method*/,
+                           bool /*packed*/) const noexcept {}
+    void note_block(SizeType /*nsamps*/) const noexcept {}
 };
 
 DDMT::DDMT(float f_min,
@@ -300,7 +252,8 @@ DDMTMemoryEstimate DDMT::estimate_memory(const plans::DDMTPlan& plan,
     e.beam_state_bytes = impl.m_engine->beam_state_bytes();
     e.beam_swap_slots_bytes =
         (exec.backend != Backend::kCPU) ? (2 * e.beam_state_bytes) : 0;
-    e.selected_path = impl.m_engine->selected_path();
+    e.selected_path    = impl.m_engine->selected_path();
+    e.max_memory_bytes = max_memory_bytes;
     return e;
 }
 
@@ -349,15 +302,13 @@ DDMTMemoryUsage DDMT::get_memory_usage() const noexcept {
 }
 std::string DDMT::summary() const {
     const auto mem = get_memory_usage();
-    const auto mib = [](SizeType b) {
-        return static_cast<double>(b) / 1048576.0;
-    };
+    const auto mib = detail::bytes_to_mib;
     return get_plan().summary() +
            fmt::format(
                "*** {} ({}) ***\n{}, path {}, nbeams {}{}\n"
                "Memory: plan {:.1f} MiB, history {:.1f} MiB, staging {:.1f} "
                "MiB (total {:.1f} MiB{})\n",
-               m_impl->m_shared_sums ? "SDMT" : "DDMT", to_string(backend()),
+               m_impl->engine_name(), to_string(backend()),
                backend() == Backend::kCPU
                    ? fmt::format("{} threads", nthreads())
                    : fmt::format("device {}", device()),
@@ -375,14 +326,14 @@ std::string DDMT::summary() const {
 }
 
 void DDMT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy(
-        m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy(m_impl->tags().execute);
     m_impl->m_engine->execute(waterfall, dmt);
 }
 void DDMT::execute(DeviceSpan<const float> d_waterfall,
                    DeviceSpan<float> d_dmt,
                    Stream stream) {
-    const auto* tag = m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute";
+    const auto* tag   = m_impl->tags().execute;
     const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_waterfall, tag);
     m_impl->check_device(d_dmt, tag);
@@ -391,15 +342,15 @@ void DDMT::execute(DeviceSpan<const float> d_waterfall,
 void DDMT::execute(std::span<const uint8_t> waterfall_packed,
                    SizeType nsamps,
                    std::span<int32_t> dmt) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy(
-        m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy(m_impl->tags().execute);
     m_impl->m_engine->execute(waterfall_packed, nsamps, dmt);
 }
 void DDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                    SizeType nsamps,
                    DeviceSpan<int32_t> d_dmt,
                    Stream stream) {
-    const auto* tag = m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute";
+    const auto* tag   = m_impl->tags().execute;
     const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_waterfall_packed, tag);
     m_impl->check_device(d_dmt, tag);
@@ -408,17 +359,15 @@ void DDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void DDMT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                               SizeType nsamps,
                               std::span<int32_t> dmt) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy(
-        m_impl->m_shared_sums ? "SDMT::execute_time_major"
-                              : "DDMT::execute_time_major");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy(m_impl->tags().execute_time_major);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
 }
 void DDMT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                               SizeType nsamps,
                               DeviceSpan<int32_t> d_dmt,
                               Stream stream) {
-    const auto* tag   = m_impl->m_shared_sums ? "SDMT::execute_time_major"
-                                              : "DDMT::execute_time_major";
+    const auto* tag   = m_impl->tags().execute_time_major;
     const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_filterbank_packed, tag);
     m_impl->check_device(d_dmt, tag);
@@ -444,13 +393,11 @@ SizeType DDMT::history_state_size() const noexcept {
 }
 
 void DDMT::save_history(std::span<float> out) const {
-    m_impl->m_beam_latch.check_not_external(
-        fmt::format("{}::save_history", m_impl->engine_name()));
+    m_impl->m_beam_latch.check_not_external(m_impl->tags().save_history);
     m_impl->m_engine->save_history(out);
 }
 void DDMT::save_history(std::span<uint8_t> out) const {
-    m_impl->m_beam_latch.check_not_external(
-        fmt::format("{}::save_history", m_impl->engine_name()));
+    m_impl->m_beam_latch.check_not_external(m_impl->tags().save_history);
     m_impl->m_engine->save_history(out);
 }
 void DDMT::load_history(std::span<const float> in) {
@@ -462,29 +409,25 @@ void DDMT::load_history(std::span<const uint8_t> in) {
     m_impl->m_beam_latch.on_load_history();
 }
 void DDMT::save_history(DeviceSpan<float> d_out, Stream stream) const {
-    const auto* tag =
-        m_impl->m_shared_sums ? "SDMT::save_history" : "DDMT::save_history";
+    const auto* tag = m_impl->tags().save_history;
     m_impl->m_beam_latch.check_not_external(tag);
     m_impl->check_device(d_out, tag);
     m_impl->m_engine->save_history(d_out, stream);
 }
 void DDMT::save_history(DeviceSpan<uint8_t> d_out, Stream stream) const {
-    const auto* tag =
-        m_impl->m_shared_sums ? "SDMT::save_history" : "DDMT::save_history";
+    const auto* tag = m_impl->tags().save_history;
     m_impl->m_beam_latch.check_not_external(tag);
     m_impl->check_device(d_out, tag);
     m_impl->m_engine->save_history(d_out, stream);
 }
 void DDMT::load_history(DeviceSpan<const float> d_in, Stream stream) {
-    const auto* tag =
-        m_impl->m_shared_sums ? "SDMT::load_history" : "DDMT::load_history";
+    const auto* tag = m_impl->tags().load_history;
     m_impl->check_device(d_in, tag);
     m_impl->m_engine->load_history(d_in, stream);
     m_impl->m_beam_latch.on_load_history();
 }
 void DDMT::load_history(DeviceSpan<const uint8_t> d_in, Stream stream) {
-    const auto* tag =
-        m_impl->m_shared_sums ? "SDMT::load_history" : "DDMT::load_history";
+    const auto* tag = m_impl->tags().load_history;
     m_impl->check_device(d_in, tag);
     m_impl->m_engine->load_history(d_in, stream);
     m_impl->m_beam_latch.on_load_history();
@@ -604,25 +547,11 @@ void DDMT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
 void DDMT::execute_batch(std::span<const float> waterfalls,
                          std::span<float> dmts,
                          std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n      = states.size();
-    const SizeType nchans = m_impl->m_plan.get_nchans();
-    if (waterfalls.size() % (n * nchans) != 0) {
-        throw std::invalid_argument(
-            fmt::format("{}::execute_batch: waterfall size {} not divisible by "
-                        "nbeams*nchans",
-                        m_impl->engine_name(), waterfalls.size()));
-    }
-    const SizeType nsamps  = waterfalls.size() / (n * nchans);
-    const SizeType beam_in = nchans * nsamps;
-    m_impl->dispatch_batch(
-        *this, states, nsamps, dmts.size(),
-        m_impl->m_engine->beam_host_stream(), "execute_batch", "output floats",
-        [&](SizeType i, SizeType beam_out, Stream /*s*/) {
-            m_impl->m_engine->execute(waterfalls.subspan(i * beam_in, beam_in),
-                                      dmts.subspan(i * beam_out, beam_out));
+    detail::batch_float(
+        *this, *m_impl, waterfalls, dmts, states,
+        m_impl->m_engine->beam_host_stream(),
+        [&](std::span<const float> wf, std::span<float> out, Stream /*s*/) {
+            m_impl->m_engine->execute(wf, out);
         });
 }
 
@@ -630,25 +559,11 @@ void DDMT::execute_batch(std::span<const uint8_t> waterfalls_packed,
                          SizeType nsamps,
                          std::span<int32_t> dmts,
                          std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->m_plan.get_nchans();
-    const SizeType beam_in = nchans * bit_pack_utils::packed_row_bytes(
-                                          nsamps, m_impl->m_plan.get_nbits());
-    if (waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "{}::execute_batch: expected {} packed bytes, got {}",
-            m_impl->engine_name(), n * beam_in, waterfalls_packed.size()));
-    }
-    m_impl->dispatch_batch(
-        *this, states, nsamps, dmts.size(),
-        m_impl->m_engine->beam_host_stream(), "execute_batch", "output int32s",
-        [&](SizeType i, SizeType beam_out, Stream /*s*/) {
-            m_impl->m_engine->execute(
-                waterfalls_packed.subspan(i * beam_in, beam_in), nsamps,
-                dmts.subspan(i * beam_out, beam_out));
+    detail::batch_packed(
+        *this, *m_impl, /*time_major=*/false, waterfalls_packed, nsamps, dmts,
+        states, m_impl->m_engine->beam_host_stream(),
+        [&](std::span<const uint8_t> in, std::span<int32_t> out, Stream /*s*/) {
+            m_impl->m_engine->execute(in, nsamps, out);
         });
 }
 
@@ -656,25 +571,11 @@ void DDMT::execute_batch_time_major(std::span<const uint8_t> filterbanks_packed,
                                     SizeType nsamps,
                                     std::span<int32_t> dmts,
                                     std::span<BeamState* const> states) {
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->m_plan.get_nchans();
-    const SizeType beam_in = nsamps * bit_pack_utils::packed_row_bytes(
-                                          nchans, m_impl->m_plan.get_nbits());
-    if (filterbanks_packed.size() != n * beam_in) {
-        throw std::invalid_argument(fmt::format(
-            "{}::execute_batch_time_major: expected {} packed bytes, got {}",
-            m_impl->engine_name(), n * beam_in, filterbanks_packed.size()));
-    }
-    m_impl->dispatch_batch(
-        *this, states, nsamps, dmts.size(),
-        m_impl->m_engine->beam_host_stream(), "execute_batch_time_major",
-        "output int32s", [&](SizeType i, SizeType beam_out, Stream /*s*/) {
-            m_impl->m_engine->execute_time_major(
-                filterbanks_packed.subspan(i * beam_in, beam_in), nsamps,
-                dmts.subspan(i * beam_out, beam_out));
+    detail::batch_packed(
+        *this, *m_impl, /*time_major=*/true, filterbanks_packed, nsamps, dmts,
+        states, m_impl->m_engine->beam_host_stream(),
+        [&](std::span<const uint8_t> in, std::span<int32_t> out, Stream /*s*/) {
+            m_impl->m_engine->execute_time_major(in, nsamps, out);
         });
 }
 
@@ -682,28 +583,11 @@ void DDMT::execute_batch(DeviceSpan<const float> d_waterfalls,
                          DeviceSpan<float> d_dmts,
                          std::span<BeamState* const> states,
                          Stream stream) {
-    const auto tag = fmt::format("{}::execute_batch", m_impl->engine_name());
-    m_impl->check_device(d_waterfalls, tag);
-    m_impl->check_device(d_dmts, tag);
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n      = states.size();
-    const SizeType nchans = m_impl->m_plan.get_nchans();
-    if (d_waterfalls.size() % (n * nchans) != 0) {
-        throw std::invalid_argument(fmt::format(
-            "{}: device waterfall size {} not divisible by nbeams*nchans", tag,
-            d_waterfalls.size()));
-    }
-    const SizeType nsamps  = d_waterfalls.size() / (n * nchans);
-    const SizeType beam_in = nchans * nsamps;
-    m_impl->dispatch_batch(*this, states, nsamps, d_dmts.size(), stream,
-                           "execute_batch", "device output floats",
-                           [&](SizeType i, SizeType beam_out, Stream s) {
-                               m_impl->m_engine->execute(
-                                   d_waterfalls.subspan(i * beam_in, beam_in),
-                                   d_dmts.subspan(i * beam_out, beam_out), s);
-                           });
+    detail::batch_float(
+        *this, *m_impl, d_waterfalls, d_dmts, states, stream,
+        [&](DeviceSpan<const float> wf, DeviceSpan<float> out, Stream s) {
+            m_impl->m_engine->execute(wf, out, s);
+        });
 }
 
 void DDMT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
@@ -711,27 +595,11 @@ void DDMT::execute_batch(DeviceSpan<const uint8_t> d_waterfalls_packed,
                          DeviceSpan<int32_t> d_dmts,
                          std::span<BeamState* const> states,
                          Stream stream) {
-    const auto tag = fmt::format("{}::execute_batch", m_impl->engine_name());
-    m_impl->check_device(d_waterfalls_packed, tag);
-    m_impl->check_device(d_dmts, tag);
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->m_plan.get_nchans();
-    const SizeType beam_in = nchans * bit_pack_utils::packed_row_bytes(
-                                          nsamps, m_impl->m_plan.get_nbits());
-    if (d_waterfalls_packed.size() != n * beam_in) {
-        throw std::invalid_argument(
-            fmt::format("{}: expected {} packed device bytes, got {}", tag,
-                        n * beam_in, d_waterfalls_packed.size()));
-    }
-    m_impl->dispatch_batch(
-        *this, states, nsamps, d_dmts.size(), stream, "execute_batch",
-        "device output int32s", [&](SizeType i, SizeType beam_out, Stream s) {
-            m_impl->m_engine->execute(
-                d_waterfalls_packed.subspan(i * beam_in, beam_in), nsamps,
-                d_dmts.subspan(i * beam_out, beam_out), s);
+    detail::batch_packed(
+        *this, *m_impl, /*time_major=*/false, d_waterfalls_packed, nsamps,
+        d_dmts, states, stream,
+        [&](DeviceSpan<const uint8_t> in, DeviceSpan<int32_t> out, Stream s) {
+            m_impl->m_engine->execute(in, nsamps, out, s);
         });
 }
 
@@ -741,29 +609,11 @@ void DDMT::execute_batch_time_major(
     DeviceSpan<int32_t> d_dmts,
     std::span<BeamState* const> states,
     Stream stream) {
-    const auto tag =
-        fmt::format("{}::execute_batch_time_major", m_impl->engine_name());
-    m_impl->check_device(d_filterbanks_packed, tag);
-    m_impl->check_device(d_dmts, tag);
-    if (states.empty()) {
-        return;
-    }
-    const SizeType n       = states.size();
-    const SizeType nchans  = m_impl->m_plan.get_nchans();
-    const SizeType beam_in = nsamps * bit_pack_utils::packed_row_bytes(
-                                          nchans, m_impl->m_plan.get_nbits());
-    if (d_filterbanks_packed.size() != n * beam_in) {
-        throw std::invalid_argument(
-            fmt::format("{}: expected {} packed device bytes, got {}", tag,
-                        n * beam_in, d_filterbanks_packed.size()));
-    }
-    m_impl->dispatch_batch(
-        *this, states, nsamps, d_dmts.size(), stream,
-        "execute_batch_time_major", "device output int32s",
-        [&](SizeType i, SizeType beam_out, Stream s) {
-            m_impl->m_engine->execute_time_major(
-                d_filterbanks_packed.subspan(i * beam_in, beam_in), nsamps,
-                d_dmts.subspan(i * beam_out, beam_out), s);
+    detail::batch_packed(
+        *this, *m_impl, /*time_major=*/true, d_filterbanks_packed, nsamps,
+        d_dmts, states, stream,
+        [&](DeviceSpan<const uint8_t> in, DeviceSpan<int32_t> out, Stream s) {
+            m_impl->m_engine->execute_time_major(in, nsamps, out, s);
         });
 }
 

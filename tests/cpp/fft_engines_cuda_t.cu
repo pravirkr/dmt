@@ -805,8 +805,8 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
         // allocating under no budget.
         const SizeType beams = SizeType{1} << 18;
         const auto e         = FDMTFFT::estimate_memory(
-            1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true, "valid", gpu,
-            beams, true, {}, kNoBudget);
+            plans::FDMTPlan(1000.0F, 1500.0F, 256, 4096, 0.001F, 400), true,
+            gpu, beams, true, {}, kNoBudget);
         INFO("state " << e.usage.state << " history " << e.usage.history
                       << " workspace " << e.usage.workspace);
         CHECK(e.usage.total() > (SizeType{100} << 30));

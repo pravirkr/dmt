@@ -447,7 +447,7 @@ TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
     cfg.per_call_masks = true;
     const auto min =
         FDMTBoxcar::estimate_minimum_memory(plan, cfg, true, Exec::cpu());
-    INFO(min.search_path);
+    INFO(min.selected_path);
     REQUIRE(min.search_latency > plan.get_nsamps());
     auto call = make_search(plan, cfg, 1, 0, {}, min.max_memory_bytes);
     REQUIRE(call.get_search_latency() > plan.get_nsamps());
@@ -919,8 +919,8 @@ TEST_CASE("FDMTBoxcar declared per-call masks are checked and reserved at "
             check_same_usage(search.get_memory_usage(), est.usage);
             CHECK(est.search_latency == search.get_search_latency());
             CHECK(est.chunk_nsamps == search.get_chunk_nsamps());
-            if (!est.search_path.empty()) {
-                CHECK(search.summary().find(est.search_path) !=
+            if (est.selected_path.find("skewed") != std::string::npos) {
+                CHECK(search.summary().find(est.selected_path) !=
                       std::string::npos);
             }
             // Candidates as without the declaration; the usage stays put.
@@ -989,15 +989,15 @@ TEST_CASE("FDMTBoxcar declared per-call masks are reserved before the "
     declared.per_call_masks = true;
     const Exec exec         = Exec::cpu();
     const auto tree = FDMTBoxcar::estimate_memory(plan, cfg, true, exec);
-    INFO("tree path: '" << tree.search_path << "', " << tree.usage.budgeted()
+    INFO("tree path: '" << tree.selected_path << "', " << tree.usage.budgeted()
                         << " B");
-    REQUIRE(tree.search_path.empty());
+    REQUIRE(tree.selected_path.find("skewed") == std::string::npos);
     const SizeType budget = tree.usage.budgeted();
     const auto est        = FDMTBoxcar::estimate_memory(
         plan, declared, true, exec, 1, algorithms::kFDMTAutoFuse, 0, budget);
-    INFO("declared path: '" << est.search_path << "', " << est.usage.budgeted()
-                            << " B");
-    CHECK_FALSE(est.search_path.empty());
+    INFO("declared path: '" << est.selected_path << "', "
+                            << est.usage.budgeted() << " B");
+    CHECK(est.selected_path.find("skewed") != std::string::npos);
     CHECK(est.usage.budgeted() <= budget);
     FDMTBoxcar search(plan, declared, true, exec, 1, algorithms::kFDMTAutoFuse,
                       0, budget);

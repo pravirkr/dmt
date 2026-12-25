@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <numeric>
 #include <ranges>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -155,6 +157,47 @@ TEST_CASE("generate_pure_frb rejects invalid band, negative dt, and non-finite "
         utils::generate_pure_frb(8, 32, 1000.0F, 1500.0F, 10.0F, 1.0e30F, 1.0F);
     CHECK(n_future == 0);
     CHECK(std::ranges::all_of(far_future, [](float v) { return v == 0.0F; }));
+}
+
+TEST_CASE("simulate_baseband and pack_baseband reject non-finite and negative "
+          "inputs",
+          "[simulate][cpu]") {
+    using utils::BasebandPulse;
+    const auto run = [](float f_center, float bw_sub, float sigma,
+                        const BasebandPulse& pulse) {
+        return utils::simulate_baseband(f_center, bw_sub, 2, 64,
+                                        std::span(&pulse, 1), sigma);
+    };
+    const BasebandPulse ok{.dm = 1.0, .t_arrival = 1.0e-5};
+    for (const auto bits : {0x7FC00000U, 0x7F800000U, 0xFF800000U}) {
+        const auto bad = std::bit_cast<float>(uint32_t{bits});
+        const auto bad_d =
+            std::bit_cast<double>(uint64_t{bits == 0x7FC00000U   ? 0x7FF8U
+                                           : bits == 0x7F800000U ? 0x7FF0U
+                                                                 : 0xFFF0U}
+                                  << 48U);
+        CHECK_THROWS_AS(run(bad, 1.0F, 0.0F, ok), std::invalid_argument);
+        CHECK_THROWS_AS(run(400.0F, bad, 0.0F, ok), std::invalid_argument);
+        CHECK_THROWS_AS(run(400.0F, 1.0F, bad, ok), std::invalid_argument);
+        for (double BasebandPulse::* field :
+             {&BasebandPulse::dm, &BasebandPulse::t_arrival,
+              &BasebandPulse::fluence, &BasebandPulse::width}) {
+            auto pulse   = ok;
+            pulse.*field = bad_d;
+            CHECK_THROWS_AS(run(400.0F, 1.0F, 0.0F, pulse),
+                            std::invalid_argument);
+        }
+        const std::vector<ComplexType> v(2 * 2 * 64);
+        CHECK_THROWS_AS(utils::pack_baseband(v, 2, 64, BasebandFormat{}, bad),
+                        std::invalid_argument);
+    }
+    CHECK_THROWS_AS(run(400.0F, 1.0F, -1.0F, ok), std::invalid_argument);
+    CHECK_THROWS_AS(run(400.0F, 1.0F, 0.0F, {.fluence = -1.0}),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(run(400.0F, 1.0F, 0.0F, {.width = -1.0e-6}),
+                    std::invalid_argument);
+    // A negative DM or arrival time is valid.
+    CHECK_NOTHROW(run(400.0F, 1.0F, 0.0F, {.dm = -1.0, .t_arrival = -1.0e-5}));
 }
 
 } // namespace dmt

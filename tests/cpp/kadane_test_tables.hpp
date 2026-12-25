@@ -12,6 +12,7 @@
 
 #include "dmt/fdmt_variance.hpp"
 #include "dmt/kadane_plan.hpp"
+#include "dmt/kadane_simd.hpp"
 
 namespace dmt::kadane_test {
 
@@ -159,6 +160,59 @@ inline bool exact_tile_has_hit_int(std::span<const uint32_t> stream,
         }
     }
     return false;
+}
+
+/// kadane::scan_gate_tile_f32() of rows from `row_offset` on with the tables of
+/// `plan`.
+template <typename Backend = kadane::NativeBackend>
+[[nodiscard]] inline uint32_t
+scan_plan_f32(const kadane::KadaneGatePlan& plan,
+              SizeType row_offset,
+              SizeType n_rows,
+              SizeType tile_len,
+              const float* const* row_ptrs,
+              float* state_c,
+              SizeType state_stride,
+              const SizeType* first_valid_t = nullptr,
+              const float* lag_max_in       = nullptr,
+              SizeType lag_stride           = 0,
+              float* tile_max_out           = nullptr,
+              SizeType max_out_stride       = 0) noexcept {
+    if (row_offset >= plan.n_rows || plan.num_buckets == 0) {
+        return 0U;
+    }
+    const SizeType eff_rows = std::min(n_rows, plan.n_rows - row_offset);
+    return kadane::scan_gate_tile_f32<Backend>(
+        plan.num_buckets, eff_rows, tile_len, row_ptrs,
+        plan.bias.data() + row_offset, plan.row_stride,
+        plan.cut.data() + row_offset, plan.row_stride, state_c, state_stride,
+        first_valid_t, lag_max_in, lag_stride, tile_max_out, max_out_stride);
+}
+
+/// scan_plan_f32() for the int32 gate.
+template <typename Backend = kadane::NativeBackend>
+[[nodiscard]] inline uint32_t
+scan_plan_i32(const kadane::KadaneGatePlan& plan,
+              SizeType row_offset,
+              SizeType n_rows,
+              SizeType tile_len,
+              const uint32_t* const* row_ptrs,
+              int32_t* state_c,
+              SizeType state_stride,
+              const SizeType* first_valid_t = nullptr,
+              const int32_t* lag_max_in     = nullptr,
+              SizeType lag_stride           = 0,
+              int32_t* tile_max_out         = nullptr,
+              SizeType max_out_stride       = 0) noexcept {
+    if (!plan.has_int32 || row_offset >= plan.n_rows || plan.num_buckets == 0) {
+        return 0U;
+    }
+    const SizeType eff_rows = std::min(n_rows, plan.n_rows - row_offset);
+    return kadane::scan_gate_tile_i32<Backend>(
+        plan.num_buckets, eff_rows, tile_len, row_ptrs, plan.int_shift,
+        plan.ibias.data() + row_offset, plan.row_stride,
+        plan.icut.data() + row_offset, plan.row_stride, state_c, state_stride,
+        first_valid_t, lag_max_in, lag_stride, tile_max_out, max_out_stride);
 }
 
 } // namespace dmt::kadane_test

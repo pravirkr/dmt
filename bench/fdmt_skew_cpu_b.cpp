@@ -10,7 +10,6 @@
 #include <vector>
 
 #include <benchmark/benchmark.h>
-#include <fmt/format.h>
 
 #include "dmt/algorithms/fdmt.hpp"
 
@@ -88,8 +87,7 @@ void bm_skew(benchmark::State& state,
 }
 
 /// Developer sweep: DMT_SKEW_NBITS (32), DMT_SKEW_CHUNK (4096),
-/// DMT_SKEW_LEVEL (4) and DMT_SKEW_FUSE (0: automatic) select the engine;
-/// prints its summary once.
+/// DMT_SKEW_LEVEL (4) and DMT_SKEW_FUSE (0: automatic) select the engine.
 void bm_skew_env(benchmark::State& state) {
     const auto env = [](const char* name, SizeType def) {
         const char* v = std::getenv(name); // NOLINT
@@ -105,11 +103,6 @@ void bm_skew_env(benchmark::State& state) {
     const auto p         = ref_point(nbits);
     const auto plan      = make_plan(p);
     FDMTSkewCpu skew(plan, true, nthreads, chunk, level, nbits, fuse);
-    static bool printed = false;
-    if (!printed) {
-        fmt::print("{}\n", skew.summary());
-        printed = true;
-    }
     time_stream(state, skew, plan, p);
     state.counters["level"] = static_cast<double>(skew.get_leaf_level());
     state.counters["fuse"]  = static_cast<double>(skew.get_fuse_level());

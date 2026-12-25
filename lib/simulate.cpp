@@ -114,6 +114,22 @@ simulate_baseband(float f_center,
                   float noise_sigma,
                   uint64_t seed,
                   int nthreads) {
+    if (!is_finite_bits(f_center) || !is_finite_bits(bw_sub) ||
+        !is_finite_bits(noise_sigma) || noise_sigma < 0.0F) {
+        throw std::invalid_argument(
+            "simulate_baseband: f_center, bw_sub and noise_sigma must be "
+            "finite, noise_sigma >= 0");
+    }
+    // A negative dm or t_arrival is valid.
+    if (!std::ranges::all_of(pulses, [](const BasebandPulse& p) {
+            return is_finite_bits(p.dm) && is_finite_bits(p.t_arrival) &&
+                   is_finite_bits(p.fluence) && is_finite_bits(p.width) &&
+                   p.fluence >= 0.0 && p.width >= 0.0;
+        })) {
+        throw std::invalid_argument(
+            "simulate_baseband: pulse values must be finite, fluence and "
+            "width >= 0");
+    }
     if (nsub == 0 || nsamps == 0 || bw_sub <= 0.0F) {
         throw std::invalid_argument(
             "simulate_baseband: need nsub > 0, nsamps > 0, bw_sub > 0");
@@ -217,6 +233,9 @@ std::vector<uint8_t> pack_baseband(std::span<const ComplexType> voltages,
                                    SizeType t_begin,
                                    SizeType t_count) {
     validate_baseband_format(format);
+    if (!is_finite_bits(scale)) {
+        throw std::invalid_argument("pack_baseband: scale must be finite");
+    }
     if (voltages.size() != 2 * nsub * nsamps) {
         throw std::invalid_argument(
             fmt::format("pack_baseband: expected {} voltages, got {}",

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -11,6 +10,8 @@
 
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/fdmt_box_weights.hpp"
+#include "dmt/fdmt_chunk.hpp"
+#include "dmt/fdmt_tree.hpp"
 
 // Narrow-integer FDMT tree state (the `int_tree` constructor parameter),
 // shared by the CPU and CUDA backends so both pick identical per-level
@@ -21,6 +22,44 @@ namespace dmt::algorithms::detail {
 /// Storage type of one FDMT tree level. Ordered by width: a level is never
 /// narrower than the level before it.
 enum class FDMTLevelType : uint8_t { kU8 = 0, kU16 = 1, kF32 = 2 };
+
+/**
+ * @brief Largest value of every tree level (index l), saturated: `leaf(s)`
+ * bounds a level-0 box of s + 1 samples, and a merge adds the bounds of its
+ * tail and head.
+ */
+template <typename Leaf>
+[[nodiscard]] std::vector<uint64_t> tree_level_max(const plans::FDMTPlan& plan,
+                                                   const Leaf& leaf) {
+    const auto& pc        = plan.get_container();
+    const SizeType niters = plan.get_niters();
+    std::vector<uint64_t> prev(pc.state_shape[0].ncoords, 0U);
+    for (const auto& grid : pc.grids[0]) {
+        for (SizeType i_dt = 0; i_dt < grid.ndt; ++i_dt) {
+            prev[grid.coord_offset + i_dt] =
+                leaf(level0_box_span(pc, grid, i_dt));
+        }
+    }
+    std::vector<uint64_t> level_max(niters + 1, 0U);
+    level_max[0] = prev.empty() ? 0U : *std::ranges::max_element(prev);
+    for (SizeType l = 1; l <= niters; ++l) {
+        const auto& coords = pc.coordinates[l];
+        std::vector<uint64_t> cur(coords.size(), 0U);
+        for (SizeType k = 0; k < coords.size(); ++k) {
+            cur[k] = prev[coords[k].i_coord_tail];
+            if (coords[k].i_coord_head != SIZE_MAX) {
+                const uint64_t head = prev[coords[k].i_coord_head];
+                cur[k] += std::min(head, std::numeric_limits<uint64_t>::max() -
+                                             cur[k]);
+            }
+        }
+        if (!cur.empty()) {
+            level_max[l] = *std::ranges::max_element(cur);
+        }
+        prev.swap(cur);
+    }
+    return level_max;
+}
 
 /**
  * @brief Per-level storage types for packed `nbits` input with int_tree.
@@ -39,57 +78,24 @@ enum class FDMTLevelType : uint8_t { kU8 = 0, kU16 = 1, kF32 = 2 };
  */
 inline std::vector<FDMTLevelType> int_tree_level_types(
     const plans::FDMTPlan& plan, bool use_box_smearing, SizeType nbits) {
-    const auto& pc        = plan.get_container();
-    const SizeType niters = plan.get_niters();
-    const auto maxval =
-        static_cast<double>(bit_pack_utils::max_sample_value(nbits));
-    const auto type_for = [](double bound) {
-        if (bound <= 255.0) {
-            return FDMTLevelType::kU8;
-        }
-        if (bound <= 65535.0) {
-            return FDMTLevelType::kU16;
-        }
-        return FDMTLevelType::kF32;
-    };
-
-    std::vector<FDMTLevelType> types(niters + 1, FDMTLevelType::kF32);
-    const SizeType max_box_s = pc.level0_boxes.empty()
-                                   ? pc.state_shape[0].dt_max
-                                   : pc.level0_max_box_s;
-    const SizeType scale_f   = box_mean_bits(max_box_s + 1);
-    std::vector<double> prev(pc.state_shape[0].ncoords, 0.0);
-    for (const auto& grid : pc.grids[0]) {
-        for (SizeType i_dt = 0; i_dt < grid.ndt; ++i_dt) {
-            const auto len =
-                pc.level0_boxes.empty()
-                    ? static_cast<SizeType>(std::abs(grid.dt_grid[i_dt])) + 1
-                    : static_cast<SizeType>(
-                          pc.level0_boxes[grid.coord_offset + i_dt].s) +
-                          1;
-            const auto box_max = static_cast<uint64_t>(maxval) * len;
-            prev[grid.coord_offset + i_dt] =
-                use_box_smearing
-                    ? static_cast<double>(box_round_apply<uint64_t>(
-                          box_max, box_round(len, scale_f)))
-                    : maxval;
-        }
+    const uint64_t maxval  = bit_pack_utils::max_sample_value(nbits);
+    const SizeType scale_f = plan.get_box_mean_bits();
+    const auto level_max   = tree_level_max(plan, [&](SizeType s) -> uint64_t {
+        return use_box_smearing
+                   ? box_round_apply<uint64_t>(maxval * (s + 1),
+                                               box_round(s + 1, scale_f))
+                   : maxval;
+    });
+    std::vector<FDMTLevelType> types(level_max.size());
+    auto widest = FDMTLevelType::kU8;
+    for (SizeType l = 0; l < types.size(); ++l) {
+        widest =
+            std::max(widest, level_max[l] <= 0xFF     ? FDMTLevelType::kU8
+                             : level_max[l] <= 0xFFFF ? FDMTLevelType::kU16
+                                                      : FDMTLevelType::kF32);
+        types[l] = widest;
     }
-    types[0] = type_for(*std::ranges::max_element(prev));
-    for (SizeType l = 1; l <= niters; ++l) {
-        const auto& coords = pc.coordinates[l];
-        std::vector<double> cur(coords.size(), 0.0);
-        for (SizeType k = 0; k < coords.size(); ++k) {
-            cur[k] = prev[coords[k].i_coord_tail];
-            if (coords[k].i_coord_head != SIZE_MAX) {
-                cur[k] += prev[coords[k].i_coord_head];
-            }
-        }
-        types[l] =
-            std::max(types[l - 1], type_for(*std::ranges::max_element(cur)));
-        prev.swap(cur);
-    }
-    types[niters] = FDMTLevelType::kF32;
+    types.back() = FDMTLevelType::kF32;
     return types;
 }
 
@@ -105,53 +111,12 @@ inline std::vector<FDMTLevelType> int_tree_level_types(
         return std::vector<uint64_t>(plan.get_niters() + 1,
                                      std::numeric_limits<uint64_t>::max());
     }
-    const auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
-        return a > (std::numeric_limits<uint64_t>::max() - b)
-                   ? std::numeric_limits<uint64_t>::max()
-                   : (a + b);
-    };
-    const auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
-        return (b != 0U && a > (std::numeric_limits<uint64_t>::max() / b))
-                   ? std::numeric_limits<uint64_t>::max()
-                   : (a * b);
-    };
-
-    const auto& pc        = plan.get_container();
-    const SizeType niters = plan.get_niters();
     const uint64_t maxval = bit_pack_utils::max_sample_value(nbits);
     const auto weights    = plan.get_box_weights();
-    std::vector<uint64_t> prev(pc.state_shape[0].ncoords, 0U);
-    for (const auto& grid : pc.grids[0]) {
-        for (SizeType i_dt = 0; i_dt < grid.ndt; ++i_dt) {
-            const auto s =
-                pc.level0_boxes.empty()
-                    ? static_cast<SizeType>(std::abs(grid.dt_grid[i_dt]))
-                    : static_cast<SizeType>(
-                          pc.level0_boxes[grid.coord_offset + i_dt].s);
-            prev[grid.coord_offset + i_dt] =
-                use_box_smearing
-                    ? sat_mul(sat_mul(maxval, static_cast<uint64_t>(s + 1)),
-                              weights[s])
-                    : maxval;
-        }
-    }
-    std::vector<uint64_t> level_max(niters + 1, 0U);
-    level_max[0] = prev.empty() ? 0U : *std::ranges::max_element(prev);
-    for (SizeType l = 1; l <= niters; ++l) {
-        const auto& coords = pc.coordinates[l];
-        std::vector<uint64_t> cur(coords.size(), 0U);
-        for (SizeType k = 0; k < coords.size(); ++k) {
-            cur[k] = prev[coords[k].i_coord_tail];
-            if (coords[k].i_coord_head != SIZE_MAX) {
-                cur[k] = sat_add(cur[k], prev[coords[k].i_coord_head]);
-            }
-        }
-        if (!cur.empty()) {
-            level_max[l] = *std::ranges::max_element(cur);
-        }
-        prev.swap(cur);
-    }
-    return level_max;
+    return tree_level_max(plan, [&](SizeType s) -> uint64_t {
+        return use_box_smearing ? sat_mul(sat_mul(maxval, s + 1), weights[s])
+                                : maxval;
+    });
 }
 
 /**

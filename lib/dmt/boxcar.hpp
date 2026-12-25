@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -358,7 +359,7 @@ DMT_HD void boxcar_integer_peak_step(BoxcarPeak& peak,
 }
 
 /// Packed input under per-call masks: S/N first (its sum's own table), then
-/// today's raw-sum order. Within one table the S/N is monotone in the sum,
+/// the raw-sum order. Within one table the S/N is monotone in the sum,
 /// so the order equals boxcar_integer_better()'s.
 DMT_HD inline bool boxcar_integer_snr_better(float snr,
                                              uint64_t sum,
@@ -554,13 +555,6 @@ template <typename It, typename Proj = std::identity>
 /// FDMT-FFT (materialized root rows per overlap-save segment).
 class BoxcarDriver : public BeamStateEngine {
 public:
-    BoxcarDriver()                               = default;
-    ~BoxcarDriver() override                     = default;
-    BoxcarDriver(const BoxcarDriver&)            = delete;
-    BoxcarDriver& operator=(const BoxcarDriver&) = delete;
-    BoxcarDriver(BoxcarDriver&&)                 = delete;
-    BoxcarDriver& operator=(BoxcarDriver&&)      = delete;
-
     virtual void search(std::span<const float>, FDMTSearchSink&)          = 0;
     virtual void search(DeviceSpan<const float>, FDMTSearchSink&, Stream) = 0;
     virtual void search(std::span<const uint8_t> /*unused*/,
@@ -646,8 +640,6 @@ make_boxcar_driver(std::unique_ptr<FDMTFFTEngine> fft);
 using BoxcarDriverWrap =
     std::unique_ptr<BoxcarDriver> (*)(std::unique_ptr<BoxcarDriver>);
 inline BoxcarDriverWrap g_boxcar_driver_wrap = nullptr; // NOLINT
-
-// Per-call kill-mask entries live in `dmt/boxcar_noise.hpp` (`BlockNoise`).
 
 class FDMTBoxcarEngine : public FDMTSearchSink, public BeamStateEngine {
 public:
@@ -875,5 +867,14 @@ make_fdmt_boxcar_gpu(const plans::FDMTPlan&,
                      const FDMTEngineConfig&,
                      std::unique_ptr<BoxcarDriver> driver,
                      std::vector<std::pair<SizeType, SizeType>> kill_runs = {});
+/// The engine of cfg.exec's backend (`who` as in try_make_fdmt()).
+std::unique_ptr<FDMTBoxcarEngine>
+make_fdmt_boxcar(std::string_view who,
+                 const plans::FDMTPlan& plan,
+                 const BoxcarConfig& config,
+                 const std::vector<plans::BoxcarPlanePlan>& planes,
+                 const FDMTEngineConfig& cfg,
+                 std::unique_ptr<BoxcarDriver> driver,
+                 std::vector<std::pair<SizeType, SizeType>> kill_runs = {});
 
 } // namespace dmt::algorithms::detail

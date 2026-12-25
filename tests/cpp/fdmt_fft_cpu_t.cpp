@@ -834,7 +834,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         // (an allocation would throw std::bad_alloc), under no budget.
         const SizeType beams = SizeType{1} << 24;
         const auto e         = FDMTFFT::estimate_memory(
-            1000.0F, 1500.0F, 64, 1024, 0.001F, 80, 0, 1, true, "valid",
+            plans::FDMTPlan(1000.0F, 1500.0F, 64, 1024, 0.001F, 80), true,
             Exec::cpu(), beams, true, {}, std::numeric_limits<SizeType>::max());
         CHECK(e.usage.history > (SizeType{700} << 30));
     }
@@ -844,7 +844,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         for (const bool frac : {true, false}) {
             const auto before = utils::fft_allocation_count();
             const auto e      = FDMTFFT::estimate_memory(
-                1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true, "valid",
+                plans::FDMTPlan(1000.0F, 1500.0F, 256, 4096, 0.001F, 400), true,
                 Exec::cpu(), 1, frac);
             CHECK(utils::fft_allocation_count() == before);
             CHECK(e.usage.plan > 0);

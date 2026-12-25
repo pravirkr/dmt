@@ -61,7 +61,7 @@ FDMTBoxcarMemoryEstimate check_minimum(const plans::FDMTPlan& plan,
     CHECK(e.usage.budgeted() == m.usage.budgeted());
     CHECK(e.usage.total() == m.usage.total());
     CHECK(e.chunk_nsamps == m.chunk_nsamps);
-    CHECK(e.search_path == m.search_path);
+    CHECK(e.selected_path == m.selected_path);
     CHECK(e.max_memory_bytes == m.max_memory_bytes);
     if (chunk != 0) {
         CHECK(m.chunk_nsamps == chunk);

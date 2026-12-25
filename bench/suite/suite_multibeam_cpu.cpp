@@ -3,7 +3,6 @@
 // engine with external BeamState(kHost) swapped sequentially via execute_batch.
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <random>

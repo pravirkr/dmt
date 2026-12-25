@@ -65,59 +65,10 @@ public:
     Impl(const Impl& other)                = default;
     Impl& operator=(const Impl& other)     = default;
 
-    float get_f_min() const noexcept { return m_f_min; }
-    float get_f_max() const noexcept { return m_f_max; }
-    float get_f_ref() const noexcept { return m_f_min; }
-    SizeType get_nchans() const noexcept { return m_nchans; }
-    SizeType get_nsamps() const noexcept { return m_nsamps; }
-    float get_tsamp() const noexcept { return m_tsamp; }
-    IndexType get_dt_max() const noexcept { return m_dt_max; }
-    IndexType get_dt_min() const noexcept { return m_dt_min; }
-    SizeType get_dt_step() const noexcept { return m_dt_step; }
-    // m_mode is a validated enum: fdmt_mode_to_string() cannot throw.
-    // NOLINTNEXTLINE(bugprone-exception-escape)
-    std::string_view get_mode() const noexcept {
-        return fdmt_mode_to_string(m_mode);
-    }
-    bool is_custom_grid() const noexcept { return m_is_custom_grid; }
-    float get_df() const noexcept { return m_df; }
-    SizeType get_niters() const noexcept { return m_niters; }
-    SizeType get_subband_depth() const noexcept { return m_subband_depth; }
     SizeType get_max_fuse_levels() const noexcept {
         return m_subband_depth == 0 ? m_niters : m_niters - m_subband_depth - 1;
     }
-    const FDMTPlanContainer& get_container() const noexcept {
-        return m_container;
-    }
     FDMTComplexity get_complexity(bool use_box_smearing = true) const noexcept;
-    std::vector<SizeType>
-    get_operations_by_iteration(bool use_box_smearing = true) const {
-        return get_complexity(use_box_smearing).ops_by_iter;
-    }
-    std::vector<SizeType> get_nodes_by_iteration() const {
-        return get_complexity().nodes_by_iter;
-    }
-    const std::vector<FDMTShape>& get_state_shapes() const noexcept {
-        return m_container.state_shape;
-    }
-    SizeType get_total_operations(bool use_box_smearing = true) const noexcept {
-        const auto ops = get_operations_by_iteration(use_box_smearing);
-        SizeType total = 0;
-        for (auto v : ops) {
-            total += v;
-        }
-        return total;
-    }
-    SizeType get_total_flops(bool use_box_smearing = true) const noexcept {
-        return get_total_operations(use_box_smearing) * m_nsamps;
-    }
-    float get_theoretical_gflops(bool use_box_smearing = true) const noexcept {
-        if (m_tsamp <= 0.0F) {
-            return 0.0F;
-        }
-        return static_cast<float>(get_total_operations(use_box_smearing)) /
-               (m_tsamp * 1e9F);
-    }
     std::vector<IndexType> get_dt_grid_final() const {
         return m_container.grids[m_niters][0].dt_grid;
     }
@@ -126,67 +77,32 @@ public:
                       SizeType coord_idx,
                       std::span<float> out) const noexcept;
     std::vector<float> get_smearing_grid_final() const;
-    SizeType get_startup_samples() const;
 
     /**
-     * @brief Per-channel input-sample shift needed to *place* a synthetic
-     * pulse so it reconstructs at a given DM/dt trial, i.e. the inverse of
-     * "where does this channel's data end up" — see `algorithms::
-     * add_frb_track`, which injects a unit impulse into channel c at
-     * `toffset + trace_dm(dm_idx)[c]` for every channel to make the FDMT
-     * transform peak at exactly `(dm_idx, toffset)`.
+     * @brief Per-channel input shift that places a synthetic pulse on a DM
+     * trial (algorithms::add_frb_track() puts channel c at toffset +
+     * trace_dm(dm_idx)[c]).
      *
-     * Derivation: `offset_add`'s hot loop computes
-     * `out[k] = tail[k] + head[k - delay_shift]`, i.e. an impulse sitting at
-     * position p in the HEAD child's own buffer surfaces in the parent's
-     * output at position `p + delay_shift`. Turned around: for the parent's
-     * output to peak at a chosen target position T, the HEAD child's own
-     * data must be placed at `T - delay_shift`, while the TAIL child's data
-     * stays at `T` unchanged. Walking this rule recursively from the root
-     * (target = toffset) down to level 0 gives every leaf channel's
-     * required placement: descending into a tail subtree leaves the running
-     * target unchanged, descending into a head subtree subtracts that
-     * merge's `coord.delay`. Which child is "tail" vs "head" in this sense
-     * (not which is numerically lower/higher frequency) flips with the sign
-     * of that merge's own dt, exactly mirroring `make_plan`'s tail/head
-     * reference swap for negative dt. A copy/passthrough coordinate
-     * (unpaired odd sub-band, `i_coord_head == SIZE_MAX`) forwards its
-     * target unchanged. Level 0 applies one more magnitude-only shift of
-     * `|dt|` in the same "look backward" direction as a head shift (see
-     * `fdmt_init_channel` in lib/cpu/fdmt_cpu_execute.cpp), so the running
-     * target is reduced by `|dt|` once more at the leaf itself.
+     * A merge sums tail[k] + head[k - delay], so walking down from the root the
+     * head child must hold the pulse `delay` samples earlier and the tail child
+     * at the same place; a merge with dt < 0 swaps the two roles, and a copied
+     * subband forwards its place. Level 0 subtracts the lag of its box's
+     * oldest sample: |dt|, or lag + s on a chan_dm plan.
      */
     std::vector<IndexType> trace_dm(SizeType dm_idx) const;
     /**
-     * @brief variance of a boxcar matched filter of
-     * width @p w convolved with one channel's own intra-channel smearing
-     * kernel of width L_c = `smearing_row[c] + 1` samples, weighted by the
-     * channel's box-mean weight round(2^b / L_c) * 2^-b and summed over
-     * channels: sum_c weight_c^2 * V(L_c, w), with V the trapezoid
-     * sum of squares of the box (x) boxcar kernel.
-     *
-     * When there is no smearing at all (every `smearing_row[c] == 0`), each
-     * weight is exactly 1 and each term collapses to `w`, so this is a strict
-     * superset of the `use_box_smearing = false` fast path (`nchans * w`)
-     * rather than a separate special case of it.
+     * @brief Variance of a boxcar matched filter of width @p w convolved with
+     * one channel's own intra-channel smearing kernel of width L_c =
+     * `smearing_row[c] + 1` samples, weighted by the channel's box-mean weight
+     * round(2^b / L_c) * 2^-b and summed over channels: sum_c weight_c^2 *
+     * V(L_c, w), with V the trapezoid sum of squares of the box (x) boxcar
+     * kernel.
      */
     float variance_from_smearing_row(
         const float* smearing_row,
         float w,
-        std::span<const uint8_t> kill_mask) const noexcept {
-        return variance_from_smearing_row(smearing_row, w, kill_mask, 0,
-                                          m_nchans);
-    }
-    float variance_from_smearing_row(const float* smearing_row,
-                                     float w,
-                                     std::span<const uint8_t> kill_mask,
-                                     SizeType chan_begin,
-                                     SizeType chan_end) const noexcept;
-    SizeType max_box_s() const noexcept {
-        return m_container.level0_boxes.empty()
-                   ? m_container.state_shape[0].dt_max
-                   : m_container.level0_max_box_s;
-    }
+        std::span<const uint8_t> kill_mask) const noexcept;
+    SizeType max_box_s() const noexcept { return m_container.level0_max_box_s; }
     SizeType get_box_fraction_bits() const noexcept {
         return algorithms::detail::box_fraction_bits(max_box_s());
     }
@@ -198,7 +114,8 @@ public:
                           SizeType c) noexcept {
         return kill_mask.empty() || kill_mask[c] != 0;
     }
-    void check_kill_mask(std::span<const uint8_t> kill_mask) const;
+    void check_noise_args(SizeType boxcar_width,
+                          std::span<const uint8_t> kill_mask) const;
     // Active channels in [begin, end).
     static SizeType count_active(std::span<const uint8_t> kill_mask,
                                  SizeType begin,
@@ -207,18 +124,10 @@ public:
                                  SizeType boxcar_width,
                                  bool use_box_smearing,
                                  std::span<const uint8_t> kill_mask) const;
-    float get_effective_sigma(SizeType dm_idx,
-                              SizeType boxcar_width,
-                              bool use_box_smearing,
-                              std::span<const uint8_t> kill_mask) const;
     std::vector<float>
     get_effective_variance_grid(SizeType boxcar_width,
                                 bool use_box_smearing,
                                 std::span<const uint8_t> kill_mask) const;
-    std::vector<float>
-    get_effective_sigma_grid(SizeType boxcar_width,
-                             bool use_box_smearing,
-                             std::span<const uint8_t> kill_mask) const;
     std::vector<float>
     get_subband_variance_grid(SizeType level,
                               SizeType subband,
@@ -242,9 +151,6 @@ public:
         // input history of every channel.
         return m_nchans * m_container.state_shape[0].dt_max;
     }
-    SizeType get_tree_history_size() const noexcept {
-        return m_container.tree_history_size;
-    }
     SizeType get_fft_overlap() const noexcept {
         const auto overlap = static_cast<SizeType>(
             std::max(std::abs(m_dt_min), std::abs(m_dt_max)));
@@ -254,23 +160,12 @@ public:
                    ? overlap
                    : std::max(overlap, m_fft_support);
     }
-    SizeType get_fft_support() const noexcept { return m_fft_support; }
-    SizeType get_fft_size() const noexcept { return m_fft_size; }
     // Longest delay any root coordinate applies to any input sample, in the
     // Fourier engines' convention: a level-0 node spans shifts [0, |dt|] and
     // a merge adds `delay` to its head, so span = max(tail, delay + head).
     SizeType compute_fft_support() const;
     SizeType compute_fft_size() const;
-    SizeType get_fft_n_bins() const noexcept {
-        return (get_fft_size() / 2) + 1;
-    }
-    SizeType get_fft_buffer_size() const noexcept {
-        SizeType max_coords = 0;
-        for (const auto& shape : m_container.state_shape) {
-            max_coords = std::max(max_coords, shape.ncoords);
-        }
-        return max_coords * get_fft_n_bins();
-    }
+    SizeType get_fft_n_bins() const noexcept { return (m_fft_size / 2) + 1; }
     SizeType get_max_shift() const noexcept {
         SizeType max_s = m_container.state_shape[0].dt_max;
         for (SizeType i_iter = 1; i_iter <= m_niters; ++i_iter) {
@@ -280,11 +175,10 @@ public:
         }
         return max_s;
     }
-    std::vector<ComplexType> get_fft_phasor_table() const;
 
     std::string summary(std::string_view prefix) const;
 
-private:
+    // Data members: FDMTPlan's getters read them directly.
     float m_f_min;
     float m_f_max;
     SizeType m_nchans;
@@ -303,7 +197,6 @@ private:
     float m_df{};
     SizeType m_niters{};
     FDMTPlanContainer m_container;
-    SizeType m_buffer_size{};
     SizeType m_fft_support{};
     SizeType m_fft_size{};
 

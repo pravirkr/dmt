@@ -492,8 +492,9 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
                 for (const SizeType beams : {1, 3}) {
                     INFO(mode << " fuse " << fuse << " beams " << beams);
                     const auto e = FDMT::estimate_memory(
-                        kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1, true, mode,
-                        cpu, beams, fuse);
+                        plans::FDMTPlan(kFMin, 1500.0F, 64, 512, kTsamp, 80, 0,
+                                        1, mode),
+                        true, cpu, beams, fuse);
                     const FDMT f(kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1,
                                  true, mode, cpu, beams, fuse);
                     check_estimate(e, f);
@@ -528,7 +529,7 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
         // would throw std::bad_alloc).
         const SizeType beams = SizeType{1} << 25;
         const auto tree      = FDMT::estimate_memory(
-            kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1, true, "valid", cpu,
+            plans::FDMTPlan(kFMin, 1500.0F, 64, 512, kTsamp, 80), true, cpu,
             beams, kFDMTAutoFuse, true, 0, SIZE_MAX / 2);
         CHECK(tree.usage.total() > (SizeType{500} << 30));
         // (The skewed path runs with one beam only, so its buffers cannot

@@ -13,12 +13,15 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 
 #include "dmt/common/backend.hpp"
 #include "dmt/common/baseband.hpp"
 #include "dmt/common/types.hpp"
+
+#include "dmt/dm_utils.hpp"
 
 namespace dmt::utils {
 
@@ -41,6 +44,18 @@ as_baseband_bytes(DeviceSpan<const DataType> s, std::string_view who) {
     out.count       = s.count * sizeof(DataType);
     out.device      = s.device;
     return out;
+}
+
+/// The byte spans of one block's host groups.
+template <typename DataType>
+[[nodiscard]] inline std::vector<std::span<const uint8_t>>
+as_baseband_byte_groups(std::span<const std::span<const DataType>> groups) {
+    std::vector<std::span<const uint8_t>> bytes;
+    bytes.reserve(groups.size());
+    for (const auto& g : groups) {
+        bytes.push_back(as_baseband_bytes(g));
+    }
+    return bytes;
 }
 
 template <typename DataType>
@@ -144,6 +159,88 @@ inline void validate_baseband_format(const BasebandFormat& format) {
     return (bits * nsamps * nsub) / 8;
 }
 
+/// a * b and a + b, rejecting a result SizeType cannot hold; `who` names the
+/// class and `what` the quantity.
+[[nodiscard]] inline SizeType checked_mul(std::string_view who,
+                                          SizeType a,
+                                          SizeType b,
+                                          std::string_view what) {
+    if (a != 0 && b > std::numeric_limits<SizeType>::max() / a) {
+        throw std::invalid_argument(fmt::format(
+            "{}: {} ({} x {}) overflows the index type", who, what, a, b));
+    }
+    return a * b;
+}
+[[nodiscard]] inline SizeType checked_add(std::string_view who,
+                                          SizeType a,
+                                          SizeType b,
+                                          std::string_view what) {
+    if (b > std::numeric_limits<SizeType>::max() - a) {
+        throw std::invalid_argument(fmt::format(
+            "{}: {} ({} + {}) overflows the index type", who, what, a, b));
+    }
+    return a + b;
+}
+
+/// Band edges in MHz.
+struct BasebandBand {
+    double f_min;
+    double f_max;
+};
+
+/// Checks nsub, bw_sub and f_center and returns the band edges. The floats are
+/// taken by reference: a NaN passed by value may be folded away under
+/// -ffast-math.
+[[nodiscard]] inline BasebandBand checked_band(std::string_view who,
+                                               const float& f_center,
+                                               const float& bw_sub,
+                                               SizeType nsub) {
+    if (nsub == 0) {
+        throw std::invalid_argument(fmt::format("{}: nsub must be > 0", who));
+    }
+    if (!is_finite_bits(bw_sub) || bw_sub <= 0.0F) {
+        throw std::invalid_argument(fmt::format("{}: bw_sub must be > 0", who));
+    }
+    const double bw = static_cast<double>(bw_sub) * static_cast<double>(nsub);
+    const double f_min = static_cast<double>(f_center) - (bw / 2.0);
+    const double f_max = static_cast<double>(f_center) + (bw / 2.0);
+    if (!is_finite_bits(f_center) ||
+        f_min < static_cast<double>(std::numeric_limits<float>::min())) {
+        throw std::invalid_argument(fmt::format(
+            "{}: f_center={} MHz leaves the band below 0 MHz (total bandwidth "
+            "{} MHz)",
+            who, f_center, bw));
+    }
+    if (!is_finite_bits(f_max) ||
+        f_max > static_cast<double>(std::numeric_limits<float>::max()) ||
+        !is_finite_bits(static_cast<float>(f_max))) {
+        throw std::invalid_argument(fmt::format(
+            "{}: upper band edge ({} MHz) exceeds float range", who, f_max));
+    }
+    return {.f_min = f_min, .f_max = f_max};
+}
+
+/// The subbands of each input group: `groups`, or one group of all `nsub`.
+[[nodiscard]] inline std::vector<SizeType> resolve_subband_groups(
+    std::string_view who, const std::vector<SizeType>& groups, SizeType nsub) {
+    if (groups.empty()) {
+        return {nsub};
+    }
+    SizeType sum = 0;
+    for (const SizeType g : groups) {
+        if (g == 0 || g > nsub - sum) {
+            sum = 0;
+            break;
+        }
+        sum += g;
+    }
+    if (sum != nsub) {
+        throw std::invalid_argument(fmt::format(
+            "{}: subband_groups must be positive and sum to nsub", who));
+    }
+    return groups;
+}
+
 /// Element strides (in elements, not bytes) of each axis for a block of
 /// @p nsamps samples and @p nsub subbands.
 struct BasebandStrides {
@@ -171,6 +268,57 @@ baseband_strides(const BasebandFormat& format, SizeType nsamps, SizeType nsub) {
             .ri   = stride[1],
             .time = stride[2],
             .freq = stride[3]};
+}
+
+/// Input groups of one baseband block.
+struct BasebandGroups {
+    std::vector<SizeType> groups;       ///< subbands per group
+    std::vector<SizeType> group_offset; ///< input-order first subband
+    std::vector<SizeType> sub_group;    ///< input-order subband -> group index
+    std::vector<BasebandStrides> strides;
+    std::vector<SizeType> input_bytes; ///< bytes per group
+};
+
+/// Layout of a block of @p nsamps samples in resolve_subband_groups() groups.
+/// @throws std::invalid_argument if the block's bits overflow SizeType.
+[[nodiscard]] inline BasebandGroups
+make_baseband_groups(std::string_view who,
+                     const BasebandFormat& format,
+                     SizeType nsamps,
+                     SizeType nsub,
+                     const std::vector<SizeType>& groups) {
+    BasebandGroups out;
+    out.groups      = resolve_subband_groups(who, groups, nsub);
+    SizeType offset = 0;
+    for (const SizeType g : out.groups) {
+        out.sub_group.insert(out.sub_group.end(), g, out.group_offset.size());
+        out.group_offset.push_back(offset);
+        out.strides.push_back(baseband_strides(format, nsamps, g));
+        out.input_bytes.push_back(baseband_block_bytes(format, nsamps, g));
+        offset += g;
+    }
+    static_cast<void>(baseband_block_bytes(format, nsamps, nsub));
+    return out;
+}
+
+/// @throws std::invalid_argument unless `groups` (host or device spans) are
+/// one span of input_bytes[g] bytes per group.
+template <typename SpanT>
+void validate_input_groups(std::string_view who,
+                           std::span<const SizeType> input_bytes,
+                           std::span<const SpanT> groups) {
+    if (groups.size() != input_bytes.size()) {
+        throw std::invalid_argument(
+            fmt::format("{}: expected {} input group(s), got {}", who,
+                        input_bytes.size(), groups.size()));
+    }
+    for (SizeType g = 0; g < groups.size(); ++g) {
+        if (groups[g].size() != input_bytes[g]) {
+            throw std::invalid_argument(
+                fmt::format("{}: input group {} has {} bytes, expected {}", who,
+                            g, groups[g].size(), input_bytes[g]));
+        }
+    }
 }
 
 /// Byte -> decoded element values. A byte holds 8 / nbits elements; entry

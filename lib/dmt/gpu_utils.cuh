@@ -190,7 +190,7 @@ inline void check_last_gpu_error(
 }
 
 /// An engine's device buffers did not fit: a std::bad_alloc (Python
-/// MemoryError, as before) that says what the configuration needs.
+/// MemoryError) that says what the configuration needs.
 class DeviceAllocationError : public std::bad_alloc {
 public:
     explicit DeviceAllocationError(std::string message, std::string cause = {})

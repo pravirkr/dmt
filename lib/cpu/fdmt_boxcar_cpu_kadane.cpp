@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -882,60 +883,26 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                     if (!hit && m_open[idx] == 0U) {
                         continue;
                     }
-                    if (m_config.input_nbits == 32) {
-                        lazy_score_tile<float, float>(r, beam, lane_in[q0 + l],
-                                                      t0, n, prefix_state);
-                    } else if (m_noise_ring.enabled()) {
-                        if (m_carry32) {
-                            lazy_score_tile<uint64_t, uint32_t, true>(
-                                r, beam, lane_in[q0 + l], t0, n, prefix_state);
-                        } else {
-                            lazy_score_tile<uint64_t, uint64_t, true>(
-                                r, beam, lane_in[q0 + l], t0, n, prefix_state);
-                        }
-                    } else if (m_carry32) {
-                        lazy_score_tile<uint64_t, uint32_t>(
-                            r, beam, lane_in[q0 + l], t0, n, prefix_state);
-                    } else {
-                        lazy_score_tile<uint64_t, uint64_t>(
-                            r, beam, lane_in[q0 + l], t0, n, prefix_state);
-                    }
+                    with_row_types([&]<typename T, typename C, bool Noise>() {
+                        lazy_score_tile<T, C, Noise>(r, beam, lane_in[q0 + l],
+                                                     t0, n, prefix_state);
+                    });
                 }
             }
 
             for (SizeType l = 0; l < sub_n; ++l) {
                 const SizeType r          = r_off + l;
                 const FDMTSearchInput& in = lane_in[q0 + l];
-                if (m_config.input_nbits == 32) {
-                    save_row_carry<float, float>(r, beam, in);
-                } else if (m_carry32) {
-                    save_row_carry<uint64_t, uint32_t>(r, beam, in);
-                } else {
-                    save_row_carry<uint64_t, uint64_t>(r, beam, in);
-                }
+                with_row_types([&]<typename T, typename C, bool>() {
+                    save_row_carry<T, C>(r, beam, in);
+                });
             }
             q0 = q1;
         }
     };
 
-    if (input.scratch_slot >= 0) {
-        for (SizeType t = 0; t < ntasks; ++t) {
-            batch_task(t);
-        }
-        return;
-    }
-    const bool one_plane = m_row_plane[row_lo] == m_row_plane[row_hi - 1];
-    if (one_plane) {
-#pragma omp parallel for num_threads(m_threads) schedule(static)
-        for (SizeType t = 0; t < ntasks; ++t) {
-            batch_task(t);
-        }
-    } else {
-#pragma omp parallel for num_threads(m_threads) schedule(dynamic, 1)
-        for (SizeType t = 0; t < ntasks; ++t) {
-            batch_task(t);
-        }
-    }
+    run_row_tasks(ntasks, row_lo, row_hi, input.scratch_slot >= 0,
+                  /*chunk=*/1, batch_task);
 }
 
 } // namespace dmt::algorithms::detail::fdmt_boxcar_cpu

@@ -1391,6 +1391,14 @@ void check_against_reference(DDMT& ddmt,
     CHECK(bad == 0);
 }
 
+/// Unpacks a transposed 16-plane block into 32 samples.
+void extract_transposed_32(const uint32_t tp[16], int32_t out[32]) {
+    for (int i = 0; i < 16; ++i) {
+        out[i]      = static_cast<int32_t>(tp[i] & 0xFFFFU);
+        out[i + 16] = static_cast<int32_t>(tp[i] >> 16U);
+    }
+}
+
 } // namespace
 
 TEST_CASE("DDMT and SDMT match a naive delay-and-sum reference",
@@ -1856,94 +1864,59 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
                                          512, 4095, 4096, 4097, 10752};
         std::mt19937_64 rng(98765);
         for (const int nact : counts) {
-            // 1-bit on uint32_t (32 samples) and uint64_t (64 samples),
-            // including all-ones saturation on sample 0 and sample 31/63.
+            // 1-bit, with all-ones saturation on samples 0 and 31.
             std::vector<uint32_t> x32(static_cast<SizeType>(nact));
-            std::vector<uint64_t> x64(static_cast<SizeType>(nact));
             std::array<int32_t, 32> ref32{};
-            std::array<int32_t, 64> ref64{};
             for (int c = 0; c < nact; ++c) {
-                uint64_t w = rng();
-                w |= 1ULL;          // sample 0 always 1 -> max carry saturation
-                w |= (1ULL << 31U); // sample 31 always 1
-                w |= (1ULL << 63U); // sample 63 always 1
-                w &= ~(1ULL << 15U); // sample 15 always 0
-                x64[static_cast<SizeType>(c)] = w;
-                x32[static_cast<SizeType>(c)] = static_cast<uint32_t>(w);
+                auto w = static_cast<uint32_t>(rng());
+                w |= 1U;           // sample 0 always 1 -> max carry saturation
+                w |= (1U << 31U);  // sample 31 always 1
+                w &= ~(1U << 15U); // sample 15 always 0
+                x32[static_cast<SizeType>(c)] = w;
                 for (int s = 0; s < 32; ++s) {
                     ref32[static_cast<SizeType>(s)] += static_cast<int32_t>(
-                        (w >> static_cast<unsigned>(s)) & 1ULL);
-                }
-                for (int s = 0; s < 64; ++s) {
-                    ref64[static_cast<SizeType>(s)] += static_cast<int32_t>(
-                        (w >> static_cast<unsigned>(s)) & 1ULL);
+                        (w >> static_cast<unsigned>(s)) & 1U);
                 }
             }
             uint32_t p32[16]{};
-            uint64_t p64[16]{};
             int c = 0;
             for (; c + 32 <= nact; c += 32) {
                 bs::add_1bit_group32_fn<16>(p32, [&](int i) {
                     return x32[static_cast<SizeType>(c + i)];
-                });
-                bs::add_1bit_group32_fn<16>(p64, [&](int i) {
-                    return x64[static_cast<SizeType>(c + i)];
                 });
             }
             for (; c + 16 <= nact; c += 16) {
                 bs::add_1bit_group16_fn<16>(p32, [&](int i) {
                     return x32[static_cast<SizeType>(c + i)];
                 });
-                bs::add_1bit_group16_fn<16>(p64, [&](int i) {
-                    return x64[static_cast<SizeType>(c + i)];
-                });
             }
             for (; c < nact; ++c) {
                 bs::ripple_add<0, 16>(p32, x32[static_cast<SizeType>(c)]);
-                bs::ripple_add<0, 16>(p64, x64[static_cast<SizeType>(c)]);
             }
             bs::transpose_16x16(p32);
-            bs::transpose_16x16(p64);
             std::array<int32_t, 32> got32{};
-            std::array<int32_t, 64> got64{};
-            bs::extract_transposed_32(p32, got32.data());
-            bs::extract_transposed_64(p64, got64.data());
+            extract_transposed_32(p32, got32.data());
             REQUIRE(got32 == ref32);
-            REQUIRE(got64 == ref64);
 
-            // 2-bit on uint32_t and uint64_t (all-3s saturation on sample 0)
+            // 2-bit, with all-3s saturation on sample 0.
             std::vector<uint32_t> b0_32(static_cast<SizeType>(nact));
             std::vector<uint32_t> b1_32(static_cast<SizeType>(nact));
-            std::vector<uint64_t> b0_64(static_cast<SizeType>(nact));
-            std::vector<uint64_t> b1_64(static_cast<SizeType>(nact));
             std::array<int32_t, 32> ref2_32{};
-            std::array<int32_t, 64> ref2_64{};
             for (int ch = 0; ch < nact; ++ch) {
-                uint64_t w0                      = rng() | 1ULL | (1ULL << 63U);
-                uint64_t w1                      = rng() | 1ULL | (1ULL << 63U);
-                b0_64[static_cast<SizeType>(ch)] = w0;
-                b1_64[static_cast<SizeType>(ch)] = w1;
-                b0_32[static_cast<SizeType>(ch)] = static_cast<uint32_t>(w0);
-                b1_32[static_cast<SizeType>(ch)] = static_cast<uint32_t>(w1);
+                const uint32_t w0 = static_cast<uint32_t>(rng()) | 1U;
+                const uint32_t w1 = static_cast<uint32_t>(rng()) | 1U;
+                b0_32[static_cast<SizeType>(ch)] = w0;
+                b1_32[static_cast<SizeType>(ch)] = w1;
                 for (int s = 0; s < 32; ++s) {
                     const int32_t v =
                         static_cast<int32_t>((w0 >> static_cast<unsigned>(s)) &
-                                             1ULL) +
+                                             1U) +
                         (2 * static_cast<int32_t>(
-                                 (w1 >> static_cast<unsigned>(s)) & 1ULL));
+                                 (w1 >> static_cast<unsigned>(s)) & 1U));
                     ref2_32[static_cast<SizeType>(s)] += v;
-                }
-                for (int s = 0; s < 64; ++s) {
-                    const int32_t v =
-                        static_cast<int32_t>((w0 >> static_cast<unsigned>(s)) &
-                                             1ULL) +
-                        (2 * static_cast<int32_t>(
-                                 (w1 >> static_cast<unsigned>(s)) & 1ULL));
-                    ref2_64[static_cast<SizeType>(s)] += v;
                 }
             }
             uint32_t q32[16]{};
-            uint64_t q64[16]{};
             int ch = 0;
             for (; ch + 16 <= nact; ch += 16) {
                 bs::add_2bit_group16_fn<16>(
@@ -1952,25 +1925,14 @@ TEST_CASE("bitslice_csa funnel shifts, de-interleave, CSA counters, and "
                     [&](int i) {
                         return b1_32[static_cast<SizeType>(ch + i)];
                     });
-                bs::add_2bit_group16_fn<16>(
-                    q64,
-                    [&](int i) { return b0_64[static_cast<SizeType>(ch + i)]; },
-                    [&](int i) {
-                        return b1_64[static_cast<SizeType>(ch + i)];
-                    });
             }
             for (; ch < nact; ++ch) {
                 bs::ripple_add<0, 16>(q32, b0_32[static_cast<SizeType>(ch)]);
                 bs::ripple_add<1, 16>(q32, b1_32[static_cast<SizeType>(ch)]);
-                bs::ripple_add<0, 16>(q64, b0_64[static_cast<SizeType>(ch)]);
-                bs::ripple_add<1, 16>(q64, b1_64[static_cast<SizeType>(ch)]);
             }
             bs::transpose_16x16(q32);
-            bs::transpose_16x16(q64);
-            bs::extract_transposed_32(q32, got32.data());
-            bs::extract_transposed_64(q64, got64.data());
+            extract_transposed_32(q32, got32.data());
             REQUIRE(got32 == ref2_32);
-            REQUIRE(got64 == ref2_64);
         }
 
 #if defined(__AVX512F__)

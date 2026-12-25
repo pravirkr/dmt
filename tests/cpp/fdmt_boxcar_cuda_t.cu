@@ -1284,8 +1284,8 @@ TEST_CASE("GPU subband searches skip paths beyond the 32-bit index range",
         const auto est = FDMTBoxcar::estimate_memory(plan, cfg, true, exec, 1,
                                                      algorithms::kFDMTAutoFuse,
                                                      0, SizeType{gib} << 30);
-        INFO(est.search_path);
-        CHECK(est.search_path.find("windowed top") != std::string::npos);
+        INFO(est.selected_path);
+        CHECK(est.selected_path.find("windowed top") != std::string::npos);
         CHECK(est.search_latency > 0);
     }
 }

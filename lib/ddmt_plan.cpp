@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,52 @@ delay_from_rate(double dm, double rate, SizeType offset) noexcept {
     return static_cast<SizeType>(static_cast<int64_t>(offset) + rel);
 }
 
+std::vector<float> generate_dm_arr(float dm_max, float dm_step, float dm_min) {
+    if (!utils::is_finite_bits(dm_min) || !utils::is_finite_bits(dm_max) ||
+        !utils::is_finite_bits(dm_step)) {
+        throw std::invalid_argument(
+            "DDMT: dm_min, dm_max and dm_step must be finite");
+    }
+    if (dm_step <= 0.0F || dm_min > dm_max) {
+        return {};
+    }
+
+    // Number of steps: floor((max - min) / step) + 1. The span is
+    // computed in double so a non-finite or overflowing count is rejected
+    // before it is cast to SizeType.
+    const double steps =
+        std::floor((static_cast<double>(dm_max) - static_cast<double>(dm_min)) /
+                   static_cast<double>(dm_step));
+    if (!(steps >= 0.0) ||
+        steps >= static_cast<double>(std::numeric_limits<SizeType>::max())) {
+        throw std::invalid_argument("DDMT: DM grid is too large");
+    }
+    const auto count = static_cast<SizeType>(steps) + 1;
+
+    std::vector<float> dm_arr;
+    dm_arr.reserve(count);
+
+    for (SizeType i = 0; i < count; ++i) {
+        dm_arr.push_back(dm_min + (static_cast<float>(i) * dm_step));
+    }
+
+    return dm_arr;
+}
+
+std::vector<float> levin_dm_arr(const LevinConfig& levin,
+                                float tsamp,
+                                float f_min,
+                                float f_max,
+                                SizeType nchans) {
+    return levin.piecewise_uniform
+               ? utils::generate_levin_dm_grid_piecewise(
+                     levin.dm_start, levin.dm_end, tsamp, levin.pulse_width,
+                     f_min, f_max, nchans, levin.tol)
+               : utils::generate_levin_dm_grid(levin.dm_start, levin.dm_end,
+                                               tsamp, levin.pulse_width, f_min,
+                                               f_max, nchans, levin.tol);
+}
+
 } // namespace
 
 class DDMTPlan::Impl {
@@ -42,72 +89,21 @@ public:
          float f_max,
          SizeType nchans,
          float tsamp,
-         float dm_max,
-         float dm_step,
-         float dm_min                       = 0.0F,
-         SizeType nbits                     = 32,
-         std::span<const uint8_t> kill_mask = {},
-         std::optional<float> f_ref         = std::nullopt)
+         std::vector<float> dm_arr,
+         SizeType nbits,
+         std::span<const uint8_t> kill_mask,
+         std::optional<float> f_ref)
         : m_f_min(f_min),
           m_f_max(f_max),
           m_f_ref(f_ref.value_or(f_min)),
           m_nchans(nchans),
           m_tsamp(tsamp),
           m_nbits(nbits) {
-        auto dm_arr = generate_dm_arr(dm_max, dm_step, dm_min);
         validate_inputs(dm_arr, kill_mask);
         configure_plan(std::move(dm_arr), kill_mask);
-        logging::debug("DDMT: dm_max={}, dm_min={}, dm_step={}", dm_max, dm_min,
-                       dm_step);
-    }
-
-    Impl(float f_min,
-         float f_max,
-         SizeType nchans,
-         float tsamp,
-         std::span<const float> dm_arr,
-         SizeType nbits                     = 32,
-         std::span<const uint8_t> kill_mask = {},
-         std::optional<float> f_ref         = std::nullopt)
-        : m_f_min(f_min),
-          m_f_max(f_max),
-          m_f_ref(f_ref.value_or(f_min)),
-          m_nchans(nchans),
-          m_tsamp(tsamp),
-          m_nbits(nbits) {
-        validate_inputs(dm_arr, kill_mask);
-        configure_plan(std::vector<float>(dm_arr.begin(), dm_arr.end()),
-                       kill_mask);
-        logging::debug("DDMT: dm_count={}", m_container->dm_arr.size());
-    }
-
-    Impl(float f_min,
-         float f_max,
-         SizeType nchans,
-         float tsamp,
-         const LevinConfig& levin,
-         SizeType nbits                     = 32,
-         std::span<const uint8_t> kill_mask = {},
-         std::optional<float> f_ref         = std::nullopt)
-        : m_f_min(f_min),
-          m_f_max(f_max),
-          m_f_ref(f_ref.value_or(f_min)),
-          m_nchans(nchans),
-          m_tsamp(tsamp),
-          m_nbits(nbits) {
-        auto dm_arr =
-            levin.piecewise_uniform
-                ? utils::generate_levin_dm_grid_piecewise(
-                      levin.dm_start, levin.dm_end, tsamp, levin.pulse_width,
-                      f_min, f_max, nchans, levin.tol)
-                : utils::generate_levin_dm_grid(levin.dm_start, levin.dm_end,
-                                                tsamp, levin.pulse_width, f_min,
-                                                f_max, nchans, levin.tol);
-        validate_inputs(dm_arr, kill_mask);
-        configure_plan(std::move(dm_arr), kill_mask);
-        logging::debug("DDMT Levin: dm_start={}, dm_end={}, count={}",
-                       levin.dm_start, levin.dm_end,
-                       m_container->dm_arr.size());
+        logging::debug("DDMT: {} DM trials, {} to {}",
+                       m_container->dm_arr.size(), m_container->dm_arr.front(),
+                       m_container->dm_arr.back());
     }
 
     ~Impl()                                = default;
@@ -118,30 +114,6 @@ public:
     Impl(const Impl& other)            = default;
     Impl& operator=(const Impl& other) = default;
 
-    float get_f_min() const noexcept { return m_f_min; }
-    float get_f_max() const noexcept { return m_f_max; }
-    float get_f_ref() const noexcept { return m_f_ref; }
-    SizeType get_time_offset() const noexcept {
-        return m_container->time_offset;
-    }
-    SizeType get_max_delay() const noexcept { return m_container->max_delay; }
-    SizeType get_nchans() const noexcept { return m_nchans; }
-    float get_tsamp() const noexcept { return m_tsamp; }
-    std::vector<float> get_dm_arr() const { return m_container->dm_arr; }
-    const DDMTPlanContainer& get_container() const noexcept {
-        return *m_container;
-    }
-    [[nodiscard]] std::vector<float> get_dm_grid() const {
-        return m_container->dm_arr;
-    }
-    [[nodiscard]] std::vector<float> get_fractional_delay_table() const {
-        return m_container->fractional_delay_table;
-    }
-    SizeType get_nbits() const noexcept { return m_nbits; }
-    [[nodiscard]] std::vector<uint8_t> get_kill_mask() const {
-        return m_container->kill_mask;
-    }
-    void seal() noexcept { m_sealed = true; }
     void set_kill_mask(std::span<const uint8_t> kill_mask) {
         if (m_sealed) {
             throw std::invalid_argument(
@@ -154,10 +126,8 @@ public:
                             kill_mask.size(), m_nchans));
         }
         auto next = std::make_shared<DDMTPlanContainer>(*m_container);
-        next->kill_mask.resize(kill_mask.size());
-        for (SizeType i = 0; i < kill_mask.size(); ++i) {
-            next->kill_mask[i] = kill_mask[i] == 0 ? 0 : 1;
-        }
+        next->kill_mask.assign(kill_mask.begin(), kill_mask.end());
+        canonicalize_mask(next->kill_mask);
         m_container = std::move(next);
     }
 
@@ -184,18 +154,7 @@ public:
                 "({} x {})",
                 idm0, ndm, c0, nc, total_dm, m_nchans));
         }
-        if (ndm > 0 && nc > 0 && out.size() < ndm * nc) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTPlan::fill_delays: output span size {} < {} * {}",
-                out.size(), ndm, nc));
-        }
-        constexpr auto kIntMax =
-            static_cast<SizeType>(std::numeric_limits<int32_t>::max());
-        if (m_container->max_delay > kIntMax) {
-            throw std::overflow_error(fmt::format(
-                "DDMTPlan::fill_delays: max_delay {} exceeds int32_t ({})",
-                m_container->max_delay, kIntMax));
-        }
+        check_fill("fill_delays", out.size(), ndm, nc);
         const auto offset = m_container->time_offset;
         const auto* dms   = m_container->dm_arr.data();
         const auto* rates = m_rates->data();
@@ -214,19 +173,7 @@ public:
                              std::span<int32_t> out) const {
         const auto ndm = dm_indices.size();
         const auto nc  = chans.size();
-        if (ndm > 0 && nc > 0 && out.size() < ndm * nc) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTPlan::fill_delays_indexed: output span size {} < {} * {}",
-                out.size(), ndm, nc));
-        }
-        constexpr auto kIntMax =
-            static_cast<SizeType>(std::numeric_limits<int32_t>::max());
-        if (m_container->max_delay > kIntMax) {
-            throw std::overflow_error(fmt::format(
-                "DDMTPlan::fill_delays_indexed: max_delay {} exceeds int32_t "
-                "({})",
-                m_container->max_delay, kIntMax));
-        }
+        check_fill("fill_delays_indexed", out.size(), ndm, nc);
         const auto total_dm = m_container->dm_arr.size();
         for (const auto idm : dm_indices) {
             if (idm >= total_dm) {
@@ -271,22 +218,7 @@ public:
         return table;
     }
 
-    [[nodiscard]] float get_effective_variance() const noexcept {
-        return static_cast<float>(count_active_chans());
-    }
-    [[nodiscard]] float get_effective_sigma() const noexcept {
-        return std::sqrt(get_effective_variance());
-    }
-    [[nodiscard]] std::vector<float> get_effective_variance_grid() const {
-        return std::vector<float>(m_container->dm_arr.size(),
-                                  get_effective_variance());
-    }
-    [[nodiscard]] std::vector<float> get_effective_sigma_grid() const {
-        return std::vector<float>(m_container->dm_arr.size(),
-                                  get_effective_sigma());
-    }
-
-private:
+    // Data members: DDMTPlan's getters read them directly.
     float m_f_min;
     float m_f_max;
     float m_f_ref;
@@ -307,6 +239,24 @@ private:
     [[nodiscard]] SizeType count_active_chans() const noexcept {
         return static_cast<SizeType>(std::ranges::count(
             m_container->kill_mask, static_cast<uint8_t>(1)));
+    }
+
+    void check_fill(std::string_view name,
+                    SizeType out_size,
+                    SizeType ndm,
+                    SizeType nc) const {
+        if (ndm > 0 && nc > 0 && out_size < ndm * nc) {
+            throw std::invalid_argument(
+                fmt::format("DDMTPlan::{}: output span size {} < {} * {}", name,
+                            out_size, ndm, nc));
+        }
+        constexpr auto kIntMax =
+            static_cast<SizeType>(std::numeric_limits<int32_t>::max());
+        if (m_container->max_delay > kIntMax) {
+            throw std::overflow_error(
+                fmt::format("DDMTPlan::{}: max_delay {} exceeds int32_t ({})",
+                            name, m_container->max_delay, kIntMax));
+        }
     }
 
     void validate_inputs(std::span<const float> dm_arr,
@@ -401,54 +351,16 @@ private:
         // index, so checking the four extreme corners validates every entry
         // and yields the exact max_delay in O(ndm + nchans).
         const auto [dm_lo, dm_hi] = std::ranges::minmax(c->dm_arr);
-        const double r0           = rates->front();
-        const double r1           = rates->back();
-        const SizeType d00        = utils::compute_delay_checked(
-            static_cast<double>(dm_lo), r0, c->time_offset);
-        const SizeType d01 = utils::compute_delay_checked(
-            static_cast<double>(dm_lo), r1, c->time_offset);
-        const SizeType d10 = utils::compute_delay_checked(
-            static_cast<double>(dm_hi), r0, c->time_offset);
-        const SizeType d11 = utils::compute_delay_checked(
-            static_cast<double>(dm_hi), r1, c->time_offset);
-        c->max_delay = std::max({d00, d01, d10, d11});
+        const auto corner         = [&](float dm, double rate) {
+            return utils::compute_delay_checked(static_cast<double>(dm), rate,
+                                                c->time_offset);
+        };
+        c->max_delay = std::max(
+            {corner(dm_lo, rates->front()), corner(dm_lo, rates->back()),
+             corner(dm_hi, rates->front()), corner(dm_hi, rates->back())});
 
         m_rates     = std::move(rates);
         m_container = std::move(c);
-    }
-
-    static std::vector<float>
-    generate_dm_arr(float dm_max, float dm_step, float dm_min) {
-        if (!utils::is_finite_bits(dm_min) || !utils::is_finite_bits(dm_max) ||
-            !utils::is_finite_bits(dm_step)) {
-            throw std::invalid_argument(
-                "DDMT: dm_min, dm_max and dm_step must be finite");
-        }
-        if (dm_step <= 0.0F || dm_min > dm_max) {
-            return {};
-        }
-
-        // Number of steps: floor((max - min) / step) + 1. The span is
-        // computed in double so a non-finite or overflowing count is rejected
-        // before it is cast to SizeType.
-        const double steps = std::floor(
-            (static_cast<double>(dm_max) - static_cast<double>(dm_min)) /
-            static_cast<double>(dm_step));
-        if (!(steps >= 0.0) ||
-            steps >=
-                static_cast<double>(std::numeric_limits<SizeType>::max())) {
-            throw std::invalid_argument("DDMT: DM grid is too large");
-        }
-        const auto count = static_cast<SizeType>(steps) + 1;
-
-        std::vector<float> dm_arr;
-        dm_arr.reserve(count);
-
-        for (SizeType i = 0; i < count; ++i) {
-            dm_arr.push_back(dm_min + (static_cast<float>(i) * dm_step));
-        }
-
-        return dm_arr;
     }
 };
 
@@ -468,9 +380,7 @@ DDMTPlan::DDMTPlan(float f_min,
                                     f_max,
                                     nchans,
                                     tsamp,
-                                    dm_max,
-                                    dm_step,
-                                    dm_min,
+                                    generate_dm_arr(dm_max, dm_step, dm_min),
                                     nbits,
                                     kill_mask,
                                     f_ref)) {}
@@ -484,7 +394,14 @@ DDMTPlan::DDMTPlan(float f_min,
                    std::span<const uint8_t> kill_mask,
                    std::optional<float> f_ref)
     : m_impl(std::make_unique<Impl>(
-          f_min, f_max, nchans, tsamp, dm_arr, nbits, kill_mask, f_ref)) {}
+          f_min,
+          f_max,
+          nchans,
+          tsamp,
+          std::vector<float>(dm_arr.begin(), dm_arr.end()),
+          nbits,
+          kill_mask,
+          f_ref)) {}
 
 DDMTPlan::DDMTPlan(float f_min,
                    float f_max,
@@ -495,7 +412,14 @@ DDMTPlan::DDMTPlan(float f_min,
                    std::span<const uint8_t> kill_mask,
                    std::optional<float> f_ref)
     : m_impl(std::make_unique<Impl>(
-          f_min, f_max, nchans, tsamp, levin, nbits, kill_mask, f_ref)) {}
+          f_min,
+          f_max,
+          nchans,
+          tsamp,
+          levin_dm_arr(levin, tsamp, f_min, f_max, nchans),
+          nbits,
+          kill_mask,
+          f_ref)) {}
 
 DDMTPlan::~DDMTPlan()                              = default;
 DDMTPlan::DDMTPlan(DDMTPlan&&) noexcept            = default;
@@ -509,23 +433,25 @@ DDMTPlan& DDMTPlan::operator=(const DDMTPlan& other) {
     }
     return *this;
 }
-float DDMTPlan::get_f_min() const noexcept { return m_impl->get_f_min(); }
-float DDMTPlan::get_f_max() const noexcept { return m_impl->get_f_max(); }
-float DDMTPlan::get_f_ref() const noexcept { return m_impl->get_f_ref(); }
-SizeType DDMTPlan::get_nchans() const noexcept { return m_impl->get_nchans(); }
-float DDMTPlan::get_tsamp() const noexcept { return m_impl->get_tsamp(); }
-std::vector<float> DDMTPlan::get_dm_arr() const { return m_impl->get_dm_arr(); }
+float DDMTPlan::get_f_min() const noexcept { return m_impl->m_f_min; }
+float DDMTPlan::get_f_max() const noexcept { return m_impl->m_f_max; }
+float DDMTPlan::get_f_ref() const noexcept { return m_impl->m_f_ref; }
+SizeType DDMTPlan::get_nchans() const noexcept { return m_impl->m_nchans; }
+float DDMTPlan::get_tsamp() const noexcept { return m_impl->m_tsamp; }
+std::vector<float> DDMTPlan::get_dm_arr() const {
+    return m_impl->m_container->dm_arr;
+}
 const DDMTPlanContainer& DDMTPlan::get_container() const noexcept {
-    return m_impl->get_container();
+    return *m_impl->m_container;
 }
 std::vector<float> DDMTPlan::get_dm_grid() const {
-    return m_impl->get_dm_grid();
+    return m_impl->m_container->dm_arr;
 }
 SizeType DDMTPlan::get_time_offset() const noexcept {
-    return m_impl->get_time_offset();
+    return m_impl->m_container->time_offset;
 }
 SizeType DDMTPlan::get_max_delay() const noexcept {
-    return m_impl->get_max_delay();
+    return m_impl->m_container->max_delay;
 }
 SizeType DDMTPlan::delay(SizeType idm, SizeType chan) const {
     return m_impl->delay(idm, chan);
@@ -546,11 +472,11 @@ std::vector<SizeType> DDMTPlan::compute_delay_table() const {
     return m_impl->compute_delay_table();
 }
 std::vector<float> DDMTPlan::get_fractional_delay_table() const {
-    return m_impl->get_fractional_delay_table();
+    return m_impl->m_container->fractional_delay_table;
 }
-SizeType DDMTPlan::get_nbits() const noexcept { return m_impl->get_nbits(); }
+SizeType DDMTPlan::get_nbits() const noexcept { return m_impl->m_nbits; }
 std::vector<uint8_t> DDMTPlan::get_kill_mask() const {
-    return m_impl->get_kill_mask();
+    return m_impl->m_container->kill_mask;
 }
 std::string DDMTPlan::summary() const {
     const auto dms       = get_dm_arr();
@@ -576,18 +502,20 @@ std::string DDMTPlan::summary() const {
 void DDMTPlan::set_kill_mask(std::span<const uint8_t> kill_mask) {
     m_impl->set_kill_mask(kill_mask);
 }
-void DDMTPlan::seal() noexcept { m_impl->seal(); }
+void DDMTPlan::seal() noexcept { m_impl->m_sealed = true; }
 float DDMTPlan::get_effective_variance() const noexcept {
-    return m_impl->get_effective_variance();
+    return static_cast<float>(m_impl->count_active_chans());
 }
 float DDMTPlan::get_effective_sigma() const noexcept {
-    return m_impl->get_effective_sigma();
+    return std::sqrt(get_effective_variance());
 }
 std::vector<float> DDMTPlan::get_effective_variance_grid() const {
-    return m_impl->get_effective_variance_grid();
+    return std::vector<float>(m_impl->m_container->dm_arr.size(),
+                              get_effective_variance());
 }
 std::vector<float> DDMTPlan::get_effective_sigma_grid() const {
-    return m_impl->get_effective_sigma_grid();
+    return std::vector<float>(m_impl->m_container->dm_arr.size(),
+                              get_effective_sigma());
 }
 namespace {
 // The public Levin grids are band grids: at least two channels, as the DM

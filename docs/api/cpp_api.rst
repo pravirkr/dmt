@@ -20,13 +20,11 @@ Compute Engines (``dmt::algorithms``)
 
 .. doxygenstruct:: dmt::BasebandDechirpConfig
 
-.. doxygenstruct:: dmt::BasebandDechirpMemoryUsage
-
 .. doxygenclass:: dmt::algorithms::BasebandFilterbank
 
 .. doxygenstruct:: dmt::BasebandFilterbankConfig
 
-.. doxygenstruct:: dmt::BasebandFilterbankMemoryUsage
+.. doxygenstruct:: dmt::BasebandMemoryUsage
 
 .. doxygenclass:: dmt::algorithms::FDMTFFT
 

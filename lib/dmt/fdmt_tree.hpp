@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 
 #include "dmt/common/plans.hpp"
+#include "dmt/common/types.hpp"
 
 // Channel groups of the FDMT merge tree for level fusion: level-F tree
 // subband g and everything below it. The tree halves the band top-down (see
@@ -13,6 +15,15 @@
 // (FDMTPlan::get_max_fuse_levels()).
 
 namespace dmt::algorithms::detail {
+
+/// @brief Box length - 1 of the level-0 row of trial @p i_dt of @p grid.
+inline SizeType level0_box_span(const plans::FDMTPlanContainer& pc,
+                                const plans::FDMTCoordGrid& grid,
+                                SizeType i_dt) {
+    return static_cast<SizeType>(
+        pc.level0_boxes.empty() ? std::abs(grid.dt_grid[i_dt])
+                                : pc.level0_boxes[grid.coord_offset + i_dt].s);
+}
 
 /// @brief Tree subbands [first, last) of level @p l that descend from
 /// level-@p fuse tree subband @p g (l <= fuse).

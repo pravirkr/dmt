@@ -435,16 +435,20 @@ def _fft_usage(u: libdmt.FDMTMemoryUsage) -> tuple:
 
 
 def _check_fft_estimate(backend: str) -> None:
-    """FDMTFFT.estimate_memory equals the built instance, for every overload."""
+    """FDMTFFT.estimate_memory equals the built instance."""
     args = (1000.0, 1500.0, 64, 1024, 0.001, 80)
     for mode in ("valid", "full", "roll"):
-        est = FDMTFFT.estimate_memory(*args, mode=mode, nbeams=2, backend=backend)
+        est = FDMTFFT.estimate_memory(
+            libdmt.FDMTPlan(*args, mode=mode), nbeams=2, backend=backend
+        )
         fft = FDMTFFT(*args, mode=mode, nbeams=2, backend=backend)
         assert _fft_usage(est.usage) == _fft_usage(fft.memory_usage)
         assert est.chunk_nsamps > 0
         assert (est.host_staging == 0) == (backend == "cpu")
     dms = np.linspace(0.0, 50.0, 20, dtype=np.float32)
-    est = FDMTFFT.estimate_memory(*args[:5], dm_grid=dms, backend=backend)
+    est = FDMTFFT.estimate_memory(
+        libdmt.FDMTPlan(*args[:5], dm_grid=dms), backend=backend
+    )
     fft = FDMTFFT(*args[:5], dm_grid=dms, backend=backend)
     assert _fft_usage(est.usage) == _fft_usage(fft.memory_usage)
     plan = libdmt.FDMTPlan(*args)
@@ -582,9 +586,10 @@ def test_execute_tail_padding_gpu(gpu_backend: str) -> None:
 def _check_budget(backend: str) -> None:
     """max_memory_bytes shortens the segments; estimate equals instance."""
     args = (1000.0, 1500.0, 64, 4096, 0.001, 80)
-    est = FDMTFFT.estimate_memory(*args, backend=backend)
+    plan = libdmt.FDMTPlan(*args)
+    est = FDMTFFT.estimate_memory(plan, backend=backend)
     tight = est.usage.total - 1
-    capped = FDMTFFT.estimate_memory(*args, backend=backend, max_memory_bytes=tight)
+    capped = FDMTFFT.estimate_memory(plan, backend=backend, max_memory_bytes=tight)
     assert capped.usage.total <= tight
     assert capped.chunk_nsamps < est.chunk_nsamps
     fft = FDMTFFT(*args, backend=backend, max_memory_bytes=tight)

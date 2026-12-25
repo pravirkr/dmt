@@ -412,10 +412,11 @@ est = dmtlib.DDMTFFT.estimate_memory(plan, 65536, backend="cuda")
 print(est.usage.total + est.host_staging)  # bytes on the device
 ```
 
-`FDMT.estimate_minimum_memory(...)` and `FDMTBoxcar.estimate_minimum_memory(...)`
-(same arguments, no budget) return the estimate at the smallest
-`max_memory_bytes` the engine can be built with (`est.max_memory_bytes`; one
-byte less raises `MemoryBudgetError`), in a few estimates' time. Every larger
+`FDMT.estimate_minimum_memory(plan, ...)` and
+`FDMTBoxcar.estimate_minimum_memory(plan, ...)` (no budget) return the
+estimate at the smallest `max_memory_bytes` the engine can be built with
+(`est.max_memory_bytes`; one byte less raises `MemoryBudgetError`), in a few
+estimates' time. Every larger
 budget builds too: when the faster path a budget suggests is over it, the
 engine takes the smaller path instead. Inspect the resolved path and
 parameters on an estimate or built instance with `selected_path`,

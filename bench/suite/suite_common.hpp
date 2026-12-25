@@ -266,12 +266,7 @@ inline std::vector<float> make_dm_grid(float tsamp, float dm_max) {
     cfg.box_smearing = true;
     const auto dms =
         plans::generate_dm_grid(cfg, 0.0, static_cast<double>(dm_max));
-    std::vector<float> out;
-    out.reserve(dms.size());
-    for (const double dm : dms) {
-        out.push_back(static_cast<float>(dm));
-    }
-    return out;
+    return {dms.begin(), dms.end()};
 }
 
 inline std::vector<float> dm_grid(const Point& p) {

@@ -1,8 +1,6 @@
 #pragma once
 
-#include <array>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -14,7 +12,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/bit_pack_utils.hpp"
-#include "dmt/dm_utils.hpp"
+#include "dmt/history_header.hpp"
 #include "dmt/plan_hasher.hpp"
 
 namespace dmt::algorithms::detail {
@@ -74,15 +72,11 @@ inline constexpr uint16_t kDDMTHistVersion      = 1U;
     return h.h;
 }
 
-inline std::array<uint16_t, kDDMTHistHeaderFloats> pack_ddmt_history_words(
-    uint64_t layout_hash, uint64_t hist_len, SizeType row_bytes) noexcept {
-    std::array<uint16_t, kDDMTHistHeaderFloats> w{};
-    w[0] = kDDMTHistMagic;
-    w[1] = kDDMTHistVersion;
-    for (SizeType i = 0; i < 4; ++i) {
-        w[2 + i] = static_cast<uint16_t>((layout_hash >> (16U * i)) & 0xFFFFU);
-        w[6 + i] = static_cast<uint16_t>((hist_len >> (16U * i)) & 0xFFFFU);
-    }
+inline HistHeaderWords pack_ddmt_history_words(uint64_t layout_hash,
+                                               uint64_t hist_len,
+                                               SizeType row_bytes) noexcept {
+    auto w = pack_history_words(kDDMTHistMagic, kDDMTHistVersion, layout_hash,
+                                hist_len);
     const auto rb = static_cast<uint32_t>(row_bytes);
     w[10]         = static_cast<uint16_t>(rb & 0xFFFFU);
     w[11]         = static_cast<uint16_t>((rb >> 16U) & 0xFFFFU);
@@ -93,10 +87,8 @@ inline void write_ddmt_history_header(std::span<float> header,
                                       uint64_t layout_hash,
                                       uint64_t hist_len,
                                       SizeType row_bytes) noexcept {
-    const auto w = pack_ddmt_history_words(layout_hash, hist_len, row_bytes);
-    for (SizeType i = 0; i < kDDMTHistHeaderFloats; ++i) {
-        header[i] = static_cast<float>(w[i]);
-    }
+    store_history_words(
+        header, pack_ddmt_history_words(layout_hash, hist_len, row_bytes));
 }
 
 inline void write_ddmt_history_header(std::span<uint8_t> header,
@@ -114,36 +106,17 @@ inline void write_ddmt_history_header(std::span<uint8_t> header,
     }
 }
 
-[[nodiscard]] inline SizeType validate_ddmt_history_words(
-    const std::array<uint16_t, kDDMTHistHeaderFloats>& w,
-    uint64_t expected_hash,
-    SizeType max_delay,
-    SizeType expected_row_bytes,
-    std::string_view name) {
-    if (w[0] == 0U) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: buffer has no history header (a zeroed buffer "
-            "is not a saved history; start cold with reset_history())",
-            name));
-    }
-    if (w[0] != kDDMTHistMagic) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: not a valid DDMT/SDMT history buffer (bad "
-            "header magic)",
-            name));
-    }
-    if (w[1] != kDDMTHistVersion) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: unsupported history version {} (expected {})",
-            name, w[1], kDDMTHistVersion));
-    }
-    uint64_t got_hash = 0;
-    uint64_t hist_len = 0;
-    for (SizeType i = 0; i < 4; ++i) {
-        got_hash |= static_cast<uint64_t>(w[2 + i]) << (16U * i);
-        hist_len |= static_cast<uint64_t>(w[6 + i]) << (16U * i);
-    }
-    const auto got_rb = static_cast<SizeType>(
+[[nodiscard]] inline SizeType
+validate_ddmt_history_words(const HistHeaderWords& w,
+                            uint64_t expected_hash,
+                            SizeType max_delay,
+                            SizeType expected_row_bytes,
+                            std::string_view name) {
+    check_history_prologue(w, kDDMTHistMagic, kDDMTHistVersion, name,
+                           "DDMT/SDMT");
+    const uint64_t got_hash = history_u64(w, 2);
+    const uint64_t hist_len = history_u64(w, 6);
+    const auto got_rb       = static_cast<SizeType>(
         static_cast<uint32_t>(w[10]) | (static_cast<uint32_t>(w[11]) << 16U));
     if (got_hash != expected_hash || got_rb != expected_row_bytes) {
         throw std::invalid_argument(fmt::format(
@@ -151,14 +124,7 @@ inline void write_ddmt_history_header(std::span<uint8_t> header,
             "(plan band, nchans, nbits, max_delay, f_ref, or nbeams)",
             name));
     }
-    for (SizeType i = 12; i < kDDMTHistHeaderFloats; ++i) {
-        if (w[i] != 0U) {
-            throw std::invalid_argument(fmt::format(
-                "{}::load_history: corrupted history header (nonzero reserved "
-                "field)",
-                name));
-        }
-    }
+    check_history_reserved(w, 12, name);
     if (hist_len > max_delay) {
         throw std::invalid_argument(fmt::format(
             "{}::load_history: history length {} exceeds plan max_delay {}",
@@ -173,20 +139,9 @@ check_ddmt_history_header(std::span<const float> header,
                           SizeType max_delay,
                           SizeType expected_row_bytes,
                           std::string_view name) {
-    std::array<uint16_t, kDDMTHistHeaderFloats> w{};
-    for (SizeType i = 0; i < kDDMTHistHeaderFloats; ++i) {
-        const float x = header[i];
-        if (!utils::is_finite_bits(x) || x < 0.0F || x > 65535.0F ||
-            x != std::floor(x)) {
-            throw std::invalid_argument(fmt::format(
-                "{}::load_history: not a valid DDMT/SDMT history buffer "
-                "(invalid float header word)",
-                name));
-        }
-        w[i] = static_cast<uint16_t>(x);
-    }
-    return validate_ddmt_history_words(w, expected_hash, max_delay,
-                                       expected_row_bytes, name);
+    return validate_ddmt_history_words(
+        load_history_words(header, name, "DDMT/SDMT"), expected_hash, max_delay,
+        expected_row_bytes, name);
 }
 
 [[nodiscard]] inline SizeType
@@ -195,7 +150,7 @@ check_ddmt_history_header(std::span<const uint8_t> header,
                           SizeType max_delay,
                           SizeType expected_row_bytes,
                           std::string_view name) {
-    std::array<uint16_t, kDDMTHistHeaderFloats> w{};
+    HistHeaderWords w{};
     for (SizeType i = 0; i < kDDMTHistHeaderFloats; ++i) {
         const uint32_t v = static_cast<uint32_t>(header[(4 * i) + 0]) |
                            (static_cast<uint32_t>(header[(4 * i) + 1]) << 8U) |

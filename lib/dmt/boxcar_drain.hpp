@@ -13,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "dmt/common/boxcar_plans.hpp"
@@ -21,6 +23,7 @@
 
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/boxcar.hpp"
+#include "dmt/engines.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -48,15 +51,49 @@ struct DrainState {
     }
 };
 
-/// Stream samples whose trailing-window endpoints every row has searched.
+/// Stream samples whose trailing-window endpoints every row has searched:
+/// `end` once the stream is drained.
 inline uint64_t searched_nsamps(const FDMTBoxcarEngine& engine,
-                                const DrainState& state,
+                                bool drained,
+                                uint64_t end,
                                 uint64_t latency) noexcept {
-    if (state.drained) {
-        return state.end;
+    if (drained) {
+        return end;
     }
     const uint64_t pos = engine.stream_position();
     return pos > latency ? pos - latency : 0;
+}
+
+/// Stream samples whose candidates are complete. New excursions begin at
+/// endpoints not yet searched by every row; candidates report them less the
+/// plan's level-0 causal delay.
+inline uint64_t candidate_frontier(const FDMTBoxcarEngine& engine,
+                                   const plans::FDMTPlan& plan,
+                                   bool drained,
+                                   uint64_t end,
+                                   uint64_t latency) noexcept {
+    const uint64_t raw =
+        std::min(searched_nsamps(engine, drained, end, latency),
+                 engine.open_begin_min());
+    const uint64_t lag = plan.get_level0_causal_delay();
+    return raw > lag ? raw - lag : 0;
+}
+
+/// Packed uint8 input, against float32.
+template <class SpanT>
+inline constexpr bool kIsPackedSpan =
+    std::is_same_v<std::remove_cv_t<std::remove_pointer_t<
+                       decltype(std::declval<const SpanT&>().data())>>,
+                   uint8_t>;
+
+/// What execute_batch() counts, in its size error.
+template <class SpanT> [[nodiscard]] constexpr const char* batch_unit() {
+    if constexpr (kIsDeviceSpan<SpanT>) {
+        return kIsPackedSpan<SpanT> ? "device packed bytes"
+                                    : "device waterfall floats";
+    } else {
+        return kIsPackedSpan<SpanT> ? "packed bytes" : "waterfall floats";
+    }
 }
 
 /**
@@ -212,36 +249,13 @@ drain_stream(FDMTBoxcarEngine& engine,
             add(state.plane_counts[p], v.plane_counts[p]);
         }
     };
-    struct SearchStopGuard {
-        FDMTBoxcarEngine& eng;
-        bool committed{false};
-        explicit SearchStopGuard(FDMTBoxcarEngine& e) noexcept : eng(e) {}
-        ~SearchStopGuard() noexcept {
-            if (!committed) {
-                eng.set_search_stop(std::numeric_limits<uint64_t>::max());
-            }
-        }
-        SearchStopGuard(const SearchStopGuard&)            = delete;
-        SearchStopGuard& operator=(const SearchStopGuard&) = delete;
-        SearchStopGuard(SearchStopGuard&&)                 = delete;
-        SearchStopGuard& operator=(SearchStopGuard&&)      = delete;
-    };
-    struct ValidSamplesGuard {
-        FDMTBoxcarEngine& eng;
-        ValidSamplesGuard(FDMTBoxcarEngine& e, SizeType n_valid) noexcept
-            : eng(e) {
-            eng.set_valid_nsamps(n_valid);
-        }
-        ~ValidSamplesGuard() noexcept {
-            eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
-        }
-        ValidSamplesGuard(const ValidSamplesGuard&)            = delete;
-        ValidSamplesGuard& operator=(const ValidSamplesGuard&) = delete;
-        ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
-        ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
-    };
     engine.set_search_stop(stop);
-    SearchStopGuard stop_guard{engine};
+    bool committed = false;
+    const ScopeExit unstop([&]() noexcept {
+        if (!committed) {
+            engine.set_search_stop(std::numeric_limits<uint64_t>::max());
+        }
+    });
     if (tail) {
         const ValidSamplesGuard valid_guard(engine,
                                             static_cast<SizeType>(n_tail));
@@ -278,9 +292,9 @@ drain_stream(FDMTBoxcarEngine& engine,
     append(engine.flush());
     reduce_drained(state.candidates, counts, state.plane_counts, config,
                    planes);
-    state.drained        = true;
-    state.end            = stop;
-    stop_guard.committed = true;
+    state.drained = true;
+    state.end     = stop;
+    committed     = true;
     CandidateResultView view;
     static_cast<CandidateCounts&>(view) = counts;
     view.candidates                     = state.candidates;

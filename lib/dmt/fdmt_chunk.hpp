@@ -37,30 +37,30 @@ inline constexpr SizeType kFDMTMinChunk         = 2048;
 /// packed input, whole SIMD vectors and GPU blocks).
 inline constexpr SizeType kFDMTChunkAlign = 64;
 
-/// True when `a * b` fits in SizeType. A wrapping product must not be treated
-/// as a small state, which would accept an impossibly large chunk.
-inline bool product_fits(SizeType a, SizeType b) noexcept {
-    return b == 0 || a <= std::numeric_limits<SizeType>::max() / b;
+/// a * b, or SizeType's maximum on overflow.
+inline SizeType sat_mul(SizeType a, SizeType b) noexcept {
+    constexpr SizeType kMax = std::numeric_limits<SizeType>::max();
+    return (b != 0 && a > kMax / b) ? kMax : a * b;
 }
 
-/// Bytes of the two state halves for one sample, or SizeType's maximum when
-/// that product does not fit (callers then refuse to grow the chunk).
+/// Bytes of the two state halves for one sample, saturated (callers then
+/// refuse to grow the chunk).
 inline SizeType state_bytes_per_sample(SizeType rows,
                                        SizeType elem_bytes,
                                        SizeType nbeams) noexcept {
-    const SizeType beams = std::max<SizeType>(nbeams, 1);
-    if (!product_fits(SizeType{2}, rows)) {
-        return std::numeric_limits<SizeType>::max();
+    return sat_mul(sat_mul(2, rows),
+                   sat_mul(elem_bytes, std::max<SizeType>(nbeams, 1)));
+}
+
+/// Doubles `chunk` while two halves of it fit `budget` bytes, up to `nsamps`.
+inline SizeType grow_chunk(SizeType chunk,
+                           SizeType nsamps,
+                           SizeType per_sample,
+                           SizeType budget) noexcept {
+    while (chunk < nsamps && sat_mul(per_sample, sat_mul(chunk, 2)) <= budget) {
+        chunk *= 2;
     }
-    const SizeType two_rows = SizeType{2} * rows;
-    if (!product_fits(two_rows, elem_bytes)) {
-        return std::numeric_limits<SizeType>::max();
-    }
-    const SizeType two_row_bytes = two_rows * elem_bytes;
-    if (!product_fits(two_row_bytes, beams)) {
-        return std::numeric_limits<SizeType>::max();
-    }
-    return two_row_bytes * beams;
+    return std::min(chunk, nsamps);
 }
 
 /// Number of regular (non-staggered) coordinates at level `l`.
@@ -126,16 +126,8 @@ inline SizeType fdmt_chunk_nsamps(const plans::FDMTPlan& plan,
     }
     const SizeType per_sample = state_bytes_per_sample(
         fdmt_state_rows(plan, regular_only), sizeof(float), nbeams);
-    SizeType chunk = kFDMTMinChunk;
-    while (chunk < nsamps && product_fits(chunk, 2)) {
-        const SizeType next = chunk * 2;
-        if (!product_fits(per_sample, next) ||
-            per_sample * next > kFDMTChunkStateBudget) {
-            break;
-        }
-        chunk = next;
-    }
-    chunk = std::min(chunk, nsamps);
+    const SizeType chunk =
+        grow_chunk(kFDMTMinChunk, nsamps, per_sample, kFDMTChunkStateBudget);
     if (elem_bytes == sizeof(uint64_t)) {
         return std::min(nsamps, std::max<SizeType>(64, chunk / 2));
     }
@@ -160,20 +152,11 @@ inline SizeType fdmt_cache_chunk(const plans::FDMTPlan& plan,
                                  bool regular_only = false) noexcept {
     const SizeType per_sample = state_bytes_per_sample(
         fdmt_state_rows(plan, regular_only), elem_bytes, nbeams);
-    if (!product_fits(per_sample, kFDMTMinCacheChunk) ||
-        per_sample * kFDMTMinCacheChunk > cache_bytes) {
+    if (sat_mul(per_sample, kFDMTMinCacheChunk) > cache_bytes) {
         return 0;
     }
-    SizeType chunk = kFDMTMinCacheChunk;
-    while (chunk < plan.get_nsamps() && product_fits(chunk, 2)) {
-        const SizeType next = chunk * 2;
-        if (!product_fits(per_sample, next) ||
-            per_sample * next > cache_bytes) {
-            break;
-        }
-        chunk = next;
-    }
-    return std::min(chunk, plan.get_nsamps());
+    return grow_chunk(kFDMTMinCacheChunk, plan.get_nsamps(), per_sample,
+                      cache_bytes);
 }
 
 /**

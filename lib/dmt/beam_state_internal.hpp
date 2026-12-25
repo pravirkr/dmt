@@ -80,13 +80,6 @@ struct BeamLayoutHasher {
             h *= 0x100000001b3ULL;
         }
     }
-    void mix_bytes(const void* p, SizeType n) noexcept {
-        const auto* b = static_cast<const std::uint8_t*>(p);
-        for (SizeType i = 0; i < n; ++i) {
-            h ^= b[i];
-            h *= 0x100000001b3ULL;
-        }
-    }
 };
 
 /// Checksum of a serialized checkpoint, eight bytes at a time (a short last
@@ -377,13 +370,7 @@ struct BeamModeLatch {
         }
         return LegacyCall(legacy_used);
     }
-    void enter_external(std::string_view where, SizeType nbeams) {
-        if (nbeams != 1) {
-            throw std::invalid_argument(
-                std::string(where) +
-                ": external BeamState API requires an engine constructed with "
-                "nbeams == 1");
-        }
+    void enter_external(std::string_view where) {
         if (legacy_used) {
             throw std::logic_error(
                 std::string(where) +

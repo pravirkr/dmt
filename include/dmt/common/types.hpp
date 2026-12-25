@@ -55,9 +55,6 @@ dispersion_delay(double dm, double f_lo_mhz, double f_hi_mhz) noexcept {
     return kDispConst * dm * ((1.0 / (f_lo_mhz * f_lo_mhz)) - inv_hi);
 }
 
-template <typename T>
-concept IntegralDataType = std::is_integral_v<T>;
-
 /// One-byte integer types: char, signed char (int8_t) and unsigned char
 /// (uint8_t), the raw bytes CohFDMT::execute() reads. bool, char8_t and
 /// cv-qualified types are excluded.

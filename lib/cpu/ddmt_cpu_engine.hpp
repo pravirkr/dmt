@@ -63,8 +63,8 @@ constexpr SizeType align64(SizeType n) noexcept {
 template <unsigned NBITS>
 using Acc = std::conditional_t<NBITS == 32, float, int32_t>;
 /// Staged window lane type: <=4-bit unpack directly to uint8 (64-wide AVX-512
-/// / 32-wide AVX2 / 16-wide NEON), 8-bit to uint16, 16-bit to uint32, 32-bit
-/// float.
+/// / 32-wide AVX2 / 16-wide NEON), 8-bit to uint16 (DDMT's direct path keeps
+/// uint8), 16-bit to uint32, 32-bit float.
 template <unsigned NBITS>
 using Win = std::conditional_t<
     NBITS == 32,
@@ -262,24 +262,18 @@ struct Tiling {
     int spread{0};            // largest delay offset within a DM tile
     std::vector<int> base;    // [tile][active]
     std::vector<int> spreads; // [tile][active]
-    bool deferred{false};
+    planned::HostPlan deferred;
 
     [[nodiscard]] SizeType memory_bytes() const noexcept {
-        const SizeType nact = active.size();
-        const SizeType nt   = (ndm == 0 || nact == 0) ? 0 : ntile();
-        if (deferred) {
-            return ((nact + (2 * nt * nact)) * sizeof(int)) +
-                   (ndm * sizeof(SizeType));
-        }
-        return ((active.capacity() + base.capacity() + spreads.capacity()) *
+        return ((active.size() + deferred.size(base) + deferred.size(spreads)) *
                 sizeof(int)) +
-               (order.capacity() * sizeof(SizeType));
+               (order.size() * sizeof(SizeType));
     }
 
     Tiling(const plans::DDMTPlan& plan,
            int time_tile,
-           bool defer_tables = false)
-        : deferred(defer_tables) {
+           bool defer_tables = false) {
+        deferred.defer(defer_tables);
         const auto& pc            = plan.get_container();
         ndm                       = pc.dm_arr.size();
         const SizeType nact_count = static_cast<SizeType>(std::ranges::count_if(
@@ -311,14 +305,14 @@ struct Tiling {
                 break;
             }
         }
-        if (defer_tables) {
-            return;
-        }
         const auto nact = active.size();
         const auto nt   = ntile();
         const auto td   = static_cast<SizeType>(tdm);
-        base.assign(nt * nact, 0);
-        spreads.assign(nt * nact, 0);
+        deferred.assign(base, nt * nact, 0);
+        deferred.assign(spreads, nt * nact, 0);
+        if (defer_tables) {
+            return;
+        }
         std::vector<int32_t> ends(2 * nact);
         for (SizeType t = 0; t < nt; ++t) {
             const auto d_end       = std::min(td, ndm - (t * td));
@@ -361,6 +355,47 @@ struct Tiling {
             }
         }
         return s;
+    }
+};
+
+/// Per-thread scratch: staged windows (at offset 0), slots, partial sums and
+/// accumulators, each block starting on a cache line. Offsets and strides in
+/// bytes, wstride in window elements.
+struct ScratchLayout {
+    SizeType wstride{0};
+    SizeType off_slots{0};
+    SizeType off_part{0};
+    SizeType off_acc{0};
+    SizeType thread_stride{0};
+    SizeType total{0};
+
+    /// nwin windows and nslots slots of type W for time tiles of `time_tile`.
+    template <unsigned NBITS, typename W>
+    static ScratchLayout make(const Tiling& t,
+                              int time_tile,
+                              SizeType nwin,
+                              SizeType nslots,
+                              int nthreads) {
+        const bool need_acc =
+            NBITS <= 8 &&
+            std::cmp_greater(t.active.size(), kU16FlushChans<NBITS>);
+        const SizeType tile_elems =
+            static_cast<SizeType>(t.tdm) * static_cast<SizeType>(time_tile);
+        constexpr SizeType kLine = 64 / sizeof(W);
+        const auto wlen = static_cast<SizeType>(time_tile + t.spread + kPad);
+        ScratchLayout l;
+        // Window rows an odd number of cache lines apart: input rows are often
+        // a multiple of 4 KiB apart, and reading several in step would thrash
+        // L1 sets.
+        l.wstride   = (((wlen + kLine - 1) / kLine) | 1) * kLine;
+        l.off_slots = align64(nwin * l.wstride * sizeof(W));
+        l.off_part  = align64(l.off_slots + (nslots * l.wstride * sizeof(W)));
+        l.off_acc =
+            align64(l.off_part + ((tile_elems + kPad) * sizeof(Part<NBITS>)));
+        l.thread_stride = align64(
+            l.off_acc + (need_acc ? tile_elems * sizeof(Acc<NBITS>) : 0));
+        l.total = static_cast<SizeType>(nthreads) * l.thread_stride;
+        return l;
     }
 };
 

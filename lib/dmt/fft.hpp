@@ -40,10 +40,10 @@ unsigned fftw_planner_flags() noexcept;
 /**
  * @brief One batched 1D FFT, planned once and executed later.
  *
- * Plans are single-threaded FFTW (`FFTW_ESTIMATE`). At execution the batch
- * is split across @p nthreads OpenMP workers; each worker runs one plan on
- * its contiguous slice. The same plan may be executed concurrently on
- * non-overlapping slices.
+ * Plans are single-threaded FFTW with the process-wide planner effort
+ * (fftw_planner_flags()). At execution the batch is split across @p nthreads
+ * OpenMP workers; each worker runs one plan on its contiguous slice. The same
+ * plan may be executed concurrently on non-overlapping slices.
  */
 class FFTWManager {
 public:

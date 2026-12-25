@@ -18,6 +18,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -385,6 +386,17 @@ public:
             item.alloc();
         }
         m_items.clear();
+    }
+    /// materialize(), checking that `bytes()` (the engine's reported buffer
+    /// bytes) is unchanged; `who` names the engine.
+    template <typename Bytes>
+    void materialize_checked(const std::string& who, const Bytes& bytes) {
+        const auto planned = bytes();
+        materialize();
+        if (bytes() != planned) {
+            throw std::logic_error(who +
+                                   ": allocated memory differs from the plan");
+        }
     }
 
 private:

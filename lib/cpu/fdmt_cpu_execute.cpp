@@ -225,83 +225,38 @@ inline void fdmt_convert_copy_unit(const TIn* __restrict__ src,
     }
 }
 
-/**
- * @brief Advances a size-`capacity` FIFO history window (holding the most
- * recent `capacity` samples of some stream) by `nsamps` new samples from
- * `new_data`, in place.
- *
- * When `nsamps >= capacity`, one block fully covers the window, so it's
- * simply replaced outright with the trailing `capacity` samples of
- * `new_data` (this is the only case supported before this generalization,
- * and this branch reproduces that exact formula bit-for-bit). When `nsamps <
- * capacity` (block smaller than the window), the oldest `nsamps` retained
- * samples are shifted out and this whole block is appended. Shared by both
- * the tree-level history in `offset_add<kValid>` and the level-0 per-channel
- * history in `fdmt_init_valid_update_history`, so the two mechanisms can't
- * drift apart. History is always stored as float in canonical units,
- * whatever the state type (`TIn`) of the stream feeding it: integer state is
- * rescaled by `int_unit` (see fdmt_convert).
- */
+/// Advances a FIFO window of the last `capacity` samples by `nsamps` new ones,
+/// in place; float in input units.
 template <typename TIn = float>
 void fdmt_advance_history_window(const TIn* __restrict__ new_data,
                                  float* __restrict__ hist,
                                  SizeType nsamps,
-                                 SizeType capacity,
-                                 float int_unit = 1.0F) noexcept {
+                                 SizeType capacity) noexcept {
     if (capacity == 0) {
         return;
     }
     if (nsamps >= capacity) {
-        fdmt_convert_copy_unit(new_data + nsamps - capacity, capacity, hist,
-                               int_unit);
+        fdmt_convert_copy(new_data + nsamps - capacity, capacity, hist);
     } else {
         std::copy(hist + nsamps, hist + capacity, hist);
-        fdmt_convert_copy_unit(new_data, nsamps, hist + capacity - nsamps,
-                               int_unit);
+        fdmt_convert_copy(new_data, nsamps, hist + capacity - nsamps);
     }
 }
 
 /**
- * @brief Performs offset addition of two input arrays with mode-specific
- * boundary handling. This is the innermost hot loop of the FDMT algorithm.
+ * @brief One merge: out[k] = tail[k] + head[k - delay_shift], with tail the
+ * lower and head the higher band, over [delay_shift, size_tail), and per mode:
  *
- * Core operation: out[k] = tail[k] + head[k - delay_shift]
+ * - Full: the output extends past the input; missing samples are zero.
+ * - Valid: output as long as the input. [0, delay_shift) reads the previous
+ *   blocks' `head` samples from `hist`, this coordinate's own ring of
+ *   delay_shift slots in canonical units (see fdmt_convert): the head sample
+ *   of stream time tau lives in slot tau mod delay_shift, so a block costs
+ *   O(min(delay, block)) history traffic. nullptr: no history (delay 0).
+ * - Roll: the head wraps around.
  *
- * The function always performs addition in the overlap region
- * [delay_shift, size_tail), then handles edges according to the mode:
- *
- * - Full: Extends output beyond input size, zero-filling if needed
- * - Valid: Only valid overlap region (same size in/out). If `hist` is
- *   given, the boundary region [0, delay_shift) reads the previous block's
- *   trailing `head` samples instead of zero-filling, and the current
- *   block's own trailing `delay_shift` samples of `head` are captured into
- *   `hist` for the next call -- this is what makes mode="valid" streaming
- *   bit-exact across block boundaries for every trial, not just dt=0 (see
- *   FDMTCoord::hist_offset and FDMT::reset_history()). `hist` is a ring of
- *   `delay_shift` slots: head sample of stream time tau lives in slot
- *   tau mod delay_shift, and `stream_pos` is the stream time of sample 0 of
- *   this block, so a block costs O(min(delay, block)) history traffic
- *   whatever the delay. Each coordinate owns a disjoint slice of the shared
- *   history buffer, so this is safe across the `#pragma omp for` in
- *   fdmt_iter below with no extra locking.
- * - Roll: Cyclic boundary - head wraps around using modulo arithmetic
- *
- * @tparam Mode FDMTMode enum specifying boundary handling behavior
- * @tparam TIn Storage type of the input (previous level) state.
- * @tparam TOut Storage type of the output (current level) state.
  * @tparam Stream Write the overlap region with streaming stores (see
  * fdmt_stream_add and fdmt_stream_merge).
- *
- * @param data_tail Input array (tail component) - lower frequency band
- * @param size_tail Size of tail array (must equal size_head)
- * @param data_head Input array (head component) - higher frequency band
- * @param size_head Size of head array (must equal size_tail)
- * @param out Output array receiving the sum
- * @param size_out Size of output array (mode-dependent constraints)
- * @param delay_shift Delay offset in samples (dispersion-induced shift)
- * @param hist Valid-mode-only cross-block history slice for this
- * coordinate (size >= delay_shift); nullptr for kFull/kRoll or when no
- * history is needed (delay_shift == 0). Canonical units (see fdmt_convert).
  * @param int_unit Value of one integer state unit (2^-F with box smearing).
  * @param stream_pos Valid mode: stream time of this block's first sample.
  * @param ring_pos Valid mode: stream_pos % delay_shift if the caller tracks
@@ -324,10 +279,7 @@ void offset_add(const TIn* __restrict__ data_tail,
                 SizeType ring_pos        = SIZE_MAX) noexcept {
     assert(size_tail == size_head && "Input tail and head sizes must be equal");
     assert(size_out >= size_tail && "Output size must be >= Input tail size");
-    // kValid supports delay_shift >= size_tail (block size smaller than this
-    // coordinate's dispersion delay) via the cross-block history FIFO in
-    // `hist`; kFull/kRoll have no history mechanism and always require the
-    // delay to fit within one block.
+    // Only kValid, through `hist`, takes delays longer than the block.
     assert((Mode == FDMTMode::kValid || delay_shift < size_tail) &&
            "Offset must be < input tail size");
 
@@ -551,7 +503,7 @@ void fdmt_iter(const TIn* __restrict__ state_in,
 /// @brief Level-0 box-sum extension `prev + sample`, stored as TOut. Integer
 /// state adds in integer lanes (a float sample, the cross-block history of
 /// packed input, holds an exact integer); the plan-derived bound keeps it
-/// from wrapping. Anything else adds in float, the original arithmetic.
+/// from wrapping. Anything else adds in float.
 template <typename TOut, typename TS>
 inline TOut fdmt_init_add(TOut prev, TS sample) noexcept {
     if constexpr (std::is_integral_v<TOut>) {
@@ -659,12 +611,9 @@ inline void fdmt_with_scale(const Scale& scale, F&& f) {
  *
  * Evaluated as s0 + 1 vectorizable shifted adds (x[i], then + x[i-1], ...),
  * the same summation order as the CUDA init kernel, so CPU and GPU level-0
- * rows agree. This replaced a serial running sum (`+= x[i]; -= x[i-w]`)
- * whose loop-carried float dependency dominated FDMT runtime with box
- * smearing and accumulated rounding error along the block (it did not even
- * reproduce a width-1 box exactly: (x0 + x1) - x0 != x1). Every output here
- * is a sum of at most s0 + 1 samples, so its error is bounded per sample.
- * Integer-valued input (packed low-bit) is summed exactly in integer lanes.
+ * rows agree. Every output is a sum of at most s0 + 1 samples, so its error is
+ * bounded per sample. Integer-valued input (packed low-bit) is summed exactly
+ * in integer lanes.
  */
 template <FDMTMode Mode,
           typename TAcc,
@@ -1857,12 +1806,6 @@ void FDMTCpuEngine::initialise_beam(SizeType b,
             }
         }
     });
-}
-
-void FDMTCpuEngine::initialise() {
-    for (SizeType b = 0; b < m_nbeams; ++b) {
-        initialise_beam(b, b, 0, m_nthreads);
-    }
 }
 
 template <typename T>

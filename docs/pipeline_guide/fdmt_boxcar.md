@@ -517,7 +517,7 @@ To plan, estimate before you build (nothing is allocated):
 est = dmtlib.FDMTBoxcar.estimate_memory(
     plan, config, backend="cuda", max_memory_bytes=budget)
 est.usage.budgeted   # what dmt holds on the device
-est.chunk_nsamps, est.search_path, est.search_latency
+est.chunk_nsamps, est.selected_path, est.search_latency
 low = dmtlib.FDMTBoxcar.estimate_minimum_memory(plan, config, backend="cuda")
 low.max_memory_bytes # the smallest budget that builds
 ```

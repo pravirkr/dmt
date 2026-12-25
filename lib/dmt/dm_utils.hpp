@@ -1,7 +1,6 @@
 #pragma once
 
 #include <bit>
-#include <cassert>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -22,12 +21,12 @@ namespace dmt::utils {
 float cff(float f_start, float f_end, float f_min, float f_max);
 
 /**
- * @brief Compute the DM conversion factor (in bins/DM unit).
+ * @brief DM per sample of delay across the band (pc cm^-3 / sample).
  *
  * @param f_min Minimum frequency (MHz).
  * @param f_max Maximum frequency (MHz).
  * @param tsamp Sampling time (s).
- * @return A factor by which the DM is converted to a delay in bins.
+ * @return The factor that turns a delay in samples into a DM.
  */
 float get_dmconv(float f_min, float f_max, float tsamp);
 
@@ -91,28 +90,8 @@ std::vector<double> generate_delay_rates(
  */
 SizeType compute_delay_checked(double dm, double rate, SizeType offset);
 
-/**
- * @brief Generate an optimal DM trial grid using Lina Levin's pulse-broadening
- * tolerance rule (Levin 2012).
- *
- * Note: This function generates continuous physical DM trials (pc cm^-3)
- * parameterised by pulse-broadening tolerance (tol > 1.0) and evaluated at band
- * center. The public entry point is plans::generate_levin_dm_grid();
- * plans::generate_dm_grid() bounds the S/N loss over every channel instead.
- *
- * @param dm_start Starting DM (pc cm^-3).
- * @param dm_end Ending DM (pc cm^-3).
- * @param tsamp Sampling interval (s).
- * @param pulse_width Intrinsic pulse width (s).
- * @param f_min Lowest frequency (MHz).
- * @param f_max Highest frequency (MHz).
- * @param nchans Number of frequency channels.
- * @param tol Smearing tolerance factor (must be > 1.0, typically 1.15 to 1.25).
- * @return Monotonically increasing vector of DM trials starting at dm_start
- * and ending at a value >= dm_end.
- * @throws std::runtime_error if numerical collapse or a zero step size is
- * encountered before reaching dm_end.
- */
+/// plans::DDMTPlan::generate_levin_dm_grid() (Levin 2012).
+/// @throws std::runtime_error if the step collapses to zero before dm_end.
 std::vector<float> generate_levin_dm_grid(float dm_start,
                                           float dm_end,
                                           float tsamp,
@@ -122,15 +101,7 @@ std::vector<float> generate_levin_dm_grid(float dm_start,
                                           SizeType nchans,
                                           float tol);
 
-/**
- * @brief DDplan-style piecewise-uniform version of generate_levin_dm_grid().
- *
- * The range is split where the Levin step doubles; each segment is uniformly
- * spaced at the smallest Levin step inside it (never coarser than the Levin
- * grid, so at least its sensitivity), refined to at least @p min_run trials.
- * DDMTFFT runs one NUFFT per segment. Ends at the Levin grid's last trial or
- * just past it.
- */
+/// plans::DDMTPlan::generate_levin_dm_grid_piecewise().
 std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
                                                     float dm_end,
                                                     float tsamp,

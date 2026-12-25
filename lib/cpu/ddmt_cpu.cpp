@@ -25,6 +25,7 @@ using ddmt_cpu::kMaxSources;
 using ddmt_cpu::kPad;
 using ddmt_cpu::kU16FlushChans;
 using ddmt_cpu::Part;
+using ddmt_cpu::ScratchLayout;
 using ddmt_cpu::Segments;
 using ddmt_cpu::stage_window;
 using ddmt_cpu::Tiling;
@@ -191,23 +192,17 @@ public:
                bool defer_allocation)
         : m_plan(plan),
           m_t(tiling),
-          m_nthreads(nthreads),
-          m_deferred(defer_allocation) {
+          m_nthreads(nthreads) {
+        m_deferred.defer(defer_allocation);
         compute_scratch_layout();
-        if (defer_allocation) {
-            return;
-        }
-        if (m_scratch_total > 0) {
-            m_scratch.reserve(m_scratch_total);
-            m_scratch.resize(m_scratch_total, 0);
-        }
+        m_deferred.assign(m_scratch, m_layout.total, 0);
         // offs stored group-major inside each DM tile: [td][k0][d][j] so the
         // inner DM loop walks a single contiguous 8 KiB slice instead of
         // striding by nact (~21 KiB) across every DM.
         const auto nact = m_t.active.size();
         const auto tdm  = static_cast<SizeType>(m_t.tdm);
-        m_offs.assign(m_t.ndm * nact, 0);
-        if (m_t.ndm == 0 || nact == 0) {
+        m_deferred.assign(m_offs, m_t.ndm * nact, 0);
+        if (defer_allocation || m_t.ndm == 0 || nact == 0) {
             return;
         }
         const SizeType gsz =
@@ -276,22 +271,19 @@ public:
 #endif
         const bool need_acc = kU && (nact > kU16FlushChans<NBITS>);
         const auto tdm      = static_cast<SizeType>(m_t.tdm);
-        // Window rows padded to an odd number of cache lines apart: input
-        // rows are often a multiple of 4 KiB apart, and reading several in
-        // step would thrash L1 sets.
-        const auto wstride = m_wstride;
-        const auto ntt     = (n_out + kTimeTile - 1) / kTimeTile;
-        const auto ntd     = (m_t.ndm + tdm - 1) / tdm;
-        const auto ndm     = m_t.ndm;
-        const auto nacts   = static_cast<SizeType>(nact);
+        const auto wstride  = m_layout.wstride;
+        const auto ntt      = (n_out + kTimeTile - 1) / kTimeTile;
+        const auto ntd      = (m_t.ndm + tdm - 1) / tdm;
+        const auto ndm      = m_t.ndm;
+        const auto nacts    = static_cast<SizeType>(nact);
 
 #pragma omp parallel num_threads(m_nthreads)
         {
             const auto tid  = static_cast<SizeType>(omp_get_thread_num());
-            uint8_t* base_s = m_scratch.data() + (tid * m_thread_stride);
-            auto* win       = reinterpret_cast<W*>(base_s + m_off_win);
-            auto* part      = reinterpret_cast<P*>(base_s + m_off_part);
-            auto* acc       = reinterpret_cast<A*>(base_s + m_off_acc);
+            uint8_t* base_s = m_scratch.data() + (tid * m_layout.thread_stride);
+            auto* win       = reinterpret_cast<W*>(base_s);
+            auto* part      = reinterpret_cast<P*>(base_s + m_layout.off_part);
+            auto* acc       = reinterpret_cast<A*>(base_s + m_layout.off_acc);
             const W* ptr[kChanGroup<W>];
 
             const auto run_unit = [&](SizeType u) {
@@ -376,7 +368,7 @@ private:
         const auto nchans  = m_plan.get_nchans();
         const auto nact    = static_cast<int>(m_t.active.size());
         const auto tdm     = static_cast<SizeType>(m_t.tdm);
-        const auto bstride = m_wstride;
+        const auto bstride = m_layout.wstride;
         const auto ntt     = (n_out + kTimeTile - 1) / kTimeTile;
         const auto ntd     = (m_t.ndm + tdm - 1) / tdm;
         const auto nunits  = nb * ntt * ntd;
@@ -386,12 +378,13 @@ private:
 #pragma omp parallel num_threads(m_nthreads)
         {
             const auto tid  = static_cast<SizeType>(omp_get_thread_num());
-            uint8_t* base_s = m_scratch.data() + (tid * m_thread_stride);
-            uint8_t* win_b0 = base_s + m_off_win;
+            uint8_t* base_s = m_scratch.data() + (tid * m_layout.thread_stride);
+            uint8_t* win_b0 = base_s;
             uint8_t* win_b1 =
                 NBITS == 2 ? (win_b0 + (kBsChanGroup * bstride)) : nullptr;
-            uint8_t* planes_raw = base_s + m_off_part;
-            uint8_t* tmp_2b     = NBITS == 2 ? (base_s + m_off_acc) : nullptr;
+            uint8_t* planes_raw = base_s + m_layout.off_part;
+            uint8_t* tmp_2b =
+                NBITS == 2 ? (base_s + m_layout.off_acc) : nullptr;
             alignas(64) int32_t out_tmp[kTimeTile];
 
 #pragma omp for schedule(dynamic, 1)
@@ -543,7 +536,6 @@ private:
         if (m_t.ndm == 0 || m_t.active.empty()) {
             return;
         }
-        const auto tdm = static_cast<SizeType>(m_t.tdm);
         m_use_bitslice =
             can_use_cpu_bitslice(m_plan.get_nbits(), m_t.active.size());
 #if defined(__AVX512F__)
@@ -552,69 +544,42 @@ private:
             const SizeType wbits =
                 static_cast<SizeType>(kTimeTile + m_t.spread);
             const SizeType wbytes = ((wbits + 7U) >> 3U) + kBsGuardBytes;
-            m_wstride             = (((wbytes + 63U) / 64U) | 1U) * 64U;
-            const SizeType win_bytes =
-                static_cast<SizeType>(kBsChanGroup) * nbits * m_wstride;
-            const SizeType part_bytes = tdm * 16U * sizeof(bs::Vec512);
+            m_layout.wstride      = (((wbytes + 63U) / 64U) | 1U) * 64U;
             const SizeType tmp_bytes =
                 nbits == 2 ? align64((((wbits * 2U) + 7U) >> 3U) +
                                      (2U * kBsGuardBytes))
                            : SizeType{0};
-            m_off_win       = 0;
-            m_off_part      = align64(m_off_win + win_bytes);
-            m_off_acc       = align64(m_off_part + part_bytes);
-            m_thread_stride = align64(m_off_acc + tmp_bytes);
-            m_scratch_total =
-                static_cast<SizeType>(m_nthreads) * m_thread_stride;
+            m_layout.off_part = align64(static_cast<SizeType>(kBsChanGroup) *
+                                        nbits * m_layout.wstride);
+            m_layout.off_acc =
+                align64(m_layout.off_part + (static_cast<SizeType>(m_t.tdm) *
+                                             16U * sizeof(bs::Vec512)));
+            m_layout.thread_stride = align64(m_layout.off_acc + tmp_bytes);
+            m_layout.total =
+                static_cast<SizeType>(m_nthreads) * m_layout.thread_stride;
             return;
         }
 #endif
         ddmt_cpu::dispatch_nbits(m_plan.get_nbits(), [&]<unsigned NBITS>() {
-            using W           = DirectWin<NBITS>;
-            using P           = Part<NBITS>;
-            using A           = Acc<NBITS>;
-            constexpr bool kU = NBITS <= 8;
-            const bool need_acc =
-                kU && (m_t.active.size() >
-                       static_cast<SizeType>(kU16FlushChans<NBITS>));
-            constexpr SizeType kLine = 64 / sizeof(W);
-            const auto wlen =
-                static_cast<SizeType>(kTimeTile + m_t.spread + kPad);
-            m_wstride = (((wlen + kLine - 1) / kLine) | 1) * kLine;
-            const SizeType win_bytes  = kChanGroup<W> * m_wstride * sizeof(W);
-            const SizeType part_bytes = ((tdm * kTimeTile) + kPad) * sizeof(P);
-            const SizeType acc_bytes =
-                need_acc ? (tdm * kTimeTile * sizeof(A)) : 0;
-            m_off_win       = 0;
-            m_off_part      = align64(m_off_win + win_bytes);
-            m_off_acc       = align64(m_off_part + part_bytes);
-            m_thread_stride = align64(m_off_acc + acc_bytes);
-            m_scratch_total =
-                static_cast<SizeType>(m_nthreads) * m_thread_stride;
+            using W  = DirectWin<NBITS>;
+            m_layout = ScratchLayout::make<NBITS, W>(
+                m_t, kTimeTile, kChanGroup<W>, 0, m_nthreads);
         });
     }
 
     const plans::DDMTPlan& m_plan;
     const Tiling& m_t;
     int m_nthreads;
-    bool m_deferred{false};
+    planned::HostPlan m_deferred;
     bool m_use_bitslice{false};
     std::vector<uint16_t> m_offs; // [tile slot][active]: delay - base
-    SizeType m_wstride{0};
-    SizeType m_off_win{0};
-    SizeType m_off_part{0};
-    SizeType m_off_acc{0};
-    SizeType m_thread_stride{0};
-    SizeType m_scratch_total{0};
+    ScratchLayout m_layout;
     std::vector<uint8_t> m_scratch;
 
 public:
     [[nodiscard]] SizeType memory_bytes() const noexcept {
-        if (m_deferred) {
-            return (m_t.ndm * m_t.active.size() * sizeof(uint16_t)) +
-                   m_scratch_total;
-        }
-        return (m_offs.capacity() * sizeof(uint16_t)) + m_scratch.capacity();
+        return (m_deferred.size(m_offs) * sizeof(uint16_t)) +
+               m_deferred.size(m_scratch);
     }
     [[nodiscard]] static std::string_view selected_path() noexcept {
         return "direct";

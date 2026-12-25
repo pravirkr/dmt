@@ -632,7 +632,21 @@ TEST_CASE("NUFFT type 1 matches the direct sum", "[ddmt_fft_cpu][cpu]") {
     nufft::Type1Plan plan(m, tol);
     std::vector<ComplexType> f(m);
     utils::FFTVector<ComplexType> scratch;
-    plan.execute(x, a, f, scratch);
+    // Locate and centre the points as the engine does.
+    std::vector<std::int32_t> l0(np);
+    std::vector<float> u(np);
+    std::vector<float> ar(np);
+    std::vector<float> ai(np);
+    for (SizeType j = 0; j < np; ++j) {
+        nufft::locate(x[j], plan.locator(), l0[j], u[j]);
+        const double ph =
+            2.0 * std::numbers::pi * static_cast<double>(plan.half()) * x[j];
+        const auto centred = std::complex<double>(a[j]) *
+                             std::complex<double>(std::cos(ph), std::sin(ph));
+        ar[j]              = static_cast<float>(centred.real());
+        ai[j]              = static_cast<float>(centred.imag());
+    }
+    plan.execute_points(l0, u, ar, ai, f, scratch);
     double worst = 0.0;
     for (SizeType d = 0; d < m; ++d) {
         std::complex<double> ref{};

@@ -1,8 +1,6 @@
 #pragma once
 
-#include <array>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -13,7 +11,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
+#include "dmt/history_header.hpp"
 #include "dmt/plan_hasher.hpp"
 
 namespace dmt::algorithms::detail {
@@ -85,19 +83,9 @@ inline constexpr uint16_t kFourierHistVersion      = 1U;
 inline void write_fourier_history_header(std::span<float> header,
                                          uint16_t magic,
                                          uint64_t layout_hash,
-                                         uint64_t valid_len,
-                                         uint16_t flags = 0U) noexcept {
-    std::array<uint16_t, kFourierHistHeaderFloats> w{};
-    w[0] = magic;
-    w[1] = kFourierHistVersion;
-    for (SizeType i = 0; i < 4; ++i) {
-        w[2 + i] = static_cast<uint16_t>((layout_hash >> (16U * i)) & 0xFFFFU);
-        w[6 + i] = static_cast<uint16_t>((valid_len >> (16U * i)) & 0xFFFFU);
-    }
-    w[10] = flags;
-    for (SizeType i = 0; i < kFourierHistHeaderFloats; ++i) {
-        header[i] = static_cast<float>(w[i]);
-    }
+                                         uint64_t valid_len) noexcept {
+    store_history_words(header, pack_history_words(magic, kFourierHistVersion,
+                                                   layout_hash, valid_len));
 }
 
 [[nodiscard]] inline uint64_t
@@ -107,41 +95,10 @@ check_fourier_history_header(std::span<const float> header,
                              SizeType max_valid_len,
                              bool check_valid_bound,
                              std::string_view name) {
-    std::array<uint16_t, kFourierHistHeaderFloats> w{};
-    for (SizeType i = 0; i < kFourierHistHeaderFloats; ++i) {
-        const float x = header[i];
-        if (!utils::is_finite_bits(x) || x < 0.0F || x > 65535.0F ||
-            x != std::floor(x)) {
-            throw std::invalid_argument(fmt::format(
-                "{}::load_history: not a valid {} history buffer (invalid "
-                "float header word)",
-                name, name));
-        }
-        w[i] = static_cast<uint16_t>(x);
-    }
-    if (w[0] == 0U) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: buffer has no history header (a zeroed buffer "
-            "is not a saved history; start cold with reset_history())",
-            name));
-    }
-    if (w[0] != expected_magic) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: not a valid {} history buffer (bad header "
-            "magic)",
-            name, name));
-    }
-    if (w[1] != kFourierHistVersion) {
-        throw std::invalid_argument(fmt::format(
-            "{}::load_history: unsupported history version {} (expected {})",
-            name, w[1], kFourierHistVersion));
-    }
-    uint64_t got_hash  = 0;
-    uint64_t valid_len = 0;
-    for (SizeType i = 0; i < 4; ++i) {
-        got_hash |= static_cast<uint64_t>(w[2 + i]) << (16U * i);
-        valid_len |= static_cast<uint64_t>(w[6 + i]) << (16U * i);
-    }
+    const auto w = load_history_words(header, name, name);
+    check_history_prologue(w, expected_magic, kFourierHistVersion, name, name);
+    const uint64_t got_hash  = history_u64(w, 2);
+    const uint64_t valid_len = history_u64(w, 6);
     if (got_hash != expected_hash) {
         throw std::invalid_argument(fmt::format(
             "{}::load_history: history was saved for a different configuration",
@@ -151,14 +108,7 @@ check_fourier_history_header(std::span<const float> header,
         throw std::invalid_argument(fmt::format(
             "{}::load_history: unsupported history flags {}", name, w[10]));
     }
-    for (SizeType i = 11; i < kFourierHistHeaderFloats; ++i) {
-        if (w[i] != 0U) {
-            throw std::invalid_argument(fmt::format(
-                "{}::load_history: corrupted history header (nonzero reserved "
-                "field)",
-                name));
-        }
-    }
+    check_history_reserved(w, 11, name);
     if (check_valid_bound && valid_len > max_valid_len) {
         throw std::invalid_argument(fmt::format(
             "{}::load_history: history length {} exceeds context {}", name,

@@ -40,7 +40,7 @@ inline SizeType gpu_direct_min_chunk(SizeType max_boxcar) {
  * first that fits max_memory_bytes. A simple rule, not an optimum (the
  * crossovers move with the plan, max_boxcar and DM range):
  * 1. direct at `cache_chunk` (the chunk whose two state halves fit the cache
- * target, fdmt_gpu_cache_chunk(); 0: none): small plans, as before this list;
+ * target, fdmt_gpu_cache_chunk(); 0: none);
  * 2. direct, 4096 down to gpu_direct_min_chunk(max_boxcar);
  * 3. skewed, 4096 down to 256 (longer chunks are faster on either path);
  * 4. direct below that, down to 256.
@@ -82,22 +82,20 @@ struct GPUSearchChoice {
  *
  * `measure(entry)` builds the configuration (deferred, at no budget) and
  * returns its budgeted bytes, or nullopt when the configuration is not
- * available for the plan. Chunks are capped at `nsamps`. With `search`,
- * each path's memory is taken as non-decreasing in the chunk (measured; not
- * affine: a longer chunk can move the direct top's level): the list is
- * walked in runs of one path with non-increasing chunks; a run whose last
- * (shortest) entry does not fit is skipped after that one build, else its
- * first fitting entry is found by bisection. Without `search` every entry
- * is built in order (tests). `min_needed` is the smallest bytes built; when
- * nothing fits, every run's shortest entry (so each path's chunk 256) was
- * built, so it is the minimum.
+ * available for the plan. Chunks are capped at `nsamps`. Each path's memory is
+ * taken as non-decreasing in the chunk (measured; not affine: a longer chunk
+ * can move the direct top's level): the list is walked in runs of one path with
+ * non-increasing chunks; a run whose last (shortest) entry does not fit is
+ * skipped after that one build, else its first fitting entry is found by
+ * bisection. `min_needed` is the smallest bytes built; when nothing fits, every
+ * run's shortest entry (so each path's chunk 256) was built, so it is the
+ * minimum.
  */
 template <typename Measure>
 GPUSearchChoice choose_gpu_search(const std::vector<GPUSearchEntry>& list,
                                   SizeType budget,
                                   SizeType nsamps,
-                                  Measure&& measure,
-                                  bool search = true) {
+                                  Measure&& measure) {
     using P = FDMTPath;
     GPUSearchChoice out;
     std::map<std::pair<SizeType, P>, std::optional<SizeType>> built;
@@ -116,15 +114,6 @@ GPUSearchChoice choose_gpu_search(const std::vector<GPUSearchEntry>& list,
         }
         return it->second && *it->second <= budget;
     };
-    if (!search) {
-        for (SizeType i = 0; i < list.size(); ++i) {
-            if (fits(i)) {
-                out.index = i;
-                return out;
-            }
-        }
-        return out;
-    }
     for (SizeType first = 0; first < list.size();) {
         SizeType end = first + 1; // the run [first, end)
         while (end < list.size() && list[end].path == list[first].path &&

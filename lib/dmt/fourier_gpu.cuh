@@ -270,8 +270,7 @@ __device__ __forceinline__ float fixed_turn(unsigned long long s,
 
 /// exp(2 pi i frac(s * k / 2^64)) via exact integer quadrant peel + degree-7/8
 /// explicit-fmaf minimax polynomials on [-pi/4, pi/4]. Max complex error
-/// <= 1.34e-7, mean(|w|-1) <= 1e-9 across all 2^32 reduced phases (~4x better
-/// angle precision than int32->float sincospif and ~2.5x fewer instructions).
+/// <= 1.34e-7, mean(|w|-1) <= 1e-9 across all 2^32 reduced phases.
 __device__ __forceinline__ float2 phasor(unsigned long long s,
                                          unsigned long long k) {
     const unsigned long long p     = s * k;

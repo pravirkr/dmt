@@ -63,13 +63,23 @@ template <typename Backend> void verify_transpose_backend() {
 
         std::array<float, kLanes * kLanes> f_dst{};
         f_dst.fill(-999.0F);
-        kadane::transpose_block_f32<Backend>(f_ptrs.data(), t_offset,
-                                             valid_cols, f_dst.data());
+        const auto f_cols =
+            valid_cols == kLanes
+                ? Backend::load_transpose_f32(f_ptrs.data(), t_offset)
+                : Backend::load_transpose_tail_f32(f_ptrs.data(), t_offset,
+                                                   valid_cols);
 
         std::array<int32_t, kLanes * kLanes> i_dst{};
         i_dst.fill(-777777);
-        kadane::transpose_block_i32<Backend>(i_ptrs.data(), t_offset,
-                                             valid_cols, i_dst.data());
+        const auto i_cols =
+            valid_cols == kLanes
+                ? Backend::load_transpose_i32(i_ptrs.data(), t_offset)
+                : Backend::load_transpose_tail_i32(i_ptrs.data(), t_offset,
+                                                   valid_cols);
+        for (SizeType s = 0; s < kLanes; ++s) {
+            Backend::storeu_f32(f_dst.data() + (s * kLanes), f_cols[s]);
+            Backend::storeu_i32(i_dst.data() + (s * kLanes), i_cols[s]);
+        }
 
         for (SizeType s = 0; s < kLanes; ++s) {
             for (SizeType r = 0; r < kLanes; ++r) {
@@ -606,13 +616,13 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                     const float* lag_ptr =
                         (use_trapezoid && ti > 0) ? prev_max.data() : nullptr;
 
-                    // Scan in batches of 16 rows via `KadaneGatePlan` overload.
+                    // Scan in batches of 16 rows with the plan's tables.
                     uint32_t all_hits = 0U;
                     for (SizeType r0 = 0; r0 < tables.n_rows; r0 += 16) {
                         const SizeType sub_n =
                             std::min<SizeType>(16, tables.n_rows - r0);
                         const uint32_t sub_hm =
-                            kadane::scan_gate_tile_f32<NativeBackend>(
+                            kadane_test::scan_plan_f32<NativeBackend>(
                                 plan, r0, sub_n, tl, ptrs.data() + r0,
                                 state_c.data() + r0, plan.row_stride, nullptr,
                                 lag_ptr != nullptr ? lag_ptr + r0 : nullptr,
@@ -704,7 +714,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                         (use_trapezoid && ti > 0) ? prev_max.data() : nullptr;
 
                     const uint32_t hm =
-                        kadane::scan_gate_tile_i32<NativeBackend>(
+                        kadane_test::scan_plan_i32<NativeBackend>(
                             plan, 0, tables.n_rows, tl, ptrs.data(),
                             state_c.data(), plan.row_stride, nullptr, lag_ptr,
                             plan.row_stride, cur_max.data(), plan.row_stride);

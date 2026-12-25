@@ -28,6 +28,7 @@
 
 #include "dmt/device_macros.hpp"
 #include "dmt/dm_utils.hpp"
+#include "dmt/engines.hpp"
 #include "dmt/unpacker.hpp"
 
 namespace dmt::plans::detail {
@@ -57,7 +58,6 @@ struct CohFDMTPlanAccess {
         SizeType lead_nsamps,
         SizeType max_base_nfft  = std::numeric_limits<SizeType>::max(),
         bool allow_prefer_short = true);
-    [[nodiscard]] static SizeType lead_nsamps(const CohFDMTPlan& plan) noexcept;
     [[nodiscard]] static SizeType base_nfft(const CohFDMTPlan& plan) noexcept;
     [[nodiscard]] static SizeType
     min_base_nfft(const CohFDMTPlan& plan) noexcept;
@@ -587,11 +587,9 @@ auto fit_auto_block(const CohFDMTConfig& config,
                     Build&& build,
                     Budgeted&& budgeted,
                     PlanOf&& plan_of) {
-    using Access          = plans::detail::CohFDMTPlanAccess;
-    const SizeType budget = config.max_memory_bytes;
-    const auto gib        = [](SizeType bytes) {
-        return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
-    };
+    using Access                       = plans::detail::CohFDMTPlanAccess;
+    const SizeType budget              = config.max_memory_bytes;
+    const auto gib                     = algorithms::detail::bytes_to_gib;
     constexpr SizeType kDefaultWorkCap = SizeType{1} << 30U;
 
     // Build plans budget-blind inside fit_auto_block() so CohFDMTPlan's rough
@@ -604,16 +602,14 @@ auto fit_auto_block(const CohFDMTConfig& config,
         return first;
     }
 
-    // Try shrinking the GPU cuFFT work buffer (work_bytes in [1, 1 GiB])
-    // without shortening the block. Returns the largest fitting work_bytes on
-    // success, or std::nullopt while updating min_state_out with the minimum
-    // (1-channel) work state when work shrinking lowers memory.
+    // Try shrinking the GPU cuFFT work buffer (work_bytes in [1, 1 GiB]) of an
+    // over-budget state without shortening the block. Returns the largest
+    // fitting work_bytes on success, or std::nullopt while updating
+    // min_state_out with the minimum (1-channel) work state when work shrinking
+    // lowers memory.
     const auto fit_work =
         [&](const State& base,
             SizeType& best_min_bytes) -> std::optional<State> {
-        if (budgeted(base) <= budget) {
-            return std::nullopt;
-        }
         auto s_min           = build(plan_of(base), &base, SizeType{1});
         const SizeType min_b = budgeted(s_min);
         best_min_bytes       = std::min(best_min_bytes, min_b);

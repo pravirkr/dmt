@@ -8,11 +8,13 @@
 
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <span>
+#include <vector>
 
 #include "dmt/common/baseband.hpp"
 #include "dmt/common/types.hpp"
+
+#include "dmt/baseband_layout.hpp"
 
 namespace dmt::utils {
 
@@ -42,12 +44,6 @@ public:
                         SizeType nfft,
                         SizeType noverlap,
                         int nthreads = 1);
-
-    ~BasebandUnpackerCPU();
-    BasebandUnpackerCPU(BasebandUnpackerCPU&&) noexcept;
-    BasebandUnpackerCPU& operator=(BasebandUnpackerCPU&&) noexcept;
-    BasebandUnpackerCPU(const BasebandUnpackerCPU&)            = delete;
-    BasebandUnpackerCPU& operator=(const BasebandUnpackerCPU&) = delete;
 
     /// Raw samples per subband of one block (nfft * L + 2 * noverlap).
     [[nodiscard]] SizeType block_nsamps() const noexcept;
@@ -90,8 +86,21 @@ public:
                  std::span<ComplexType> out) const;
 
 private:
-    class Impl;
-    std::unique_ptr<Impl> m_impl;
+    BasebandFormat m_format;
+    std::vector<SizeType> m_groups;
+    std::vector<SizeType> m_group_offset;
+    std::vector<SizeType> m_sub_group;
+    std::vector<BasebandStrides> m_strides;
+    SizeType m_nbin;
+    SizeType m_nfft;
+    SizeType m_noverlap;
+    SizeType m_step{};
+    SizeType m_nsamps{};
+    SizeType m_nsub{};
+    int m_nthreads;
+    BasebandDecodeTable m_table;
+    float m_level_lo{};
+    float m_level_hi{};
 };
 
 } // namespace dmt::utils

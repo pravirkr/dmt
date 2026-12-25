@@ -30,8 +30,7 @@ std::vector<uint32_t> generate_box_width_trials(SizeType max_width,
             "Boxcar: max_width must be 1..1048576 and wtsp finite >= 1");
     }
     // Per-row tables grow with the number of widths and are built before
-    // the memory budget is checked: at most 4096 widths, as when max_width
-    // itself was capped at 4096 (wide boxes need wtsp > 1). Checked while
+    // the memory budget is checked: at most 4096 widths. Checked while
     // building, so a bad width fails before a long list is made.
     constexpr SizeType kMaxTrials = 4096;
     const auto too_many           = [&] {

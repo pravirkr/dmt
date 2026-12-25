@@ -6,7 +6,6 @@
  * detected float32 intensity spectra (time-major, ascending frequency).
  */
 
-#include <complex>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -20,18 +19,7 @@
 
 namespace dmt {
 
-/**
- * @brief Parameters of a BasebandFilterbank channelisation stage.
- *
- * Unpacks raw dual-polarisation subband baseband blocks (in any
- * BasebandFormat), applies a power-normalised midpoint-sampled Hann window
- * over overlapping frames of `n_v` raw samples per subband (hop `max(1, n_v /
- * 2)`), frequency-shifts even `n_v` by half a bin so channels tile each
- * subband edge-to-edge (matching CohFDMT), Fourier transforms each frame,
- * detects intensity (Stokes I `|X|^2 + |Y|^2` or separate polarisations), and
- * averages groups of `tscrunch` consecutive overlapping spectra into float32
- * time-major output rows in ascending sky frequency.
- */
+/// Parameters of a BasebandFilterbank (see the class for the processing steps).
 struct BasebandFilterbankConfig {
     /// Centre frequency of the whole band (all subbands), MHz.
     float f_center{};
@@ -58,34 +46,8 @@ struct BasebandFilterbankConfig {
     std::vector<SizeType> subband_groups;
 };
 
-/**
- * @brief Memory a BasebandFilterbank instance allocates, in bytes (host memory
- * on the CPU backend, device memory on a GPU backend, `pinned` and
- * `host_pinned` apart).
- */
-struct BasebandFilterbankMemoryUsage {
-    SizeType workspace{0}; ///< Scratch buffers, tables and FFT work areas (GPU:
-                           ///< also the device copies of host input and output
-                           ///< once allocated by the first host-memory call).
-    SizeType output{0};    ///< Caller-provided output bytes per execute() (not
-                           ///< owned by the engine).
-    SizeType pinned{0};    ///< GPU: pinned host buffers currently held for
-                           ///< host-memory calls (host memory, not in total()).
-    SizeType host_pinned{0};  ///< GPU: pinned host bytes a host-memory call
-                              ///< allocates when output reaches the staging
-                              ///< threshold (not in total(); 0 on CPU).
-    SizeType host_staging{0}; ///< GPU: device bytes the first host-memory call
-                              ///< allocates for input and output copies (not in
-                              ///< total(); 0 once allocated, and on CPU).
-
-    /// Total allocated where the instance runs (excludes `output`, `pinned`,
-    /// `host_pinned` and `host_staging`).
-    [[nodiscard]] constexpr SizeType total() const noexcept {
-        return workspace;
-    }
-
-    bool operator==(const BasebandFilterbankMemoryUsage&) const = default;
-};
+/// @brief Memory a BasebandFilterbank instance allocates.
+using BasebandFilterbankMemoryUsage = BasebandMemoryUsage;
 
 } // namespace dmt
 
@@ -231,12 +193,6 @@ public:
      */
     [[nodiscard]] static BasebandFilterbankMemoryUsage
     estimate_memory(const BasebandFilterbankConfig& config, Exec exec = {});
-
-    /// @brief Minimum working memory for these arguments (equal to
-    /// estimate_memory(), since BasebandFilterbank uses fixed bounded scratch).
-    [[nodiscard]] static BasebandFilterbankMemoryUsage
-    estimate_minimum_memory(const BasebandFilterbankConfig& config,
-                            Exec exec = {});
 
     /**
      * @brief Channelises one baseband block (single group, host memory).

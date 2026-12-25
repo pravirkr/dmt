@@ -191,10 +191,8 @@ void BeamStateImpl::zero_payload() {
     }
     if (storage == BeamStorage::kDevice) {
         beam_zero_device(device_ptr, payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memset(pinned_ptr, 0, payload_bytes);
     } else {
-        std::fill(host_data.begin(), host_data.end(), std::byte{0});
+        std::memset(data_ptr(), 0, payload_bytes);
     }
 }
 
@@ -207,10 +205,8 @@ void BeamStateImpl::copy_payload_from_host(std::span<const std::byte> src) {
     }
     if (storage == BeamStorage::kDevice) {
         beam_copy_h2d_sync(device_ptr, src.data(), payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memcpy(pinned_ptr, src.data(), payload_bytes);
     } else {
-        std::memcpy(host_data.data(), src.data(), payload_bytes);
+        std::memcpy(data_ptr(), src.data(), payload_bytes);
     }
 }
 
@@ -223,10 +219,8 @@ void BeamStateImpl::copy_payload_to_host(std::span<std::byte> dst) const {
     }
     if (storage == BeamStorage::kDevice) {
         beam_copy_d2h_sync(dst.data(), device_ptr, payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memcpy(dst.data(), pinned_ptr, payload_bytes);
     } else {
-        std::memcpy(dst.data(), host_data.data(), payload_bytes);
+        std::memcpy(dst.data(), data_ptr(), payload_bytes);
     }
 }
 
@@ -513,17 +507,12 @@ GpuBeamSwapper::GpuBeamSwapper(int /*device_id*/,
 GpuBeamSwapper::~GpuBeamSwapper() noexcept = default;
 // The GPU build's version uses m_impl, so this one cannot be static.
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
-                               Stream compute_stream,
-                               const ImportFn& import_fn,
-                               const ExecFn& exec_fn,
-                               const ExportFn& export_fn) {
-    for (SizeType i = 0; i < states.size(); ++i) {
-        auto* impl = BeamStateAccess::get(*states[i]);
-        import_fn(impl->data_ptr(), *impl, compute_stream);
-        exec_fn(i, compute_stream);
-        export_fn(impl->data_ptr(), *impl, compute_stream);
-    }
+void GpuBeamSwapper::run_batch(std::span<BeamState* const> /*states*/,
+                               Stream /*compute_stream*/,
+                               const ImportFn& /*import_fn*/,
+                               const ExecFn& /*exec_fn*/,
+                               const ExportFn& /*export_fn*/) {
+    throw std::invalid_argument("BeamState: swapping requires a GPU build");
 }
 #endif
 

@@ -17,9 +17,8 @@
  * A tile holds K consecutive frequency bins of one tree node (or one DM
  * trial) in split layout: K real parts followed by K imaginary parts
  * (`float[2 * K]`). All kernels are fixed-K loops the compiler turns into a
- * few whole-register operations (`#pragma omp simd`); FDMTFFT uses K = 16
- * (one AVX-512 register per component, two AVX2, four NEON), DDMTFFT K =
- * 512 (brute force) or 16 (NUFFT). Only the interleaved <-> split
+ * few whole-register operations (`#pragma omp simd`); FDMTFFT uses K = 64,
+ * DDMTFFT's brute force K = 512. Only the interleaved <-> split
  * conversions of the FFTW rows use intrinsics explicitly (AVX2 with
  * non-temporal stores, NEON ld2/st2), with portable fallbacks.
  */

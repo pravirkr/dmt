@@ -192,15 +192,17 @@ void bind_ddmt(py::module_& mod) {
         .def_readonly("beam_swap_slots_bytes",
                       &DDMTMemoryEstimate::beam_swap_slots_bytes)
         .def_readonly("selected_path", &DDMTMemoryEstimate::selected_path)
+        .def_readonly("max_memory_bytes", &DDMTMemoryEstimate::max_memory_bytes)
         .def("__repr__", [](const DDMTMemoryEstimate& e) {
             return fmt::format("DDMTMemoryEstimate(total={}, host_staging={}, "
                                "host_pinned={}, time_major_staging={}, "
                                "time_major_pinned={}, "
                                "device_time_major_staging={}, "
-                               "selected_path='{}')",
+                               "selected_path='{}', max_memory_bytes={})",
                                e.usage.total(), e.host_staging, e.host_pinned,
                                e.time_major_staging, e.time_major_pinned,
-                               e.device_time_major_staging, e.selected_path);
+                               e.device_time_major_staging, e.selected_path,
+                               e.max_memory_bytes);
         });
 
     py::class_<DDMT> ddmt_cls(mod, "DDMT",
@@ -267,6 +269,11 @@ void bind_ddmt(py::module_& mod) {
             ``t`` refers to input sample ``t`` and the incomplete samples are
             at the end. Only the delay table changes; speed and history are
             the same.
+        max_memory_bytes : int, optional
+            Keyword-only. Budget for the plan tables and the history, device
+            memory on a GPU (default 10 GiB, 0 = unlimited). Staging of host
+            and time-major calls on a GPU is outside it. Raises
+            :class:`MemoryBudgetError` when exceeded.
 
         Notes
         -----

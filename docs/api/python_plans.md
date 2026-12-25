@@ -130,11 +130,7 @@
    :members:
    :undoc-members:
 
-.. autoclass:: dmtlib.BasebandDechirpMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.BasebandFilterbankMemoryUsage
+.. autoclass:: dmtlib.BasebandMemoryUsage
    :members:
    :undoc-members:
 ```

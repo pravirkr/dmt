@@ -15,13 +15,15 @@ All notable changes to `dmt` are listed here. The format follows
   `save()` and `load_beam_state()`.
 - **Memory:** `estimate_minimum_memory()` on every engine except
   `BasebandFilterbank` and `BasebandDechirp`, `stepper_state` in
-  `FDMTMemoryEstimate`, plan `memory_usage`, and `==` on
-  `FDMTBoxcarMemoryUsage`, `CohFDMTBoxcarMemoryUsage`,
-  `BasebandFilterbankMemoryUsage` and `BasebandDechirpMemoryUsage`.
+  `FDMTMemoryEstimate`, `max_memory_bytes` in `DDMTMemoryEstimate`, plan
+  `memory_usage`, and `==` on `FDMTBoxcarMemoryUsage`,
+  `CohFDMTBoxcarMemoryUsage`, `BasebandFilterbankMemoryUsage` and
+  `BasebandDechirpMemoryUsage`.
 - **Path reporting:** `selected_path` on the intensity engines and their
   estimates; `direct_levels()` on `FDMT` and `FDMTBoxcar`.
-- `DMT_VERSION_*` macros, `CohFDMT.config` and
-  `BeamState.candidate_frontier`.
+- `DMT_VERSION_*` macros, `CohFDMT.config`,
+  `BeamState.candidate_frontier`, and a default `boxcar_width` of 1 in the
+  C++ `FDMTPlan` noise methods.
 - **Benchmarks and docs:** the `dsa_full` preset, 4-bit `FDMTBoxcar` points,
   and guide pages on direct dedispersion and multi-beam searches.
 
@@ -34,6 +36,16 @@ All notable changes to `dmt` are listed here. The format follows
   a new validated format. `load_history()` rejects histories saved by 0.9.5.
 - **Breaking — `CohFDMTBoxcarPlan`** (returned by
   `CohFDMTBoxcar::estimate_plan()`) is renamed `CohFDMTBoxcarPlanEstimate`.
+- **Breaking — `FDMT` and `FDMTFFT` estimates:** `estimate_memory()` and
+  `estimate_minimum_memory()` take a plan only. For band arguments pass
+  `FDMTPlan(...)`.
+- **Breaking — boxcar estimates:** `search_path` is removed; use
+  `selected_path`, which is never empty.
+- **Breaking — `CohFDMT` and `CohFDMTPlan`:** `buffer_size` is removed; use
+  `dmt_size`.
+- **Breaking — unused C++ names removed:**
+  `FDMTPlan::get_fft_phasor_table()`, `FDMTPlan::get_fft_buffer_size()` and
+  the `IntegralDataType` concept.
 - **Breaking — `DDMTPlanContainer::delay_table`** is removed; use `delay()`,
   `fill_delays()` or `compute_delay_table()`.
 - **CMake:** CUDA builds need CMake 3.25.2 or newer (older versions cannot
@@ -43,6 +55,8 @@ All notable changes to `dmt` are listed here. The format follows
 - **Python errors:** `compute_fdmt`, `compute_fdmt_fft` and `add_frb_track`
   reject mismatched shapes; bad notches, non-numeric grids and a negative or
   overflowing `stream` raise `ValueError`.
+- **Baseband simulation:** `simulate_baseband()` and `pack_baseband()` reject
+  non-finite values and a negative noise level, fluence or width.
 - **`nbeams > 1`:** GPU working memory no longer grows with the number of
   beams (the history still does); CPU engines run beams in parallel.
 - **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, the

@@ -247,7 +247,7 @@ inline FDMTDirectPlan build_fdmt_direct_skewed_plan(
     // over the slice's span; up to kMaxSliceRows rows fill a block. Local
     // subband windows can sit hundreds of samples apart, so allowing up to
     // 1024 samples of shift spread packs multiple rows per slice without
-    // inflating the staged span; the depth-0 skewed path is unchanged.
+    // inflating the staged span.
     constexpr int32_t kMaxSliceShiftSpread = 1024;
     constexpr int32_t kMaxSliceSpan        = 8192;
     FDMTDirectPlan d;

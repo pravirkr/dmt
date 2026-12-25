@@ -175,6 +175,9 @@ DMT_HD inline void fdmt_init_column(int dt_first,
     }
 }
 
+/// Ints per row of a chan_dm level-0 box table (lag, s, point).
+inline constexpr int kFDMTBoxInts = 3;
+
 /**
  * @brief fdmt_init_column() for a chan_dm plan: every row of one
  * channel at sample `t` from the plan's level-0 boxes.
@@ -187,8 +190,6 @@ DMT_HD inline void fdmt_init_column(int dt_first,
  * tree path sums in the same order, so both agree bit for bit. Without it
  * row r is the single sample t - point_r.
  */
-inline constexpr int kFDMTBoxInts = 3;
-
 template <bool UseBoxSmearing,
           typename TAcc,
           typename GetSample,
@@ -428,11 +429,6 @@ template <FDMTMode Mode> DMT_HD inline bool fdmt_in_range(int t, int L) {
     }
 }
 
-/**
- * @brief One merge cell out(t) of a group-local coordinate, from the
- * previous level's window `in` (rows of width w_in starting at sample
- * lo_in). Mirrors kernel_execute_iter's arithmetic for each mode.
- */
 /**
  * @brief One group-local merge coordinate, resolved against the previous
  * level's window (rows of width w_in starting at sample lo_in): cell(t) is

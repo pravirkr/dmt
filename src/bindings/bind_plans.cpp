@@ -520,6 +520,10 @@ void bind_plans(py::module_& mod) {
         sample s0 is the arrival time at ``f_ref`` of ``s0 * tbin +
         output_time_offset + j * tsamp``.
 
+        When ``max_memory_bytes`` limits the automatic block, the engine may
+        choose another block than this plan: size buffers from
+        :meth:`CohFDMT.estimate_plan` or the engine's ``plan``.
+
         Parameters
         ----------
         config : CohFDMTConfig
@@ -643,7 +647,6 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("dmt_ndms", &CohFDMTPlan::get_dmt_ndms)
         .def_property_readonly("dmt_nsamps", &CohFDMTPlan::get_dmt_nsamps)
         .def_property_readonly("dmt_size", &CohFDMTPlan::get_dmt_size)
-        .def_property_readonly("buffer_size", &CohFDMTPlan::get_buffer_size)
         .def_property_readonly("fdmt_plan", &CohFDMTPlan::get_fdmt_plan,
                                py::return_value_policy::reference_internal)
         .def(

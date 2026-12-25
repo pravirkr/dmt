@@ -5,6 +5,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -79,14 +80,11 @@ using fft_cpu::cscale;
 using fft_cpu::Source;
 using utils::FFTVector;
 
-// Bins per tile: 64 bins = 4 AVX-512 (8 AVX2, 16 NEON) vectors per component.
-// Cuts forward/root scatter TLB misses 4x and amortises per-op 16-lane
-// fractional anchor sincos across 4 register-resident vector steps.
+// Bins per tile: 4 AVX-512 (8 AVX2, 16 NEON) vectors per component.
 constexpr int kTile        = 64;
 constexpr SizeType kTileFl = 2 * kTile;
 // Largest per-group level slice (tree nodes) kept in L2 scratch by the
-// depth-first lower levels: 512 * 64 bins * 8 B = 256 KB per buffer (fits in
-// every modern CPU's L2 cache and fuses 3 extra tree levels on wide plans).
+// depth-first lower levels: 512 * 64 bins * 8 B = 256 KB per buffer.
 constexpr SizeType kMaxSlice = 512;
 // Channels per forward-FFT task (see forward()): their rows stay in L2.
 constexpr SizeType kFwdBatch = 8;
@@ -262,12 +260,8 @@ struct Geometry {
             build();
         }
     }
-    explicit Geometry(SizeType n) : Geometry(n, true) {}
 
     void build() {
-        if (r2c) {
-            return;
-        }
         // Twiddles in double, so every phasor is correctly rounded.
         twiddle.resize(n_fft);
         const double step =
@@ -386,9 +380,6 @@ public:
     // it while the rows are still warm; no DM-time plane is written.
     void execute_search(std::span<const float> waterfall,
                         detail::FDMTSearchSink& sink) override {
-        if (m_mode != FDMTMode::kValid) {
-            throw std::logic_error("FDMTFFT: search requires valid mode");
-        }
         if (waterfall.size() != m_nbeams * m_nchans * m_nsamps) {
             throw std::invalid_argument(fmt::format(
                 "FDMTFFT::execute_search: expected {} samples, got {}",
@@ -401,23 +392,8 @@ public:
     void execute_search(std::span<const uint8_t> packed,
                         SizeType nbits,
                         detail::FDMTSearchSink& sink) override {
-        if (m_mode != FDMTMode::kValid) {
-            throw std::logic_error("FDMTFFT: search requires valid mode");
-        }
-        check_nbits(nbits, "execute_search");
-        const auto row_bytes =
-            bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
-        if (packed.size() != m_nbeams * m_nchans * row_bytes) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTFFT::execute_search: expected {} packed bytes, got {}",
-                m_nbeams * m_nchans * row_bytes, packed.size()));
-        }
-        const Source src{.p         = packed.data(),
-                         .row_bytes = row_bytes,
-                         .nbits     = nbits,
-                         .nsamps    = m_nsamps,
-                         .n_valid   = m_valid_nsamps,
-                         .bias      = m_search_mean};
+        auto src = packed_source(packed, nbits, "execute_search");
+        src.bias = m_search_mean;
         run_search_source(src, sink);
     }
 
@@ -430,21 +406,6 @@ public:
     }
 
     void execute_search_zero(detail::FDMTSearchSink& sink) override {
-        if (m_mode != FDMTMode::kValid) {
-            throw std::logic_error("FDMTFFT: search requires valid mode");
-        }
-        const SizeType saved = m_valid_nsamps;
-        struct Guard {
-            SizeType& slot;
-            SizeType prev;
-            Guard(SizeType& s, SizeType p) noexcept : slot(s), prev(p) {}
-            ~Guard() noexcept { slot = prev; }
-            Guard(const Guard&)            = delete;
-            Guard& operator=(const Guard&) = delete;
-            Guard(Guard&&)                 = delete;
-            Guard& operator=(Guard&&)      = delete;
-        } guard{m_valid_nsamps, saved};
-        m_valid_nsamps = 0;
         const Source zero_src{.f = nullptr, .nsamps = m_nsamps, .n_valid = 0};
         run_search_source(zero_src, sink);
     }
@@ -459,6 +420,9 @@ public:
     }
 
     void run_search_source(const Source& src, detail::FDMTSearchSink& sink) {
+        if (m_mode != FDMTMode::kValid) {
+            throw std::logic_error("FDMTFFT: search requires valid mode");
+        }
         const auto latency = m_geom.latency;
         m_search_rows.resize(m_dm_batch * m_seg_hop);
         for (SizeType b = 0; b < m_nbeams; ++b) {
@@ -473,11 +437,12 @@ public:
                 if (drop == cnt) {
                     continue; // all before stream sample 0
                 }
-                forward(src, b, seg);
+                forward(src, b, seg, b);
                 for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
                     const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
                     run_tiles(dm0, nd);
-                    inverse_rows(drop, cnt - drop, nd);
+                    inverse(m_seg_skip + drop, cnt - drop, nd,
+                            m_search_rows.data(), m_seg_hop);
                     const detail::FDMTSearchInput input{
                         .state             = m_search_rows.data(),
                         .row_stride        = m_seg_hop,
@@ -493,7 +458,7 @@ public:
                     sink.consume(m_plan->get_niters(), input);
                 }
             }
-            update_overlap(src, b);
+            update_overlap(src, b, b);
         }
         if (compact_overlap() && m_overlap_len > 0 && m_nsamps > 0) {
             m_overlap_head = m_nsamps >= m_overlap_len
@@ -755,10 +720,6 @@ public:
             } else {
                 std::memcpy(m_overlap.data(), src, bytes);
                 if (const auto h = static_cast<SizeType>(sc.words[0]); h != 0) {
-                    if (h >= m_overlap_len) {
-                        throw std::invalid_argument(
-                            "FDMTFFT: beam state has an invalid history head");
-                    }
                     for (SizeType c = 0; c < m_nchans; ++c) {
                         float* p = m_overlap.data() + (c * m_overlap_len);
                         std::rotate(p, p + h, p + m_overlap_len);
@@ -1137,7 +1098,7 @@ private:
         const auto& plan_c = m_plan->get_container();
         const auto niters  = m_plan->get_niters();
         // Group level: the one that minimises the tile-wide (upper) buffers
-        // while the group slices stay L1-sized.
+        // while the group slices stay L2-sized.
         SizeType best_f     = 1;
         SizeType best_upper = std::numeric_limits<SizeType>::max();
         // Staggered subbands cross groups: group below the lowest of them.
@@ -1240,8 +1201,7 @@ private:
     }
 
     static void check_nbits(SizeType nbits, std::string_view what) {
-        if (nbits != 1 && nbits != 2 && nbits != 4 && nbits != 8 &&
-            nbits != 16) {
+        if (!bit_pack_utils::is_packed_width(nbits)) {
             throw std::invalid_argument(fmt::format(
                 "FDMTFFT::{}: nbits must be 1, 2, 4, 8 or 16, got {}", what,
                 nbits));
@@ -1285,11 +1245,14 @@ private:
     void
     run_beam(SizeType b, const Source& src, SizeType src_beam, float* out) {
         for (SizeType seg = 0; seg < m_nseg; ++seg) {
+            const auto o0  = seg * m_seg_hop;
+            const auto cnt = std::min(m_seg_hop, m_nsamps_out - o0);
             forward(src, b, seg, src_beam);
             for (SizeType dm0 = 0; dm0 < m_ndms; dm0 += m_dm_batch) {
                 const SizeType nd = std::min(m_dm_batch, m_ndms - dm0);
                 run_tiles(dm0, nd);
-                inverse(out, seg, dm0, nd);
+                inverse(m_seg_skip, cnt, nd, out + (dm0 * m_nsamps_out) + o0,
+                        m_nsamps_out);
             }
         }
         if (m_mode == FDMTMode::kValid) {
@@ -1323,7 +1286,7 @@ private:
             // read the caller's buffer again.
             std::ranges::copy(m_overlap, m_step_overlap.begin());
             for (SizeType b = 0; b < m_nbeams; ++b) {
-                advance_overlap(src, b, m_step_overlap);
+                advance_overlap(src, b, m_step_overlap, b);
             }
         }
         m_is_initialized = true;
@@ -1468,12 +1431,9 @@ private:
     // Channel rows of one beam and segment -> m_spectra. kFwdBatch
     // consecutive channels per task, so each tile receives one contiguous
     // run of kFwdBatch * kTile bins.
-    void forward(const Source& src,
-                 SizeType beam,
-                 SizeType seg,
-                 SizeType src_beam = SIZE_MAX) {
-        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
-        const auto& g     = *m_geo;
+    void
+    forward(const Source& src, SizeType beam, SizeType seg, SizeType src_beam) {
+        const auto& g = *m_geo;
         const auto nblocks =
             static_cast<std::int64_t>((m_nchans + kFwdBatch - 1) / kFwdBatch);
 #pragma omp parallel num_threads(m_nthreads)
@@ -1485,7 +1445,7 @@ private:
                 const auto nc = std::min(kFwdBatch, m_nchans - c0);
                 for (SizeType i = 0; i < nc; ++i) {
                     const auto c = c0 + i;
-                    fill_segment(w.time.data(), src, (sb * m_nchans) + c,
+                    fill_segment(w.time.data(), src, (src_beam * m_nchans) + c,
                                  (m_overlap_len > 0 && !compact_overlap())
                                      ? overlap_row(beam, c)
                                      : nullptr,
@@ -1545,15 +1505,12 @@ private:
         }
     }
 
-    void update_overlap(const Source& src,
-                        SizeType beam,
-                        SizeType src_beam = SIZE_MAX) {
-        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
+    void update_overlap(const Source& src, SizeType beam, SizeType src_beam) {
         if (m_overlap_len == 0) {
             return;
         }
         if (!compact_overlap()) {
-            advance_overlap(src, beam, m_overlap, sb);
+            advance_overlap(src, beam, m_overlap, src_beam);
             return;
         }
         const SizeType lov     = m_overlap_len;
@@ -1566,7 +1523,7 @@ private:
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
         for (std::int64_t ci = 0; ci < nchans; ++ci) {
             const auto c       = static_cast<SizeType>(ci);
-            const auto src_row = (sb * m_nchans) + c;
+            const auto src_row = (src_beam * m_nchans) + c;
             const auto off     = ((beam * m_nchans) + c) * lov;
             if (m_search_nbits <= 8) {
                 uint8_t* h = m_overlap_u8.data() + off;
@@ -1584,8 +1541,7 @@ private:
     void advance_overlap(const Source& src,
                          SizeType beam,
                          std::vector<float>& overlap,
-                         SizeType src_beam = SIZE_MAX) const {
-        const SizeType sb = src_beam == SIZE_MAX ? beam : src_beam;
+                         SizeType src_beam) const {
         if (m_overlap_len == 0) {
             return;
         }
@@ -1594,7 +1550,8 @@ private:
         for (std::int64_t ci = 0; ci < nchans; ++ci) {
             const auto c = static_cast<SizeType>(ci);
             float* ov    = &overlap[((beam * m_nchans) + c) * m_overlap_len];
-            advance_overlap_window(src, (sb * m_nchans) + c, ov, m_overlap_len);
+            advance_overlap_window(src, (src_beam * m_nchans) + c, ov,
+                                   m_overlap_len);
         }
     }
 
@@ -1779,11 +1736,13 @@ private:
         }
     }
 
-    // DM rows of m_out_spec -> time domain; segment `seg` fills output
-    // samples [seg * hop, min((seg + 1) * hop, nsamps_out)).
-    // execute_search(): rows of `cnt` samples from output sample `drop` of
-    // the segment into m_search_rows (row stride m_seg_hop).
-    void inverse_rows(SizeType drop, SizeType cnt, SizeType dm_count) {
+    // DM rows of m_out_spec -> time domain: samples [skip, skip + cnt) of each
+    // transform into rows of `dst`, dst_stride apart.
+    void inverse(SizeType skip,
+                 SizeType cnt,
+                 SizeType dm_count,
+                 float* dst,
+                 SizeType dst_stride) {
         const auto& g = *m_geo;
         const auto nd = static_cast<std::int64_t>(dm_count);
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
@@ -1791,27 +1750,7 @@ private:
             const auto i = static_cast<SizeType>(di);
             float* row   = ws().time.data();
             g.c2r->c2r(&m_out_spec[i * g.bins_stride], row);
-            std::copy_n(row + m_seg_skip + drop, cnt,
-                        m_search_rows.data() + (i * m_seg_hop));
-        }
-    }
-
-    void inverse(float* dmt_ptr,
-                 SizeType seg,
-                 SizeType dm_begin,
-                 SizeType dm_count) {
-        const auto& g  = *m_geo;
-        const auto o0  = seg * m_seg_hop;
-        const auto cnt = std::min(m_seg_hop, m_nsamps_out - o0);
-        const auto nd  = static_cast<std::int64_t>(dm_count);
-#pragma omp parallel for schedule(static) num_threads(m_nthreads)
-        for (std::int64_t di = 0; di < nd; ++di) {
-            const auto i  = static_cast<SizeType>(di);
-            const auto dm = dm_begin + i;
-            float* row    = ws().time.data();
-            g.c2r->c2r(&m_out_spec[i * g.bins_stride], row);
-            std::copy_n(row + m_seg_skip, cnt,
-                        dmt_ptr + (dm * m_nsamps_out) + o0);
+            std::copy_n(row + skip, cnt, dst + (i * dst_stride));
         }
     }
 
@@ -1821,7 +1760,7 @@ private:
         if (m_step_geo) {
             return;
         }
-        auto geo      = std::make_unique<Geometry>(m_geom.n_fft);
+        auto geo      = std::make_unique<Geometry>(m_geom.n_fft, true);
         const auto& g = *geo;
         m_step_spectra.assign(m_nchans * g.bins_stride, ComplexType{});
         m_state_stride = m_max_coords * g.n_bins;

@@ -30,8 +30,6 @@ using kadane::clamp_kadane_i32;
 using kadane::compute_bucket_cut_hd_f32;
 using kadane::kadane_apply;
 using kadane::kadane_combine;
-using kadane::kadane_identity_f32;
-using kadane::kadane_identity_i64;
 using kadane::KadaneGatePlan;
 using kadane::KadaneSegF32;
 using kadane::KadaneSegI64;
@@ -62,7 +60,7 @@ KadaneSegF32 emulate_gpu_block_scan_f32(std::span<const float> tile,
     const auto n = tile.size();
 
     for (int tid = 0; tid < BlockThreads; ++tid) {
-        KadaneSegF32 local_seg = kadane_identity_f32();
+        KadaneSegF32 local_seg{};
         for (int j = 0; j < kItems; ++j) {
             const auto local = static_cast<SizeType>((tid * kItems) + j);
             const bool valid =
@@ -118,7 +116,7 @@ KadaneSegI64 emulate_gpu_block_scan_i64(std::span<const uint32_t> tile,
     const auto n = tile.size();
 
     for (int tid = 0; tid < BlockThreads; ++tid) {
-        KadaneSegI64 local_seg = kadane_identity_i64();
+        KadaneSegI64 local_seg{};
         for (int j = 0; j < kItems; ++j) {
             const auto local = static_cast<SizeType>((tid * kItems) + j);
             const bool valid =
@@ -170,8 +168,8 @@ TEST_CASE("KadaneSegF32 and KadaneSegI64 satisfy tropical monoid laws",
     std::normal_distribution<float> dist_f(0.0F, 4.0F);
     std::uniform_int_distribution<uint32_t> dist_u(0U, 4095U);
 
-    const auto id_f = kadane_identity_f32();
-    const auto id_i = kadane_identity_i64();
+    const KadaneSegF32 id_f{};
+    const KadaneSegI64 id_i{};
 
     for (int trial = 0; trial < 200; ++trial) {
         const float bias   = 1.25F;
@@ -331,7 +329,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                         }
                     }
                     const uint32_t seq_hit_mask =
-                        kadane::scan_gate_tile_f32<ScalarBackend>(
+                        kadane_test::scan_plan_f32<ScalarBackend>(
                             plan, r, 1, n, &row_ptr, seq_c.data(), 1,
                             fv > 0 ? &fv : nullptr,
                             any_lag ? lag_in.data() : nullptr, 1, seq_m.data(),
@@ -460,7 +458,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                     }
 
                     const uint32_t seq_mask =
-                        kadane::scan_gate_tile_i32<ScalarBackend>(
+                        kadane_test::scan_plan_i32<ScalarBackend>(
                             plan, r, 1, n, &row_ptr, seq_c.data(), 1,
                             fv > 0 ? &fv : nullptr,
                             any_lag ? lag_in.data() : nullptr, 1, seq_m.data(),

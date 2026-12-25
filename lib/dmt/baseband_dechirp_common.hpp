@@ -4,6 +4,7 @@
 // for BasebandDechirp (facade, CPU engine and GPU engine).
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -25,13 +26,8 @@ namespace dmt::algorithms::detail {
 inline constexpr SizeType kDechirpMinAutoNbin = 1024;
 
 /// Validated geometry shared by the BasebandDechirp facade and engines.
-struct BasebandDechirpGeometry {
+struct BasebandDechirpGeometry : utils::BasebandGroups {
     BasebandDechirpConfig config;
-    std::vector<SizeType> groups;
-    std::vector<SizeType> group_offset; // input-order first subband of group g
-    std::vector<SizeType> sub_group;    // input-order subband m -> group index
-    std::vector<utils::BasebandStrides> strides;
-    std::vector<SizeType> input_bytes;  // bytes per group
     std::vector<SizeType> read_offsets; // input subband order, raw samples
     std::vector<double> f_sub;          // ascending subband centres, MHz
     std::vector<double> chirp_coeff;    // -1e6 * K * dm_ref / f_sub^2 (asc)
@@ -51,55 +47,17 @@ struct BasebandDechirpGeometry {
     SizeType output_size{}; // nsub * output_nsamps * 2 (ComplexType count)
 };
 
-inline SizeType dc_checked_mul(SizeType a, SizeType b, std::string_view what) {
-    if (a != 0 && b > std::numeric_limits<SizeType>::max() / a) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandDechirp: {} ({} x {}) overflows the index type", what, a,
-            b));
-    }
-    return a * b;
-}
-
-inline SizeType dc_checked_add(SizeType a, SizeType b, std::string_view what) {
-    if (b > std::numeric_limits<SizeType>::max() - a) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandDechirp: {} ({} + {}) overflows the index type", what, a,
-            b));
-    }
-    return a + b;
-}
+inline constexpr std::string_view kDechirpName = "BasebandDechirp";
 
 /// Worst-case intra-subband half-spread plus Fresnel guard (raw samples).
 [[nodiscard]] inline SizeType compute_dechirp_noverlap(float f_center,
                                                        float bw_sub,
                                                        SizeType nsub,
                                                        float dm_ref) {
-    const auto finite = [](double v) { return utils::is_finite_bits(v); };
-    if (nsub == 0) {
-        throw std::invalid_argument("BasebandDechirp: nsub must be > 0");
-    }
-    if (!finite(bw_sub) || bw_sub <= 0.0F) {
-        throw std::invalid_argument("BasebandDechirp: bw_sub must be > 0");
-    }
-    if (!finite(dm_ref) || dm_ref < 0.0F) {
+    const double f_min =
+        utils::checked_band(kDechirpName, f_center, bw_sub, nsub).f_min;
+    if (!utils::is_finite_bits(dm_ref) || dm_ref < 0.0F) {
         throw std::invalid_argument("BasebandDechirp: dm_ref must be >= 0");
-    }
-    const double bw = static_cast<double>(bw_sub) * static_cast<double>(nsub);
-    const double f_min = static_cast<double>(f_center) - (bw / 2.0);
-    const double f_max = static_cast<double>(f_center) + (bw / 2.0);
-    if (!finite(f_center) ||
-        f_min < static_cast<double>(std::numeric_limits<float>::min())) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandDechirp: f_center={} MHz leaves the band below 0 MHz "
-            "(total bandwidth {} MHz)",
-            f_center, bw));
-    }
-    if (!finite(f_max) ||
-        f_max > static_cast<double>(std::numeric_limits<float>::max()) ||
-        !utils::is_finite_bits(static_cast<float>(f_max))) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandDechirp: upper band edge ({} MHz) exceeds float range",
-            f_max));
     }
     if (dm_ref == 0.0F) {
         return 0;
@@ -112,7 +70,7 @@ inline SizeType dc_checked_add(SizeType a, SizeType b, std::string_view what) {
     const double guard = std::max(
         64.0, std::ceil(4.0 * std::sqrt(std::max(tau_lo, 1.0))) + 64.0);
     const double total = std::ceil(tau_lo) + guard;
-    if (!finite(total) ||
+    if (!utils::is_finite_bits(total) ||
         total >
             static_cast<double>(std::numeric_limits<SizeType>::max()) / 8.0) {
         throw std::invalid_argument(
@@ -122,15 +80,11 @@ inline SizeType dc_checked_add(SizeType a, SizeType b, std::string_view what) {
 }
 
 [[nodiscard]] inline SizeType next_pow2_at_least(SizeType n) {
-    SizeType p = 1;
-    while (p < n) {
-        if (p > std::numeric_limits<SizeType>::max() / 2) {
-            throw std::invalid_argument(
-                "BasebandDechirp: automatic nbin overflows the index type");
-        }
-        p *= 2;
+    if (n > (std::numeric_limits<SizeType>::max() / 2) + 1) {
+        throw std::invalid_argument(
+            "BasebandDechirp: automatic nbin overflows the index type");
     }
-    return p;
+    return std::bit_ceil(n);
 }
 
 [[nodiscard]] inline SizeType largest_smooth7_le(SizeType limit,
@@ -138,9 +92,6 @@ inline SizeType dc_checked_add(SizeType a, SizeType b, std::string_view what) {
     for (SizeType v = limit; v >= min_val; --v) {
         if (utils::is_smooth7(v)) {
             return v;
-        }
-        if (v == 0) {
-            break;
         }
     }
     return limit;
@@ -152,8 +103,14 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
         config.f_center, config.bw_sub, config.nsub, config.dm_ref);
     utils::validate_baseband_format(config.format);
 
-    const SizeType two_ov         = dc_checked_mul(2, noverlap, "2 * noverlap");
-    const SizeType min_valid_nbin = dc_checked_add(two_ov, 1, "min valid nbin");
+    const auto mul = [](SizeType a, SizeType b, std::string_view what) {
+        return utils::checked_mul(kDechirpName, a, b, what);
+    };
+    const auto add = [](SizeType a, SizeType b, std::string_view what) {
+        return utils::checked_add(kDechirpName, a, b, what);
+    };
+    const SizeType two_ov         = mul(2, noverlap, "2 * noverlap");
+    const SizeType min_valid_nbin = add(two_ov, 1, "min valid nbin");
 
     SizeType nbin         = 0;
     SizeType block_nsamps = 0;
@@ -175,8 +132,8 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
             block_nsamps = config.block_nsamps;
         }
     } else {
-        const SizeType auto_target = std::max(
-            kDechirpMinAutoNbin, dc_checked_mul(4, noverlap, "4 * noverlap"));
+        const SizeType auto_target =
+            std::max(kDechirpMinAutoNbin, mul(4, noverlap, "4 * noverlap"));
         const SizeType auto_nbin = next_pow2_at_least(auto_target);
         if (config.block_nsamps == 0) {
             nbin         = auto_nbin;
@@ -200,41 +157,12 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
     const SizeType nfft          = (output_nsamps + step - 1) / step;
 
     BasebandDechirpGeometry g;
+    static_cast<utils::BasebandGroups&>(g) =
+        utils::make_baseband_groups(kDechirpName, config.format, block_nsamps,
+                                    config.nsub, config.subband_groups);
     g.config              = config;
     g.config.block_nsamps = block_nsamps;
     g.config.nbin         = nbin;
-    g.groups              = config.subband_groups.empty()
-                                ? std::vector<SizeType>{config.nsub}
-                                : config.subband_groups;
-    SizeType sum          = 0;
-    SizeType total_in     = 0;
-    for (const SizeType cnt : g.groups) {
-        if (cnt == 0 || cnt > config.nsub - sum) {
-            throw std::invalid_argument(
-                "BasebandDechirp: subband_groups must be positive and sum "
-                "to nsub");
-        }
-        for (SizeType s = 0; s < cnt; ++s) {
-            g.sub_group.push_back(g.group_offset.size());
-        }
-        g.group_offset.push_back(sum);
-        g.strides.push_back(
-            utils::baseband_strides(config.format, block_nsamps, cnt));
-        const SizeType grp_bytes =
-            utils::baseband_block_bytes(config.format, block_nsamps, cnt);
-        if (grp_bytes > std::numeric_limits<SizeType>::max() - total_in) {
-            throw std::invalid_argument(
-                "BasebandDechirp: total input bytes overflow SizeType");
-        }
-        total_in += grp_bytes;
-        g.input_bytes.push_back(grp_bytes);
-        sum += cnt;
-    }
-    if (sum != config.nsub) {
-        throw std::invalid_argument(
-            fmt::format("BasebandDechirp: subband_groups sum ({}) != nsub ({})",
-                        sum, config.nsub));
-    }
 
     const double bw =
         static_cast<double>(config.bw_sub) * static_cast<double>(config.nsub);
@@ -253,11 +181,9 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
     g.output_nsamps = output_nsamps;
     g.stride_nsamps = output_nsamps;
     g.nfft          = nfft;
-    g.output_size   = dc_checked_mul(
-        dc_checked_mul(config.nsub, output_nsamps, "output samples"), 2,
-        "output polarisations");
-    static_cast<void>(
-        dc_checked_mul(g.output_size, sizeof(ComplexType), "output bytes"));
+    g.output_size   = mul(mul(config.nsub, output_nsamps, "output samples"), 2,
+                          "output polarisations");
+    static_cast<void>(mul(g.output_size, sizeof(ComplexType), "output bytes"));
 
     // Per-subband centres (ascending), chirp coefficients, integer read offsets
     // and sub-sample alignment remainders r_s in [-0.5, 0.5] raw samples.
@@ -285,9 +211,9 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
             "BasebandDechirp: subband read offset overflows the index type");
     }
     const auto d_top_int = static_cast<SizeType>(std::llround(d_top_d));
-    g.output_time_offset = static_cast<double>(dc_checked_add(
-                               d_top_int, noverlap, "output_time_offset")) *
-                           tbin;
+    g.output_time_offset =
+        static_cast<double>(add(d_top_int, noverlap, "output_time_offset")) *
+        tbin;
 
     std::vector<SizeType> offsets_asc(config.nsub, 0);
     for (SizeType s = 0; s < config.nsub; ++s) {
@@ -311,19 +237,7 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
 template <typename SpanType>
 inline void validate_dechirp_groups(const BasebandDechirpGeometry& geom,
                                     std::span<const SpanType> groups) {
-    if (groups.size() != geom.groups.size()) {
-        throw std::invalid_argument(
-            fmt::format("BasebandDechirp: expected {} input group(s), got {}",
-                        geom.groups.size(), groups.size()));
-    }
-    for (SizeType g = 0; g < groups.size(); ++g) {
-        if (groups[g].size() != geom.input_bytes[g]) {
-            throw std::invalid_argument(fmt::format(
-                "BasebandDechirp: input group {} has {} bytes. Expected {} "
-                "(get_input_size({}))",
-                g, groups[g].size(), geom.input_bytes[g], g));
-        }
-    }
+    utils::validate_input_groups(kDechirpName, geom.input_bytes, groups);
 }
 
 inline void validate_dechirp_output(const BasebandDechirpGeometry& geom,

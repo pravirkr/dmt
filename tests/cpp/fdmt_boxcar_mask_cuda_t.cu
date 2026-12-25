@@ -393,8 +393,8 @@ TEST_CASE("GPU FDMTBoxcar declared per-call masks: a search latency over one "
         sizeof(float) * 8 / 10;
     const auto est = FDMTBoxcar::estimate_memory(
         plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0, budget);
-    INFO(est.search_path);
-    REQUIRE(est.search_path.find("windowed top") != std::string::npos);
+    INFO(est.selected_path);
+    REQUIRE(est.selected_path.find("windowed top") != std::string::npos);
     REQUIRE(est.search_latency > plan.get_nsamps());
     cfg.per_call_masks  = true;
     const auto declared = FDMTBoxcar::estimate_memory(
@@ -472,7 +472,7 @@ TEST_CASE("GPU FDMTBoxcar per-call mask: the catch-all through the facade",
     cfg.skip_cold_prefix = false;
     cfg.per_call_masks   = true;
     const auto min = FDMTBoxcar::estimate_minimum_memory(plan, cfg, true, kGpu);
-    INFO(min.search_path);
+    INFO(min.selected_path);
     REQUIRE(min.search_latency > 2 * plan.get_nsamps());
     FDMTBoxcar call(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0,
                     min.max_memory_bytes);
@@ -1003,7 +1003,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the catch-all",
                           chunk, budget);
             FDMTBoxcar ps(plan, pf, true, kGpu, 1, algorithms::kFDMTAutoFuse,
                           chunk, budget);
-            INFO(min.search_path);
+            INFO(min.selected_path);
             REQUIRE(a.get_search_latency() > ns);
             REQUIRE(b.get_search_latency() == a.get_search_latency());
             REQUIRE(ka.get_search_latency() == a.get_search_latency());

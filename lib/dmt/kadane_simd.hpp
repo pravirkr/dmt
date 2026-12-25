@@ -51,8 +51,8 @@ active_row_mask(SizeType n) noexcept {
 
 namespace detail {
 
-/// Zero-instruction register barrier preventing GCC `-fassociative-math`
-/// (`-ffast-math`) from reassociating `c + (x - b)` or `acc4` sums.
+/// Register barrier (emits no instruction) that stops GCC `-fassociative-math`
+/// (`-ffast-math`) reassociating `c + (x - b)` or `acc4` sums.
 template <typename VecT>
 DMT_KADANE_INLINE void strict_fp_barrier(VecT& v) noexcept {
 #if defined(__GNUC__) && !defined(__clang__)
@@ -70,9 +70,8 @@ DMT_KADANE_INLINE void strict_fp_barrier(VecT& v) noexcept {
 
 } // namespace detail
 
-// ============================================================================
-// Portable Scalar / 4-Row ILP Backend (always available for parity tests)
-// ============================================================================
+// ---- Portable Scalar / 4-Row ILP Backend (always available for parity tests)
+// ----
 
 struct ScalarBackend {
     static constexpr SizeType kSimdLanes = 1;
@@ -84,9 +83,6 @@ struct ScalarBackend {
 
     [[nodiscard]] static DMT_KADANE_INLINE VecF zero_f32() noexcept {
         return 0.0F;
-    }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF set1_f32(float v) noexcept {
-        return v;
     }
     [[nodiscard]] static DMT_KADANE_INLINE VecF
     loadu_f32(const float* p) noexcept {
@@ -202,9 +198,8 @@ struct ScalarBackend {
     }
 };
 
-// ============================================================================
-// Pure AVX-512F Backend (16 lanes x 2 groups = 32 rows; zero BW/DQ/VL ops)
-// ============================================================================
+// ---- Pure AVX-512F Backend (16 lanes x 2 groups = 32 rows; zero BW/DQ/VL ops)
+// ----
 
 #if !defined(DMT_KADANE_FORCE_SCALAR) && defined(__AVX512F__)
 
@@ -216,7 +211,7 @@ struct ScalarBackend {
         _mm512_max_epi32(_mm512_castps_si512(a), _mm512_castps_si512(b)));
 }
 
-/// Handwritten in-register 16x16 float32 transpose using pure AVX-512F ops.
+/// In-register 16x16 float32 transpose using pure AVX-512F ops.
 DMT_KADANE_INLINE void transpose_16x16_f32(std::array<__m512, 16>& r) noexcept {
     __m512 t0 = _mm512_unpacklo_ps(r[0], r[1]);
     __m512 t1 = _mm512_unpackhi_ps(r[0], r[1]);
@@ -287,7 +282,7 @@ DMT_KADANE_INLINE void transpose_16x16_f32(std::array<__m512, 16>& r) noexcept {
     r[15] = _mm512_shuffle_f32x4(te, tf, _MM_SHUFFLE(3, 1, 3, 1));
 }
 
-/// Handwritten in-register 16x16 int32 transpose using pure AVX-512F ops.
+/// In-register 16x16 int32 transpose using pure AVX-512F ops.
 DMT_KADANE_INLINE void
 transpose_16x16_i32(std::array<__m512i, 16>& r) noexcept {
     __m512i t0 = _mm512_unpacklo_epi32(r[0], r[1]);
@@ -369,9 +364,6 @@ struct Avx512fBackend {
 
     [[nodiscard]] static DMT_KADANE_INLINE VecF zero_f32() noexcept {
         return _mm512_setzero_ps();
-    }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF set1_f32(float v) noexcept {
-        return _mm512_set1_ps(v);
     }
     [[nodiscard]] static DMT_KADANE_INLINE VecF
     loadu_f32(const float* p) noexcept {
@@ -522,9 +514,7 @@ struct Avx512fBackend {
 
 using NativeBackend = Avx512fBackend;
 
-// ============================================================================
-// AVX2 Backend (8 lanes x 2 groups = 16 rows)
-// ============================================================================
+// ---- AVX2 Backend (8 lanes x 2 groups = 16 rows) ----
 
 #elif !defined(DMT_KADANE_FORCE_SCALAR) && defined(__AVX2__)
 
@@ -535,7 +525,7 @@ using NativeBackend = Avx512fBackend;
         _mm256_max_epi32(_mm256_castps_si256(a), _mm256_castps_si256(b)));
 }
 
-/// Handwritten in-register 8x8 float32 transpose.
+/// In-register 8x8 float32 transpose.
 DMT_KADANE_INLINE void transpose_8x8_f32(std::array<__m256, 8>& r) noexcept {
     const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
     const __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
@@ -565,7 +555,7 @@ DMT_KADANE_INLINE void transpose_8x8_f32(std::array<__m256, 8>& r) noexcept {
     r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
 }
 
-/// Handwritten in-register 8x8 int32 transpose.
+/// In-register 8x8 int32 transpose.
 DMT_KADANE_INLINE void transpose_8x8_i32(std::array<__m256i, 8>& r) noexcept {
     const __m256i t0 = _mm256_unpacklo_epi32(r[0], r[1]);
     const __m256i t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -605,9 +595,6 @@ struct Avx2Backend {
 
     [[nodiscard]] static DMT_KADANE_INLINE VecF zero_f32() noexcept {
         return _mm256_setzero_ps();
-    }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF set1_f32(float v) noexcept {
-        return _mm256_set1_ps(v);
     }
     [[nodiscard]] static DMT_KADANE_INLINE VecF
     loadu_f32(const float* p) noexcept {
@@ -765,9 +752,7 @@ struct Avx2Backend {
 
 using NativeBackend = Avx2Backend;
 
-// ============================================================================
-// ARM NEON Backend (4 lanes x 4 groups = 16 rows)
-// ============================================================================
+// ---- ARM NEON Backend (4 lanes x 4 groups = 16 rows) ----
 
 #elif !defined(DMT_KADANE_FORCE_SCALAR) && defined(__ARM_NEON)
 
@@ -778,7 +763,7 @@ vmax_nonneg_f32(float32x4_t a, float32x4_t b) noexcept {
         vmaxq_s32(vreinterpretq_s32_f32(a), vreinterpretq_s32_f32(b)));
 }
 
-/// Handwritten in-register 4x4 float32 transpose.
+/// In-register 4x4 float32 transpose.
 DMT_KADANE_INLINE void
 transpose_4x4_f32(std::array<float32x4_t, 4>& r) noexcept {
     const float32x4x2_t t01 = vtrnq_f32(r[0], r[1]);
@@ -789,7 +774,7 @@ transpose_4x4_f32(std::array<float32x4_t, 4>& r) noexcept {
     r[3] = vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1]));
 }
 
-/// Handwritten in-register 4x4 int32 transpose.
+/// In-register 4x4 int32 transpose.
 DMT_KADANE_INLINE void transpose_4x4_i32(std::array<int32x4_t, 4>& r) noexcept {
     const int32x4x2_t t01 = vtrnq_s32(r[0], r[1]);
     const int32x4x2_t t23 = vtrnq_s32(r[2], r[3]);
@@ -868,9 +853,6 @@ struct NeonBackend {
 
     [[nodiscard]] static DMT_KADANE_INLINE VecF zero_f32() noexcept {
         return vdupq_n_f32(0.0F);
-    }
-    [[nodiscard]] static DMT_KADANE_INLINE VecF set1_f32(float v) noexcept {
-        return vdupq_n_f32(v);
     }
     [[nodiscard]] static DMT_KADANE_INLINE VecF
     loadu_f32(const float* p) noexcept {
@@ -1028,42 +1010,6 @@ using NativeBackend = ScalarBackend;
 inline constexpr SizeType kSimdLanes = NativeBackend::kSimdLanes;
 inline constexpr SizeType kRowGroups = NativeBackend::kRowGroups;
 inline constexpr SizeType kBatchRows = NativeBackend::kBatchRows;
-
-/// Load an `L x valid_cols` (`0 <= valid_cols <= L`, `L = Backend::kSimdLanes`)
-/// row-major block from `row_ptrs[0..L-1]` at `t_offset`, transpose in
-/// registers, and store `[L][L]` sample-major vectors to `dst_sample_major`.
-template <typename Backend = NativeBackend>
-DMT_KADANE_INLINE void transpose_block_f32(const float* const* row_ptrs,
-                                           SizeType t_offset,
-                                           SizeType valid_cols,
-                                           float* dst_sample_major) noexcept {
-    constexpr SizeType kLanes = Backend::kSimdLanes;
-    const auto cols =
-        valid_cols >= kLanes
-            ? Backend::load_transpose_f32(row_ptrs, t_offset)
-            : Backend::load_transpose_tail_f32(row_ptrs, t_offset, valid_cols);
-    for (SizeType s = 0; s < kLanes; ++s) {
-        Backend::storeu_f32(dst_sample_major + (s * kLanes), cols[s]);
-    }
-}
-
-/// Load an `L x valid_cols` (`0 <= valid_cols <= L`, `L = Backend::kSimdLanes`)
-/// row-major int32 block from `row_ptrs[0..L-1]` at `t_offset`, transpose in
-/// registers, and store `[L][L]` sample-major vectors to `dst_sample_major`.
-template <typename Backend = NativeBackend>
-DMT_KADANE_INLINE void transpose_block_i32(const int32_t* const* row_ptrs,
-                                           SizeType t_offset,
-                                           SizeType valid_cols,
-                                           int32_t* dst_sample_major) noexcept {
-    constexpr SizeType kLanes = Backend::kSimdLanes;
-    const auto cols =
-        valid_cols >= kLanes
-            ? Backend::load_transpose_i32(row_ptrs, t_offset)
-            : Backend::load_transpose_tail_i32(row_ptrs, t_offset, valid_cols);
-    for (SizeType s = 0; s < kLanes; ++s) {
-        Backend::storeu_i32(dst_sample_major + (s * kLanes), cols[s]);
-    }
-}
 
 namespace detail {
 
@@ -1561,9 +1507,7 @@ scan_gate_batch_i32(SizeType n_rows,
 
 } // namespace detail
 
-// ============================================================================
-// Kernel 1: Lossless Float32 Tile Gate (`K in {1, 2, 3}`)
-// ============================================================================
+// ---- Kernel 1: Lossless Float32 Tile Gate (`K in {1, 2, 3}`) ----
 
 /**
  * @brief Lossless multi-bucket float32 Kadane Stage-1 tile gate (`K in 1..3`).
@@ -1651,35 +1595,7 @@ scan_gate_tile_f32(SizeType num_buckets,
     }
 }
 
-/// `KadaneGatePlan` convenience overload for `scan_gate_tile_f32`.
-template <typename Backend = NativeBackend>
-[[nodiscard]] inline uint32_t
-scan_gate_tile_f32(const KadaneGatePlan& plan,
-                   SizeType row_offset,
-                   SizeType n_rows,
-                   SizeType tile_len,
-                   const float* const* row_ptrs,
-                   float* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const float* lag_max_in       = nullptr,
-                   SizeType lag_stride           = 0,
-                   float* tile_max_out           = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    if (row_offset >= plan.n_rows || plan.num_buckets == 0) {
-        return 0U;
-    }
-    const SizeType eff_rows = std::min(n_rows, plan.n_rows - row_offset);
-    return scan_gate_tile_f32<Backend>(
-        plan.num_buckets, eff_rows, tile_len, row_ptrs,
-        plan.bias.data() + row_offset, plan.row_stride,
-        plan.cut.data() + row_offset, plan.row_stride, state_c, state_stride,
-        first_valid_t, lag_max_in, lag_stride, tile_max_out, max_out_stride);
-}
-
-// ============================================================================
-// Kernel 2: Lossless Exact `int32_t` Tile Gate (`K in {1, 2, 3}`)
-// ============================================================================
+// ---- Kernel 2: Lossless Exact `int32_t` Tile Gate (`K in {1, 2, 3}`) ----
 
 /**
  * @brief Lossless multi-bucket exact `int32_t` Kadane Stage-1 tile gate.
@@ -1767,32 +1683,6 @@ scan_gate_tile_i32(SizeType num_buckets,
     default:
         return 0U;
     }
-}
-
-/// `KadaneGatePlan` convenience overload for `scan_gate_tile_i32`.
-template <typename Backend = NativeBackend>
-[[nodiscard]] inline uint32_t
-scan_gate_tile_i32(const KadaneGatePlan& plan,
-                   SizeType row_offset,
-                   SizeType n_rows,
-                   SizeType tile_len,
-                   const uint32_t* const* row_ptrs,
-                   int32_t* state_c,
-                   SizeType state_stride,
-                   const SizeType* first_valid_t = nullptr,
-                   const int32_t* lag_max_in     = nullptr,
-                   SizeType lag_stride           = 0,
-                   int32_t* tile_max_out         = nullptr,
-                   SizeType max_out_stride       = 0) noexcept {
-    if (!plan.has_int32 || row_offset >= plan.n_rows || plan.num_buckets == 0) {
-        return 0U;
-    }
-    const SizeType eff_rows = std::min(n_rows, plan.n_rows - row_offset);
-    return scan_gate_tile_i32<Backend>(
-        plan.num_buckets, eff_rows, tile_len, row_ptrs, plan.int_shift,
-        plan.ibias.data() + row_offset, plan.row_stride,
-        plan.icut.data() + row_offset, plan.row_stride, state_c, state_stride,
-        first_valid_t, lag_max_in, lag_stride, tile_max_out, max_out_stride);
 }
 
 } // namespace dmt::kadane

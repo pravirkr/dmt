@@ -7,13 +7,10 @@
 // the stream history).
 
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
-#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -365,8 +362,6 @@ public:
         const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
         return need > m_planned.state ? need - m_planned.state : SizeType{0};
     }
-    [[nodiscard]] detail::BeamScalars
-    default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
     void validate_beam_scalars(const detail::BeamScalars& sc) const override;
     void import_beam_state(const void* src,
@@ -648,15 +643,6 @@ private:
     // Construction
     // ---------------------------------------------------------------------
 
-    // Automatic fusion depth (kFDMTAutoFuse): the deepest depth whose two
-    // per-thread scratch buffers fit max(kFuseBudgetTotal / nthreads,
-    // kFuseBudgetPerThread) -- determined by plan and thread count only.
-    // Valid mode fuses in time tiles instead (initialise_fused_tiled_beam): the
-    // deepest depth whose mean per-group working set (fused_tile_working_set)
-    // over kFuseDepthTile samples fits kFuseTileBudget with at least
-    // kFuseGroupsPerThread groups per thread; tile length stays kFuseTile
-    // (capped at the chunk). (Constants defined in the public section above.)
-
     static constexpr SizeType round_up_64(SizeType n) noexcept {
         return ((n + 63) / 64) * 64;
     }
@@ -694,11 +680,8 @@ private:
 
     [[nodiscard]] FDMTInput beam_input(SizeType beam) const noexcept;
 
-    // Beam-major layout: beam b's waterfall/state/history all live in
-    // disjoint, per-beam-sized slices of the same flat buffers (the plan's
-    // coordinate offsets are beam-agnostic and apply identically within each
-    // slice), so the beams run one after the other.
-    void initialise();
+    // Level 0 of beam b. Its waterfall, state and history are per-beam slices
+    // of the flat buffers, so the beams run one after the other.
     void
     initialise_beam(SizeType b, SizeType slot, SizeType tid, int inner_threads);
 
@@ -756,7 +739,7 @@ private:
 
     // Level-0 rows of channels [ch_begin, ch_end) into `buf` (rows from
     // coordinate `base`), plus their valid-mode input history -- exactly
-    // the per-sub-band work of initialise(), for one fused group.
+    // the per-sub-band work of initialise_beam(), for one fused group.
     template <typename T0>
     void fused_init_group(const FDMTInput& input_b,
                           T0* __restrict__ buf,
@@ -784,9 +767,9 @@ private:
     [[nodiscard]] SizeType auto_fuse_levels() const noexcept;
 
     /**
-     * Fused replacement for initialise() + levels 1..fuse. Level-F sub-band
-     * g depends only on the 2^F input channels below it, so each thread
-     * builds one such group at a time: level-0 rows into a per-thread
+     * Fused replacement for initialise_beam() + levels 1..fuse. Level-F
+     * sub-band g depends only on the 2^F input channels below it, so each
+     * thread builds one such group at a time: level-0 rows into a per-thread
      * scratch buffer, then each merge level ping-pongs between two scratch
      * buffers, and only level F is written to its real state buffer. The
      * group's rows (a few rows per channel) stay cache-resident, removing

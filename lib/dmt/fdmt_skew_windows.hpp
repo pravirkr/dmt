@@ -47,7 +47,6 @@ struct FDMTSkewWindows {
         SizeType used{0};
         SizeType max_spread{0};
         SizeType sum_spread{0};
-        SizeType max_s_hi{0};
     };
     [[nodiscard]] LevelStats stats(SizeType l) const noexcept {
         LevelStats st;
@@ -59,11 +58,32 @@ struct FDMTSkewWindows {
             ++st.used;
             st.max_spread = std::max(st.max_spread, spread(l, r));
             st.sum_spread += spread(l, r);
-            st.max_s_hi = std::max(st.max_s_hi, s_hi[l][r]);
         }
         return st;
     }
 };
+
+/// Widens the windows of the level l - 1 operands of merge `c` (level l, row
+/// `row`) by the row's own: [s_lo, s_hi] for the tail and the same plus the
+/// delay for the head. `stride`: samples per level l - 1 row.
+inline void push_child_windows(FDMTSkewWindows& w,
+                               SizeType l,
+                               const plans::FDMTCoord& c,
+                               SizeType row,
+                               SizeType stride) {
+    const auto lo   = w.s_lo[l][row];
+    const auto hi   = w.s_hi[l][row];
+    const auto push = [&](SizeType child, SizeType d) {
+        auto& clo = w.s_lo[l - 1][child]; // kSkewUnused is the largest value
+        auto& chi = w.s_hi[l - 1][child]; // and starts with s_hi = 0
+        clo       = std::min(clo, lo + d);
+        chi       = std::max(chi, hi + d);
+    };
+    push(c.tail_buf_offset / stride, 0);
+    if (c.head_buf_offset != SIZE_MAX) {
+        push(c.head_buf_offset / stride, c.delay);
+    }
+}
 
 /**
  * @brief Top-down accumulation of the head delays from the root: every root
@@ -118,31 +138,12 @@ inline FDMTSkewWindows compute_skew_windows(const plans::FDMTPlan& plan,
         w.s_hi[root][row] = 0;
     }
     for (SizeType l = root; l > level; --l) {
-        const auto stride   = pc.state_shape[l - 1].nsamps;
-        const auto out_len  = pc.state_shape[l].nsamps;
-        const auto push_row = [&](const plans::FDMTCoord& c, SizeType row) {
-            const auto lo   = w.s_lo[l][row];
-            const auto hi   = w.s_hi[l][row];
-            const auto push = [&](SizeType child, SizeType d) {
-                auto& clo = w.s_lo[l - 1][child];
-                auto& chi = w.s_hi[l - 1][child];
-                if (clo == kSkewUnused) {
-                    clo = lo + d;
-                    chi = hi + d;
-                } else {
-                    clo = std::min(clo, lo + d);
-                    chi = std::max(chi, hi + d);
-                }
-            };
-            push(c.tail_buf_offset / stride, 0);
-            if (c.head_buf_offset != SIZE_MAX) {
-                push(c.head_buf_offset / stride, c.delay);
-            }
-        };
+        const auto stride  = pc.state_shape[l - 1].nsamps;
+        const auto out_len = pc.state_shape[l].nsamps;
         for (const auto& c : pc.coordinates[l]) {
             const auto row = c.buf_offset / out_len;
             if (w.used(l, row)) {
-                push_row(c, row);
+                push_child_windows(w, l, c, row, stride);
             }
         }
         if (l == root || l < w.search_from) {
@@ -220,7 +221,7 @@ inline FDMTSkewWindows compute_skew_windows(const plans::FDMTPlan& plan,
             w.s_hi[l][row]  = ulag;
             w.lag[l][row]   = ulag;
             lag_ref         = ulag;
-            push_row(c, row);
+            push_child_windows(w, l, c, row, stride);
         }
     }
     return w;
@@ -260,23 +261,7 @@ compute_local_skew_windows(const plans::FDMTPlan& plan,
             if (!w.used(l, row)) {
                 continue;
             }
-            const auto lo   = w.s_lo[l][row];
-            const auto hi   = w.s_hi[l][row];
-            const auto push = [&](SizeType child, SizeType d) {
-                auto& clo = w.s_lo[l - 1][child];
-                auto& chi = w.s_hi[l - 1][child];
-                if (clo == kSkewUnused) {
-                    clo = lo + d;
-                    chi = hi + d;
-                } else {
-                    clo = std::min(clo, lo + d);
-                    chi = std::max(chi, hi + d);
-                }
-            };
-            push(c.tail_buf_offset / stride, 0);
-            if (c.head_buf_offset != SIZE_MAX) {
-                push(c.head_buf_offset / stride, c.delay);
-            }
+            push_child_windows(w, l, c, row, stride);
         }
     }
     return w;

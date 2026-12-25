@@ -14,16 +14,17 @@
  * - FDMT with a fused boxcar candidate search: @ref
  * dmt::algorithms::FDMTBoxcar (and @ref dmt::algorithms::FDMTFFTBoxcar),
  * configured by @ref dmt::BoxcarConfig and returning @ref dmt::RawCandidate
- * - Direct Dedispersion Transform (DDMT): @ref dmt::algorithms::DDMT
- * - Subband Direct Dedispersion Transform (SDMT): @ref dmt::algorithms::SDMT
- * - Coherent Fast Dispersion Measure Transform (CFDMT): @ref
+ * - Direct Dispersion Measure Transform (DDMT): @ref dmt::algorithms::DDMT
+ * - Subband-shared Dispersion Measure Transform (SDMT): @ref
+ * dmt::algorithms::SDMT
+ * - Coherent Fast Dispersion Measure Transform (CohFDMT): @ref
  * dmt::algorithms::CohFDMT (and boxcar candidate search @ref
  * dmt::algorithms::CohFDMTBoxcar)
  * - Coherent baseband pre-dechirp and channelisation stages: @ref
  * dmt::algorithms::BasebandDechirp and @ref dmt::algorithms::BasebandFilterbank
- * - Fourier-Shift FDMT with exact fractional delays (FDMT-FFT): @ref
+ * - Fourier-domain FDMT with fractional merge delays (FDMT-FFT): @ref
  * dmt::algorithms::FDMTFFT
- * - Fourier-Shift direct dedispersion with exact fractional delays
+ * - Fourier-domain direct dedispersion with exact fractional delays
  * (DDMT-FFT): @ref dmt::algorithms::DDMTFFT
  * - Execution Plans and Grid Generators: @ref dmt::plans::FDMTPlan, @ref
  * dmt::plans::DDMTPlan, @ref dmt::plans::CohFDMTPlan, @ref
@@ -33,7 +34,6 @@
  * dmt::utils::simulate_baseband, @ref dmt::utils::pack_baseband
  */
 
-// Import common types and constants
 #include "common/backend.hpp"      // IWYU pragma: export
 #include "common/baseband.hpp"     // IWYU pragma: export
 #include "common/beam_state.hpp"   // IWYU pragma: export

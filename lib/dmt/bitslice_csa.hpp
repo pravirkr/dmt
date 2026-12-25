@@ -2,22 +2,15 @@
 
 /**
  * @file bitslice_csa.hpp
- * @brief Shared bit-sliced carry-save adder (Harley-Seal) counters, UB-free
- * funnel shifts, 2-bit plane de-interleavers, and 16x16 delta-swap bit-matrix
- * transposes for 1-bit and 2-bit DDMT on GPU (CUDA/HIP) and CPU (AVX-512
- * only on CPU; non-AVX-512 builds use scalar/AVX2 fallback outside this path).
+ * @brief Bit-sliced carry-save (Harley-Seal) counters, funnel shifts, 2-bit
+ * plane de-interleavers and 16x16 bit-matrix transposes for 1- and 2-bit DDMT
+ * on GPUs and AVX-512 CPUs.
  *
- * All counter primitives are exact (--tol 0):
- *  - reduce16_fn(p0..p3, load) uses 15 CSAs and returns the mandatory
- *    weight-16 carry out q in {0, 1} (r' + 16*q = r + s <= 31).
- *  - reduce8_fn(p1..p3, load) uses 7 CSAs for weight-2 (2-bit MSB) inputs and
- *    returns the mandatory weight-16 carry out.
- *  - add_1bit_group16_fn(), add_1bit_group32_fn(), and add_2bit_group16_fn()
- *    accumulate 16/32-channel groups; 2-bit 16-channel groups emit 3
- *    independent weight-16 carries (q0, q1, q2) combined via
- *    CSA(q0, q1, q2) -> (s4, c5) before rippling into planes 4+.
- *  - transpose_16x16() transposes two 16x16 halves of every 32-bit lane in
- *    place (32 swaps per 32 samples).
+ * All counters are exact. A reducer adds its inputs to the bit planes p and
+ * returns the weight-16 carry, which the caller must add: planes + 16 * carry
+ * = old planes + sum of the inputs. Channels go in groups of 16 or 32 (1-bit)
+ * and 16 (2-bit); a 2-bit group's three weight-16 carries are combined before
+ * rippling into planes 4 and up.
  */
 
 #include <cstdint>
@@ -31,13 +24,7 @@
 #include "dmt/x86_intrinsics.hpp"
 #endif
 
-#ifndef DMT_HD
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define DMT_HD __host__ __device__
-#else
-#define DMT_HD
-#endif
-#endif
+#include "dmt/device_macros.hpp"
 
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define DMT_BS_UNROLL _Pragma("unroll")
@@ -123,37 +110,6 @@ template <> struct WordOps<std::uint32_t> {
         // Plain bitwise ops: nvcc fuses each into 1 LOP3 instruction; HIP
         // lowers portably without inline PTX.
         const std::uint32_t ab = a ^ b;
-        sum                    = ab ^ c;
-        carry                  = (a & b) | (c & ab);
-    }
-};
-
-template <> struct WordOps<std::uint64_t> {
-    static std::uint64_t zero() noexcept { return 0ULL; }
-    static std::uint64_t splat32(std::uint32_t v) noexcept {
-        return static_cast<std::uint64_t>(v) |
-               (static_cast<std::uint64_t>(v) << 32U);
-    }
-    static std::uint64_t bit_xor(std::uint64_t a, std::uint64_t b) noexcept {
-        return a ^ b;
-    }
-    static std::uint64_t bit_and(std::uint64_t a, std::uint64_t b) noexcept {
-        return a & b;
-    }
-    static std::uint64_t shr32(std::uint64_t a, int s) noexcept {
-        const std::uint32_t m = ~0U >> static_cast<unsigned>(s);
-        return (a >> static_cast<unsigned>(s)) & splat32(m);
-    }
-    static std::uint64_t shl32(std::uint64_t a, int s) noexcept {
-        const std::uint32_t m = ~0U >> static_cast<unsigned>(s);
-        return (a & splat32(m)) << static_cast<unsigned>(s);
-    }
-    static void csa(std::uint64_t a,
-                    std::uint64_t b,
-                    std::uint64_t c,
-                    std::uint64_t& sum,
-                    std::uint64_t& carry) noexcept {
-        const std::uint64_t ab = a ^ b;
         sum                    = ab ^ c;
         carry                  = (a & b) | (c & ab);
     }
@@ -254,8 +210,7 @@ DMT_HD inline void ripple_add(Word* p, Word carry) noexcept {
     }
 }
 
-/// Lazy-loader variants avoiding stack materialization of 16- or 32-word
-/// input arrays.
+/// Group adders: load(i) returns input word i.
 template <int P, typename Word, typename Ops = WordOps<Word>, typename LoadFn>
 DMT_HD inline void add_1bit_group16_fn(Word* p, const LoadFn& load) noexcept {
     static_assert(P >= 4);
@@ -319,29 +274,6 @@ DMT_HD inline void transpose_16x16(Word p[16]) noexcept {
     stage(2, 0x33333333U);
     stage(4, 0x0F0F0F0FU);
     stage(8, 0x00FF00FFU);
-}
-
-/// Unpacks a transposed 16-plane uint32_t block into 32 int32_t samples.
-DMT_HD inline void extract_transposed_32(const std::uint32_t tp[16],
-                                         std::int32_t out[32]) noexcept {
-    DMT_BS_UNROLL
-    for (int i = 0; i < 16; ++i) {
-        out[i]      = static_cast<std::int32_t>(tp[i] & 0xFFFFU);
-        out[i + 16] = static_cast<std::int32_t>(tp[i] >> 16U);
-    }
-}
-
-/// Unpacks a transposed 16-plane uint64_t block into 64 int32_t samples.
-inline void extract_transposed_64(const std::uint64_t tp[16],
-                                  std::int32_t out[64]) noexcept {
-    for (int i = 0; i < 16; ++i) {
-        const auto lo = static_cast<std::uint32_t>(tp[i]);
-        const auto hi = static_cast<std::uint32_t>(tp[i] >> 32U);
-        out[i]        = static_cast<std::int32_t>(lo & 0xFFFFU);
-        out[i + 16]   = static_cast<std::int32_t>(lo >> 16U);
-        out[i + 32]   = static_cast<std::int32_t>(hi & 0xFFFFU);
-        out[i + 48]   = static_cast<std::int32_t>(hi >> 16U);
-    }
 }
 
 #if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)

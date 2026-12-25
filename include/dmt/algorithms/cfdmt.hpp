@@ -136,8 +136,6 @@ public:
     [[nodiscard]] SizeType get_input_size(SizeType igroup = 0) const;
     /// @brief Floats of the (ndm, output_nsamps) result
     [[nodiscard]] SizeType get_dmt_size() const noexcept;
-    /// @brief Floats execute() needs in its output (== get_dmt_size())
-    [[nodiscard]] SizeType get_buffer_size() const noexcept;
     /// @brief Memory allocated by the engine
     [[nodiscard]] plans::CohFDMTMemoryUsage get_memory_usage() const noexcept;
     /// @brief Human-readable summary: the plan (see CohFDMTPlan::summary()),
@@ -162,13 +160,8 @@ public:
                     std::span<const uint8_t> kill_mask = {});
 
     /**
-     * @brief Plan and memory estimate a CohFDMT built with these arguments
-     * would choose, computed without allocating any engine buffers.
-     *
-     * Lets callers inspect the budget-fitted block length, stride, read
-     * offsets and memory usage before sizing their own buffers or constructing
-     * the engine. A GPU backend needs the device but allocates no device
-     * buffers.
+     * @brief As estimate_memory(), with the resolved plan (block length,
+     * stride, read offsets).
      * @throws std::invalid_argument or MemoryBudgetError as the constructor
      * would.
      */
@@ -207,17 +200,15 @@ public:
      * @param data_in get_input_size() bytes in the configured order.
      * @param dmt At least get_dmt_size() floats: (ndm, output_nsamps), row i
      * the DM plan.get_dm_grid_final()[i].
-     * @throws std::invalid_argument on a size mismatch.
+     * @param mask What to remove from this block, besides the constructor's
+     * kill_mask (default nothing). Host spans, on the device overloads too;
+     * those take it before the stream, so they come with and without it.
+     * @throws std::invalid_argument on a size mismatch or a bad mask.
      */
-    template <BasebandDataType DataType>
-    void execute(std::span<const DataType> data_in, std::span<float> dmt) const;
-
-    /// @brief execute() with a per-call mask for this block (see
-    /// CohFDMTMask; @throws std::invalid_argument for a bad mask).
     template <BasebandDataType DataType>
     void execute(std::span<const DataType> data_in,
                  std::span<float> dmt,
-                 const CohFDMTMask& mask) const;
+                 const CohFDMTMask& mask = {}) const;
 
     /**
      * @brief Searches one block given as one span per subband group (e.g.
@@ -225,12 +216,8 @@ public:
      */
     template <BasebandDataType DataType>
     void execute(std::span<const std::span<const DataType>> groups,
-                 std::span<float> dmt) const;
-    /// @brief Groups with a per-call mask.
-    template <BasebandDataType DataType>
-    void execute(std::span<const std::span<const DataType>> groups,
                  std::span<float> dmt,
-                 const CohFDMTMask& mask) const;
+                 const CohFDMTMask& mask = {}) const;
 
     /**
      * @brief Device-memory execute() (GPU backends), asynchronous on
@@ -272,6 +259,7 @@ public:
      *
      * @param n_valid 1 to get_block_nsamps() plus the largest subband read
      * offset (which is a whole block).
+     * @param mask As for execute().
      * @return The leading output samples per row that depend on data only,
      * up to the channel filter's leakage as between consecutive blocks (0
      * to get_output_nsamps()); the rest of each row is written too.
@@ -281,24 +269,14 @@ public:
     template <BasebandDataType DataType>
     SizeType execute_tail(std::span<const DataType> data_in,
                           SizeType n_valid,
-                          std::span<float> dmt) const;
-    /// @brief execute_tail() with a per-call mask.
-    template <BasebandDataType DataType>
-    SizeType execute_tail(std::span<const DataType> data_in,
-                          SizeType n_valid,
                           std::span<float> dmt,
-                          const CohFDMTMask& mask) const;
+                          const CohFDMTMask& mask = {}) const;
     /// @brief execute_tail() with one span per subband group.
     template <BasebandDataType DataType>
     SizeType execute_tail(std::span<const std::span<const DataType>> groups,
                           SizeType n_valid,
-                          std::span<float> dmt) const;
-    /// @brief Groups with a per-call mask.
-    template <BasebandDataType DataType>
-    SizeType execute_tail(std::span<const std::span<const DataType>> groups,
-                          SizeType n_valid,
                           std::span<float> dmt,
-                          const CohFDMTMask& mask) const;
+                          const CohFDMTMask& mask = {}) const;
     /// @brief Device-memory execute_tail() (GPU backends), asynchronous on
     /// @p stream.
     template <BasebandDataType DataType>

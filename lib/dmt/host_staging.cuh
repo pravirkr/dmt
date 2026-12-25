@@ -26,8 +26,7 @@ namespace dmt::gpu_host {
  * @details
  * cudaHostAlloc'd memory transfers 2-3x faster than regular heap memory and
  * is required for cudaMemcpyAsync to actually run asynchronously with
- * respect to the host -- see dedisp's TDDPlan (cu::HostMemory) for the same
- * rationale. reserve() never shrinks, so repeated calls reuse one
+ * respect to the host. reserve() never shrinks, so repeated calls reuse one
  * allocation.
  */
 template <typename T> class PinnedBuffer {
@@ -70,8 +69,7 @@ private:
 /**
  * @brief Host-memory transfers of a GPU engine on one stream.
  * @details
- * Host to device: a plain pageable cudaMemcpyAsync. The driver stages it
- * efficiently, and host-side staging threads measured no faster.
+ * Host to device: a plain pageable cudaMemcpyAsync, staged by the driver.
  *
  * Device to host: large results (at least pinned_min_bytes()) are cut into
  * kChunkBytes chunks and drained on the calling thread through two
@@ -150,8 +148,7 @@ public:
 
     /// Copies every segment (src on the device, dst in pageable host
     /// memory) after the work already on stream(); returns when the host
-    /// buffers hold the data. A worker issues each chunk's device copy one
-    /// chunk ahead of draining it.
+    /// buffers hold the data.
     void to_host(std::span<const Segment> segs) {
         const gpu_utils::ScopedDevice dev(m_device_id);
         init();

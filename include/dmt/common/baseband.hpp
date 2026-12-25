@@ -149,7 +149,9 @@ struct CohFDMTConfig {
     /// turns the floor off. An explicit block_nsamps is never changed.
     float min_useful_fraction{0.25F};
     /// Memory budget in bytes for the automatic block and the engine
-    /// (CohFDMT::estimate_memory()); default 10 GiB, 0 = no limit.
+    /// (CohFDMT::estimate_memory()); default 10 GiB, 0 = no limit. When it
+    /// limits the block, take the block from CohFDMT::estimate_plan(): a
+    /// CohFDMTPlan built alone may differ.
     SizeType max_memory_bytes{SizeType{10} << 30};
     /// Input layout and encoding.
     BasebandFormat format{};
@@ -209,6 +211,35 @@ struct CohFDMTBlockStats {
     std::vector<std::complex<float>> dc_mean;
     /// (nsub, 2): mean |voltage|^2.
     std::vector<float> power;
+};
+
+/**
+ * @brief Memory a BasebandDechirp or BasebandFilterbank instance allocates, in
+ * bytes (host memory on the CPU backend, device memory on a GPU backend,
+ * `pinned` and `host_pinned` apart).
+ */
+struct BasebandMemoryUsage {
+    SizeType workspace{0}; ///< Scratch buffers, tables and FFT work areas (GPU:
+                           ///< also the device copies of host input and output
+                           ///< once allocated by the first host-memory call).
+    SizeType output{0};    ///< Caller-provided output bytes per execute() (not
+                           ///< owned by the engine).
+    SizeType pinned{0};    ///< GPU: pinned host buffers currently held for
+                           ///< host-memory calls (host memory, not in total()).
+    SizeType host_pinned{0};  ///< GPU: pinned host bytes a host-memory call
+                              ///< allocates when output reaches the staging
+                              ///< threshold (not in total(); 0 on CPU).
+    SizeType host_staging{0}; ///< GPU: device bytes the first host-memory call
+                              ///< allocates for input and output copies (not in
+                              ///< total(); 0 once allocated, and on CPU).
+
+    /// Total allocated where the instance runs (excludes `output`, `pinned`,
+    /// `host_pinned` and `host_staging`).
+    [[nodiscard]] constexpr SizeType total() const noexcept {
+        return workspace;
+    }
+
+    bool operator==(const BasebandMemoryUsage&) const = default;
 };
 
 } // namespace dmt

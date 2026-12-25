@@ -510,15 +510,13 @@ void bind_fdmt_boxcar(py::module_& mod) {
         ``usage`` equals that instance's ``memory_usage``; ``chunk_nsamps``
         its ``chunk_nsamps`` (on a GPU the staging of host (NumPy) input is
         part of ``usage``);
-        ``search_path`` the transform's path (the ``Transform:`` line of
-        ``summary()``; empty for the tree path) and ``search_latency`` its
+        ``selected_path`` its ``selected_path`` and ``search_latency`` its
         ``search_latency``; ``max_memory_bytes`` the budget it was made with
         (from :meth:`FDMTBoxcar.estimate_minimum_memory`: the smallest that
         builds, at least ``usage.budgeted``).
         )doc")
         .def_readonly("usage", &FDMTBoxcarMemoryEstimate::usage)
         .def_readonly("chunk_nsamps", &FDMTBoxcarMemoryEstimate::chunk_nsamps)
-        .def_readonly("search_path", &FDMTBoxcarMemoryEstimate::search_path)
         .def_readonly("selected_path", &FDMTBoxcarMemoryEstimate::selected_path)
         .def_readonly("search_latency",
                       &FDMTBoxcarMemoryEstimate::search_latency)

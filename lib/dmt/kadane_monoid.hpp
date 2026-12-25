@@ -105,9 +105,7 @@ step_down_pos_monoid_f32(float x) noexcept {
 #endif
 }
 
-// ============================================================================
-// Float32 Associative Tropical Kadane Monoid
-// ============================================================================
+// ---- Float32 Associative Tropical Kadane Monoid ----
 
 /// Summary of an ordered contiguous float32 segment under biased Kadane steps
 /// `d_i = x_i - bias`, with empty-subarray lower bound 0 so `{0, 0, 0, 0}` is
@@ -123,10 +121,6 @@ struct KadaneApplyF32 {
     float c_out    = 0.0F; ///< Outgoing Kadane state at segment end (>= 0).
     float tile_max = 0.0F; ///< Max Kadane state across segment (>= 0).
 };
-
-[[nodiscard]] DMT_HD constexpr KadaneSegF32 kadane_identity_f32() noexcept {
-    return {};
-}
 
 /// Construct a 1-sample `KadaneSegF32` (or identity `{0, 0, 0, 0}` when
 /// `!valid`, e.g. cold-prefix `sample < warmup` or tail `local >= n`).
@@ -161,9 +155,7 @@ kadane_apply(float c_in, KadaneSegF32 seg) noexcept {
     return {.c_out = c_out, .tile_max = tile_max};
 }
 
-// ============================================================================
-// Int64 Overflow-Proof Associative Tropical Kadane Monoid
-// ============================================================================
+// ---- Int64 Associative Tropical Kadane Monoid ----
 
 /// Summary of an ordered contiguous integer-gate segment with `int64_t`
 /// accumulators so 1024-sample intra-tile reductions never overflow or
@@ -179,10 +171,6 @@ struct KadaneApplyI64 {
     int32_t c_out    = 0; ///< Clamped outgoing carry in [0, kKadaneInt32Cap].
     int64_t tile_max = 0; ///< Exact un-clamped max across segment (>= 0).
 };
-
-[[nodiscard]] DMT_HD constexpr KadaneSegI64 kadane_identity_i64() noexcept {
-    return {};
-}
 
 [[nodiscard]] DMT_HD constexpr int32_t clamp_kadane_i32(int64_t v) noexcept {
     if (v <= 0) {
@@ -233,9 +221,7 @@ kadane_apply(int32_t c_in, KadaneSegI64 seg) noexcept {
     return {.c_out = clamp_kadane_i32(c_full), .tile_max = tmax};
 }
 
-// ============================================================================
-// Shared Host/Device Monotone LagWindow & BlockNoise Cut Helper
-// ============================================================================
+// ---- Shared Host/Device Monotone LagWindow & BlockNoise Cut Helper ----
 
 /// Chunk-size-invariant monotonic ring deque tracking `max(c)` over the
 /// trailing `[tile_start - max_edge_lag, tile_start)` window for `{1, 2, 1}`

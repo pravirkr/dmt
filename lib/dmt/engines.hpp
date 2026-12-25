@@ -10,11 +10,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "dmt/algorithms/baseband_dechirp.hpp"
@@ -27,6 +29,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/baseband_layout.hpp"
 #include "dmt/beam_state_internal.hpp"
 #include "dmt/fdmt_search.hpp"
 
@@ -66,6 +69,61 @@ void check_device(const Device& view,
                   int device,
                   std::string_view what);
 
+/// True for DeviceSpan, false for std::span: facade code shared by the host and
+/// the device overloads.
+template <class Span>
+inline constexpr bool kIsDeviceSpan = requires(const Span& s) { s.device; };
+
+/// The byte spans of one block's device groups, each checked to be on
+/// `where` (`what` names the call, `who` the class).
+template <typename DataType>
+[[nodiscard]] std::vector<DeviceSpan<const uint8_t>>
+as_baseband_byte_groups(std::span<const DeviceSpan<const DataType>> groups,
+                        const Device& where,
+                        std::string_view who,
+                        std::string_view what) {
+    std::vector<DeviceSpan<const uint8_t>> bytes;
+    bytes.reserve(groups.size());
+    for (const auto& g : groups) {
+        check_device(g.device, where.backend, where.id, what);
+        bytes.push_back(utils::as_baseband_bytes(g, who));
+    }
+    return bytes;
+}
+
+/// Limits `engine` to a block's first n_valid samples for one scope.
+template <class Engine> class [[nodiscard]] ValidSamplesGuard {
+public:
+    ValidSamplesGuard(Engine& engine, SizeType n_valid) noexcept
+        : m_engine(engine) {
+        m_engine.set_valid_nsamps(n_valid);
+    }
+    ~ValidSamplesGuard() noexcept {
+        m_engine.set_valid_nsamps(std::numeric_limits<SizeType>::max());
+    }
+    ValidSamplesGuard(const ValidSamplesGuard&)            = delete;
+    ValidSamplesGuard& operator=(const ValidSamplesGuard&) = delete;
+    ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
+    ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
+
+private:
+    Engine& m_engine;
+};
+
+/// Runs `f` when the scope ends.
+template <class F> class [[nodiscard]] ScopeExit {
+public:
+    explicit ScopeExit(F f) noexcept : m_f(std::move(f)) {}
+    ~ScopeExit() noexcept { m_f(); }
+    ScopeExit(const ScopeExit&)            = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ScopeExit(ScopeExit&&)                 = delete;
+    ScopeExit& operator=(ScopeExit&&)      = delete;
+
+private:
+    F m_f;
+};
+
 // GPU host-memory D2H staging parameters (shared by ChunkedStager and the
 // memory estimators so the threshold and pinned footprint cannot drift).
 // GPU backends stage on one host thread: two pinned chunks, used for
@@ -88,6 +146,10 @@ effective_memory_budget(SizeType budget) noexcept {
     return budget == 0 || required <= budget;
 }
 
+[[nodiscard]] constexpr double bytes_to_mib(SizeType bytes) noexcept {
+    return static_cast<double>(bytes) / static_cast<double>(SizeType{1} << 20U);
+}
+
 [[nodiscard]] constexpr double bytes_to_gib(SizeType bytes) noexcept {
     return static_cast<double>(bytes) / static_cast<double>(SizeType{1} << 30U);
 }
@@ -97,6 +159,127 @@ effective_memory_budget(SizeType budget) noexcept {
                                                    SizeType budget) {
     throw MemoryBudgetError(message, required, budget);
 }
+
+// ---------------------------------------------------------------------------
+// FDMT and FDMT-FFT: what the two tree engines share
+// ---------------------------------------------------------------------------
+
+class TreeEngine : public BeamStateEngine {
+public:
+    // Search: hands rows to `sink` without writing an output plane. FDMT
+    // passes them chunk by chunk. FDMT-FFT (valid mode) passes each
+    // overlap-save segment's DM rows (level niters, materialized) in
+    // input-stream sample coordinates: output sample o of a block is stream
+    // sample block_start - latency + o, and the first `latency` output samples
+    // of a stream (before sample 0) are dropped.
+    virtual void execute_search(std::span<const float> waterfall,
+                                FDMTSearchSink& sink) = 0;
+    virtual void execute_search(std::span<const uint8_t> waterfall_packed,
+                                SizeType nbits,
+                                FDMTSearchSink& sink) = 0;
+    virtual void execute_search(DeviceSpan<const float> /*waterfall*/,
+                                FDMTSearchSink& /*sink*/,
+                                Stream /*stream*/) {
+        no_device_memory(" search device execution");
+    }
+    virtual void execute_search(DeviceSpan<const uint8_t> /*waterfall_packed*/,
+                                SizeType /*nbits*/,
+                                FDMTSearchSink& /*sink*/,
+                                Stream /*stream*/) {
+        no_device_memory(" packed search device execution");
+    }
+    /// Host search of one all-zero input block of the search bit depth
+    /// (drain() padding) without reading or staging one, where
+    /// search_zero_supported(); the result equals execute_search() on such a
+    /// block.
+    [[nodiscard]] virtual bool search_zero_supported() const noexcept {
+        return false;
+    }
+    virtual void execute_search_zero(FDMTSearchSink& /*sink*/) {
+        throw std::logic_error("zero-block search not supported");
+    }
+    /// Short final block (execute_tail(), drain(tail, n_tail)): the samples
+    /// per channel row that are data. Later ones read as zero, in the
+    /// transform and in the history it keeps. SIZE_MAX (the default) reads
+    /// whole blocks.
+    virtual void set_valid_nsamps(SizeType n_valid) noexcept = 0;
+
+    // Host memory: every backend.
+    virtual void execute(std::span<const float> waterfall,
+                         std::span<float> dmt)                           = 0;
+    virtual void reset(std::span<const float> waterfall,
+                       std::span<float> dmt)                             = 0;
+    virtual void reset(std::span<const uint8_t> waterfall_packed,
+                       SizeType nbits,
+                       std::span<float> dmt)                             = 0;
+    [[nodiscard]] virtual std::span<const float> view_level_data() const = 0;
+    [[nodiscard]] virtual algorithms::FDMTSubbandView
+    view_subband(SizeType subband_idx) const              = 0;
+    virtual void save_history(std::span<float> out) const = 0;
+    virtual void load_history(std::span<const float> in)  = 0;
+
+    // Device memory: GPU backends.
+    virtual void execute(DeviceSpan<const float> /*waterfall*/,
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        no_device_memory("::execute");
+    }
+    virtual void reset(DeviceSpan<const float> /*waterfall*/,
+                       DeviceSpan<float> /*dmt*/,
+                       Stream /*stream*/) {
+        no_device_memory("::reset");
+    }
+    virtual void reset(DeviceSpan<const uint8_t> /*waterfall_packed*/,
+                       SizeType /*nbits*/,
+                       DeviceSpan<float> /*dmt*/,
+                       Stream /*stream*/) {
+        no_device_memory("::reset");
+    }
+    [[nodiscard]] virtual DeviceSpan<const float>
+    view_level_data_device() const {
+        no_device_memory("::view_level_data_device");
+    }
+    [[nodiscard]] virtual algorithms::FDMTSubbandDeviceView
+    view_subband_device(SizeType /*subband_idx*/) const {
+        no_device_memory("::view_subband_device");
+    }
+    virtual void save_history(DeviceSpan<float> /*out*/,
+                              Stream /*stream*/) const {
+        no_device_memory("::save_history");
+    }
+    virtual void load_history(DeviceSpan<const float> /*in*/,
+                              Stream /*stream*/) {
+        no_device_memory("::load_history");
+    }
+
+    // Stepper. `stream` is always empty on the CPU (the facade checks).
+    virtual void advance(SizeType levels, Stream stream)                    = 0;
+    virtual void advance_until_remaining(SizeType remaining, Stream stream) = 0;
+    virtual void finalize(Stream stream)                                    = 0;
+    [[nodiscard]] virtual SizeType current_level() const noexcept           = 0;
+    [[nodiscard]] virtual SizeType num_subbands() const                     = 0;
+    [[nodiscard]] virtual bool is_finished() const noexcept                 = 0;
+
+    /// Clears the history and restarts the search stream at sample 0.
+    virtual void reset_search_history(Stream /*stream*/) { reset_history(); }
+    virtual void reset_history() noexcept = 0;
+    /// Floats of save_history(); 0 where the mode keeps no history.
+    [[nodiscard]] virtual SizeType history_state_size() const noexcept = 0;
+
+    /// Allocates the working buffers of an engine built with
+    /// defer_allocation (a no-op once allocated); the reported memory usage
+    /// is unchanged.
+    virtual void allocate() = 0;
+    /// Human-readable transform path chosen for this engine (never empty).
+    [[nodiscard]] virtual std::string selected_path() const = 0;
+
+protected:
+    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+    /// Class name in error messages.
+    [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+    /// throw_no_device_memory() for name() + `call`.
+    [[noreturn]] void no_device_memory(std::string_view call) const;
+};
 
 // ---------------------------------------------------------------------------
 // FDMT
@@ -139,9 +322,6 @@ struct FDMTEngineConfig {
     /// Private (GPU): largest top-level ring in bytes (0: from the budget).
     /// try_make_fdmt_gpu() lowers it when the larger ring does not fit.
     SizeType max_top_ring_bytes{0};
-    /// Private (CPU, tests): leaf level of a skewed engine when path ==
-    /// kSkewed with an explicit chunk (0: automatic / fastest fitting leaf).
-    SizeType skew_leaf{0};
     /// Private (GPU): the engine only runs execute_search() (FDMTBoxcar),
     /// which never writes a full-block root plane, so the root output is
     /// exempt from the 32-bit extent check; root-writing calls then throw.
@@ -158,121 +338,33 @@ struct FDMTEngineConfig {
     bool stateless_scorer{false};
 };
 
-class FDMTEngine : public BeamStateEngine {
+class FDMTEngine : public TreeEngine {
 public:
-    FDMTEngine()                             = default;
-    ~FDMTEngine() override                   = default;
-    FDMTEngine(const FDMTEngine&)            = delete;
-    FDMTEngine& operator=(const FDMTEngine&) = delete;
-    FDMTEngine(FDMTEngine&&)                 = delete;
-    FDMTEngine& operator=(FDMTEngine&&)      = delete;
+    using TreeEngine::execute;
 
-    // Search consumes chunks without allocating a root output plane.
-    virtual void execute_search(std::span<const float> /*unused*/,
-                                FDMTSearchSink& /*unused*/) {
-        throw_no_device_memory("FDMT search host execution", backend());
-    }
-    virtual void execute_search(DeviceSpan<const float> /*unused*/,
-                                FDMTSearchSink& /*unused*/,
-                                Stream /*unused*/) {
-        throw_no_device_memory("FDMT search device execution", backend());
-    }
-
-    virtual void execute_search(std::span<const uint8_t> /*unused*/,
-                                SizeType /*unused*/,
-                                FDMTSearchSink& /*unused*/) {
-        throw_no_device_memory("FDMT packed search host execution", backend());
-    }
-    virtual void execute_search(DeviceSpan<const uint8_t> /*unused*/,
-                                SizeType /*unused*/,
-                                FDMTSearchSink& /*unused*/,
-                                Stream /*unused*/) {
-        throw_no_device_memory("FDMT packed search device execution",
-                               backend());
-    }
-    /// Device search only: level-0 rows (beam * nchans + channel) whose
-    /// byte in `keep` is 0 read as zero in later execute_search() calls
-    /// (device input, and host input staged per chunk); nullptr reads
-    /// every row. The bytes are read by the
-    /// queued kernels, so they must stay valid until those complete.
+    /// Level-0 rows (beam * nchans + channel) whose `keep` byte is 0 read as
+    /// zero in later execute_search() calls, and packed rows whose byte is 2
+    /// read as the code `fill` (FDMTInputPacked); nullptr reads every row. On
+    /// a GPU the bytes must stay valid until the queued kernels finish.
     /// Returns false (and ignores `keep`) where unsupported.
-    /// `fill`: the code packed rows flagged 2 read (FDMTInputPacked).
     virtual bool set_search_keep(const uint8_t* /*keep*/, float /*fill*/) {
         return false;
     }
-    /// Host search of one all-zero input block of the search bit depth
-    /// (FDMTBoxcar::drain() padding) without reading or staging one, where
-    /// search_zero_supported(); the result equals execute_search() on such a
-    /// block.
-    [[nodiscard]] virtual bool search_zero_supported() const noexcept {
-        return false;
-    }
-    virtual void execute_search_zero(FDMTSearchSink& /*unused*/) {
-        throw std::logic_error("FDMT search: no zero-block search here");
-    }
-    /// Short final block (FDMT::execute_tail, FDMTBoxcar::drain(tail, n_tail)):
-    /// valid samples per channel row of the next block (SIZE_MAX: all nsamps).
-    virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
 
-    // Host memory: every backend.
-    virtual void execute(std::span<const float> waterfall,
-                         std::span<float> dmt)                           = 0;
     virtual void execute(std::span<const uint8_t> waterfall_packed,
                          SizeType nbits,
-                         std::span<float> dmt)                           = 0;
-    virtual void reset(std::span<const float> waterfall,
-                       std::span<float> dmt)                             = 0;
-    virtual void reset(std::span<const uint8_t> waterfall_packed,
-                       SizeType nbits,
-                       std::span<float> dmt)                             = 0;
-    [[nodiscard]] virtual std::span<const float> view_level_data() const = 0;
-    [[nodiscard]] virtual algorithms::FDMTSubbandView
-    view_subband(SizeType subband_idx) const              = 0;
-    virtual void save_history(std::span<float> out) const = 0;
-    virtual void load_history(std::span<const float> in)  = 0;
-
-    // Device memory: GPU backends.
-    virtual void execute(DeviceSpan<const float> waterfall,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void execute(DeviceSpan<const uint8_t> waterfall_packed,
-                         SizeType nbits,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void reset(DeviceSpan<const float> waterfall,
-                       DeviceSpan<float> dmt,
-                       Stream stream);
-    virtual void reset(DeviceSpan<const uint8_t> waterfall_packed,
-                       SizeType nbits,
-                       DeviceSpan<float> dmt,
-                       Stream stream);
-    [[nodiscard]] virtual DeviceSpan<const float>
-    view_level_data_device() const;
-    [[nodiscard]] virtual algorithms::FDMTSubbandDeviceView
-    view_subband_device(SizeType subband_idx) const;
-    virtual void save_history(DeviceSpan<float> out, Stream stream) const;
-    virtual void load_history(DeviceSpan<const float> in, Stream stream);
-
-    // Stepper. `stream` is always empty on the CPU (the facade checks).
-    virtual void advance(SizeType levels, Stream stream)                    = 0;
-    virtual void advance_until_remaining(SizeType remaining, Stream stream) = 0;
-    virtual void finalize(Stream stream)                                    = 0;
-    [[nodiscard]] virtual SizeType current_level() const noexcept           = 0;
-    [[nodiscard]] virtual SizeType num_subbands() const                     = 0;
-    [[nodiscard]] virtual bool is_finished() const noexcept                 = 0;
-
-    virtual void reset_search_history(Stream /*unused*/) { reset_history(); }
-    virtual void reset_history() noexcept                              = 0;
-    [[nodiscard]] virtual SizeType history_state_size() const noexcept = 0;
+                         std::span<float> dmt) = 0;
+    virtual void execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
+                         SizeType /*nbits*/,
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        no_device_memory("::execute");
+    }
 
     [[nodiscard]] virtual SizeType get_fuse_levels() const noexcept  = 0;
     [[nodiscard]] virtual SizeType get_chunk_nsamps() const noexcept = 0;
     [[nodiscard]] virtual algorithms::FDMTMemoryUsage
-    get_memory_usage() const noexcept = 0;
-    /// Allocates the working buffers of an engine built with
-    /// FDMTEngineConfig::defer_allocation (a no-op once allocated). The
-    /// allocation equals get_memory_usage(), checked here.
-    virtual void allocate()                           = 0;
+    get_memory_usage() const noexcept                 = 0;
     [[nodiscard]] virtual std::string summary() const = 0;
     /// The transform path this engine built.
     [[nodiscard]] virtual FDMTPath path() const noexcept = 0;
@@ -280,9 +372,8 @@ public:
     /// (GPU direct levels and direct top), e.g. "direct levels 0-3, direct
     /// top 5 -> 9"; empty otherwise.
     [[nodiscard]] virtual std::string search_path() const { return {}; }
-    /// Human-readable transform path chosen for this engine (never empty:
-    /// "tree", "fused 0-F", "direct levels ...", or "skewed ...").
-    [[nodiscard]] virtual std::string selected_path() const {
+    /// "tree", "fused 0-F", "direct levels ...", or "skewed ...".
+    [[nodiscard]] std::string selected_path() const override {
         auto p = search_path();
         if (!p.empty()) {
             return p;
@@ -304,7 +395,9 @@ public:
     }
 
 protected:
-    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+    [[nodiscard]] std::string_view name() const noexcept final {
+        return "FDMT";
+    }
 };
 
 /// Outcome of building an FDMT engine within cfg.max_memory_bytes.
@@ -327,6 +420,11 @@ std::unique_ptr<FDMTEngine> make_fdmt_cpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
 std::unique_ptr<FDMTEngine> make_fdmt_gpu(const plans::FDMTPlan& plan,
                                           const FDMTEngineConfig& cfg);
+/// try_make_fdmt_cpu() or _gpu() per cfg.exec; `who` names the caller when the
+/// backend is not built in.
+FDMTEngineAttempt try_make_fdmt(std::string_view who,
+                                const plans::FDMTPlan& plan,
+                                const FDMTEngineConfig& cfg);
 /// GPU: the automatic chunk whose two state halves fit the fixed 96 MiB cache
 /// target (fdmt_cache_chunk()) for this plan and config; 0 when none fits.
 SizeType fdmt_gpu_cache_chunk(const plans::FDMTPlan& plan,
@@ -350,13 +448,6 @@ struct DDMTEngineConfig {
 
 class DDMTEngine : public BeamStateEngine {
 public:
-    DDMTEngine()                             = default;
-    ~DDMTEngine() override                   = default;
-    DDMTEngine(const DDMTEngine&)            = delete;
-    DDMTEngine& operator=(const DDMTEngine&) = delete;
-    DDMTEngine(DDMTEngine&&)                 = delete;
-    DDMTEngine& operator=(DDMTEngine&&)      = delete;
-
     // Host memory: every backend.
     virtual void execute(std::span<const float> waterfall,
                          std::span<float> dmt)              = 0;
@@ -372,21 +463,40 @@ public:
     virtual void load_history(std::span<const uint8_t> in)  = 0;
 
     // Device memory: GPU backends.
-    virtual void execute(DeviceSpan<const float> waterfall,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void execute(DeviceSpan<const uint8_t> waterfall_packed,
-                         SizeType nsamps,
-                         DeviceSpan<int32_t> dmt,
-                         Stream stream);
-    virtual void execute_time_major(DeviceSpan<const uint8_t> filterbank_packed,
-                                    SizeType nsamps,
-                                    DeviceSpan<int32_t> dmt,
-                                    Stream stream);
-    virtual void save_history(DeviceSpan<float> out, Stream stream) const;
-    virtual void save_history(DeviceSpan<uint8_t> out, Stream stream) const;
-    virtual void load_history(DeviceSpan<const float> in, Stream stream);
-    virtual void load_history(DeviceSpan<const uint8_t> in, Stream stream);
+    virtual void execute(DeviceSpan<const float> /*waterfall*/,
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("DDMT::execute", backend());
+    }
+    virtual void execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
+                         SizeType /*nsamps*/,
+                         DeviceSpan<int32_t> /*dmt*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("DDMT::execute", backend());
+    }
+    virtual void
+    execute_time_major(DeviceSpan<const uint8_t> /*filterbank_packed*/,
+                       SizeType /*nsamps*/,
+                       DeviceSpan<int32_t> /*dmt*/,
+                       Stream /*stream*/) {
+        throw_no_device_memory("DDMT::execute_time_major", backend());
+    }
+    virtual void save_history(DeviceSpan<float> /*out*/,
+                              Stream /*stream*/) const {
+        throw_no_device_memory("DDMT::save_history", backend());
+    }
+    virtual void save_history(DeviceSpan<uint8_t> /*out*/,
+                              Stream /*stream*/) const {
+        throw_no_device_memory("DDMT::save_history", backend());
+    }
+    virtual void load_history(DeviceSpan<const float> /*in*/,
+                              Stream /*stream*/) {
+        throw_no_device_memory("DDMT::load_history", backend());
+    }
+    virtual void load_history(DeviceSpan<const uint8_t> /*in*/,
+                              Stream /*stream*/) {
+        throw_no_device_memory("DDMT::load_history", backend());
+    }
 
     [[nodiscard]] virtual SizeType
     get_output_nsamps(SizeType input_nsamps) const noexcept            = 0;
@@ -431,13 +541,6 @@ struct DDMTFFTEngineConfig {
 
 class DDMTFFTEngine : public BeamStateEngine {
 public:
-    DDMTFFTEngine()                                = default;
-    ~DDMTFFTEngine() override                      = default;
-    DDMTFFTEngine(const DDMTFFTEngine&)            = delete;
-    DDMTFFTEngine& operator=(const DDMTFFTEngine&) = delete;
-    DDMTFFTEngine(DDMTFFTEngine&&)                 = delete;
-    DDMTFFTEngine& operator=(DDMTFFTEngine&&)      = delete;
-
     // Host memory: every backend.
     virtual void execute(std::span<const float> waterfall,
                          std::span<float> dmt)            = 0;
@@ -451,19 +554,32 @@ public:
     virtual void load_history(std::span<const float> in)  = 0;
 
     // Device memory: GPU backends.
-    virtual void execute(DeviceSpan<const float> waterfall,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void execute(DeviceSpan<const uint8_t> waterfall_packed,
-                         SizeType nsamps,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void execute_time_major(DeviceSpan<const uint8_t> filterbank_packed,
-                                    SizeType nsamps,
-                                    DeviceSpan<float> dmt,
-                                    Stream stream);
-    virtual void save_history(DeviceSpan<float> out, Stream stream) const;
-    virtual void load_history(DeviceSpan<const float> in, Stream stream);
+    virtual void execute(DeviceSpan<const float> /*waterfall*/,
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("DDMTFFT::execute", backend());
+    }
+    virtual void execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
+                         SizeType /*nsamps*/,
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("DDMTFFT::execute", backend());
+    }
+    virtual void
+    execute_time_major(DeviceSpan<const uint8_t> /*filterbank_packed*/,
+                       SizeType /*nsamps*/,
+                       DeviceSpan<float> /*dmt*/,
+                       Stream /*stream*/) {
+        throw_no_device_memory("DDMTFFT::execute_time_major", backend());
+    }
+    virtual void save_history(DeviceSpan<float> /*out*/,
+                              Stream /*stream*/) const {
+        throw_no_device_memory("DDMTFFT::save_history", backend());
+    }
+    virtual void load_history(DeviceSpan<const float> /*in*/,
+                              Stream /*stream*/) {
+        throw_no_device_memory("DDMTFFT::load_history", backend());
+    }
 
     [[nodiscard]] virtual SizeType
     get_output_nsamps(SizeType input_nsamps) const noexcept            = 0;
@@ -540,42 +656,10 @@ struct FDMTFFTEngineConfig {
     bool defer_allocation{false};
 };
 
-class FDMTFFTEngine : public BeamStateEngine {
+class FDMTFFTEngine : public TreeEngine {
 public:
-    FDMTFFTEngine()                                = default;
-    ~FDMTFFTEngine() override                      = default;
-    FDMTFFTEngine(const FDMTFFTEngine&)            = delete;
-    FDMTFFTEngine& operator=(const FDMTFFTEngine&) = delete;
-    FDMTFFTEngine(FDMTFFTEngine&&)                 = delete;
-    FDMTFFTEngine& operator=(FDMTFFTEngine&&)      = delete;
+    using TreeEngine::execute;
 
-    // Valid-mode search: each overlap-save segment hands its DM rows to
-    // `sink` (level niters, materialized) instead of writing a DM-time plane.
-    // Rows are in input-stream sample coordinates: output sample o of a
-    // block is stream sample block_start - latency + o, and the first
-    // `latency` output samples of a stream (before sample 0) are dropped.
-    virtual void execute_search(std::span<const float> /*unused*/,
-                                FDMTSearchSink& /*unused*/) {
-        throw_no_device_memory("FDMTFFT search host execution", backend());
-    }
-    virtual void execute_search(DeviceSpan<const float> /*unused*/,
-                                FDMTSearchSink& /*unused*/,
-                                Stream /*unused*/) {
-        throw_no_device_memory("FDMTFFT search device execution", backend());
-    }
-    virtual void execute_search(std::span<const uint8_t> /*unused*/,
-                                SizeType /*nbits*/,
-                                FDMTSearchSink& /*unused*/) {
-        throw_no_device_memory("FDMTFFT packed search host execution",
-                               backend());
-    }
-    virtual void execute_search(DeviceSpan<const uint8_t> /*unused*/,
-                                SizeType /*nbits*/,
-                                FDMTSearchSink& /*unused*/,
-                                Stream /*unused*/) {
-        throw_no_device_memory("FDMTFFT packed search device execution",
-                               backend());
-    }
     [[nodiscard]] virtual bool stages_host_input() const noexcept {
         return false;
     }
@@ -583,97 +667,40 @@ public:
         return 0;
     }
     [[nodiscard]] virtual SizeType search_nbits() const noexcept { return 32; }
-    /// Clears the overlap history and restarts the search stream at 0.
-    virtual void reset_search_history(Stream /*unused*/) { reset_history(); }
     /// Engine-owned buffers (output: the caller's DM-time plane).
-    [[nodiscard]] virtual FDMTMemoryUsage memory_usage() const noexcept {
-        return {};
-    }
-    /// Allocates what a construction with defer_allocation sized;
-    /// memory_usage() is unchanged. A no-op once allocated.
-    virtual void allocate() = 0;
+    [[nodiscard]] virtual FDMTMemoryUsage memory_usage() const noexcept = 0;
     /// Output samples per overlap-save segment (the search chunk).
-    [[nodiscard]] virtual SizeType segment_nsamps() const noexcept { return 0; }
-    /// Human-readable transform path selected for this engine.
-    [[nodiscard]] virtual std::string selected_path() const = 0;
-    /// True when execute_search_zero() can search an all-zero block without
-    /// allocating or copying a full block of zeros.
-    [[nodiscard]] virtual bool search_zero_supported() const noexcept {
-        return false;
-    }
-    /// Host search of one all-zero block (used by FDMTFFTBoxcar::drain()).
-    virtual void execute_search_zero(FDMTSearchSink& /*unused*/) {
-        throw std::logic_error("FDMTFFT: zero-block search not supported");
-    }
-    /// Input samples per channel row that are data (FDMTFFT::execute_tail()):
-    /// later samples of a block read as zero, in the transform and in the
-    /// history it keeps. SIZE_MAX (the default) reads whole blocks.
-    virtual void set_valid_nsamps(SizeType n_valid) noexcept = 0;
+    [[nodiscard]] virtual SizeType segment_nsamps() const noexcept = 0;
 
-    // Host memory: every backend. Packed input is (nbeams, nchans,
-    // row bytes) at `nbits` (LSB first), or with `time_major` (nbeams,
-    // nsamps, sample bytes), as FDMT's and DDMT's packed layouts.
-    virtual void execute(std::span<const float> waterfall,
-                         std::span<float> dmt)                           = 0;
+    // Packed input is (nbeams, nchans, row bytes) at `nbits` (LSB first), or
+    // with `time_major` (nbeams, nsamps, sample bytes), as FDMT's and DDMT's
+    // packed layouts.
     virtual void execute(std::span<const uint8_t> packed,
                          SizeType nbits,
                          bool time_major,
-                         std::span<float> dmt)                           = 0;
-    virtual void reset(std::span<const float> waterfall,
-                       std::span<float> dmt)                             = 0;
-    virtual void reset(std::span<const uint8_t> packed,
-                       SizeType nbits,
-                       std::span<float> dmt)                             = 0;
-    [[nodiscard]] virtual std::span<const float> view_level_data() const = 0;
-    [[nodiscard]] virtual algorithms::FDMTSubbandView
-    view_subband(SizeType subband_idx) const = 0;
-
-    // Device memory: GPU backends.
-    virtual void execute(DeviceSpan<const float> waterfall,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void execute(DeviceSpan<const uint8_t> packed,
-                         SizeType nbits,
+                         std::span<float> dmt) = 0;
+    virtual void execute(DeviceSpan<const uint8_t> /*packed*/,
+                         SizeType /*nbits*/,
                          bool time_major,
-                         DeviceSpan<float> dmt,
-                         Stream stream);
-    virtual void reset(DeviceSpan<const float> waterfall,
-                       DeviceSpan<float> dmt,
-                       Stream stream);
-    virtual void reset(DeviceSpan<const uint8_t> packed,
-                       SizeType nbits,
-                       DeviceSpan<float> dmt,
-                       Stream stream);
-    [[nodiscard]] virtual DeviceSpan<const float>
-    view_level_data_device() const;
-    [[nodiscard]] virtual algorithms::FDMTSubbandDeviceView
-    view_subband_device(SizeType subband_idx) const;
-
-    // Stepper. `stream` is always empty on the CPU (the facade checks).
-    virtual void advance(SizeType levels, Stream stream)                    = 0;
-    virtual void advance_until_remaining(SizeType remaining, Stream stream) = 0;
-    virtual void finalize(Stream stream)                                    = 0;
-    [[nodiscard]] virtual SizeType current_level() const noexcept           = 0;
-    [[nodiscard]] virtual SizeType num_subbands() const                     = 0;
-    [[nodiscard]] virtual bool is_finished() const noexcept                 = 0;
-
-    virtual void reset_history() noexcept = 0;
-    // Valid-mode overlap history, [beam][chan][overlap] on every backend
-    // (empty in the other modes).
-    [[nodiscard]] virtual SizeType history_state_size() const noexcept = 0;
-    virtual void save_history(std::span<float> out) const              = 0;
-    virtual void load_history(std::span<const float> in)               = 0;
-    virtual void save_history(DeviceSpan<float> out, Stream stream) const;
-    virtual void load_history(DeviceSpan<const float> in, Stream stream);
+                         DeviceSpan<float> /*dmt*/,
+                         Stream /*stream*/) {
+        no_device_memory(time_major ? "::execute_time_major" : "::execute");
+    }
 
 protected:
-    [[nodiscard]] virtual Backend backend() const noexcept = 0;
+    [[nodiscard]] std::string_view name() const noexcept final {
+        return "FDMTFFT";
+    }
 };
 
 std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_cpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
 std::unique_ptr<FDMTFFTEngine>
 make_fdmt_fft_gpu(const plans::FDMTPlan& plan, const FDMTFFTEngineConfig& cfg);
+/// The engine of cfg.exec's backend (`who` as in try_make_fdmt()).
+std::unique_ptr<FDMTFFTEngine> make_fdmt_fft(std::string_view who,
+                                             const plans::FDMTPlan& plan,
+                                             const FDMTFFTEngineConfig& cfg);
 
 // ---------------------------------------------------------------------------
 // CohFDMT
@@ -723,11 +750,13 @@ public:
                          std::span<const SizeType> valid) = 0;
 
     // Device memory: GPU backends.
-    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
-                         DeviceSpan<float> dmt,
-                         const CohFDMTMask& mask,
-                         std::span<const SizeType> valid,
-                         Stream stream);
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+                         DeviceSpan<float> /*dmt*/,
+                         const CohFDMTMask& /*mask*/,
+                         std::span<const SizeType> /*valid*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("CohFDMT::execute", backend());
+    }
 
     // Step by step (CohFDMTBoxcar), host memory: prepare() runs one
     // block's front end (the execute() arguments without the output), then
@@ -744,12 +773,16 @@ public:
     [[nodiscard]] virtual std::span<const float> trial(SizeType k);
     // Device memory (GPU backends): prepare() of device groups on `stream`,
     // and trial k's fine output on the device, ordered on `stream`.
-    virtual void prepare(std::span<const DeviceSpan<const uint8_t>> groups,
-                         const CohFDMTMask& mask,
-                         std::span<const SizeType> valid,
-                         Stream stream);
-    [[nodiscard]] virtual DeviceSpan<const float> trial_device(SizeType k,
-                                                               Stream stream);
+    virtual void prepare(std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+                         const CohFDMTMask& /*mask*/,
+                         std::span<const SizeType> /*valid*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("CohFDMT::prepare", backend());
+    }
+    [[nodiscard]] virtual DeviceSpan<const float>
+    trial_device(SizeType /*k*/, Stream /*stream*/) {
+        throw_no_device_memory("CohFDMT::trial_device", backend());
+    }
     // With CohFDMTEngineConfig::stepwise: where a trial's rows start in its
     // output (r * get_fdmt_nsamps() + get_row_offsets()[r]) and their lags
     // (all 0), as FDMTSearchInput::row_offset and row_lag: host arrays on
@@ -810,9 +843,11 @@ public:
                          std::span<float> out) = 0;
 
     // Device memory: GPU backends.
-    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
-                         DeviceSpan<float> out,
-                         Stream stream);
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+                         DeviceSpan<float> /*out*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("BasebandFilterbank::execute", backend());
+    }
 
     [[nodiscard]] virtual BasebandFilterbankMemoryUsage
     memory_usage() const noexcept = 0;
@@ -856,9 +891,11 @@ public:
                          std::span<ComplexType> out) = 0;
 
     // Device memory: GPU backends.
-    virtual void execute(std::span<const DeviceSpan<const uint8_t>> groups,
-                         DeviceSpan<ComplexType> out,
-                         Stream stream);
+    virtual void execute(std::span<const DeviceSpan<const uint8_t>> /*groups*/,
+                         DeviceSpan<ComplexType> /*out*/,
+                         Stream /*stream*/) {
+        throw_no_device_memory("BasebandDechirp::execute", backend());
+    }
 
     [[nodiscard]] virtual BasebandDechirpMemoryUsage
     memory_usage() const noexcept = 0;

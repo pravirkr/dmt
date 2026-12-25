@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <span>
@@ -187,99 +188,22 @@ void FDMTBoxcarCpuEngine::allocate(SizeType /*extra_budgeted*/) {
     m_allocated = true;
 }
 
-CandidateResultView
-FDMTBoxcarCpuEngine::execute(std::span<const float> waterfall) {
-    if (m_config.input_nbits != 32 ||
-        waterfall.size() !=
-            m_beams * m_plan.get_nchans() * m_plan.get_nsamps()) {
-        throw std::invalid_argument("FDMTBoxcar: wrong waterfall size");
-    }
-    if (m_position > UINT64_MAX - m_plan.get_nsamps()) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
-    m_noise_ring.commit(m_position, m_kill_runs);
-    begin_result(m_plan.get_nsamps());
-    if (m_rows_kept) {
-        const auto& runs = m_noise_ring.enabled()
-                               ? m_noise_ring.current_kill_runs()
-                               : m_kill_runs;
-        set_keep(runs, /*call_fill=*/false);
-        m_driver->search(waterfall, *this);
-    } else {
-        m_driver->search(masked(waterfall, m_masked), *this);
-    }
-    m_noise_ring.finish_commit();
-    m_position += m_plan.get_nsamps();
-    update_open_begin();
-    finish_result();
-    return view();
-}
-
-CandidateDeviceResultView
-FDMTBoxcarCpuEngine::execute(DeviceSpan<const float> /*unused*/,
-                             Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
-}
-
-CandidateResultView
-FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
-    const bool packed_float = m_driver->packed_float_search();
-    const SizeType nbits =
-        packed_float ? m_driver->search_nbits() : m_config.input_nbits;
-    if (nbits == 32 ||
-        waterfall.size() !=
-            m_beams * m_plan.get_nchans() *
-                bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits)) {
-        throw std::invalid_argument(
-            "FDMTBoxcar: packed input size or bit depth mismatch");
-    }
-    if (m_position > UINT64_MAX - m_plan.get_nsamps()) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
-    m_noise_ring.commit(m_position, m_kill_runs);
-    begin_result(m_plan.get_nsamps());
-    if (packed_float) {
-        m_driver->search(waterfall, nbits, *this);
-    } else if (m_rows_kept) {
-        const auto& runs = m_noise_ring.enabled()
-                               ? m_noise_ring.current_kill_runs()
-                               : m_kill_runs;
-        set_keep(runs, /*call_fill=*/m_noise_ring.enabled());
-        m_driver->search(waterfall, nbits, *this);
-    } else {
-        m_driver->search(masked(waterfall, m_masked_packed), nbits, *this);
-    }
-    m_noise_ring.finish_commit();
-    m_position += m_plan.get_nsamps();
-    update_open_begin();
-    finish_result();
-    return view();
-}
-
-CandidateDeviceResultView
-FDMTBoxcarCpuEngine::execute(DeviceSpan<const uint8_t> /*unused*/,
-                             Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
-}
-
-CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
-                                                        SizeType n,
-                                                        bool flush_end,
-                                                        uint64_t emit_from) {
-    if (n > m_plan.get_nsamps()) {
-        throw std::invalid_argument(
-            "FDMTBoxcar: driven block longer than the plan's nsamps");
-    }
-    if (first_sample > UINT64_MAX - n) {
+template <typename Search>
+CandidateResultView FDMTBoxcarCpuEngine::run_search(uint64_t first,
+                                                    SizeType n,
+                                                    const Search& search,
+                                                    bool flush_end,
+                                                    uint64_t emit_from) {
+    if (first > UINT64_MAX - n) {
         throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
     }
     const uint64_t position = m_position;
-    m_position              = first_sample;
+    m_position              = first;
     try {
         m_noise_ring.commit(m_position, m_kill_runs);
         begin_result(n);
         m_emit_from = emit_from;
-        m_driver->search_driven(*this, {});
+        search();
         if (flush_end &&
             m_config.peak_mode != PeakFindingMode::kAllAboveThreshold) {
             flush_open_peaks();
@@ -302,6 +226,78 @@ CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
     return view();
 }
 
+CandidateResultView
+FDMTBoxcarCpuEngine::execute(std::span<const float> waterfall) {
+    if (m_config.input_nbits != 32 ||
+        waterfall.size() !=
+            m_beams * m_plan.get_nchans() * m_plan.get_nsamps()) {
+        throw std::invalid_argument("FDMTBoxcar: wrong waterfall size");
+    }
+    return run_search(m_position, m_plan.get_nsamps(), [&] {
+        if (m_rows_kept) {
+            const auto& runs = m_noise_ring.enabled()
+                                   ? m_noise_ring.current_kill_runs()
+                                   : m_kill_runs;
+            set_keep(runs, /*call_fill=*/false);
+            m_driver->search(waterfall, *this);
+        } else {
+            m_driver->search(masked(waterfall, m_masked), *this);
+        }
+    });
+}
+
+CandidateDeviceResultView
+FDMTBoxcarCpuEngine::execute(DeviceSpan<const float> /*unused*/,
+                             Stream /*unused*/) {
+    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
+}
+
+CandidateResultView
+FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
+    const bool packed_float = m_driver->packed_float_search();
+    const SizeType nbits =
+        packed_float ? m_driver->search_nbits() : m_config.input_nbits;
+    if (nbits == 32 ||
+        waterfall.size() !=
+            m_beams * m_plan.get_nchans() *
+                bit_pack_utils::packed_row_bytes(m_plan.get_nsamps(), nbits)) {
+        throw std::invalid_argument(
+            "FDMTBoxcar: packed input size or bit depth mismatch");
+    }
+    return run_search(m_position, m_plan.get_nsamps(), [&] {
+        if (packed_float) {
+            m_driver->search(waterfall, nbits, *this);
+        } else if (m_rows_kept) {
+            const auto& runs = m_noise_ring.enabled()
+                                   ? m_noise_ring.current_kill_runs()
+                                   : m_kill_runs;
+            set_keep(runs, /*call_fill=*/m_noise_ring.enabled());
+            m_driver->search(waterfall, nbits, *this);
+        } else {
+            m_driver->search(masked(waterfall, m_masked_packed), nbits, *this);
+        }
+    });
+}
+
+CandidateDeviceResultView
+FDMTBoxcarCpuEngine::execute(DeviceSpan<const uint8_t> /*unused*/,
+                             Stream /*unused*/) {
+    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
+}
+
+CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
+                                                        SizeType n,
+                                                        bool flush_end,
+                                                        uint64_t emit_from) {
+    if (n > m_plan.get_nsamps()) {
+        throw std::invalid_argument(
+            "FDMTBoxcar: driven block longer than the plan's nsamps");
+    }
+    return run_search(
+        first_sample, n, [&] { m_driver->search_driven(*this, {}); }, flush_end,
+        emit_from);
+}
+
 CandidateDeviceResultView
 FDMTBoxcarCpuEngine::execute_driven(uint64_t /*unused*/,
                                     SizeType /*unused*/,
@@ -316,19 +312,10 @@ bool FDMTBoxcarCpuEngine::zero_blocks() const noexcept {
 }
 
 CandidateResultView FDMTBoxcarCpuEngine::execute_zero() {
-    if (m_position > UINT64_MAX - m_plan.get_nsamps()) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
     // As execute() on a zero block: killed rows of zeros are zeros, so the
     // staging copy is skipped; the noise ring repeats the last tables.
-    m_noise_ring.commit(m_position, m_kill_runs);
-    begin_result(m_plan.get_nsamps());
-    m_driver->search_zero(*this);
-    m_noise_ring.finish_commit();
-    m_position += m_plan.get_nsamps();
-    update_open_begin();
-    finish_result();
-    return view();
+    return run_search(m_position, m_plan.get_nsamps(),
+                      [&] { m_driver->search_zero(*this); });
 }
 
 CandidateDeviceResultView FDMTBoxcarCpuEngine::flush_device(Stream /*unused*/) {
@@ -719,42 +706,12 @@ void FDMTBoxcarCpuEngine::consume(SizeType level,
         if (!stop_row_input(row_in)) {
             return; // drain(): past the end of the stream
         }
-        const FDMTSearchInput* in = &row_in;
-        if (m_config.input_nbits == 32) {
-            score<float, float>(m_planes[p], row_idx, d, beam, *in);
-        } else if (m_noise_ring.enabled()) {
-            if (m_carry32) {
-                score<uint64_t, uint32_t, true>(m_planes[p], row_idx, d, beam,
-                                                *in);
-            } else {
-                score<uint64_t, uint64_t, true>(m_planes[p], row_idx, d, beam,
-                                                *in);
-            }
-        } else if (m_carry32) {
-            score<uint64_t, uint32_t>(m_planes[p], row_idx, d, beam, *in);
-        } else {
-            score<uint64_t, uint64_t>(m_planes[p], row_idx, d, beam, *in);
-        }
+        with_row_types([&]<typename T, typename C, bool Noise>() {
+            score<T, C, Noise>(m_planes[p], row_idx, d, beam, row_in);
+        });
     };
-    const SizeType ntasks = beams * nrows;
-    if (input.scratch_slot >= 0) {
-        for (SizeType t = 0; t < ntasks; ++t) {
-            task(t);
-        }
-        return;
-    }
-    const bool one_plane = m_row_plane[row_lo] == m_row_plane[row_hi - 1];
-    if (one_plane) {
-#pragma omp parallel for num_threads(m_threads) schedule(static)
-        for (SizeType t = 0; t < ntasks; ++t) {
-            task(t);
-        }
-    } else {
-#pragma omp parallel for num_threads(m_threads) schedule(dynamic, 4)
-        for (SizeType t = 0; t < ntasks; ++t) {
-            task(t);
-        }
-    }
+    run_row_tasks(beams * nrows, row_lo, row_hi, input.scratch_slot >= 0,
+                  /*chunk=*/4, task);
 }
 
 FDMTBoxcarMemoryUsage FDMTBoxcarCpuEngine::memory_usage() const noexcept {

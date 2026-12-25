@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -197,10 +198,6 @@ SizeType FDMTCpuEngine::beam_state_bytes() const noexcept {
     return l0_bytes + tree_bytes;
 }
 
-detail::BeamScalars FDMTCpuEngine::default_beam_scalars() const noexcept {
-    return {};
-}
-
 uint64_t FDMTCpuEngine::beam_state_layout_hash() const noexcept {
     detail::BeamLayoutHasher h;
     h.mix_u64(m_skew ? 1ULL : 0ULL);
@@ -235,28 +232,18 @@ void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
 
 std::span<std::byte> FDMTCpuEngine::tree_ring_bytes() noexcept {
     if (m_search_nbits == 32) {
-        return {reinterpret_cast<std::byte*>(m_tree_history.data()),
-                m_tree_history.size() * sizeof(float)};
+        return std::as_writable_bytes(std::span(m_tree_history));
     }
-    if (m_search_u32) {
-        return {reinterpret_cast<std::byte*>(m_integer32_history.data()),
-                m_integer32_history.size() * sizeof(uint32_t)};
-    }
-    return {reinterpret_cast<std::byte*>(m_integer_history.data()),
-            m_integer_history.size() * sizeof(uint64_t)};
+    return m_search_u32 ? std::as_writable_bytes(std::span(m_integer32_history))
+                        : std::as_writable_bytes(std::span(m_integer_history));
 }
 
 std::span<const std::byte> FDMTCpuEngine::tree_ring_bytes() const noexcept {
     if (m_search_nbits == 32) {
-        return {reinterpret_cast<const std::byte*>(m_tree_history.data()),
-                m_tree_history.size() * sizeof(float)};
+        return std::as_bytes(std::span(m_tree_history));
     }
-    if (m_search_u32) {
-        return {reinterpret_cast<const std::byte*>(m_integer32_history.data()),
-                m_integer32_history.size() * sizeof(uint32_t)};
-    }
-    return {reinterpret_cast<const std::byte*>(m_integer_history.data()),
-            m_integer_history.size() * sizeof(uint64_t)};
+    return m_search_u32 ? std::as_bytes(std::span(m_integer32_history))
+                        : std::as_bytes(std::span(m_integer_history));
 }
 
 void FDMTCpuEngine::import_beam_state(const void* src,
@@ -353,7 +340,9 @@ void FDMTCpuEngine::start_stepper(const FDMTInput& input,
         }
     }
     start_chunk(input, types, dmt, 0, m_plan.get_nsamps(), m_nbeams);
-    initialise();
+    for (SizeType b = 0; b < m_nbeams; ++b) {
+        initialise_beam(b, b, 0, m_nthreads);
+    }
     m_current_level  = 0;
     m_is_initialized = true;
 }

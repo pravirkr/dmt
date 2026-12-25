@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <numbers>
 #include <stdexcept>
 #include <string_view>
@@ -26,13 +25,8 @@ inline constexpr SizeType kFilterbankMinNv = 1;
 inline constexpr SizeType kFilterbankMaxNv = 4096;
 
 /// Validated geometry shared by the BasebandFilterbank facade and engines.
-struct BasebandFilterbankGeometry {
+struct BasebandFilterbankGeometry : utils::BasebandGroups {
     BasebandFilterbankConfig config;
-    std::vector<SizeType> groups;
-    std::vector<SizeType> group_offset; // input-order first subband of group g
-    std::vector<SizeType> sub_group;    // input-order subband m -> group index
-    std::vector<utils::BasebandStrides> strides;
-    std::vector<SizeType> input_bytes; // bytes per group
     float f_min{};
     float f_max{};
     double f_min_d{};
@@ -51,42 +45,12 @@ struct BasebandFilterbankGeometry {
     SizeType stride_nsamps{};
 };
 
-inline SizeType fb_checked_mul(SizeType a, SizeType b, std::string_view what) {
-    if (a != 0 && b > std::numeric_limits<SizeType>::max() / a) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: {} ({} x {}) overflows the index type", what,
-            a, b));
-    }
-    return a * b;
-}
+inline constexpr std::string_view kFilterbankName = "BasebandFilterbank";
 
 [[nodiscard]] inline BasebandFilterbankGeometry
 make_filterbank_geometry(const BasebandFilterbankConfig& config) {
-    const auto finite = [](double v) { return utils::is_finite_bits(v); };
-    if (config.nsub == 0) {
-        throw std::invalid_argument("BasebandFilterbank: nsub must be > 0");
-    }
-    if (!finite(config.bw_sub) || config.bw_sub <= 0.0F) {
-        throw std::invalid_argument("BasebandFilterbank: bw_sub must be > 0");
-    }
-    const double bw =
-        static_cast<double>(config.bw_sub) * static_cast<double>(config.nsub);
-    const double f_min = static_cast<double>(config.f_center) - (bw / 2.0);
-    const double f_max = static_cast<double>(config.f_center) + (bw / 2.0);
-    if (!finite(config.f_center) ||
-        f_min < static_cast<double>(std::numeric_limits<float>::min())) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: f_center={} MHz leaves the band below 0 MHz "
-            "(total bandwidth {} MHz)",
-            config.f_center, bw));
-    }
-    if (!finite(f_max) ||
-        f_max > static_cast<double>(std::numeric_limits<float>::max()) ||
-        !utils::is_finite_bits(static_cast<float>(f_max))) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: upper band edge ({} MHz) exceeds float range",
-            f_max));
-    }
+    const auto [f_min, f_max] = utils::checked_band(
+        kFilterbankName, config.f_center, config.bw_sub, config.nsub);
     if (config.n_v < kFilterbankMinNv || config.n_v > kFilterbankMaxNv) {
         throw std::invalid_argument(fmt::format(
             "BasebandFilterbank: n_v={} must be an integer in [{}, {}]",
@@ -100,35 +64,10 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
     utils::validate_baseband_format(config.format);
 
     BasebandFilterbankGeometry g;
-    g.config     = config;
-    g.groups     = config.subband_groups.empty()
-                       ? std::vector<SizeType>{config.nsub}
-                       : config.subband_groups;
-    SizeType sum = 0;
-    for (const SizeType cnt : g.groups) {
-        if (cnt == 0 || cnt > config.nsub - sum) {
-            throw std::invalid_argument(
-                "BasebandFilterbank: subband_groups must be positive and sum "
-                "to nsub");
-        }
-        for (SizeType s = 0; s < cnt; ++s) {
-            g.sub_group.push_back(g.group_offset.size());
-        }
-        g.group_offset.push_back(sum);
-        g.strides.push_back(
-            utils::baseband_strides(config.format, config.block_nsamps, cnt));
-        g.input_bytes.push_back(utils::baseband_block_bytes(
-            config.format, config.block_nsamps, cnt));
-        sum += cnt;
-    }
-    if (sum != config.nsub) {
-        throw std::invalid_argument(
-            "BasebandFilterbank: subband_groups must be positive and sum to "
-            "nsub");
-    }
-    // Check total input size does not overflow SizeType.
-    static_cast<void>(utils::baseband_block_bytes(
-        config.format, config.block_nsamps, config.nsub));
+    static_cast<utils::BasebandGroups&>(g) = utils::make_baseband_groups(
+        kFilterbankName, config.format, config.block_nsamps, config.nsub,
+        config.subband_groups);
+    g.config = config;
 
     g.f_min   = static_cast<float>(f_min);
     g.f_max   = static_cast<float>(f_max);
@@ -145,17 +84,17 @@ make_filterbank_geometry(const BasebandFilterbankConfig& config) {
             "(block_nsamps={}, n_v={})",
             config.tscrunch, g.nframes, config.block_nsamps, g.n_v));
     }
-    g.nout   = g.nframes / g.tscrunch;
-    g.nchans = fb_checked_mul(config.nsub, g.n_v, "nsub * n_v channels");
-    g.npol   = config.per_pol ? 2 : 1;
-    g.output_size =
-        fb_checked_mul(fb_checked_mul(g.npol, g.nout, "npol * output_nsamps"),
-                       g.nchans, "output size");
-    static_cast<void>(
-        fb_checked_mul(g.output_size, sizeof(float), "output bytes"));
+    g.nout         = g.nframes / g.tscrunch;
+    const auto mul = [](SizeType a, SizeType b, std::string_view what) {
+        return utils::checked_mul(kFilterbankName, a, b, what);
+    };
+    g.nchans      = mul(config.nsub, g.n_v, "nsub * n_v channels");
+    g.npol        = config.per_pol ? 2 : 1;
+    g.output_size = mul(mul(g.npol, g.nout, "npol * output_nsamps"), g.nchans,
+                        "output size");
+    static_cast<void>(mul(g.output_size, sizeof(float), "output bytes"));
     g.stride_nsamps =
-        fb_checked_mul(fb_checked_mul(g.nout, g.tscrunch, "frames used"), g.hop,
-                       "stride_nsamps");
+        mul(mul(g.nout, g.tscrunch, "frames used"), g.hop, "stride_nsamps");
     g.tsamp =
         static_cast<double>(g.tscrunch) * static_cast<double>(g.hop) * g.tbin;
     g.output_time_offset = 0.5 *
@@ -204,18 +143,7 @@ make_channel_window(SizeType n_v) {
 template <typename SpanT>
 inline void validate_filterbank_groups(const BasebandFilterbankGeometry& geom,
                                        std::span<const SpanT> groups) {
-    if (groups.size() != geom.groups.size()) {
-        throw std::invalid_argument(fmt::format(
-            "BasebandFilterbank: expected {} input group(s), got {}",
-            geom.groups.size(), groups.size()));
-    }
-    for (SizeType g = 0; g < groups.size(); ++g) {
-        if (groups[g].size() != geom.input_bytes[g]) {
-            throw std::invalid_argument(fmt::format(
-                "BasebandFilterbank: input group {} has {} bytes, expected {}",
-                g, groups[g].size(), geom.input_bytes[g]));
-        }
-    }
+    utils::validate_input_groups(kFilterbankName, geom.input_bytes, groups);
 }
 
 inline void validate_filterbank_output(const BasebandFilterbankGeometry& geom,

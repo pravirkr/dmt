@@ -846,7 +846,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
         const auto min = algorithms::FDMTBoxcar::estimate_minimum_memory(
             plan, box, true, exec, 1, kFDMTAutoFuse, used_chunk);
         budget   = min.max_memory_bytes;
-        path_str = min.search_path;
+        path_str = min.selected_path;
     }
     algorithms::FDMTBoxcar search(plan, box, true, exec, 1, kFDMTAutoFuse,
                                   used_chunk, budget);
@@ -1609,28 +1609,28 @@ TEST_CASE("Packed FDMTBoxcar takes the skewed path first only from the "
     SECTION("tree chunk 8192: every width takes the tree") {
         const auto plan = make_plan(kMeerkatLband, 16384, 2000.0F);
         const auto flt  = estimate(plan, 32);
-        REQUIRE(flt.search_path.empty());
+        REQUIRE(flt.selected_path.find("skewed") == std::string::npos);
         REQUIRE(flt.chunk_nsamps == 8192);
         for (const SizeType bits : {1, 8, 16}) {
             INFO(bits << "-bit");
             const auto est = estimate(plan, bits);
-            CHECK(est.search_path.empty());
+            CHECK(est.selected_path.find("skewed") == std::string::npos);
             CHECK(est.chunk_nsamps == (bits == 16 ? 4096 : 8192));
         }
         // A budget below the tree keeps the skewed path as the fallback.
         const auto tree = estimate(plan, 8);
         const auto skew = estimate(plan, 8, tree.usage.budgeted() - 1);
-        CHECK(skew.search_path.find("skewed") != std::string::npos);
+        CHECK(skew.selected_path.find("skewed") != std::string::npos);
     }
     SECTION("tree chunk 4096: packed input takes skewed 4096 first") {
         const auto plan = make_plan(kMeerkatLband, 16384, 8000.0F);
         const auto flt  = estimate(plan, 32);
-        REQUIRE(flt.search_path.empty());
+        REQUIRE(flt.selected_path.find("skewed") == std::string::npos);
         REQUIRE(flt.chunk_nsamps == 4096);
         for (const SizeType bits : {1, 8, 16}) {
             INFO(bits << "-bit");
             const auto est = estimate(plan, bits);
-            CHECK(est.search_path.find("skewed") != std::string::npos);
+            CHECK(est.selected_path.find("skewed") != std::string::npos);
             CHECK(est.chunk_nsamps == 4096);
         }
     }

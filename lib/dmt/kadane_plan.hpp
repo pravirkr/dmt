@@ -38,7 +38,7 @@ struct KadaneGateBucket {
  * filter buckets shared across all rows of a plane, and computes per-row biases
  * and lossless trigger cuts in SIMD-friendly SoA layout `[k * row_stride + r]`,
  * plus optional exact `int32_t` gate tables (`ibias`, `icut`) with zero
- * rounding margin. Has zero dependency on `FDMTPlan`.
+ * rounding margin.
  */
 struct KadaneGatePlan {
     SizeType num_buckets = 0;

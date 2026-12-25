@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -9,14 +8,14 @@
 #include <string>
 #include <type_traits>
 
-#if !defined(__CUDACC__) && !defined(__HIP__) &&                               \
-    (defined(__AVX512BW__) || defined(__AVX2__))
-#include <immintrin.h>
-#endif
-
 #include "dmt/common/types.hpp"
 
 #include "dmt/device_macros.hpp"
+
+#if !defined(__CUDACC__) && !defined(__HIP__) &&                               \
+    (defined(__AVX512BW__) || defined(__AVX2__))
+#include "dmt/x86_intrinsics.hpp"
+#endif
 
 namespace dmt::bit_pack_utils {
 
@@ -25,43 +24,6 @@ namespace dmt::bit_pack_utils {
 constexpr bool is_packed_width(SizeType nbits) noexcept {
     return nbits == 1 || nbits == 2 || nbits == 4 || nbits == 8 || nbits == 16;
 }
-
-namespace detail {
-
-/** @brief One LUT row: unpacked lanes for a single packed byte (LSB-first). */
-template <unsigned NBITS> struct UnpackLane {
-    static constexpr unsigned kPerByte = 8U / NBITS;
-    std::array<uint8_t, kPerByte> v;
-};
-
-/**
- * @brief 256-entry unpack LUT for sub-byte @c NBITS.
- *
- * The table blob is cache-line aligned.
- */
-template <unsigned NBITS> struct UnpackTable {
-    static_assert(NBITS == 1 || NBITS == 2 || NBITS == 4);
-
-    static constexpr unsigned kPerByte = 8U / NBITS;
-    static constexpr unsigned kMask    = (1U << NBITS) - 1U;
-
-    struct alignas(64) Table {
-        std::array<UnpackLane<NBITS>, 256> rows{};
-    };
-
-    static constexpr Table kTable = []() constexpr {
-        Table t{};
-        for (uint32_t byte = 0; byte < 256; ++byte) {
-            for (uint32_t lane = 0; lane < kPerByte; ++lane) {
-                t.rows[byte].v[lane] =
-                    static_cast<uint8_t>((byte >> (lane * NBITS)) & kMask);
-            }
-        }
-        return t;
-    }();
-};
-
-} // namespace detail
 
 /**
  * @brief Read one @c NBITS-wide unsigned sample from a packed channel row.

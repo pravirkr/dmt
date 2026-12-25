@@ -21,7 +21,6 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <vector>
 
 #include "dmt/common/types.hpp"
 
@@ -62,18 +61,10 @@ public:
     /// factors (other backends reuse them to compute the same transform).
     [[nodiscard]] std::span<const float> deconvolution() const noexcept;
     /// @brief The kernel on the w cells a point touches as polynomials in
-    /// its offset u (see locate()): coefficient q of cell i at
-    /// [i * (kernel_degree() + 1) + q], value sum_q c_q u^q (Horner, float),
-    /// so other backends evaluate exactly the same kernel.
+    /// its offset u (see locate()), degree + 1 coefficients per cell in
+    /// ascending order (Horner, float), so other backends evaluate exactly the
+    /// same kernel.
     [[nodiscard]] std::span<const float> kernel_monomials() const noexcept;
-    [[nodiscard]] int kernel_degree() const noexcept;
-
-    /// @brief f(d) for d < modes; x.size() == a.size(), f.size() == modes.
-    /// Thread-safe with a distinct @p scratch per thread.
-    void execute(std::span<const double> x,
-                 std::span<const ComplexType> a,
-                 std::span<ComplexType> f,
-                 utils::FFTVector<ComplexType>& scratch) const;
 
     /// @brief Scale of locate(): nf and w / 2.
     struct Locator {
@@ -86,7 +77,8 @@ public:
      * @brief f(d) from points already located on the fine grid: point j has
      * first cell @p l0[j] and kernel offset @p u[j] (see locate()) and
      * strength ar[j] + i ai[j], already centred (times exp(2 pi i half()
-     * x_j)). The fast path: callers prepare the points vectorised.
+     * x_j)). l0, u, ar and ai have one length, f.size() == modes.
+     * Thread-safe with a distinct @p scratch per thread.
      */
     void execute_points(std::span<const std::int32_t> l0,
                         std::span<const float> u,

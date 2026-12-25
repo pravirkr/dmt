@@ -5,7 +5,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include <omp.h>
@@ -38,52 +37,30 @@ public:
           m_im_sign(geom.config.format.lower_sideband ? -1.0F : 1.0F),
           m_stride(utils::fft_row_stride<ComplexType>(geom.n_v)),
           m_batch(choose_batch(m_stride, geom.tscrunch)),
-          // Cache-line-padded per-thread accumulator stride (multiple of 8
-          // doubles + 64-byte guard) to eliminate adjacent-line false sharing.
+          // Per-thread accumulators, padded to avoid false sharing.
           m_acc_stride((((geom.npol * geom.n_v) + 7U) & ~SizeType{7}) + 8U),
-          m_allocated(!cfg.defer_allocation) {
-        const bool direct_nv8 = (geom.n_v == 8 && geom.hop == 4);
-        if (geom.n_v > 1 && !direct_nv8) {
-            m_fft_full.emplace(utils::FFTKind::kC2CForward, geom.n_v,
-                               2 * m_batch, m_stride, m_stride);
-            // Build remainder plans eagerly for chunked tscrunch: cover
-            // tscrunch % m_batch when chunked by m_batch.
-            if (const SizeType rem = geom.tscrunch % m_batch; rem != 0) {
-                m_fft_rem.emplace(utils::FFTKind::kC2CForward, geom.n_v,
-                                  2 * rem, m_stride, m_stride);
-            }
-            if (m_nthreads > 1 &&
-                geom.config.nsub * geom.nout <
-                    static_cast<SizeType>(m_nthreads) &&
-                geom.tscrunch >= 2 * m_batch) {
-                m_frame_chunks =
-                    std::min<SizeType>(static_cast<SizeType>(m_nthreads),
-                                       (geom.tscrunch + m_batch - 1) / m_batch);
-                m_fft_one.emplace(utils::FFTKind::kC2CForward, geom.n_v, 2,
-                                  m_stride, m_stride);
-            }
-        }
+          m_uses_fft(geom.n_v > 1 && !(geom.n_v == 8 && geom.hop == 4)) {
         m_deferred.defer(cfg.defer_allocation);
-        const auto nt = static_cast<SizeType>(m_nthreads);
-        if (geom.n_v > 1 && !direct_nv8) {
+        if (m_uses_fft) {
+            const auto nt = static_cast<SizeType>(m_nthreads);
+            if (m_nthreads > 1 && geom.config.nsub * geom.nout < nt &&
+                geom.tscrunch >= 2 * m_batch) {
+                m_frame_chunks = std::min<SizeType>(
+                    nt, (geom.tscrunch + m_batch - 1) / m_batch);
+            }
             m_deferred.resize(m_scratch, nt * m_batch * 2 * m_stride);
             m_deferred.resize(m_acc, nt * m_acc_stride);
+        }
+        if (!cfg.defer_allocation) {
+            create_fft_plans();
         }
     }
 
     void allocate() override {
-        if (m_allocated) {
-            return;
-        }
-        const auto planned = memory_usage();
-        m_deferred.materialize();
-        m_allocated    = true;
-        const auto got = memory_usage();
-        if (got.workspace != planned.workspace) {
-            throw std::logic_error(
-                "BasebandFilterbank (cpu): allocated memory differs from the "
-                "plan");
-        }
+        create_fft_plans();
+        m_deferred.materialize_checked("BasebandFilterbank (cpu)", [this] {
+            return memory_usage().workspace;
+        });
     }
 
     void execute(std::span<const std::span<const uint8_t>> groups,
@@ -134,8 +111,7 @@ public:
             return;
         }
 
-        // Direct n_v == 8 (hop == 4) path: register-only radix-4/2 8-point DFT
-        // + FP64 accumulation (zero scratch, zero FFTW call overhead).
+        // n_v == 8 (hop == 4): inline DFT, no scratch.
         if (n_v == 8 && hop == 4) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (SizeType task = 0; task < total_tasks; ++task) {
@@ -803,6 +779,25 @@ private:
         }
     }
 
+    void create_fft_plans() {
+        if (!m_uses_fft || m_fft_full) {
+            return;
+        }
+        const auto rows = [&](std::optional<utils::FFTWRowPlan>& fft,
+                              SizeType n) {
+            fft.emplace(utils::FFTKind::kC2CForward, m_geom.n_v, n, m_stride,
+                        m_stride);
+        };
+        rows(m_fft_full, 2 * m_batch);
+        // The last, shorter batch of a tscrunch.
+        if (const SizeType rem = m_geom.tscrunch % m_batch; rem != 0) {
+            rows(m_fft_rem, 2 * rem);
+        }
+        if (m_frame_chunks > 1) {
+            rows(m_fft_one, 2);
+        }
+    }
+
     const detail::BasebandFilterbankGeometry& m_geom;
     int m_nthreads;
     utils::BasebandDecodeTable m_table;
@@ -812,6 +807,7 @@ private:
     SizeType m_stride;
     SizeType m_batch;
     SizeType m_acc_stride;
+    bool m_uses_fft;
     SizeType m_frame_chunks{1};
     std::optional<utils::FFTWRowPlan> m_fft_full;
     std::optional<utils::FFTWRowPlan> m_fft_rem;
@@ -819,7 +815,6 @@ private:
     utils::FFTVector<ComplexType> m_scratch;
     std::vector<double> m_acc;
     planned::HostPlan m_deferred;
-    bool m_allocated{false};
 };
 
 } // namespace

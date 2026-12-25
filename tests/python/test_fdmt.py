@@ -1360,9 +1360,11 @@ def _usage(u: libdmt.FDMTMemoryUsage) -> tuple:
 
 
 def _check_estimate(backend: str) -> None:
-    """FDMT.estimate_memory equals the built instance, for every overload."""
+    """FDMT.estimate_memory equals the built instance."""
     args = (1100.0, 1500.0, 128, 1024, 0.001, 100)
-    est = libdmt.FDMT.estimate_memory(*args, backend=backend, nbeams=2)
+    est = libdmt.FDMT.estimate_memory(
+        libdmt.FDMTPlan(*args), backend=backend, nbeams=2
+    )
     fdmt = libdmt.FDMT(*args, backend=backend, nbeams=2)
     assert _usage(est.usage) == _usage(fdmt.memory_usage)
     assert est.chunk_nsamps == fdmt.chunk_nsamps
@@ -1379,13 +1381,15 @@ def _check_estimate(backend: str) -> None:
 
     dms = np.linspace(0.0, 50.0, 40, dtype=np.float32)
     est = libdmt.FDMT.estimate_memory(
-        1100.0, 1500.0, 128, 1024, 0.001, dm_grid=dms, backend=backend
+        libdmt.FDMTPlan(1100.0, 1500.0, 128, 1024, 0.001, dm_grid=dms), backend=backend
     )
     fdmt = libdmt.FDMT(1100.0, 1500.0, 128, 1024, 0.001, dm_grid=dms, backend=backend)
     assert _usage(est.usage) == _usage(fdmt.memory_usage)
 
     with pytest.raises(ValueError, match="max_memory_bytes"):
-        libdmt.FDMT.estimate_memory(*args, backend=backend, max_memory_bytes=1024)
+        libdmt.FDMT.estimate_memory(
+            libdmt.FDMTPlan(*args), backend=backend, max_memory_bytes=1024
+        )
 
 
 def test_estimate_memory_matches_instance_cpu() -> None:

@@ -1,13 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -23,8 +22,6 @@
 #if defined(__ARM_NEON) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-
-#include <array>
 
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
@@ -102,10 +99,8 @@ inline SizeType auto_skew_fuse_level(const plans::FDMTPlan& plan,
     }
     const SizeType nt         = static_cast<SizeType>(std::max(1, nthreads));
     const SizeType min_groups = std::max<SizeType>(2 * nt, 8);
-    // Smooth scale-invariant fusion cap: fuse up to level 8 while average
-    // per-row ring spread stays within a quarter of the chunk length (avoiding
-    // any 512 MiB step-function cliff between DM regimes and capping halo
-    // work).
+    // Fuse up to level 8 while the mean ring spread per row stays within a
+    // quarter of the chunk.
     constexpr SizeType kMaxF      = 8;
     constexpr SizeType kSpreadMul = 4;
     SizeType best                 = level;
@@ -185,7 +180,6 @@ public:
           m_smear(use_box_smearing),
           m_nthreads(std::max(1, nthreads)),
           m_nbeams(std::max<SizeType>(1, nbeams)),
-          m_coarse_beams(fdmt_beam_slots(m_nbeams, m_nthreads) > 1),
           m_state_slots(fdmt_beam_slots(m_nbeams, m_nthreads)),
           m_fuse(level),
           m_level(level),
@@ -238,25 +232,12 @@ public:
         if (m_allocated) {
             return;
         }
-        const SizeType elem_scale = m_state_elem / sizeof(float);
-        m_state.assign(m_state_slots * (m_half0_len + m_half1_len) * elem_scale,
-                       m_nthreads);
-        m_ring_f.assign(m_nbeams * m_ring_f_floats, m_nthreads);
+        m_state.assign(m_mem.state / sizeof(float), m_nthreads);
+        m_ring_f.assign(m_mem.rings / sizeof(float), m_nthreads);
         if (m_nbits != 32) {
-            m_ring.assign(m_nbeams * m_chan_ring_off[m_nchans] * m_ring_elem,
-                          m_nthreads);
+            m_ring.assign(m_mem.ring, m_nthreads);
         }
-        m_scratch.assign(static_cast<SizeType>(m_nthreads) *
-                             m_thread_scratch_bytes,
-                         m_nthreads);
-        // The sizes planned at construction are what memory_usage() reports.
-        if (m_scratch.size() != m_mem.stripes ||
-            m_state.size() * sizeof(float) != m_mem.state ||
-            m_ring_f.size() * sizeof(float) != m_mem.rings ||
-            (m_nbits != 32 && m_ring.size() != m_mem.ring)) {
-            throw std::logic_error(
-                "FDMT skew: allocation differs from the planned sizes");
-        }
+        m_scratch.assign(m_mem.stripes, m_nthreads);
         m_allocated = true;
     }
 
@@ -264,91 +245,44 @@ public:
         m_valid_nsamps = n_valid;
     }
 
-    void execute(std::span<const float> waterfall,
-                 std::span<float> dmt,
-                 SizeType n_valid = std::numeric_limits<SizeType>::max()) {
-        check_sizes(waterfall.size(), m_nbeams * m_nchans * m_nsamps,
-                    dmt.size());
-        if (m_nbits != 32) {
-            throw std::invalid_argument(
-                "FDMT skew: this engine was built for packed input");
-        }
-        run(Input{.f32       = waterfall.data(),
-                  .ring_elem = sizeof(float),
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
-            dmt.data());
+    void execute(std::span<const float> waterfall, std::span<float> dmt) {
+        const Input in = float_input(waterfall);
+        check_output(dmt.size());
+        run(in, dmt.data());
     }
 
     void execute(std::span<const uint8_t> packed,
                  SizeType nbits,
-                 std::span<float> dmt,
-                 SizeType n_valid = std::numeric_limits<SizeType>::max()) {
+                 std::span<float> dmt) {
         if (m_nbits != 32 && nbits != m_nbits) {
             throw std::invalid_argument(fmt::format(
                 "FDMT skew: built for {}-bit input, got {}", m_nbits, nbits));
         }
-        if (!bit_pack_utils::is_packed_width(nbits)) {
-            throw std::invalid_argument(
-                fmt::format("FDMT skew: unsupported nbits={}", nbits));
-        }
-        const auto row_bytes =
-            bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
-        check_sizes(packed.size(), m_nbeams * m_nchans * row_bytes, dmt.size());
-        run(Input{.packed    = packed.data(),
-                  .row_bytes = row_bytes,
-                  .nbits     = nbits,
-                  .ring_elem = nbits == 16 ? SizeType{2} : SizeType{1},
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps})},
-            dmt.data());
+        const Input in = packed_input(packed, nbits);
+        check_output(dmt.size());
+        run(in, dmt.data());
     }
 
-    void
-    execute_search(std::span<const float> waterfall,
-                   FDMTSearchSink& sink,
-                   SizeType n_valid = std::numeric_limits<SizeType>::max()) {
-        if (waterfall.size() != m_nbeams * m_nchans * m_nsamps) {
-            throw std::invalid_argument(
-                fmt::format("FDMT skew: input size {} != {}", waterfall.size(),
-                            m_nbeams * m_nchans * m_nsamps));
-        }
-        if (m_nbits != 32) {
-            throw std::invalid_argument(
-                "FDMT skew: this engine was built for packed input");
-        }
-        run_search(
-            Input{.f32       = waterfall.data(),
-                  .ring_elem = sizeof(float),
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
-                  .keep      = m_search_keep,
-                  .fill      = m_search_fill},
-            sink);
+    void execute_search(std::span<const float> waterfall,
+                        FDMTSearchSink& sink) {
+        Input in = float_input(waterfall);
+        in.keep  = m_search_keep;
+        in.fill  = m_search_fill;
+        run_search(in, sink);
     }
 
-    void
-    execute_search(std::span<const uint8_t> packed,
-                   SizeType nbits,
-                   FDMTSearchSink& sink,
-                   SizeType n_valid = std::numeric_limits<SizeType>::max()) {
+    void execute_search(std::span<const uint8_t> packed,
+                        SizeType nbits,
+                        FDMTSearchSink& sink) {
         if (nbits != m_nbits || nbits == 32) {
             throw std::invalid_argument(fmt::format(
                 "FDMT skew: built for {}-bit input, got {}", m_nbits, nbits));
         }
-        const auto row_bytes =
-            bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
-        if (packed.size() != m_nbeams * m_nchans * row_bytes) {
-            throw std::invalid_argument(
-                fmt::format("FDMT skew: input size {} != {}", packed.size(),
-                            m_nbeams * m_nchans * row_bytes));
-        }
-        run_search(
-            Input{.packed    = packed.data(),
-                  .row_bytes = row_bytes,
-                  .nbits     = nbits,
-                  .ring_elem = m_ring_elem,
-                  .n_valid   = std::min({n_valid, m_valid_nsamps, m_nsamps}),
-                  .keep      = m_search_keep,
-                  .fill      = m_search_fill},
-            sink);
+        Input in     = packed_input(packed, nbits);
+        in.ring_elem = m_ring_elem;
+        in.keep      = m_search_keep;
+        in.fill      = m_search_fill;
+        run_search(in, sink);
     }
 
     void set_search_keep(const uint8_t* keep, float fill) noexcept {
@@ -379,11 +313,7 @@ public:
     }
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept {
-        const SizeType ring_cap_elem =
-            m_nbits == 32 ? sizeof(float) : m_ring_elem;
-        const SizeType ring_bytes   = m_chan_ring_off[m_nchans] * ring_cap_elem;
-        const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
-        return ring_bytes + ring_f_bytes;
+        return ring_cap_bytes() + (m_ring_f_floats * sizeof(float));
     }
 
     [[nodiscard]] uint64_t beam_layout_hash() const noexcept {
@@ -391,15 +321,13 @@ public:
     }
 
     void validate_beam_scalars(uint64_t saved_elem) const {
-        const SizeType ring_cap_elem =
-            m_nbits == 32 ? sizeof(float) : m_ring_elem;
         const bool ok_val = (saved_elem == 0 || saved_elem == 1 ||
                              saved_elem == 2 || saved_elem == 4);
-        if (!ok_val || saved_elem > static_cast<uint64_t>(ring_cap_elem)) {
+        if (!ok_val || saved_elem > static_cast<uint64_t>(ring_cap_elem())) {
             throw std::invalid_argument(fmt::format(
                 "FDMT::load_beam_state: invalid skewed ring element size {} "
                 "(max {})",
-                saved_elem, ring_cap_elem));
+                saved_elem, ring_cap_elem()));
         }
     }
 
@@ -408,10 +336,7 @@ public:
                            uint64_t nonint_until,
                            uint64_t nonpacked_until,
                            uint64_t saved_elem) {
-        const SizeType ring_cap_elem =
-            m_nbits == 32 ? sizeof(float) : m_ring_elem;
-        const SizeType ring_cap_bytes =
-            m_chan_ring_off[m_nchans] * ring_cap_elem;
+        const SizeType cap_bytes    = ring_cap_bytes();
         const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
         const auto* p               = static_cast<const std::byte*>(src);
         if (saved_elem == 0) {
@@ -427,7 +352,7 @@ public:
             }
         }
         if (ring_f_bytes > 0) {
-            std::memcpy(m_ring_f.data(), p + ring_cap_bytes, ring_f_bytes);
+            std::memcpy(m_ring_f.data(), p + cap_bytes, ring_f_bytes);
         }
         m_stream_pos      = stream_pos;
         m_nonint_until    = nonint_until;
@@ -440,15 +365,12 @@ public:
                            uint64_t& nonint_until,
                            uint64_t& nonpacked_until,
                            uint64_t& saved_elem) const {
-        const SizeType ring_cap_elem =
-            m_nbits == 32 ? sizeof(float) : m_ring_elem;
-        const SizeType ring_cap_bytes =
-            m_chan_ring_off[m_nchans] * ring_cap_elem;
+        const SizeType cap_bytes    = ring_cap_bytes();
         const SizeType ring_f_bytes = m_ring_f_floats * sizeof(float);
         auto* p                     = static_cast<std::byte*>(dst);
         if (m_ring.empty()) {
-            if (ring_cap_bytes > 0) {
-                std::memset(p, 0, ring_cap_bytes);
+            if (cap_bytes > 0) {
+                std::memset(p, 0, cap_bytes);
             }
             saved_elem = 0;
         } else {
@@ -456,13 +378,13 @@ public:
             if (used_bytes > 0) {
                 std::memcpy(p, m_ring.data(), used_bytes);
             }
-            if (used_bytes < ring_cap_bytes) {
-                std::memset(p + used_bytes, 0, ring_cap_bytes - used_bytes);
+            if (used_bytes < cap_bytes) {
+                std::memset(p + used_bytes, 0, cap_bytes - used_bytes);
             }
             saved_elem = static_cast<uint64_t>(m_ring_elem);
         }
         if (ring_f_bytes > 0) {
-            std::memcpy(p + ring_cap_bytes, m_ring_f.data(), ring_f_bytes);
+            std::memcpy(p + cap_bytes, m_ring_f.data(), ring_f_bytes);
         }
         stream_pos      = m_stream_pos;
         nonint_until    = m_nonint_until;
@@ -663,10 +585,6 @@ public:
                (m_box_w.size() * sizeof(float)) +
                (m_box_round.size() * sizeof(FDMTBoxRound));
     }
-    [[nodiscard]] const FDMTSkewWindows& windows() const noexcept {
-        return m_win;
-    }
-    [[nodiscard]] SizeType ring_nsamps() const noexcept { return m_ring_len; }
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept { return m_chunk; }
     [[nodiscard]] SizeType get_fuse_level() const noexcept { return m_fuse; }
     [[nodiscard]] SizeType get_leaf_level() const noexcept { return m_level; }
@@ -679,29 +597,6 @@ public:
             }
         }
         return lag;
-    }
-
-    std::string summary() const {
-        std::string s = fmt::format(
-            "FDMTSkewCpu: level {} (fuse {}) of {}, chunk {}, ring {} samples "
-            "x {} channels ({} B/sample), {} threads\n",
-            m_level, m_fuse, m_root, m_chunk, m_ring_len, m_nchans, m_ring_elem,
-            m_nthreads);
-        for (SizeType l = m_level; l <= m_root; ++l) {
-            const auto st = m_win.stats(l);
-            s += fmt::format("  level {:2d}: rows {:8d} used {:8d} spread "
-                             "max {:7d} mean {:9.1f}\n",
-                             l, st.rows, st.used, st.max_spread,
-                             st.used != 0 ? static_cast<double>(st.sum_spread) /
-                                                static_cast<double>(st.used)
-                                          : 0.0);
-        }
-        s += fmt::format("  memory: ring {:.1f} MiB, stripes {:.1f} MiB, "
-                         "state {:.1f} MiB, rings {:.1f} MiB, total {:.1f} "
-                         "MiB\n",
-                         mib(m_mem.ring), mib(m_mem.stripes), mib(m_mem.state),
-                         mib(m_mem.rings), mib(m_mem.total()));
-        return s;
     }
 
 private:
@@ -777,20 +672,51 @@ private:
         bool in_l3{false};
     };
 
-    static double mib(SizeType b) noexcept {
-        return static_cast<double>(b) / (1024.0 * 1024.0);
+    /// Sample bytes and bytes per beam of the widest raw-input ring.
+    [[nodiscard]] SizeType ring_cap_elem() const noexcept {
+        return m_nbits == 32 ? sizeof(float) : m_ring_elem;
+    }
+    [[nodiscard]] SizeType ring_cap_bytes() const noexcept {
+        return m_chan_ring_off[m_nchans] * ring_cap_elem();
     }
 
-    void check_sizes(SizeType in, SizeType in_expected, SizeType out) const {
-        if (in != in_expected) {
+    static void check_input(SizeType in, SizeType expected) {
+        if (in != expected) {
             throw std::invalid_argument(
-                fmt::format("FDMT skew: input size {} != {}", in, in_expected));
+                fmt::format("FDMT skew: input size {} != {}", in, expected));
         }
+    }
+    void check_output(SizeType out) const {
         if (out < m_nbeams * m_plan.get_dmt_size()) {
             throw std::invalid_argument(
                 fmt::format("FDMT skew: output size {} < {}", out,
                             m_nbeams * m_plan.get_dmt_size()));
         }
+    }
+    [[nodiscard]] Input float_input(std::span<const float> waterfall) const {
+        check_input(waterfall.size(), m_nbeams * m_nchans * m_nsamps);
+        if (m_nbits != 32) {
+            throw std::invalid_argument(
+                "FDMT skew: this engine was built for packed input");
+        }
+        return {.f32       = waterfall.data(),
+                .ring_elem = sizeof(float),
+                .n_valid   = std::min(m_valid_nsamps, m_nsamps)};
+    }
+    [[nodiscard]] Input packed_input(std::span<const uint8_t> packed,
+                                     SizeType nbits) const {
+        if (!bit_pack_utils::is_packed_width(nbits)) {
+            throw std::invalid_argument(
+                fmt::format("FDMT skew: unsupported nbits={}", nbits));
+        }
+        const auto row_bytes =
+            bit_pack_utils::packed_row_bytes(m_nsamps, nbits);
+        check_input(packed.size(), m_nbeams * m_nchans * row_bytes);
+        return {.packed    = packed.data(),
+                .row_bytes = row_bytes,
+                .nbits     = nbits,
+                .ring_elem = nbits == 16 ? SizeType{2} : SizeType{1},
+                .n_valid   = std::min(m_valid_nsamps, m_nsamps)};
     }
 
     void build_tables() {
@@ -800,13 +726,10 @@ private:
             auto tables = make_fdmt_box_tables(
                 m_plan.get_box_weights(), m_plan.get_box_fraction_bits(),
                 m_plan.get_box_mean_bits(), m_search_int);
-            m_int_unit  = tables.int_unit;
-            m_box_w     = std::move(tables.w_f32);
-            m_box_round = std::move(tables.round);
-            const SizeType box_max =
-                (pc.level0_boxes.empty() ? pc.state_shape[0].dt_max
-                                         : pc.level0_max_box_s) +
-                1;
+            m_int_unit             = tables.int_unit;
+            m_box_w                = std::move(tables.w_f32);
+            m_box_round            = std::move(tables.round);
+            const SizeType box_max = pc.level0_max_box_s + 1;
             for (const SizeType b : {1, 2, 4, 8, 16}) {
                 const SizeType maxval = (SizeType{1} << b) - 1;
                 m_prod_u32_by_nbits[b] =
@@ -884,7 +807,6 @@ private:
         }
 
         // Local scratch row offsets for levels k .. f - 1 per fused group.
-        m_need_back_max    = 0;
         m_sub_stripe_elems = 0;
         m_chan_reach.assign(m_nchans, 0);
         constexpr int64_t kMaxStripeSpan = 16384;
@@ -894,7 +816,6 @@ private:
             sub_ksub_off[s_idx] = m_subs.size();
             const auto& sub     = direct.subs[s_idx];
             std::vector<KRow> all_rows;
-            int64_t sub_need_back = 0;
             for (int32_t i = 0; i < sub.nrows; ++i) {
                 const auto row = static_cast<SizeType>(sub.row0 + i);
                 if (!m_loc_win.used(k, row)) {
@@ -903,15 +824,12 @@ private:
                 const auto s_hi = static_cast<int64_t>(m_loc_win.s_hi[k][row]);
                 const auto lo   = direct.leaf_off[row];
                 const auto hi   = direct.leaf_off[row + 1];
-                int64_t ext     = 0;
                 for (auto m = lo; m < hi; ++m) {
                     const auto& lf   = direct.leaves[static_cast<SizeType>(m)];
                     const int64_t le = static_cast<int64_t>(lf.shift + lf.s);
-                    ext              = std::max(ext, le);
                     const auto c     = static_cast<SizeType>(sub.c0 + lf.c);
                     m_chan_reach[c]  = std::max(m_chan_reach[c], s_hi + le);
                 }
-                sub_need_back           = std::max(sub_need_back, s_hi + ext);
                 const bool at_f         = (f == k);
                 const SizeType carry_sp = at_f ? m_win.spread(k, row) : 0;
                 const SizeType loc_sp   = at_f ? 0 : m_loc_win.spread(k, row);
@@ -926,7 +844,6 @@ private:
                      .leaf_lo      = 0,
                      .leaf_hi      = 0});
             }
-            m_need_back_max = std::max(m_need_back_max, sub_need_back);
             std::vector<int64_t> min_j(static_cast<SizeType>(sub.nc),
                                        INT64_MAX);
             std::vector<int64_t> max_j(static_cast<SizeType>(sub.nc), 0);
@@ -1046,22 +963,19 @@ private:
             m_stripe_subs = 1;
         }
 
+        // Even levels live in state half 0, odd ones in half 1.
+        const auto half_len = [&](SizeType l) -> SizeType& {
+            return l % 2 == 0 ? m_half0_len : m_half1_len;
+        };
+        const auto grow_half = [&](SizeType l, SizeType len) {
+            half_len(l) = std::max(half_len(l), len);
+        };
         m_half0_len = 0;
         m_half1_len = 0;
         for (SizeType l = f; l < m_root; ++l) {
-            if (l % 2 == 0) {
-                m_half0_len = std::max(m_half0_len, m_level_len[l]);
-            } else {
-                m_half1_len = std::max(m_half1_len, m_level_len[l]);
-            }
+            grow_half(l, m_level_len[l]);
         }
-        const SizeType root_chunk_len =
-            pc.state_shape[m_root].ncoords * m_chunk;
-        if (m_root % 2 == 0) {
-            m_half0_len = std::max(m_half0_len, root_chunk_len);
-        } else {
-            m_half1_len = std::max(m_half1_len, root_chunk_len);
-        }
+        grow_half(m_root, pc.state_shape[m_root].ncoords * m_chunk);
 
         m_half0_len = ((m_half0_len + 15) / 16) * 16;
         m_half1_len = ((m_half1_len + 15) / 16) * 16;
@@ -1105,8 +1019,8 @@ private:
             m_group_b_bytes = ((m_group_b_elems * m_state_elem) + 63) / 64 * 64;
             const SizeType group_bytes = m_group_a_bytes + m_group_b_bytes;
             const SizeType nt          = static_cast<SizeType>(m_nthreads);
-            const SizeType out_cap = (f % 2 == 0) ? m_half0_len : m_half1_len;
-            SizeType idle_cap = ((f + 1) % 2 == 0) ? m_half0_len : m_half1_len;
+            const SizeType out_cap     = half_len(f);
+            SizeType idle_cap          = half_len(f + 1);
             constexpr SizeType kIdleGroupThreshold = SizeType{64} << 20;
             constexpr SizeType kIdleGroupMax       = SizeType{768} << 20;
             m_group_in_idle =
@@ -1114,12 +1028,7 @@ private:
                 (nt * group_bytes <=
                  std::max(idle_cap * m_state_elem, kIdleGroupMax));
             if (m_group_in_idle) {
-                const SizeType need_idle = (nt * group_bytes) / m_state_elem;
-                if ((f + 1) % 2 == 0) {
-                    m_half0_len = std::max(m_half0_len, need_idle);
-                } else {
-                    m_half1_len = std::max(m_half1_len, need_idle);
-                }
+                grow_half(f + 1, (nt * group_bytes) / m_state_elem);
             }
             constexpr SizeType kSharedGroupThreshold = SizeType{256} << 20;
             m_shared_group = !m_group_in_idle && (m_tile == m_chunk) &&
@@ -1138,11 +1047,7 @@ private:
                         idle_cap = std::max(idle_cap, need_a[g] + need_b[g]);
                     }
                 }
-                if ((f + 1) % 2 == 0) {
-                    m_half0_len = std::max(m_half0_len, idle_cap);
-                } else {
-                    m_half1_len = std::max(m_half1_len, idle_cap);
-                }
+                grow_half(f + 1, idle_cap);
                 constexpr SizeType kL3BatchBytes = SizeType{24} << 20;
                 const SizeType l3_cap            = kL3BatchBytes / m_state_elem;
                 const auto can_fit = [&](SizeType end_f, SizeType sa,
@@ -1216,7 +1121,6 @@ private:
                     static_cast<uint32_t>(m_row_off[k][kr.row] + kr.spread);
             }
         }
-        m_ring_len = static_cast<SizeType>(m_need_back_max) + m_chunk;
         m_chan_ring_len.resize(m_nchans);
         m_chan_ring_off.resize(m_nchans + 1);
         m_chan_ring_off[0] = 0;
@@ -1225,6 +1129,27 @@ private:
                 static_cast<SizeType>(m_chan_reach[c]) + m_chunk;
             m_chan_ring_off[c + 1] = m_chan_ring_off[c] + m_chan_ring_len[c];
         }
+
+        // Operands of merge `c` at level l, computed from stream time
+        // T - s_ref on: offsets into the children's windows of `win`.
+        const auto set_operands = [&](Op& op, const FDMTSkewWindows& win,
+                                      SizeType l, const plans::FDMTCoord& c,
+                                      SizeType s_ref) {
+            const auto offset_of = [&](SizeType buf_offset, SizeType delay) {
+                const auto child = buf_offset / pc.state_shape[l - 1].nsamps;
+                const auto s_hi  = win.s_hi[l - 1][child];
+                if (s_hi < s_ref + delay) {
+                    throw std::logic_error(
+                        "FDMT skew: operand outside its window");
+                }
+                return static_cast<uint32_t>(m_row_off[l - 1][child] +
+                                             (s_hi - s_ref - delay));
+            };
+            op.tail = offset_of(c.tail_buf_offset, 0);
+            op.head = c.head_buf_offset == SIZE_MAX
+                          ? kOpNone
+                          : offset_of(c.head_buf_offset, c.delay);
+        };
 
         // Build fused groups for levels K .. F, and ops for K+1 .. root.
         m_ops.assign(m_root + 1, {});
@@ -1245,18 +1170,13 @@ private:
                 fg.op_lo.assign(f + 1, 0);
                 fg.op_hi.assign(f + 1, 0);
                 for (SizeType l = k + 1; l <= f; ++l) {
-                    fg.op_lo[l]          = m_ops[l].size();
-                    const auto stride_in = pc.state_shape[l - 1].nsamps;
-                    const auto [cb, ce]  = fdmt_group_coords(pc, f, g, l);
-                    const bool at_ring   = (l == f);
+                    fg.op_lo[l]         = m_ops[l].size();
+                    const auto [cb, ce] = fdmt_group_coords(pc, f, g, l);
+                    const bool at_ring  = (l == f);
                     for (SizeType r = cb; r < ce; ++r) {
                         if (!m_loc_win.used(l, r)) {
                             continue;
                         }
-                        const auto& c        = pc.coordinates[l][r];
-                        const auto s_ref     = m_loc_win.s_hi[l][r];
-                        const auto& prev_shi = m_loc_win.s_hi[l - 1];
-                        const auto t         = c.tail_buf_offset / stride_in;
                         Op op{};
                         op.spread = static_cast<uint32_t>(
                             at_ring ? m_win.spread(l, r) : 0);
@@ -1267,22 +1187,8 @@ private:
                         op.ring_off =
                             at_ring ? static_cast<uint32_t>(m_ring_f_off[r])
                                     : kOpNone;
-                        if (prev_shi[t] < s_ref) {
-                            throw std::logic_error("FDMT skew: local tail");
-                        }
-                        op.tail = static_cast<uint32_t>(m_row_off[l - 1][t] +
-                                                        (prev_shi[t] - s_ref));
-                        if (c.head_buf_offset == SIZE_MAX) {
-                            op.head = kOpNone;
-                        } else {
-                            const auto h = c.head_buf_offset / stride_in;
-                            if (prev_shi[h] < s_ref + c.delay) {
-                                throw std::logic_error("FDMT skew: local head");
-                            }
-                            op.head = static_cast<uint32_t>(
-                                m_row_off[l - 1][h] +
-                                (prev_shi[h] - s_ref - c.delay));
-                        }
+                        set_operands(op, m_loc_win, l, pc.coordinates[l][r],
+                                     m_loc_win.s_hi[l][r]);
                         m_ops[l].push_back(op);
                     }
                     fg.op_hi[l] = m_ops[l].size();
@@ -1302,14 +1208,11 @@ private:
         // Global levels F+1 .. root: compute full window n + spread(l, row),
         // no overlap rings needed.
         for (SizeType l = f + 1; l <= m_root; ++l) {
-            const auto stride_in = pc.state_shape[l - 1].nsamps;
             for (const auto& c : pc.coordinates[l]) {
                 const auto row = c.buf_offset / pc.state_shape[l].nsamps;
                 if (!m_win.used(l, row)) {
                     continue;
                 }
-                const auto s_hi = m_win.s_hi[l][row];
-                const auto t    = c.tail_buf_offset / stride_in;
                 Op op{};
                 op.out =
                     l == m_root ? 0U : static_cast<uint32_t>(m_row_off[l][row]);
@@ -1318,22 +1221,7 @@ private:
                 op.local_spread = static_cast<uint32_t>(
                     l == m_root ? 0 : m_win.spread(l, row));
                 op.row = static_cast<uint32_t>(row);
-                if (m_win.s_hi[l - 1][t] < s_hi) {
-                    throw std::logic_error("FDMT skew: tail window");
-                }
-                op.tail = static_cast<uint32_t>(m_row_off[l - 1][t] +
-                                                (m_win.s_hi[l - 1][t] - s_hi));
-                if (c.head_buf_offset == SIZE_MAX) {
-                    op.head = kOpNone;
-                } else {
-                    const auto h = c.head_buf_offset / stride_in;
-                    if (m_win.s_hi[l - 1][h] < s_hi + c.delay) {
-                        throw std::logic_error("FDMT skew: head window");
-                    }
-                    op.head = static_cast<uint32_t>(
-                        m_row_off[l - 1][h] +
-                        (m_win.s_hi[l - 1][h] - s_hi - c.delay));
-                }
+                set_operands(op, m_win, l, c, m_win.s_hi[l][row]);
                 m_ops[l].push_back(op);
             }
         }
@@ -1754,7 +1642,7 @@ private:
     }
 
     /// Hands searched level l (lagged rows, see compute_skew_windows) to the
-    /// sink. The merge timing of the levels above it counts as merges.
+    /// sink.
     void consume_level(FDMTSearchSink& sink,
                        SizeType l,
                        SizeType n,
@@ -1789,11 +1677,8 @@ private:
         if (n_valid == 0) {
             return {};
         }
-        const auto& pc    = m_plan.get_container();
-        const auto l_max  = static_cast<float>((pc.level0_boxes.empty()
-                                                    ? pc.state_shape[0].dt_max
-                                                    : pc.level0_max_box_s) +
-                                               1);
+        const auto l_max =
+            static_cast<float>(m_plan.get_container().level0_max_box_s + 1);
         const float bound = 2147483648.0F / l_max;
         bool ok_int       = true;
         bool ok_u16       = true;
@@ -2735,7 +2620,6 @@ private:
     bool m_smear;
     int m_nthreads;
     SizeType m_nbeams{1};
-    bool m_coarse_beams{false};
     SizeType m_state_slots{1};
     SizeType m_fuse;
     SizeType m_level;
@@ -2766,8 +2650,6 @@ private:
     std::vector<FusedGroup> m_groups;
     std::vector<GroupBatch> m_group_batches;
     std::vector<Leaf> m_leaves;
-    int64_t m_need_back_max{0};
-    SizeType m_ring_len{0};
     std::vector<int64_t> m_chan_reach;
     std::vector<SizeType> m_chan_ring_len;
     std::vector<SizeType> m_chan_ring_off;

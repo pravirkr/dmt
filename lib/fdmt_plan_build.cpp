@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,12 @@
 namespace dmt::plans {
 
 namespace {
+
+template <class T> void sort_unique(std::vector<T>& v) {
+    std::ranges::sort(v);
+    const auto [first, last] = std::ranges::unique(v);
+    v.erase(first, last);
+}
 
 /// Delay trials (samples across [f_start, f_end]) of generate_dm_grid() on
 /// a subband of nsub channels, over the delays [dt_lo, dt_hi] (both kept):
@@ -60,9 +67,7 @@ std::vector<IndexType> subband_dt_grid(float f_start,
         const auto dt = static_cast<IndexType>(std::nearbyint(dm * per_dm));
         dts.push_back(std::clamp(dt, dt_lo, dt_hi));
     }
-    std::ranges::sort(dts);
-    const auto [first, last] = std::ranges::unique(dts);
-    dts.erase(first, last);
+    sort_unique(dts);
     return dts;
 }
 
@@ -123,9 +128,7 @@ FDMTPlan::Impl::Impl(float f_min,
     if (m_dt_grid_target.empty()) {
         throw std::invalid_argument("FDMT: dt_grid must not be empty");
     }
-    std::ranges::sort(m_dt_grid_target);
-    const auto [first, last] = std::ranges::unique(m_dt_grid_target);
-    m_dt_grid_target.erase(first, last);
+    sort_unique(m_dt_grid_target);
 
     m_dt_min = m_dt_grid_target.front();
     m_dt_max = m_dt_grid_target.back();
@@ -166,9 +169,7 @@ FDMTPlan::Impl::Impl(float f_min,
     }
     validate_band();
     auto dm_sorted = dm_grid;
-    std::ranges::sort(dm_sorted);
-    const auto [dm_first, dm_last] = std::ranges::unique(dm_sorted);
-    dm_sorted.erase(dm_first, dm_last);
+    sort_unique(dm_sorted);
 
     const float dm_conv = utils::get_dmconv(m_f_min, m_f_max, m_tsamp);
     m_dt_grid_target.reserve(dm_sorted.size());
@@ -185,9 +186,7 @@ FDMTPlan::Impl::Impl(float f_min,
         }
         m_dt_grid_target.push_back(static_cast<IndexType>(scaled));
     }
-    std::ranges::sort(m_dt_grid_target);
-    const auto [first, last] = std::ranges::unique(m_dt_grid_target);
-    m_dt_grid_target.erase(first, last);
+    sort_unique(m_dt_grid_target);
 
     m_dt_min = m_dt_grid_target.front();
     m_dt_max = m_dt_grid_target.back();
@@ -240,14 +239,8 @@ void FDMTPlan::Impl::validate_inputs() const {
             "FDMT: delay trial exceeds representable range");
     }
     if (m_is_custom_grid) {
-        bool all_zero = true;
-        for (const auto dt : m_dt_grid_target) {
-            if (dt != 0) {
-                all_zero = false;
-                break;
-            }
-        }
-        if (all_zero) {
+        if (std::ranges::all_of(m_dt_grid_target,
+                                [](IndexType dt) { return dt == 0; })) {
             throw std::invalid_argument("FDMT: dt_grid must contain at "
                                         "least one non-zero delay trial");
         }
@@ -370,9 +363,7 @@ FDMTPlan::Impl::determine_active_grids(
                 dts.push_back(static_cast<IndexType>(
                     std::nearbyint(static_cast<float>(dt) * phi)));
             }
-            std::ranges::sort(dts);
-            const auto [first, last] = std::ranges::unique(dts);
-            dts.erase(first, last);
+            sort_unique(dts);
         }
     }
 
@@ -403,9 +394,7 @@ FDMTPlan::Impl::determine_active_grids(
 
         // Deduplicate and sort active_dts[l - 1]
         for (auto& vec : active_dts[l - 1]) {
-            std::ranges::sort(vec);
-            const auto [first, last] = std::ranges::unique(vec);
-            vec.erase(first, last);
+            sort_unique(vec);
         }
     }
 
@@ -452,7 +441,6 @@ void FDMTPlan::Impl::configure_plan() {
     }
     m_container.tree_history_size = total_tree_hist;
 
-    m_buffer_size = m_container.get_buffer_size();
     m_fft_support = compute_fft_support();
     m_fft_size    = compute_fft_size();
     logging::debug("FDMTPlan: df={}, dt_max={}, dt_min={}, dt_step={}, "
@@ -487,9 +475,7 @@ void FDMTPlan::Impl::select_search_rows() {
                     static_cast<uint32_t>(utils::find_nearest_sorted_idx(
                         std::span<const IndexType>(g), dt)));
             }
-            std::ranges::sort(rows);
-            const auto [first, last] = std::ranges::unique(rows);
-            rows.erase(first, last);
+            sort_unique(rows);
             if (rows.size() < g.size()) {
                 grid.search_rows = std::move(rows);
             }
@@ -535,11 +521,8 @@ void FDMTPlan::Impl::make_plan_iter0(
             max_dt_chan = active_level0[i_sub].back(); // already sorted
         }
 
-        std::vector<IndexType> dt_sub;
-        dt_sub.reserve(max_dt_chan - min_dt_chan + 1);
-        for (IndexType dt = min_dt_chan; dt <= max_dt_chan; ++dt) {
-            dt_sub.push_back(dt);
-        }
+        std::vector<IndexType> dt_sub(max_dt_chan - min_dt_chan + 1);
+        std::iota(dt_sub.begin(), dt_sub.end(), min_dt_chan);
         const auto ndt_sub = dt_sub.size();
 
         for (SizeType i_dt = 0; i_dt < ndt_sub; ++i_dt) {
@@ -676,9 +659,7 @@ void FDMTPlan::Impl::make_level0_boxes() {
             max_box_s = std::max(max_box_s, static_cast<SizeType>(sp));
         }
         auto* order = m_container.level0_order.data() + g.coord_offset;
-        for (SizeType i = 0; i < g.ndt; ++i) {
-            order[i] = static_cast<int32_t>(i);
-        }
+        std::iota(order, order + g.ndt, 0);
         const auto* box = m_container.level0_boxes.data() + g.coord_offset;
         std::stable_sort(order, order + g.ndt, [box](int32_t a, int32_t b) {
             return box[a].lag != box[b].lag ? box[a].lag < box[b].lag
@@ -698,9 +679,6 @@ void FDMTPlan::Impl::make_plan(
     SizeType i_iter,
     const std::vector<std::vector<TreeNode>>& tree,
     const std::vector<std::vector<IndexType>>& active_level) {
-    if (i_iter < 1 || i_iter > m_niters) {
-        throw std::invalid_argument("Invalid iteration number");
-    }
     const auto& nsamps_prev = m_container.state_shape[i_iter - 1].nsamps;
     const auto& grids_prev  = m_container.grids[i_iter - 1];
     const auto& coords_prev = m_container.coordinates[i_iter - 1];
@@ -733,12 +711,8 @@ void FDMTPlan::Impl::make_plan(
             fmt::format("dt_max_iter={} is greater than abs_dt_max={}",
                         dt_max_iter, abs_dt_max));
     }
-    // Note: mode="valid" intentionally allows dt_max_iter > m_nsamps
-    // (block size smaller than this level's max delay) -- the
-    // cross-block history FIFO in offset_add<kValid> (see
-    // FDMTCoord::hist_offset) accumulates real history across multiple
-    // blocks in that case rather than requiring one block to cover the
-    // whole delay.
+    // In mode "valid" a delay may exceed nsamps: the tree history spans several
+    // blocks.
     const auto nsamps_iter =
         m_nsamps + ((m_mode == FDMTMode::kFull) ? dt_max_iter : 0);
 
@@ -799,15 +773,7 @@ void FDMTPlan::Impl::make_plan(
                     std::nearbyint(static_cast<float>(dt) * tail_phi));
                 const auto dt_head = dt - dt_tail;
 
-                // Sanity check on the fractional-delay split itself,
-                // independent of sign handling below: dt_tail must never
-                // overshoot dt in magnitude or point the opposite way
-                // (tail_phi is a ratio in [0, 1], so dt_tail should lie
-                // between 0 and dt, inclusive, on the same side of zero
-                // as dt). This is the signed generalization of the
-                // dt_tail > dt guard that existed before negative-DM
-                // support; it only runs at plan-build time, never in the
-                // per-sample hot path.
+                // dt_tail must lie between 0 and dt, on the same side of zero.
                 if ((dt >= 0 && (dt_tail < 0 || dt_tail > dt)) ||
                     (dt < 0 && (dt_tail > 0 || dt_tail < dt))) {
                     throw std::runtime_error(fmt::format(
@@ -827,25 +793,13 @@ void FDMTPlan::Impl::make_plan(
                 // 0: dt >= 0 shifts the high-frequency child by dt_tail; dt < 0
                 // swaps the roles and shifts the low-frequency child by
                 // |dt_head|.
-                SizeType delay_shift = 0;
-                SizeType tail_offset = 0;
-                SizeType tail_n      = 0;
-                SizeType head_offset = 0;
-                SizeType head_n      = 0;
-
-                if (dt >= 0) {
-                    delay_shift = static_cast<SizeType>(dt_tail);
-                    tail_offset = coords_prev[i_coord_tail].buf_offset;
-                    tail_n      = coords_prev[i_coord_tail].nsamps;
-                    head_offset = coords_prev[i_coord_head].buf_offset;
-                    head_n      = coords_prev[i_coord_head].nsamps;
-                } else {
-                    delay_shift = static_cast<SizeType>(std::abs(dt_head));
-                    tail_offset = coords_prev[i_coord_head].buf_offset;
-                    tail_n      = coords_prev[i_coord_head].nsamps;
-                    head_offset = coords_prev[i_coord_tail].buf_offset;
-                    head_n      = coords_prev[i_coord_tail].nsamps;
-                }
+                const bool down = dt >= 0;
+                const auto& tail =
+                    coords_prev[down ? i_coord_tail : i_coord_head];
+                const auto& head =
+                    coords_prev[down ? i_coord_head : i_coord_tail];
+                const auto delay_shift =
+                    static_cast<SizeType>(std::abs(down ? dt_tail : dt_head));
 
                 // "full"/"roll" have no history, so the delay must fit in one
                 // block.
@@ -864,10 +818,10 @@ void FDMTPlan::Impl::make_plan(
                     .i_coord_tail    = i_coord_tail,
                     .i_coord_head    = i_coord_head,
                     .delay           = delay_shift,
-                    .tail_buf_offset = tail_offset,
-                    .tail_nsamps     = tail_n,
-                    .head_buf_offset = head_offset,
-                    .head_nsamps     = head_n,
+                    .tail_buf_offset = tail.buf_offset,
+                    .tail_nsamps     = tail.nsamps,
+                    .head_buf_offset = head.buf_offset,
+                    .head_nsamps     = head.nsamps,
                 };
                 coords_cur.emplace_back(coord_cur);
                 coords_sum_cur.emplace_back(coord_cur);

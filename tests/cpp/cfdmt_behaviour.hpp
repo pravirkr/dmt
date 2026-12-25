@@ -869,7 +869,6 @@ inline void check_validation(const Exec& exec) {
         std::invalid_argument);
     CHECK_NOTHROW(search.execute<uint8_t>(std::span<const uint8_t>(in), out));
     CHECK(search.get_memory_usage().total() > 0);
-    CHECK(search.get_buffer_size() == search.get_dmt_size());
 }
 
 // The trimmed filter margin (filter_leakage 1e-4, the default) reproduces

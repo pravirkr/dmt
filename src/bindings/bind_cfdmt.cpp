@@ -227,11 +227,14 @@ std::optional<py::array> host_out_array(const py::object& out,
     return out.cast<py::array>();
 }
 
-template <typename Usage>
-void bind_baseband_memory_usage(py::module_& mod,
-                                const char* name,
-                                const char* doc) {
-    py::class_<Usage>(mod, name, doc)
+void bind_baseband_memory_usage(py::module_& mod) {
+    using Usage = BasebandMemoryUsage;
+    py::class_<Usage>(mod, "BasebandMemoryUsage", R"doc(
+        Memory of a :class:`BasebandDechirp` or :class:`BasebandFilterbank`, in
+        bytes (their ``memory_usage`` and ``estimate_memory``).
+        ``BasebandDechirpMemoryUsage`` and ``BasebandFilterbankMemoryUsage``
+        are other names of this class.
+        )doc")
         .def_readonly("workspace", &Usage::workspace,
                       "Scratch buffers, tables and FFT work areas (GPU: also "
                       "the device copies of host input and output once "
@@ -255,13 +258,15 @@ void bind_baseband_memory_usage(py::module_& mod,
         .def(
             "__eq__", [](const Usage& a, const Usage& b) { return a == b; },
             py::is_operator())
-        .def("__repr__", [name](const Usage& m) {
-            return fmt::format(
-                "{}(total={}, workspace={}, output={}, pinned={}, "
-                "host_pinned={}, host_staging={})",
-                name, m.total(), m.workspace, m.output, m.pinned, m.host_pinned,
-                m.host_staging);
+        .def("__repr__", [](const Usage& m) {
+            return fmt::format("BasebandMemoryUsage(total={}, workspace={}, "
+                               "output={}, pinned={}, "
+                               "host_pinned={}, host_staging={})",
+                               m.total(), m.workspace, m.output, m.pinned,
+                               m.host_pinned, m.host_staging);
         });
+    mod.attr("BasebandDechirpMemoryUsage")    = mod.attr("BasebandMemoryUsage");
+    mod.attr("BasebandFilterbankMemoryUsage") = mod.attr("BasebandMemoryUsage");
 }
 
 // The groups of `data`: a list or tuple (one array per subband group), or
@@ -923,9 +928,6 @@ void bind_cfdmt(py::module_& mod) {
         .def_property_readonly("stride_nsamps", &CohFDMT::get_stride_nsamps)
         .def_property_readonly("output_nsamps", &CohFDMT::get_output_nsamps)
         .def_property_readonly("dmt_size", &CohFDMT::get_dmt_size)
-        .def_property_readonly(
-            "buffer_size", &CohFDMT::get_buffer_size,
-            "Minimum output buffer length in floats (equal to ``dmt_size``).")
         .def("input_size", &CohFDMT::get_input_size, "igroup"_a = 0,
              "Bytes of subband group ``igroup`` per block.")
         .def_property_readonly(
@@ -1501,12 +1503,7 @@ void bind_cfdmt(py::module_& mod) {
                 c.per_pol ? "True" : "False");
         });
 
-    bind_baseband_memory_usage<BasebandFilterbankMemoryUsage>(
-        mod, "BasebandFilterbankMemoryUsage", R"doc(
-        Memory of a :class:`BasebandFilterbank`, in bytes
-        (:attr:`BasebandFilterbank.memory_usage`,
-        :meth:`BasebandFilterbank.estimate_memory`).
-        )doc");
+    bind_baseband_memory_usage(mod);
 
     py::class_<BasebandFilterbank>(mod, "BasebandFilterbank", R"doc(
         Channelises raw baseband voltage blocks into detected float32 intensity
@@ -1563,19 +1560,6 @@ void bind_cfdmt(py::module_& mod) {
             "Memory a ``BasebandFilterbank`` built with the same arguments "
             "would allocate at construction, computed without allocating it: "
             "equal to its :attr:`memory_usage`.")
-        .def_static(
-            "estimate_minimum_memory",
-            [](const BasebandFilterbankConfig& config, int nthreads,
-               std::string_view backend, int device) {
-                const auto exec = make_exec(backend, nthreads, device);
-                const py::gil_scoped_release release;
-                return BasebandFilterbank::estimate_minimum_memory(config,
-                                                                   exec);
-            },
-            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
-            "device"_a = 0,
-            "Minimum memory (:class:`BasebandFilterbankMemoryUsage`) that "
-            "builds for these arguments (equal to :meth:`estimate_memory`).")
         .def("execute", &fb_execute, "data"_a, py::kw_only(),
              "out"_a = py::none(), "stream"_a = py::none(),
              R"doc(
@@ -1680,7 +1664,8 @@ void bind_cfdmt(py::module_& mod) {
             (0 = automatic, one FFT block of ``nbin`` samples).
         nbin : int, optional
             Overlap-save FFT length per subband (0 = automatic power of two >=
-            max(1024, 4 * noverlap)).
+            max(1024, 4 * noverlap), or the largest 7-smooth length <=
+            ``block_nsamps`` when that is shorter).
         format : BasebandFormat, optional
             Input layout and encoding (default GUPPI FTPRI int8).
         subband_groups : list of int, optional
@@ -1718,13 +1703,6 @@ void bind_cfdmt(py::module_& mod) {
                 "dm_ref={}, block_nsamps={}, nbin={})",
                 c.f_center, c.bw_sub, c.nsub, c.dm_ref, c.block_nsamps, c.nbin);
         });
-
-    bind_baseband_memory_usage<BasebandDechirpMemoryUsage>(
-        mod, "BasebandDechirpMemoryUsage", R"doc(
-        Memory of a :class:`BasebandDechirp`, in bytes
-        (:attr:`BasebandDechirp.memory_usage`,
-        :meth:`BasebandDechirp.estimate_memory`).
-        )doc");
 
     py::class_<BasebandDechirp>(mod, "BasebandDechirp", R"doc(
         Coherent per-subband pre-dechirp stage at a fixed reference DM.
@@ -1780,18 +1758,6 @@ void bind_cfdmt(py::module_& mod) {
             "Memory a ``BasebandDechirp`` built with the same arguments "
             "would allocate at construction, computed without allocating it: "
             "equal to its :attr:`memory_usage`.")
-        .def_static(
-            "estimate_minimum_memory",
-            [](const BasebandDechirpConfig& config, int nthreads,
-               std::string_view backend, int device) {
-                const auto exec = make_exec(backend, nthreads, device);
-                const py::gil_scoped_release release;
-                return BasebandDechirp::estimate_minimum_memory(config, exec);
-            },
-            "config"_a, "nthreads"_a = 1, py::kw_only(), "backend"_a = "cpu",
-            "device"_a = 0,
-            "Minimum memory (:class:`BasebandDechirpMemoryUsage`) that builds "
-            "for these arguments (equal to :meth:`estimate_memory`).")
         .def_static("output_format", &BasebandDechirp::get_output_format,
                     "Output ``BasebandFormat`` (FTPRI, 32-bit complex64, "
                     "ascending frequency, upper sideband) to pass to a "

@@ -242,7 +242,7 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
     : m_plan(std::move(plan)),
       m_config(resolve_screen_mode(config, is_gpu(exec))),
       m_gpu(is_gpu(exec)),
-      m_lead(plans::detail::CohFDMTPlanAccess::lead_nsamps(m_plan)) {
+      m_lead(m_plan.get_lead_in_nsamps()) {
     check_config(m_plan, m_config, m_lead, exec);
     if (m_plan.get_ndm() >
         static_cast<SizeType>(std::numeric_limits<uint32_t>::max())) {
@@ -293,18 +293,8 @@ CohFDMTBlockSearch::CohFDMTBlockSearch(
     ecfg.search_only      = true;
     ecfg.defer_allocation = true;
     ecfg.stateless_scorer = true;
-#ifdef DMT_ENABLE_GPU
-    if (m_gpu) {
-        m_scorer = make_fdmt_boxcar_gpu(fp, m_config, m_planes, ecfg,
-                                        std::move(driver));
-    } else {
-        m_scorer = make_fdmt_boxcar_cpu(fp, m_config, m_planes, ecfg,
-                                        std::move(driver));
-    }
-#else
-    m_scorer =
-        make_fdmt_boxcar_cpu(fp, m_config, m_planes, ecfg, std::move(driver));
-#endif
+    m_scorer = make_fdmt_boxcar("CohFDMTBoxcar", fp, m_config, m_planes, ecfg,
+                                std::move(driver));
     // What setting up the per-block tables adds to the scorer (counted
     // from the start: CohFDMTBoxcarMemoryUsage::tables).
     m_noise_bytes      = m_scorer->block_noise_bytes();
@@ -690,11 +680,7 @@ public:
                             const CohFDMTMask& mask,
                             SizeType n_valid = 0) {
         check_input_type<DataType>();
-        std::vector<std::span<const uint8_t>> bytes;
-        bytes.reserve(groups.size());
-        for (const auto& g : groups) {
-            bytes.push_back(utils::as_baseband_bytes(g));
-        }
+        const auto bytes = utils::as_baseband_byte_groups(groups);
         return next_block(
             [&](uint64_t first, bool drop_lead) {
                 return m_search->search(bytes, first, drop_lead, mask, n_valid);
@@ -712,13 +698,9 @@ public:
                                            m_exec.backend);
         }
         check_input_type<DataType>();
-        std::vector<DeviceSpan<const uint8_t>> bytes;
-        bytes.reserve(groups.size());
-        for (const auto& g : groups) {
-            detail::check_device(g.device, m_exec.backend, m_exec.device,
-                                 "CohFDMTBoxcar::execute");
-            bytes.push_back(utils::as_baseband_bytes(g, "CohFDMTBoxcar"));
-        }
+        const auto bytes = detail::as_baseband_byte_groups(
+            groups, {.backend = m_exec.backend, .id = m_exec.device},
+            "CohFDMTBoxcar", "CohFDMTBoxcar::execute");
         return next_block(
             [&](uint64_t first, bool drop_lead) {
                 return m_search->search(bytes, first, drop_lead, stream, mask,
@@ -769,19 +751,10 @@ CohFDMTBoxcar::CohFDMTBoxcar(CohFDMTBoxcar&&) noexcept            = default;
 CohFDMTBoxcar& CohFDMTBoxcar::operator=(CohFDMTBoxcar&&) noexcept = default;
 
 template <BasebandDataType DataType>
-CandidateResultView CohFDMTBoxcar::execute(std::span<const DataType> data_in) {
-    return execute(data_in, CohFDMTMask{});
-}
-template <BasebandDataType DataType>
 CandidateResultView CohFDMTBoxcar::execute(std::span<const DataType> data_in,
                                            const CohFDMTMask& mask) {
     return m_impl->run<DataType>(
         std::span<const std::span<const DataType>>(&data_in, 1), mask);
-}
-template <BasebandDataType DataType>
-CandidateResultView
-CohFDMTBoxcar::execute(std::span<const std::span<const DataType>> groups) {
-    return execute(groups, CohFDMTMask{});
 }
 template <BasebandDataType DataType>
 CandidateResultView
@@ -819,23 +792,11 @@ CohFDMTBoxcar::execute(std::span<const DeviceSpan<const DataType>> d_groups,
 template <BasebandDataType DataType>
 CandidateResultView
 CohFDMTBoxcar::execute_tail(std::span<const DataType> data_in,
-                            SizeType n_valid) {
-    return execute_tail(data_in, n_valid, CohFDMTMask{});
-}
-template <BasebandDataType DataType>
-CandidateResultView
-CohFDMTBoxcar::execute_tail(std::span<const DataType> data_in,
                             SizeType n_valid,
                             const CohFDMTMask& mask) {
     return m_impl->run<DataType>(
         std::span<const std::span<const DataType>>(&data_in, 1), mask,
         tail_n(n_valid));
-}
-template <BasebandDataType DataType>
-CandidateResultView
-CohFDMTBoxcar::execute_tail(std::span<const std::span<const DataType>> groups,
-                            SizeType n_valid) {
-    return execute_tail(groups, n_valid, CohFDMTMask{});
 }
 template <BasebandDataType DataType>
 CandidateResultView
@@ -968,11 +929,7 @@ std::string CohFDMTBoxcar::summary() const {
 
 #define DMT_CFDMT_BOXCAR_INSTANTIATE(T)                                        \
     template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
-        std::span<const T>);                                                   \
-    template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
         std::span<const T>, const CohFDMTMask&);                               \
-    template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
-        std::span<const std::span<const T>>);                                  \
     template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
         std::span<const std::span<const T>>, const CohFDMTMask&);              \
     template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
@@ -984,11 +941,7 @@ std::string CohFDMTBoxcar::summary() const {
     template CandidateResultView CohFDMTBoxcar::execute<T>(                    \
         std::span<const DeviceSpan<const T>>, const CohFDMTMask&, Stream);     \
     template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
-        std::span<const T>, SizeType);                                         \
-    template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
         std::span<const T>, SizeType, const CohFDMTMask&);                     \
-    template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
-        std::span<const std::span<const T>>, SizeType);                        \
     template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
         std::span<const std::span<const T>>, SizeType, const CohFDMTMask&);    \
     template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
@@ -1000,7 +953,6 @@ std::string CohFDMTBoxcar::summary() const {
     template CandidateResultView CohFDMTBoxcar::execute_tail<T>(               \
         std::span<const DeviceSpan<const T>>, SizeType, const CohFDMTMask&,    \
         Stream);
-
 DMT_CFDMT_BOXCAR_INSTANTIATE(char)
 DMT_CFDMT_BOXCAR_INSTANTIATE(int8_t)
 DMT_CFDMT_BOXCAR_INSTANTIATE(uint8_t)

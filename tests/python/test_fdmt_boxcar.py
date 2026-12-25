@@ -841,7 +841,7 @@ def _check_declared_masks(backend: str) -> None:
     search = FDMTBoxcar(plan, cfg, backend=backend)
     assert _boxcar_usage(est.usage) == _boxcar_usage(search.memory_usage)
     assert est.search_latency == search.search_latency
-    assert isinstance(est.search_path, str)
+    assert est.selected_path == search.selected_path
     lazy = FDMTBoxcar(plan, lazy_cfg, backend=backend)
     assert_same(
         masked_stream(search, blocks, masks), masked_stream(lazy, blocks, masks)
@@ -1122,7 +1122,7 @@ def test_drain_short_tail_kill_mask_and_skewed_padding() -> None:
         max_cands_per_dm=0,
     )
     min_est = FDMTBoxcar.estimate_minimum_memory(sk_plan, sk_cfg)
-    assert "skewed" in min_est.search_path
+    assert "skewed" in min_est.selected_path
     assert min_est.search_latency > 0
     fvals = rng.integers(-50, 51, (sk_chans, sk_total)).astype(np.float32)
     fvals[32:, sk_total - 12 : sk_total - 6] += 40.0

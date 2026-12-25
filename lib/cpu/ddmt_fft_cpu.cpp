@@ -1,6 +1,7 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -53,14 +54,14 @@
 //   3. inverse C2R of each DM batch, writing or accumulating the segment's
 //      valid samples into the output buffer
 //
-// History is stored in a single circular ring per (beam, channel), compactly
-// typed to the plan's bit width (uint8_t for <= 8-bit, uint16_t for 16-bit,
-// float for 32-bit), eliminating double-buffering and old-sample copies.
+// History: one circular ring per (beam, channel) at the plan's bit width
+// (float for 32-bit).
 
 namespace dmt::algorithms {
 
 namespace {
 
+using ddmt_fft::check_size;
 using fft_cpu::copy_samples;
 using fft_cpu::Source;
 using utils::FFTVector;
@@ -248,19 +249,15 @@ public:
                        to_string(m_opts.method), m_ndm, m_nact, m_model.max_tau,
                        m_model.guard, m_seg_n);
         // NUFFT runs (one plan per distinct run length); every other trial
-        // is summed by brute force. Match GPU: when m_nact == 0, skip NUFFT.
+        // is summed by brute force. With every
+        // channel killed there is no NUFFT.
         const bool nufft = m_opts.method == DDMTFFTMethod::kNUFFT && m_nact > 0;
         std::vector<bool> by_nufft(m_ndm, false);
         for (const auto& r : m_model.runs) {
             if (!nufft || !m_model.nufft_run(r, /*explicit_nufft=*/true)) {
                 continue;
             }
-            auto& plan_r = m_plans[r.count];
-            if (!plan_r) {
-                plan_r = std::make_unique<nufft::Type1Plan>(
-                    r.count, m_opts.tolerance, !cfg.defer_allocation);
-            }
-            m_runs.push_back({r, plan_r.get()});
+            m_runs.push_back({r, ensure_nufft_plan(r.count)});
             std::fill_n(by_nufft.begin() + static_cast<std::ptrdiff_t>(r.begin),
                         r.count, true);
         }
@@ -737,11 +734,6 @@ private:
     void check_packed(std::string_view what) const {
         ddmt_fft::check_packed(m_plan.get_nbits(), what);
     }
-    static void
-    check_size(SizeType got, SizeType expected, std::string_view what) {
-        ddmt_fft::check_size(got, expected, what);
-    }
-
     [[nodiscard]] Workspace& ws() {
         return m_ws[static_cast<SizeType>(omp_get_thread_num())];
     }
@@ -791,39 +783,41 @@ private:
                                                SizeType ch_slab,
                                                SizeType dm_cap) const noexcept {
         const auto cur = memory_usage();
-        const SizeType base =
-            cur.plan + cur.history + extra_plan_bytes_for(dm_cap);
+        SizeType total =
+            cur.total() - cur.staging + extra_plan_bytes_for(dm_cap);
+        for_each_grown(
+            *this, n_fft, ch_slab, dm_cap, [&](const auto& v, SizeType need) {
+                const SizeType held = m_deferred.size(v);
+                total += (std::max(held, need) - held) * sizeof(v[0]);
+            });
+        return total;
+    }
+
+    // Calls fn(buffer, elements needed) for every buffer that grows with a
+    // call's transform length, channel slab or DM batch.
+    template <class Self, class F>
+    static void for_each_grown(Self& self,
+                               SizeType n_fft,
+                               SizeType ch_slab,
+                               SizeType dm_cap,
+                               const F& fn) {
         const SizeType bs = bins_stride_for(n_fft);
-        const SizeType spec_bytes =
-            std::max(m_deferred.size(m_spectra),
-                     spectra_floats_for(n_fft, ch_slab)) *
-            sizeof(float);
-        const SizeType out_bytes =
-            std::max(m_deferred.size(m_out_spec), dm_cap * bs) *
-            sizeof(ComplexType);
-        SizeType work      = 0;
-        const auto nt      = utils::fft_row_stride<float>(n_fft);
-        const auto fb      = fwd_batch();
-        const bool is_nu   = !m_runs.empty();
-        const SizeType l0n = is_nu ? ch_slab : SizeType{0};
-        const SizeType ybn =
-            is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
-        for (const auto& w : m_ws) {
-            work +=
-                (std::max(m_deferred.size(w.time), nt) +
-                 m_deferred.size(w.acc) + m_deferred.size(w.turns) +
-                 m_deferred.size(w.ph_re) + m_deferred.size(w.ph_im) +
-                 std::max(m_deferred.size(w.nu_u), l0n) +
-                 std::max(m_deferred.size(w.nu_ar), l0n) +
-                 std::max(m_deferred.size(w.nu_ai), l0n)) *
-                    sizeof(float) +
-                std::max(m_deferred.size(w.nu_l0), l0n) * sizeof(std::int32_t) +
-                (std::max(m_deferred.size(w.batch), fb * bs) +
-                 m_deferred.size(w.nufft) +
-                 std::max(m_deferred.size(w.nu_ybuf), ybn)) *
-                    sizeof(ComplexType);
+        fn(self.m_spectra, self.spectra_floats_for(n_fft, ch_slab));
+        fn(self.m_out_spec, dm_cap * bs);
+        const auto nt     = utils::fft_row_stride<float>(n_fft);
+        const bool is_nu  = !self.m_runs.empty();
+        const SizeType np = is_nu ? ch_slab : SizeType{0};
+        const SizeType ny =
+            is_nu ? static_cast<SizeType>(kNuBins) * dm_cap : SizeType{0};
+        for (auto& w : self.m_ws) {
+            fn(w.time, nt);
+            fn(w.batch, self.fwd_batch() * bs);
+            fn(w.nu_l0, np);
+            fn(w.nu_u, np);
+            fn(w.nu_ar, np);
+            fn(w.nu_ai, np);
+            fn(w.nu_ybuf, ny);
         }
-        return base + spec_bytes + out_bytes + work;
     }
 
     struct CallPlan {
@@ -846,9 +840,8 @@ private:
             return true;
         }
         const SizeType min_ch = std::min(m_nact, kMinChSlab);
-        const SizeType min_dm = m_runs.empty()
-                                    ? std::min(m_natural_dm_cap, kDmBlock)
-                                    : std::min(m_natural_dm_cap, SizeType{64});
+        // Brute-force work item, and the smallest NUFFT batch.
+        const SizeType min_dm = std::min(m_natural_dm_cap, kDmBlock);
         const SizeType bs     = bins_stride_for(n_fft);
         while (projected_total_for(n_fft, ch_slab, dm_cap) > budget) {
             const bool can_ch = ch_slab > min_ch;
@@ -859,41 +852,12 @@ private:
             const SizeType spec_b =
                 spectra_floats_for(n_fft, ch_slab) * sizeof(float);
             const SizeType out_b = dm_cap * bs * sizeof(ComplexType);
-            bool shrink_ch       = false;
-            if (can_ch && can_dm) {
-                shrink_ch = spec_b >= out_b;
+            if (can_ch && (!can_dm || spec_b >= out_b)) {
+                ch_slab = std::max(min_ch, align_up(ch_slab / 2, 16));
+            } else if (m_runs.empty()) {
+                dm_cap = std::max(min_dm, align_up(dm_cap / 2, kDmBlock));
             } else {
-                shrink_ch = can_ch;
-            }
-            if (shrink_ch) {
-                const SizeType next_ch =
-                    std::max(min_ch, align_up(ch_slab / 2, 16));
-                if (next_ch >= ch_slab) {
-                    ch_slab = min_ch;
-                } else {
-                    ch_slab = next_ch;
-                }
-            } else {
-                if (m_runs.empty()) {
-                    const SizeType next_dm =
-                        std::max(min_dm, align_up(dm_cap / 2, kDmBlock));
-                    dm_cap = next_dm >= dm_cap ? min_dm : next_dm;
-                } else {
-                    static constexpr SizeType kSteps[] = {4096, 2048, 1024, 512,
-                                                          256,  128,  64};
-                    SizeType next_dm                   = min_dm;
-                    for (const SizeType cand : kSteps) {
-                        if (cand < dm_cap && cand >= min_dm) {
-                            next_dm = cand;
-                            break;
-                        }
-                    }
-                    if (next_dm >= dm_cap) {
-                        dm_cap = min_dm;
-                    } else {
-                        dm_cap = next_dm;
-                    }
-                }
+                dm_cap = std::min<SizeType>(4096, std::bit_floor(dm_cap - 1));
             }
         }
         return true;
@@ -961,38 +925,12 @@ private:
                 }
             }
         }
-        const auto spec_floats = spectra_floats_for(n, ch_slab);
-        if (m_deferred.size(m_spectra) < spec_floats) {
-            m_deferred.assign(m_spectra, spec_floats, 0.0F);
-        }
-        const auto out_elems = dm_cap * g->bins_stride;
-        if (m_deferred.size(m_out_spec) < out_elems) {
-            m_deferred.assign(m_out_spec, out_elems, ComplexType{});
-        }
-        const auto nt      = utils::fft_row_stride<float>(n);
-        const auto fb      = fwd_batch();
-        const bool is_nu   = !m_runs.empty();
-        const SizeType l0n = is_nu ? ch_slab : SizeType{0};
-        const SizeType ybn =
-            is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
-        const auto grow_ws = [&](Workspace& w) {
-            const auto grow = [&](auto& v, SizeType need) {
-                using Elem = std::decay_t<decltype(v)>::value_type;
-                if (m_deferred.size(v) < need) {
-                    m_deferred.assign(v, need, Elem{});
-                }
-            };
-            grow(w.time, nt);
-            grow(w.batch, fb * g->bins_stride);
-            grow(w.nu_l0, l0n);
-            grow(w.nu_u, l0n);
-            grow(w.nu_ar, l0n);
-            grow(w.nu_ai, l0n);
-            grow(w.nu_ybuf, ybn);
-        };
-        for (auto& w : m_ws) {
-            grow_ws(w);
-        }
+        for_each_grown(*this, n, ch_slab, dm_cap, [&](auto& v, SizeType need) {
+            using Elem = std::decay_t<decltype(v)>::value_type;
+            if (m_deferred.size(v) < need) {
+                m_deferred.assign(v, need, Elem{});
+            }
+        });
         m_last_seg_n   = n;
         m_last_ch_slab = ch_slab;
         m_last_dm_cap  = dm_cap;
@@ -1219,10 +1157,8 @@ private:
     }
 
     // Forward R2C for NUFFT / hybrid: bin-major split [n_bins][2][slab_pad].
-    // Channels are transformed in L3-resident batches of 16, transposed 16x8 in
-    // L1, and written in 64-byte full-cache-line aligned bursts (NT-stored when
-    // > LLC) so write-combining buffers flush whole lines without partial-line
-    // evictions.
+    // Batches of 16 channels are transposed 16x8 and written as whole cache
+    // lines, streamed above kStreamStoreBytes.
     void forward_nufft(Geometry& g,
                        const Source& data,
                        SizeType b,
@@ -1599,7 +1535,7 @@ private:
                     static_cast<SizeType>(gi) * static_cast<SizeType>(kNuBins);
                 const auto nk =
                     std::min(static_cast<SizeType>(kNuBins), g.n_bins - k0);
-                // Bin-major ybuf[b * dm_cnt + d]: unit-stride write of y_s!
+                // Bin-major ybuf[b * dm_cnt + d].
                 for (SizeType b = 0; b < nk; ++b) {
                     const SizeType k = k0 + b;
                     const float* re  = m_spectra.data() + (k * row_stride);

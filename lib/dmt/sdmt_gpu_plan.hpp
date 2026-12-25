@@ -141,9 +141,8 @@ inline Plan build_plan(const plans::DDMTPlan& ddmt_plan,
         int off[4]; // L1: start in the window at tau = lo; L2: o_g
         int addr;
     };
-    // Open-addressed generation-stamped dedup table keyed by up to 8 ints.
-    // Assigns identical first-occurrence ids as std::map<vector<int>, int>
-    // with zero per-key heap allocations and O(1) clear().
+    // Open-addressed table keyed by up to 8 ints; ids in first-occurrence
+    // order.
     struct FlatKey {
         std::array<int, 8> v{};
         int n{0};

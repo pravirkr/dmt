@@ -31,7 +31,7 @@ from dmtlib import (
 
 
 def _check_minimum_memory(backend: str) -> None:
-    """estimate_minimum_memory(), MemoryUsage.__eq__, buffer_size, and __repr__."""
+    """estimate_minimum_memory(), MemoryUsage.__eq__ and __repr__."""
     coh_cfg = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
     assert "CohFDMTConfig" in repr(coh_cfg)
     min_coh = CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
@@ -44,7 +44,6 @@ def _check_minimum_memory(backend: str) -> None:
     )
     eng = CohFDMT(cfg_ok, backend=backend)
     assert eng.memory_usage == CohFDMT.estimate_memory(cfg_ok, backend=backend)
-    assert eng.buffer_size == eng.dmt_size
     assert "CohFDMT" in repr(eng)
 
     cfg_fail = CohFDMTConfig(
@@ -96,13 +95,13 @@ def _check_minimum_memory(backend: str) -> None:
         CohFDMTBoxcar.estimate_plan(box_fail, backend=backend)
     assert exc_b.value.required_bytes == min_box.budgeted
 
-    # BasebandDechirp & BasebandFilterbank estimate_minimum_memory & __eq__.
+    # BasebandDechirp & BasebandFilterbank estimate_memory & __eq__.
     dc_cfg = BasebandDechirpConfig(400.0, 1.0, 16, 10.0, block_nsamps=4096)
-    assert BasebandDechirp.estimate_minimum_memory(
+    assert BasebandDechirp.estimate_memory(
         dc_cfg, backend=backend
     ) == BasebandDechirp.estimate_memory(dc_cfg, backend=backend)
     fb_cfg = BasebandFilterbankConfig(400.0, 1.0, 16, 4096, n_v=32, tscrunch=8)
-    assert BasebandFilterbank.estimate_minimum_memory(
+    assert BasebandFilterbank.estimate_memory(
         fb_cfg, backend=backend
     ) == BasebandFilterbank.estimate_memory(fb_cfg, backend=backend)
 

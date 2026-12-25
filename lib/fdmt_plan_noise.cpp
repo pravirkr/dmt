@@ -24,16 +24,14 @@ namespace dmt::plans {
 float FDMTPlan::Impl::variance_from_smearing_row(
     const float* smearing_row,
     float w,
-    std::span<const uint8_t> kill_mask,
-    SizeType chan_begin,
-    SizeType chan_end) const noexcept {
+    std::span<const uint8_t> kill_mask) const noexcept {
     // Each channel's level-0 box of L samples carries the box-mean
     // weight round(2^b / L) * 2^-b (see get_box_fraction_bits()).
     // Killed channels read as zero and add nothing.
     const auto bits  = get_box_fraction_bits();
     const double inv = std::ldexp(1.0, -static_cast<int>(bits));
     double total_var = 0.0;
-    for (SizeType c = chan_begin; c < chan_end; ++c) {
+    for (SizeType c = 0; c < m_nchans; ++c) {
         if (!is_active(kill_mask, c)) {
             continue;
         }
@@ -56,7 +54,11 @@ std::vector<uint32_t> FDMTPlan::Impl::get_box_weights() const {
     return weights;
 }
 
-void FDMTPlan::Impl::check_kill_mask(std::span<const uint8_t> kill_mask) const {
+void FDMTPlan::Impl::check_noise_args(
+    SizeType boxcar_width, std::span<const uint8_t> kill_mask) const {
+    if (boxcar_width == 0) {
+        throw std::invalid_argument("boxcar_width must be greater than 0");
+    }
     if (!kill_mask.empty() && kill_mask.size() != m_nchans) {
         throw std::invalid_argument(
             fmt::format("FDMTPlan: kill_mask size={} must be 0 or "
@@ -80,16 +82,13 @@ float FDMTPlan::Impl::get_effective_variance(
     SizeType boxcar_width,
     bool use_box_smearing,
     std::span<const uint8_t> kill_mask) const {
-    if (boxcar_width == 0) {
-        throw std::invalid_argument("boxcar_width must be greater than 0");
-    }
+    check_noise_args(boxcar_width, kill_mask);
     const auto ndms = get_dmt_ndms();
     if (dm_idx >= ndms) {
         throw std::out_of_range("dm_idx " + std::to_string(dm_idx) +
                                 " out of range [0, " + std::to_string(ndms) +
                                 ")");
     }
-    check_kill_mask(kill_mask);
     const float w = static_cast<float>(boxcar_width);
     if (!use_box_smearing) {
         return static_cast<float>(count_active(kill_mask, 0, m_nchans)) * w;
@@ -97,15 +96,6 @@ float FDMTPlan::Impl::get_effective_variance(
     std::vector<float> row(m_nchans, 0.0F);
     smearing_row(m_niters, dm_idx, row);
     return variance_from_smearing_row(row.data(), w, kill_mask);
-}
-
-float FDMTPlan::Impl::get_effective_sigma(
-    SizeType dm_idx,
-    SizeType boxcar_width,
-    bool use_box_smearing,
-    std::span<const uint8_t> kill_mask) const {
-    return std::sqrt(get_effective_variance(dm_idx, boxcar_width,
-                                            use_box_smearing, kill_mask));
 }
 
 std::vector<double>
@@ -133,12 +123,7 @@ FDMTPlan::Impl::variance_dp(float box_w_f,
                                 m_container.grids[0][chan].dt_grid[coord.i_dt]))
                           : static_cast<SizeType>(boxes[idx].s);
         const SizeType box_len = smear_len + 1;
-        const double weight =
-            static_cast<double>(
-                box_len <= box_w.size()
-                    ? box_w[box_len - 1]
-                    : algorithms::detail::box_weight(box_len, bits)) *
-            inv;
+        const double weight    = static_cast<double>(box_w[box_len - 1]) * inv;
         cur[idx] =
             algorithms::detail::fdmt_box_variance(box_len, box_w_f, weight);
     }
@@ -166,10 +151,7 @@ std::vector<float> FDMTPlan::Impl::get_effective_variance_grid(
     SizeType boxcar_width,
     bool use_box_smearing,
     std::span<const uint8_t> kill_mask) const {
-    if (boxcar_width == 0) {
-        throw std::invalid_argument("boxcar_width must be greater than 0");
-    }
-    check_kill_mask(kill_mask);
+    check_noise_args(boxcar_width, kill_mask);
     const auto ndms = get_dmt_ndms();
     std::vector<float> grid(ndms, 0.0F);
     const auto w = static_cast<float>(boxcar_width);
@@ -187,28 +169,13 @@ std::vector<float> FDMTPlan::Impl::get_effective_variance_grid(
     return grid;
 }
 
-std::vector<float> FDMTPlan::Impl::get_effective_sigma_grid(
-    SizeType boxcar_width,
-    bool use_box_smearing,
-    std::span<const uint8_t> kill_mask) const {
-    auto grid =
-        get_effective_variance_grid(boxcar_width, use_box_smearing, kill_mask);
-    for (auto& v : grid) {
-        v = std::sqrt(v);
-    }
-    return grid;
-}
-
 std::vector<float> FDMTPlan::Impl::get_subband_variance_grid(
     SizeType level,
     SizeType subband,
     SizeType boxcar_width,
     bool use_box_smearing,
     std::span<const uint8_t> kill_mask) const {
-    if (boxcar_width == 0) {
-        throw std::invalid_argument("boxcar_width must be greater than 0");
-    }
-    check_kill_mask(kill_mask);
+    check_noise_args(boxcar_width, kill_mask);
     if (level > m_niters) {
         throw std::out_of_range(fmt::format(
             "FDMTPlan: level {} out of range [0, {}]", level, m_niters));
