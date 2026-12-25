@@ -922,6 +922,11 @@ private:
         }
     }
     void check_int32_extents(SizeType nsamps, std::string_view what) const {
+        check_int32_extents(m_history_len, nsamps, what);
+    }
+    void check_int32_extents(SizeType history_len,
+                             SizeType nsamps,
+                             std::string_view what) const {
         constexpr auto kMax =
             static_cast<SizeType>(std::numeric_limits<int>::max());
         // Leave headroom for kernel time tile (256) + tile spread + vector pad
@@ -929,13 +934,13 @@ private:
         const auto headroom =
             static_cast<SizeType>(256 + std::max(0, m_spread) + 64);
         const auto limit = kMax > headroom ? kMax - headroom : 0;
-        if (nsamps > limit || m_history_len > limit - nsamps) {
+        if (nsamps > limit || history_len > limit - nsamps) {
             throw std::invalid_argument(fmt::format(
                 "{} (" DMT_GPU_NAME
                 "): {} history ({}) + samples ({}) exceeds the 32-bit "
                 "sample index range ({}); split the device call into smaller "
                 "chunks",
-                name(), what, m_history_len, nsamps, limit));
+                name(), what, history_len, nsamps, limit));
         }
     }
 
@@ -1778,6 +1783,16 @@ private:
         const auto caps    = host_caps<NBITS>(nsamps, samp_bytes);
         const auto chunk   = caps.chunk;
         const auto nchunk  = (nsamps + chunk - 1) / chunk;
+        // The longest history + samples is in the last full chunk or in the
+        // last chunk: check both before anything is allocated or run.
+        const auto len_at = [&](SizeType k) {
+            return std::min(m_history_len + (k * chunk), m_max_delay);
+        };
+        if (nchunk > 1) {
+            check_int32_extents(len_at(nchunk - 2), chunk, "execute(host)");
+        }
+        check_int32_extents(len_at(nchunk - 1), nsamps - ((nchunk - 1) * chunk),
+                            "execute(host)");
         if (m_max_memory_bytes > 0) {
             const auto fixed    = held().plan + held().history;
             SizeType after_host = 0;
@@ -1890,7 +1905,6 @@ private:
                 const auto n0 = k * chunk;
                 const auto n1 = std::min(nsamps, n0 + chunk);
                 const auto nn = n1 - n0;
-                check_int32_extents(nn, "execute(host)");
                 if (global_chunk_idx >= 2) {
                     gpu_utils::check_gpu_call(
                         cudaEventSynchronize(m_dtoh_done[buf]));

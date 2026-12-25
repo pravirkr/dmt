@@ -521,14 +521,16 @@ FDMTFFTBoxcar::~FDMTFFTBoxcar()                                   = default;
 FDMTFFTBoxcar::FDMTFFTBoxcar(FDMTFFTBoxcar&&) noexcept            = default;
 FDMTFFTBoxcar& FDMTFFTBoxcar::operator=(FDMTFFTBoxcar&&) noexcept = default;
 CandidateResultView FDMTFFTBoxcar::execute(std::span<const float> waterfall) {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
+    const auto legacy =
+        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::execute");
     m_impl->check_input(false, "FDMTFFTBoxcar::execute");
     return m_impl->engine->execute(waterfall);
 }
 CandidateDeviceResultView
 FDMTFFTBoxcar::execute(DeviceSpan<const float> waterfall, Stream stream) {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
+    const auto legacy =
+        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::execute");
     m_impl->check_input(false, "FDMTFFTBoxcar::execute");
     detail::check_device(waterfall.device, backend(), device(),
@@ -536,14 +538,16 @@ FDMTFFTBoxcar::execute(DeviceSpan<const float> waterfall, Stream stream) {
     return m_impl->engine->execute(waterfall, stream);
 }
 CandidateResultView FDMTFFTBoxcar::execute(std::span<const uint8_t> waterfall) {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
+    const auto legacy =
+        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::execute");
     m_impl->check_input(true, "FDMTFFTBoxcar::execute");
     return m_impl->engine->execute(waterfall);
 }
 CandidateDeviceResultView
 FDMTFFTBoxcar::execute(DeviceSpan<const uint8_t> waterfall, Stream stream) {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
+    const auto legacy =
+        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::execute");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::execute");
     m_impl->check_input(true, "FDMTFFTBoxcar::execute");
     detail::check_device(waterfall.device, backend(), device(),
@@ -551,12 +555,13 @@ FDMTFFTBoxcar::execute(DeviceSpan<const uint8_t> waterfall, Stream stream) {
     return m_impl->engine->execute(waterfall, stream);
 }
 CandidateResultView FDMTFFTBoxcar::flush() {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush");
+    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::flush");
     return m_impl->engine->flush();
 }
 CandidateDeviceResultView FDMTFFTBoxcar::flush_device(Stream stream) {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush_device");
+    const auto legacy =
+        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush_device");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
@@ -572,7 +577,7 @@ void FDMTFFTBoxcar::reset_history(Stream stream) {
     m_impl->beam_latch.reset();
 }
 CandidateResultView FDMTFFTBoxcar::drain() {
-    m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
     return detail::drain_stream(*m_impl->engine, m_impl->plan, m_impl->beams,
                                 m_impl->search_config, get_search_plans(),
                                 m_impl->latency, m_impl->drain_state);
@@ -582,8 +587,8 @@ CandidateResultView FDMTFFTBoxcar::drain() {
 // signal after the stream's last sample, as drain()'s padding.
 CandidateResultView FDMTFFTBoxcar::drain(std::span<const float> tail,
                                          SizeType n_tail) {
-    auto& impl = *m_impl;
-    impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    auto& impl        = *m_impl;
+    const auto legacy = impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
     impl.drain_state.check_open("FDMTFFTBoxcar::drain");
     impl.check_input(false, "FDMTFFTBoxcar::drain");
     impl.check_tail(n_tail);
@@ -594,8 +599,8 @@ CandidateResultView FDMTFFTBoxcar::drain(std::span<const float> tail,
 }
 CandidateResultView FDMTFFTBoxcar::drain(std::span<const uint8_t> tail,
                                          SizeType n_tail) {
-    auto& impl = *m_impl;
-    impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    auto& impl        = *m_impl;
+    const auto legacy = impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
     impl.drain_state.check_open("FDMTFFTBoxcar::drain");
     impl.check_input(true, "FDMTFFTBoxcar::drain");
     impl.check_tail(n_tail);
@@ -607,8 +612,8 @@ CandidateResultView FDMTFFTBoxcar::drain(std::span<const uint8_t> tail,
 CandidateResultView FDMTFFTBoxcar::drain(DeviceSpan<const float> tail,
                                          SizeType n_tail,
                                          Stream stream) {
-    auto& impl = *m_impl;
-    impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    auto& impl        = *m_impl;
+    const auto legacy = impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
     impl.drain_state.check_open("FDMTFFTBoxcar::drain");
     impl.check_input(false, "FDMTFFTBoxcar::drain");
     impl.check_tail(n_tail);
@@ -624,8 +629,8 @@ CandidateResultView FDMTFFTBoxcar::drain(DeviceSpan<const float> tail,
 CandidateResultView FDMTFFTBoxcar::drain(DeviceSpan<const uint8_t> tail,
                                          SizeType n_tail,
                                          Stream stream) {
-    auto& impl = *m_impl;
-    impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    auto& impl        = *m_impl;
+    const auto legacy = impl.beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
     impl.drain_state.check_open("FDMTFFTBoxcar::drain");
     impl.check_input(true, "FDMTFFTBoxcar::drain");
     impl.check_tail(n_tail);

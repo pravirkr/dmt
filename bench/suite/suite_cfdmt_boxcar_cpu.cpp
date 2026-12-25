@@ -92,8 +92,9 @@ void bench_twostage_cpu(benchmark::State& state,
         // Size Stage 1 to produce k * s2_stride valid complex samples per call
         // with k >= 1 chosen so Stage 1 outputs at least one full FFT step.
         const SizeType s2_stride = plan.get_stride_nsamps();
-        const algorithms::BasebandDechirp dc_probe(dc_auto_cfg, exec);
-        const SizeType dc_step = dc_probe.get_step_nsamps();
+        // A temporary: only the engines a pipeline holds count as peak memory.
+        const SizeType dc_step =
+            algorithms::BasebandDechirp(dc_auto_cfg, exec).get_step_nsamps();
         const SizeType k_stage2 =
             std::max<SizeType>(1, (dc_step + s2_stride - 1) / s2_stride);
         const SizeType dc_out_nsamps = k_stage2 * s2_stride;

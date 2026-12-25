@@ -796,14 +796,14 @@ std::string FDMTFFT::summary() const {
 }
 
 void FDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
     m_impl->check_open("execute");
     m_impl->m_engine->execute(waterfall, dmt);
 }
 void FDMTFFT::execute(DeviceSpan<const float> d_waterfall,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
     m_impl->check_open("execute");
     m_impl->check_device(d_waterfall, "FDMTFFT::execute");
     m_impl->check_device(d_dmt, "FDMTFFT::execute");
@@ -812,7 +812,7 @@ void FDMTFFT::execute(DeviceSpan<const float> d_waterfall,
 void FDMTFFT::execute(std::span<const uint8_t> waterfall_packed,
                       SizeType nbits,
                       std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
     m_impl->check_open("execute");
     m_impl->m_engine->execute(waterfall_packed, nbits, false, dmt);
 }
@@ -820,7 +820,7 @@ void FDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                       SizeType nbits,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute");
     m_impl->check_open("execute");
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::execute");
     m_impl->check_device(d_dmt, "FDMTFFT::execute");
@@ -829,7 +829,8 @@ void FDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void FDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  SizeType nbits,
                                  std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_time_major");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_time_major");
     m_impl->check_open("execute_time_major");
     m_impl->m_engine->execute(filterbank_packed, nbits, true, dmt);
 }
@@ -837,7 +838,8 @@ void FDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                                  SizeType nbits,
                                  DeviceSpan<float> d_dmt,
                                  Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_time_major");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_time_major");
     m_impl->check_open("execute_time_major");
     m_impl->check_device(d_filterbank_packed, "FDMTFFT::execute_time_major");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_time_major");
@@ -848,7 +850,8 @@ void FDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
 void FDMTFFT::execute_tail(std::span<const float> waterfall,
                            SizeType n_tail,
                            std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
     m_impl->run_tail(n_tail,
                      [&] { m_impl->m_engine->execute(waterfall, dmt); });
 }
@@ -856,7 +859,8 @@ void FDMTFFT::execute_tail(std::span<const uint8_t> waterfall_packed,
                            SizeType nbits,
                            SizeType n_tail,
                            std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
     m_impl->run_tail(n_tail, [&] {
         m_impl->m_engine->execute(waterfall_packed, nbits, false, dmt);
     });
@@ -865,7 +869,8 @@ void FDMTFFT::execute_tail(DeviceSpan<const float> d_waterfall,
                            SizeType n_tail,
                            DeviceSpan<float> d_dmt,
                            Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
     m_impl->check_device(d_waterfall, "FDMTFFT::execute_tail");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_tail");
     m_impl->run_tail(
@@ -876,7 +881,8 @@ void FDMTFFT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                            SizeType n_tail,
                            DeviceSpan<float> d_dmt,
                            Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("FDMTFFT::execute_tail");
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::execute_tail");
     m_impl->check_device(d_dmt, "FDMTFFT::execute_tail");
     m_impl->run_tail(n_tail, [&] {
@@ -885,14 +891,14 @@ void FDMTFFT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
     });
 }
 void FDMTFFT::reset(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
     m_impl->check_open("reset");
     m_impl->m_engine->reset(waterfall, dmt);
 }
 void FDMTFFT::reset(std::span<const uint8_t> waterfall_packed,
                     SizeType nbits,
                     std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
     m_impl->check_open("reset");
     m_impl->m_engine->reset(waterfall_packed, nbits, dmt);
 }
@@ -900,7 +906,7 @@ void FDMTFFT::reset(DeviceSpan<const uint8_t> d_waterfall_packed,
                     SizeType nbits,
                     DeviceSpan<float> d_dmt,
                     Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
     m_impl->check_open("reset");
     m_impl->check_device(d_waterfall_packed, "FDMTFFT::reset");
     m_impl->check_device(d_dmt, "FDMTFFT::reset");
@@ -909,7 +915,7 @@ void FDMTFFT::reset(DeviceSpan<const uint8_t> d_waterfall_packed,
 void FDMTFFT::reset(DeviceSpan<const float> d_waterfall,
                     DeviceSpan<float> d_dmt,
                     Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("FDMTFFT::reset");
     m_impl->check_open("reset");
     m_impl->check_device(d_waterfall, "FDMTFFT::reset");
     m_impl->check_device(d_dmt, "FDMTFFT::reset");

@@ -349,7 +349,7 @@ def main() -> None:
         base = {
             "machine": args.machine,
             "cpu_model": cpu_model(),
-            "gpu_model": gpu_model("cuda"),
+            "gpu_model": gpu_model("cuda") or gpu_model("hip"),
             "ram_gb": f"{ram_gb():.0f}",
             "dmt_version": dmt_version(),
             "build_type": build_type(build / "bench" / "dmt_bench"),

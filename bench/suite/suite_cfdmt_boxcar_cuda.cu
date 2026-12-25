@@ -148,8 +148,9 @@ void bench_twostage_gpu(benchmark::State& state, const MatrixPoint& p) {
         algorithms::CohFDMTBoxcar stage2(s2_cfg, exec);
         const auto& plan         = stage2.get_plan();
         const SizeType s2_stride = plan.get_stride_nsamps();
-        const algorithms::BasebandDechirp dc_probe(dc_auto_cfg, exec);
-        const SizeType dc_step = dc_probe.get_step_nsamps();
+        // A temporary: only the engines a pipeline holds count as peak memory.
+        const SizeType dc_step =
+            algorithms::BasebandDechirp(dc_auto_cfg, exec).get_step_nsamps();
         const SizeType k_stage2 =
             std::max<SizeType>(1, (dc_step + s2_stride - 1) / s2_stride);
         const SizeType dc_out_nsamps = k_stage2 * s2_stride;

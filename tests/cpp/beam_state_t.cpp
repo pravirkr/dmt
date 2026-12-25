@@ -10,6 +10,8 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "dmt/dmt.hpp"
 
@@ -538,6 +540,120 @@ TEST_CASE("BeamState validation guards, mode latch and error rejection",
             static_cast<std::uint64_t>(st1.payload_bytes()) + 1ULL;
         std::memcpy(wrapped.data() + 48, &wrap_aux, sizeof(wrap_aux));
         REQUIRE_THROWS_AS(eng1.load_beam_state(wrapped), std::invalid_argument);
+    }
+}
+
+TEST_CASE("A rejected call leaves the engine free for either call mode",
+          "[beam_state]") {
+    constexpr SizeType kNchans = 16;
+    constexpr SizeType kNsamps = 256;
+    const FDMTPlan plan(1200.0F, 1500.0F, kNchans, kNsamps, 1e-3F, 32, 0, 1,
+                        "valid");
+    const DDMTPlan dplan(1200.0F, 1500.0F, kNchans, 1e-3F, 20.0F, 2.0F);
+    const auto wf = make_noise(kNchans * kNsamps, 951);
+    const std::vector<uint8_t> bytes(kNchans * kNsamps, 1);
+
+    // `bad` must throw std::invalid_argument, then `good` (a BeamState call)
+    // must work; a plain call that succeeds still locks BeamState calls out.
+    const auto check = [&](auto& eng, const auto& bad, const auto& good,
+                           const auto& plain) {
+        auto state = eng.create_beam_state();
+        REQUIRE_THROWS_AS(bad(eng), std::invalid_argument);
+        CHECK_NOTHROW(good(eng, state));
+        eng.reset_history();
+        REQUIRE_NOTHROW(plain(eng));
+        CHECK_THROWS_AS(good(eng, state), std::logic_error);
+    };
+
+    SECTION("DDMT, SDMT and DDMTFFT") {
+        const auto run = [&](auto eng) {
+            const SizeType ndm = dplan.get_dm_arr().size();
+            check(
+                eng,
+                [&](auto& e) {
+                    std::vector<float> out(1);
+                    e.execute(wf, out);
+                },
+                [&](auto& e, BeamState& st) {
+                    std::vector<float> out(ndm *
+                                           e.get_output_nsamps(st, kNsamps));
+                    e.execute(wf, out, st);
+                },
+                [&](auto& e) {
+                    std::vector<float> out(ndm * e.get_output_nsamps(kNsamps));
+                    e.execute(wf, out);
+                });
+        };
+        run(DDMT(dplan, Exec::cpu(1), 1));
+        run(SDMT(dplan, Exec::cpu(1), 1));
+        run(DDMTFFT(dplan, Exec::cpu(1), 1));
+    }
+
+    SECTION("FDMT and FDMTFFT") {
+        std::vector<float> out(plan.get_dmt_size());
+        const auto run = [&](auto eng) {
+            check(
+                eng, [&](auto& e) { e.execute_tail(wf, 0, out); },
+                [&](auto& e, BeamState& st) { e.execute(wf, out, st); },
+                [&](auto& e) { e.execute(wf, out); });
+        };
+        run(FDMT(plan, true, Exec::cpu(1), 1));
+        run(FDMTFFT(plan, true, Exec::cpu(1), 1, true));
+    }
+
+    SECTION("FDMTBoxcar and FDMTFFTBoxcar") {
+        BoxcarConfig cfg{};
+        cfg.max_boxcar    = 8;
+        cfg.detect_thresh = 6.0F;
+        const auto run    = [&](auto eng) {
+            const std::span<const float> in(wf);
+            check(
+                eng,
+                [&](auto& e) {
+                    (void)e.execute(std::span<const uint8_t>(bytes));
+                },
+                [&](auto& e, BeamState& st) { (void)e.execute(in, st); },
+                [&](auto& e) { (void)e.execute(in); });
+        };
+        run(FDMTBoxcar(plan, cfg, true, Exec::cpu(1), 1));
+        run(FDMTFFTBoxcar(plan, cfg, true, Exec::cpu(1), 1, true));
+    }
+}
+
+TEST_CASE("DDMTFFT checks the plan's bit depth before a BeamState call",
+          "[beam_state][ddmt_fft]") {
+    constexpr SizeType kNchans = 16;
+    constexpr SizeType kNsamps = 256;
+    using Catch::Matchers::ContainsSubstring;
+    const auto wf = make_noise(kNchans * kNsamps, 952);
+
+    SECTION("packed call on a float plan") {
+        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 20.0F, 2.0F);
+        DDMTFFT eng(plan, Exec::cpu(1), 1);
+        auto state = eng.create_beam_state();
+        std::vector<float> out(plan.get_dm_arr().size() *
+                               eng.get_output_nsamps(state, kNsamps));
+        // As many bytes as the float block has, so the size check passes.
+        const std::vector<uint8_t> packed(wf.size() * sizeof(float), 0);
+        const std::span<const uint8_t> in(packed);
+        CHECK_THROWS_WITH(eng.execute(in, kNsamps, out, state),
+                          ContainsSubstring("nbits"));
+        CHECK_THROWS_WITH(eng.execute_time_major(in, kNsamps, out, state),
+                          ContainsSubstring("nbits"));
+        CHECK_NOTHROW(eng.execute(wf, out));
+    }
+    SECTION("float call on a packed plan") {
+        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 20.0F, 2.0F, 0.0F,
+                            8);
+        DDMTFFT eng(plan, Exec::cpu(1), 1);
+        auto state = eng.create_beam_state();
+        std::vector<float> out(plan.get_dm_arr().size() *
+                               eng.get_output_nsamps(state, kNsamps));
+        CHECK_THROWS_WITH(eng.execute(wf, out, state),
+                          ContainsSubstring("nbits"));
+        const std::vector<uint8_t> packed(kNchans * kNsamps, 1);
+        CHECK_NOTHROW(
+            eng.execute(std::span<const uint8_t>(packed), kNsamps, out));
     }
 }
 

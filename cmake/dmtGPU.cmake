@@ -167,6 +167,12 @@ if(DMT_GPU_BACKEND STREQUAL "CUDA")
               $<$<CONFIG:MinSizeRel>:${DMT_GPU_CONFIG_FLAGS_MINSIZEREL}>
               >
   )
+  if(DMT_CUDA_ARCHITECTURES STREQUAL "native" AND CMAKE_VERSION VERSION_LESS 3.24)
+    message(
+      FATAL_ERROR
+        "DMT_CUDA_ARCHITECTURES=native needs CMake 3.24 or newer (this is ${CMAKE_VERSION})."
+    )
+  endif()
   set(CMAKE_CUDA_ARCHITECTURES ${DMT_CUDA_ARCHITECTURES})
   # CUDA 13 dropped Maxwell, Pascal and Volta (sm_50..sm_72).
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)

@@ -1734,6 +1734,7 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
                       (m_bright_tasks_d.size() * sizeof(KeepBlockTask)),
         .staging    = m_keep_d.size() + drv_staging,
         .host = host_plan + (m_slots.size() * slot_floats() * sizeof(float)) +
+                sizeof(uint64_t) + // m_oldest_h
                 (m_candidates_h.size() * sizeof(RawCandidate)) +
                 (m_plane_counts_h.size() * sizeof(CandidateCounts)) +
                 (m_stateless_scorer ? sizeof(TrialBatchHeader) : SizeType{0})};

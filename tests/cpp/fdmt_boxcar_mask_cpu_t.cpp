@@ -1423,6 +1423,28 @@ TEST_CASE("FDMTBoxcar packed per-call mask: a constant mask with box smearing",
     }
 }
 
+TEST_CASE("FDMTBoxcar per-call mask: the wrong input type changes nothing",
+          "[boxcar][kill][mask][cpu]") {
+    const auto plan = mask_plan(1);
+    const auto mask = random_mask(32, 21, 0.3);
+    const std::span<const uint8_t> m(mask);
+    const SizeType n = plan.get_nchans() * plan.get_nsamps();
+    const std::vector<float> floats(n, 0.0F);
+    const std::vector<uint8_t> bytes(n, 0);
+    const auto cfg = mask_config(PeakFindingMode::kContiguousPeakAcrossWidths);
+
+    const auto check = [&](const BoxcarConfig& c, const auto& wrong) {
+        auto search       = make_search(plan, c, 1, 0, {}, 0, false);
+        const auto before = search.get_memory_usage().total();
+        CHECK_THROWS_AS(search.execute(wrong, m), std::invalid_argument);
+        CHECK(search.get_memory_usage().total() == before);
+        CHECK_THROWS_AS(search.drain(wrong, 64, m), std::invalid_argument);
+        CHECK(search.get_memory_usage().total() == before);
+    };
+    check(cfg, std::span<const uint8_t>(bytes));
+    check(with_depth(cfg, kDepth8), std::span<const float>(floats));
+}
+
 TEST_CASE("FDMTBoxcar packed per-call mask: rejected calls and memory",
           "[boxcar][kill][mask][packed][cpu]") {
     const auto plan   = mask_plan(1);

@@ -489,7 +489,8 @@ def test_non_default_stream_and_cai_lifetime(gpu_backend: str) -> None:
         stream = cp.cuda.Stream(non_blocking=True)
         with stream:
             d_raw = cp.asarray(raw_h)
-            d_out = gpu.execute(CAIWrapper(d_raw), stream=stream)
+            d_out = cp.empty(want.shape, dtype=cp.float32)
+            gpu.execute(CAIWrapper(d_raw), out=d_out, stream=stream)
         stream.synchronize()
         np.testing.assert_allclose(cp.asnumpy(d_out), want, rtol=1e-6, atol=1e-6)
         return
@@ -502,7 +503,8 @@ def test_non_default_stream_and_cai_lifetime(gpu_backend: str) -> None:
         stream = torch.cuda.Stream()
         with torch.cuda.stream(stream):
             d_raw = torch.as_tensor(raw_h, device="cuda")
-            d_out = gpu.execute(CAIWrapper(d_raw), stream=stream)
+            d_out = torch.empty(want.shape, dtype=torch.float32, device="cuda")
+            gpu.execute(CAIWrapper(d_raw), out=d_out, stream=stream)
         stream.synchronize()
         np.testing.assert_allclose(d_out.cpu().numpy(), want, rtol=1e-6, atol=1e-6)
         return

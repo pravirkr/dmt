@@ -231,6 +231,7 @@ public:
                      std::string_view in_desc,
                      std::string_view out_desc,
                      const RunFn& run_fn) {
+        ddmt_fft::check_float(m_plan.get_nbits(), "execute_batch");
         if (states.empty()) {
             return;
         }
@@ -264,6 +265,7 @@ public:
                       std::string_view in_desc,
                       std::string_view out_desc,
                       const RunFn& run_fn) {
+        ddmt_fft::check_packed(m_plan.get_nbits(), method);
         if (states.empty()) {
             return;
         }
@@ -463,7 +465,8 @@ SizeType DDMTFFT::get_suggested_nsamps() const noexcept {
 }
 
 void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    ddmt_fft::check_float(m_impl->m_plan.get_nbits(), "execute");
     const auto rows = m_impl->m_cfg.nbeams * m_impl->m_plan.get_nchans();
     m_impl->note_block(rows > 0 ? waterfall.size() / rows : 0);
     m_impl->m_engine->execute(waterfall, dmt);
@@ -471,7 +474,7 @@ void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
 void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
@@ -479,7 +482,8 @@ void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
 void DDMTFFT::execute(std::span<const uint8_t> waterfall_packed,
                       SizeType nsamps,
                       std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    ddmt_fft::check_packed(m_impl->m_plan.get_nbits(), "execute");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute(waterfall_packed, nsamps, dmt);
 }
@@ -487,7 +491,7 @@ void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                       SizeType nsamps,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall_packed, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall_packed, nsamps, d_dmt, stream);
@@ -495,7 +499,9 @@ void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  SizeType nsamps,
                                  std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
+    ddmt_fft::check_packed(m_impl->m_plan.get_nbits(), "execute_time_major");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
 }
@@ -503,7 +509,8 @@ void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                                  SizeType nsamps,
                                  DeviceSpan<float> d_dmt,
                                  Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
+    const auto legacy =
+        m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
     m_impl->check_device(d_filterbank_packed, "DDMTFFT::execute_time_major");
     m_impl->check_device(d_dmt, "DDMTFFT::execute_time_major");
     m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,

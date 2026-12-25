@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -345,14 +346,36 @@ struct BeamModeLatch {
     bool legacy_used{false};
     bool external_used{false};
 
-    void enter_legacy(std::string_view where) {
+    /// Scope of one legacy call: sets legacy_used at its end, unless the call
+    /// throws, so a rejected call leaves the engine free for either mode.
+    class [[nodiscard]] LegacyCall {
+    public:
+        explicit LegacyCall(bool& used) noexcept
+            : m_used(used),
+              m_uncaught(std::uncaught_exceptions()) {}
+        ~LegacyCall() noexcept {
+            if (std::uncaught_exceptions() == m_uncaught) {
+                m_used = true;
+            }
+        }
+        LegacyCall(const LegacyCall&)            = delete;
+        LegacyCall& operator=(const LegacyCall&) = delete;
+        LegacyCall(LegacyCall&&)                 = delete;
+        LegacyCall& operator=(LegacyCall&&)      = delete;
+
+    private:
+        bool& m_used;
+        int m_uncaught;
+    };
+
+    LegacyCall enter_legacy(std::string_view where) {
         if (external_used) {
             throw std::logic_error(
                 std::string(where) +
                 ": cannot mix legacy execute() with external BeamState calls "
                 "on the same engine; call reset_history() first");
         }
-        legacy_used = true;
+        return LegacyCall(legacy_used);
     }
     void enter_external(std::string_view where, SizeType nbeams) {
         if (nbeams != 1) {

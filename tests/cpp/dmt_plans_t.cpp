@@ -279,6 +279,13 @@ TEST_CASE("FDMTPlan complexity calculations", "[dmt_plans][cpu]") {
     CHECK(summary.find("Theoretical Speedup Factor") != std::string::npos);
 }
 
+TEST_CASE("FDMTPlan summary names its columns", "[dmt_plans][cpu]") {
+    const FDMTPlan plan(1000.0F, 1500.0F, 64, 256, 0.001F, 32);
+    const auto text = plan.summary();
+    CHECK(text.find("Columns: ") != std::string::npos);
+    CHECK(text.find('{') == std::string::npos);
+}
+
 TEST_CASE("FDMTPlan arbitrary dt_grid and dm_grid", "[dmt_plans][cpu]") {
     const float f_min     = 1000.0F;
     const float f_max     = 1500.0F;

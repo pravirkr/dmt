@@ -1,7 +1,6 @@
 #include "dmt/unpacker.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <complex>
 #include <cstring>
 #include <limits>
@@ -12,6 +11,7 @@
 
 #include "dmt/baseband_decode.hpp"
 #include "dmt/baseband_layout.hpp"
+#include "dmt/dm_utils.hpp"
 
 namespace dmt::utils {
 
@@ -147,14 +147,14 @@ public:
             float a       = x[i].real();
             float b       = x[i].imag();
             bool modified = false;
-            if ((std::bit_cast<uint32_t>(a) & 0x7F800000U) == 0x7F800000U) {
+            if (!utils::is_finite_bits(a)) {
                 a        = 0.0F;
                 modified = true;
                 if (i < own) {
                     ++clips;
                 }
             }
-            if ((std::bit_cast<uint32_t>(b) & 0x7F800000U) == 0x7F800000U) {
+            if (!utils::is_finite_bits(b)) {
                 b        = 0.0F;
                 modified = true;
                 if (i < own) {

@@ -296,6 +296,28 @@ TEST_CASE("DDMT (gpu) device-memory calls reject 32-bit sample overflow",
     }
 }
 
+TEST_CASE("DDMT (gpu) host calls reject 32-bit overflow in a later chunk",
+          "[ddmt_gpu][gpu]") {
+    if (!test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    // The delay is just under 2^31 samples: the first chunk fits, the history
+    // it leaves plus a later chunk does not.
+    constexpr SizeType nchans = 2;
+    constexpr SizeType nsamps = SizeType{1} << 31;
+    const std::vector<float> dms{16510.0F};
+    const DDMTPlan plan(100.0F, 200.0F, nchans, 1.0E-6F, dms, /*nbits=*/1);
+    DDMT ddmt(plan, test::gpu_exec());
+    ddmt.set_gulp_size(SizeType{1} << 24);
+    const std::vector<uint8_t> in(nchans * (nsamps / 8), 0xFF);
+    std::vector<int32_t> out(ddmt.get_output_nsamps(nsamps), -1);
+    REQUIRE_FALSE(out.empty());
+    const auto before = ddmt.get_memory_usage().total();
+    CHECK_THROWS_AS(ddmt.execute(std::span<const uint8_t>(in), nsamps, out),
+                    std::invalid_argument);
+    CHECK(ddmt.get_memory_usage().total() == before);
+}
+
 TEST_CASE("DDMT and SDMT accept odd-aligned 16-bit packed device input (gpu)",
           "[ddmt_gpu][gpu]") {
     if (!test::gpu_device_available()) {

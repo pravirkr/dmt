@@ -375,15 +375,15 @@ std::string DDMT::summary() const {
 }
 
 void DDMT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy(m_impl->m_shared_sums ? "SDMT::execute"
-                                                            : "DDMT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(
+        m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute");
     m_impl->m_engine->execute(waterfall, dmt);
 }
 void DDMT::execute(DeviceSpan<const float> d_waterfall,
                    DeviceSpan<float> d_dmt,
                    Stream stream) {
     const auto* tag = m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute";
-    m_impl->m_beam_latch.enter_legacy(tag);
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_waterfall, tag);
     m_impl->check_device(d_dmt, tag);
     m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
@@ -391,8 +391,8 @@ void DDMT::execute(DeviceSpan<const float> d_waterfall,
 void DDMT::execute(std::span<const uint8_t> waterfall_packed,
                    SizeType nsamps,
                    std::span<int32_t> dmt) {
-    m_impl->m_beam_latch.enter_legacy(m_impl->m_shared_sums ? "SDMT::execute"
-                                                            : "DDMT::execute");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(
+        m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute");
     m_impl->m_engine->execute(waterfall_packed, nsamps, dmt);
 }
 void DDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
@@ -400,7 +400,7 @@ void DDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                    DeviceSpan<int32_t> d_dmt,
                    Stream stream) {
     const auto* tag = m_impl->m_shared_sums ? "SDMT::execute" : "DDMT::execute";
-    m_impl->m_beam_latch.enter_legacy(tag);
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_waterfall_packed, tag);
     m_impl->check_device(d_dmt, tag);
     m_impl->m_engine->execute(d_waterfall_packed, nsamps, d_dmt, stream);
@@ -408,18 +408,18 @@ void DDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void DDMT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                               SizeType nsamps,
                               std::span<int32_t> dmt) {
-    m_impl->m_beam_latch.enter_legacy(m_impl->m_shared_sums
-                                          ? "SDMT::execute_time_major"
-                                          : "DDMT::execute_time_major");
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(
+        m_impl->m_shared_sums ? "SDMT::execute_time_major"
+                              : "DDMT::execute_time_major");
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
 }
 void DDMT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                               SizeType nsamps,
                               DeviceSpan<int32_t> d_dmt,
                               Stream stream) {
-    const auto* tag = m_impl->m_shared_sums ? "SDMT::execute_time_major"
-                                            : "DDMT::execute_time_major";
-    m_impl->m_beam_latch.enter_legacy(tag);
+    const auto* tag   = m_impl->m_shared_sums ? "SDMT::execute_time_major"
+                                              : "DDMT::execute_time_major";
+    const auto legacy = m_impl->m_beam_latch.enter_legacy(tag);
     m_impl->check_device(d_filterbank_packed, tag);
     m_impl->check_device(d_dmt, tag);
     m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,

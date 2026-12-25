@@ -107,7 +107,7 @@ struct DelayModel {
             }
         }
         detect_runs();
-        if (method == DDMTFFTMethod::kNUFFT) {
+        if (method == DDMTFFTMethod::kNUFFT && !active.empty()) {
             // Only snap runs that actually execute through the NUFFT; brute-
             // force trials keep their exact requested DMs.
             for (const auto& r : runs) {
@@ -210,8 +210,8 @@ private:
 
 /**
  * @brief kAuto -> NUFFT when at least one run qualifies (nufft_run()), the
- * remaining trials by brute force; else brute force. An explicit kNUFFT
- * needs at least one qualifying run.
+ * remaining trials by brute force; else, or with every channel killed, brute
+ * force. An explicit kNUFFT needs at least one qualifying run.
  */
 inline DDMTFFTMethod resolve_method(DDMTFFTMethod requested,
                                     const DelayModel& model) {
@@ -230,7 +230,8 @@ inline DDMTFFTMethod resolve_method(DDMTFFTMethod requested,
     if (requested != DDMTFFTMethod::kAuto) {
         return requested;
     }
-    return any ? DDMTFFTMethod::kNUFFT : DDMTFFTMethod::kBrute;
+    return any && !model.active.empty() ? DDMTFFTMethod::kNUFFT
+                                        : DDMTFFTMethod::kBrute;
 }
 
 /// @brief Block length whose transforms keep >= 80% of their samples as

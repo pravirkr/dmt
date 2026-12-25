@@ -83,6 +83,18 @@ inline void decode_baseband_block(const BasebandFormat& fmt,
             return;
         }
         const SizeType ts = st.time;
+        if (im_sign == 1.0F) {
+            // Whole samples (RI is innermost at 32 bits), copied as bytes: the
+            // caller has yet to replace NaN, undefined under -ffast-math.
+            const uint8_t* src = data + (base * sizeof(float));
+            for (SizeType i = 0; i < n; ++i) {
+                const uint8_t* s0 = src + (i * ts * sizeof(float));
+                std::memcpy(pol0 + i, s0, sizeof(ComplexType));
+                std::memcpy(pol1 + i, s0 + (st.pol * sizeof(float)),
+                            sizeof(ComplexType));
+            }
+            return;
+        }
         for (SizeType i = 0; i < n; ++i) {
             const SizeType e0 = base + (i * ts);
             const SizeType e1 = e0 + st.pol;

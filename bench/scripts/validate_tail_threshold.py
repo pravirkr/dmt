@@ -79,6 +79,15 @@ def spectrum(kind: str, dm: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return np.sqrt(psd / norm), length, weight
 
 
+def fdmt_sigma(
+    length: np.ndarray, weight: np.ndarray, widths: np.ndarray
+) -> np.ndarray:
+    """Noise of each boxcar width, relative to one output sample."""
+    smearing = length[None, :] - 1.0
+    var = sens.box_smearing_variance(smearing, widths, weight[None, :])
+    return np.sqrt(var[0] / np.sum(weight**2 * length))
+
+
 def run(kind: str, chunks: int, dm: float, seed: int) -> None:
     rng = np.random.default_rng(seed)
     widths = sens.boxcar_widths(
@@ -88,8 +97,7 @@ def run(kind: str, chunks: int, dm: float, seed: int) -> None:
     if kind == "white":
         sigma = np.sqrt(widths.astype(np.float64))
     else:
-        var = sens.box_smearing_variance(length[None, :], widths, weight[None, :])
-        sigma = np.sqrt(var[0] / np.sum(weight**2 * length))
+        sigma = fdmt_sigma(length, weight, widths)
     levels = np.arange(2.0, 6.51, 0.25)
     counts = np.zeros(levels.size)
     total = 0

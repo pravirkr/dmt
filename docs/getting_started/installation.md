@@ -15,7 +15,8 @@ Compilers and dependencies:
 
 - A C++20 compiler: GCC 11+ (the system compiler of Ubuntu 22.04, Debian 12
   and RHEL 9) or Clang 17+.
-- CMake 3.18+ (3.21+ for the presets and HIP) and Ninja or Make.
+- CMake 3.18+ (3.21+ for the presets and HIP, 3.24+ for
+  `DMT_CUDA_ARCHITECTURES=native`, the default) and Ninja or Make.
 - Python 3.12 or newer.
 - System libraries:
   - `libfftw3-dev` (FFTW 3.3+)

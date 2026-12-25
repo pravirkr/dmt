@@ -836,6 +836,20 @@ TEST_CASE("DDMTFFT all-killed channels, 64B history validation and budget "
         CHECK_NOTHROW(eng.load_history(hist));
     }
 
+    // All channels killed on a uniform grid: brute force, DMs as requested.
+    {
+        const std::vector<uint8_t> kill(16, 0);
+        const plans::DDMTPlan plan(1100.0F, 1500.0F, 16, 0.001F, 40.0F, 0.1F,
+                                   0.0F, 32, kill);
+        const auto dms = plan.get_dm_arr();
+        REQUIRE(dms.size() >= 400);
+        const DDMTFFT eng(plan, Exec::cpu());
+        CHECK(eng.get_options().method == DDMTFFTMethod::kBrute);
+        CHECK(eng.method_used() == "brute");
+        CHECK(eng.get_dm_grid_final() ==
+              std::vector<double>(dms.begin(), dms.end()));
+    }
+
     // Validated 64B header: cold save, partial save, bad-hash rejection,
     // killed-channel zeroing.
     {
