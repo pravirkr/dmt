@@ -255,7 +255,7 @@ class TestTrialRunner:
         x = rng.standard_normal((NCHANS, nsamps)).astype(np.float32)
         band = (F_MIN, F_MAX, NCHANS)
         full_fdmt = dmtlib.FDMT(*band, nsamps, TSAMP, dm_grid=dms)
-        full_ddmt = dmtlib.DDMT(*band, TSAMP, dm_arr=dms)
+        full_ddmt = dmtlib.DDMT(*band, TSAMP, dm_grid=dms)
         f_out = np.asarray(full_fdmt.execute(x)).copy()
         d_out = np.asarray(full_ddmt.execute(x)).copy()
         f_dms = np.asarray(full_fdmt.dm_grid_final)

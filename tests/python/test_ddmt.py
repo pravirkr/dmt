@@ -8,6 +8,7 @@ from dmtlib import (
     LevinConfig,
     MemoryBudgetError,
     available_backends,
+    generate_levin_dm_grid,
 )
 
 
@@ -15,7 +16,7 @@ class TestDDMT:
     def test_execute_ones(self) -> None:
         nchans = 8
         nsamps = 64
-        ddmt = DDMT(1000.0, 1500.0, nchans, 0.001, 10.0, 5.0, 0.0)
+        ddmt = DDMT(1000.0, 1500.0, nchans, 0.001, 10.0, 5.0)
         waterfall = np.ones((nchans, nsamps), dtype=np.float32)
         dmt = ddmt.execute(waterfall)
         assert dmt.ndim == 2
@@ -23,11 +24,11 @@ class TestDDMT:
         assert dmt.shape[1] <= nsamps
         np.testing.assert_allclose(dmt[0], nchans, rtol=0, atol=1e-5)
 
-    def test_custom_dm_arr(self) -> None:
+    def test_custom_dm_grid(self) -> None:
         nchans = 8
         nsamps = 32
-        dm_arr = np.array([0.0, 2.5], dtype=np.float32)
-        ddmt = DDMT(1000.0, 1500.0, nchans, 0.001, dm_arr)
+        dm_grid = np.array([0.0, 2.5], dtype=np.float32)
+        ddmt = DDMT(1000.0, 1500.0, nchans, 0.001, dm_grid)
         waterfall = np.ones((nchans, nsamps), dtype=np.float32)
         dmt = ddmt.execute(waterfall)
         assert dmt.shape[0] == 2
@@ -42,8 +43,8 @@ class TestDDMT:
         pw = 0.001
         tol = 1.25
 
-        grid = DDMTPlan.generate_levin_dm_grid(
-            dm_start, dm_end, tsamp, pw, f_min, f_max, nchans, tol
+        grid = generate_levin_dm_grid(
+            f_min, f_max, nchans, tsamp, dm_start, dm_end, pulse_width=pw, tol=tol
         )
         assert len(grid) > 1
         assert grid[0] == 0.0
@@ -52,10 +53,10 @@ class TestDDMT:
 
         levin = LevinConfig(dm_start, dm_end, pw, tol)
         plan = DDMTPlan(f_min, f_max, nchans, tsamp, levin)
-        np.testing.assert_allclose(plan.dm_arr, grid, rtol=1e-5)
+        np.testing.assert_allclose(plan.dm_grid, grid, rtol=1e-5)
 
         ddmt = DDMT(f_min, f_max, nchans, tsamp, levin)
-        np.testing.assert_allclose(ddmt.plan.dm_arr, grid, rtol=1e-5)
+        np.testing.assert_allclose(ddmt.plan.dm_grid, grid, rtol=1e-5)
 
     def test_kill_mask(self) -> None:
         f_min = 1000.0
@@ -68,7 +69,7 @@ class TestDDMT:
         mask[0] = 0
         mask[2] = 0
 
-        ddmt = DDMT(f_min, f_max, nchans, tsamp, 10.0, 5.0, 0.0, kill_mask=mask)
+        ddmt = DDMT(f_min, f_max, nchans, tsamp, 10.0, 5.0, kill_mask=mask)
         waterfall = np.ones((nchans, nsamps), dtype=np.float32)
         dmt = ddmt.execute(waterfall)
         # DM=0 sums unmasked channels only (8 - 2 = 6)
@@ -81,9 +82,9 @@ class TestDDMT:
         nchans = 16
         nsamps = 64
         tsamp = 0.001
-        dm_arr = np.array([0.0, 5.0, 15.0], dtype=np.float32)
+        dm_grid = np.array([0.0, 5.0, 15.0], dtype=np.float32)
 
-        plan = DDMTPlan(f_min, f_max, nchans, tsamp, dm_arr, nbits=nbits)
+        plan = DDMTPlan(f_min, f_max, nchans, tsamp, dm_grid, nbits=nbits)
         ddmt = DDMT(plan)
 
         mask = (1 << nbits) - 1
@@ -258,9 +259,9 @@ class TestDDMT:
         nsamps = 120
         split = 67  # unaligned sub-byte boundary
         tsamp = 0.001
-        dm_arr = np.array([0.0, 5.0, 10.0], dtype=np.float32)
+        dm_grid = np.array([0.0, 5.0, 10.0], dtype=np.float32)
 
-        plan = DDMTPlan(f_min, f_max, nchans, tsamp, dm_arr, nbits=nbits)
+        plan = DDMTPlan(f_min, f_max, nchans, tsamp, dm_grid, nbits=nbits)
         mono = DDMT(plan)
 
         mask = (1 << nbits) - 1
@@ -388,7 +389,7 @@ class TestDDMT:
         np.testing.assert_array_equal(np.concatenate(parts, axis=1), expected)
 
     def test_gulp_size(self) -> None:
-        ddmt = DDMT(1000.0, 1500.0, 8, 0.001, 10.0, 5.0, 0.0)
+        ddmt = DDMT(1000.0, 1500.0, 8, 0.001, 10.0, 5.0)
         default = ddmt.gulp_size
         assert default > 0
         ddmt.set_gulp_size(1024)
@@ -484,11 +485,11 @@ def test_strided_dm_grid_and_kill_mask_follow_logical_order() -> None:
     f_min, f_max, tsamp = 1000.0, 1500.0, 0.001
     raw = np.array([0.0, 100.0, 1.0, 101.0], dtype=np.float32)
     plan = DDMTPlan(f_min, f_max, 4, tsamp, raw[::2])
-    np.testing.assert_allclose(plan.dm_arr, [0.0, 1.0])
+    np.testing.assert_allclose(plan.dm_grid, [0.0, 1.0])
 
     reversed_grid = np.array([0.0, 5.0, 10.0], dtype=np.float32)[::-1]
     reversed_plan = DDMTPlan(f_min, f_max, 4, tsamp, reversed_grid)
-    np.testing.assert_allclose(reversed_plan.dm_arr, [10.0, 5.0, 0.0])
+    np.testing.assert_allclose(reversed_plan.dm_grid, [10.0, 5.0, 0.0])
 
     mask = np.array([0, 9, 2, 9, 0, 9, 255, 9], dtype=np.uint8)[::2]
     plan.kill_mask = mask
@@ -498,7 +499,7 @@ def test_strided_dm_grid_and_kill_mask_follow_logical_order() -> None:
 
 def test_bound_plan_rejects_mask_changes_and_bad_inputs() -> None:
     nchans, nsamps = 4, 32
-    engine = DDMT(1000.0, 1500.0, nchans, 0.001, 10.0, 5.0, 0.0)
+    engine = DDMT(1000.0, 1500.0, nchans, 0.001, 10.0, 5.0)
     waterfall = np.ones((nchans, nsamps), dtype=np.float32)
     before = engine.execute(waterfall)
     with pytest.raises(ValueError, match="bound"):
@@ -525,7 +526,7 @@ def test_bound_plan_rejects_mask_changes_and_bad_inputs() -> None:
         DDMTPlan(1000.0, 1500.0, nchans, 0.001, np.array([-1.0], dtype=np.float32))
     with pytest.raises(ValueError):
         DDMT(1000.0, 1500.0, nchans, 0.001, 10.0, 5.0, nbeams=0)
-    with pytest.raises(ValueError, match="channels"):
+    with pytest.raises(ValueError, match="shape"):
         engine.execute(np.ones((nchans - 1, nsamps), dtype=np.float32))
     with pytest.raises(TypeError, match="bool or integer"):
         DDMT(
@@ -535,13 +536,12 @@ def test_bound_plan_rejects_mask_changes_and_bad_inputs() -> None:
             0.001,
             10.0,
             5.0,
-            0.0,
             kill_mask=np.array([1.0, 0.5, 0.0, 1.0], dtype=np.float32),
         )
 
 
 def test_kill_mask_takes_bool_and_any_integer_dtype() -> None:
-    args = (1000.0, 1500.0, 4, 0.001, 10.0, 5.0, 0.0)
+    args = (1000.0, 1500.0, 4, 0.001, 10.0, 5.0)
     # Nonzero keeps a channel. The test runs before any narrowing to uint8,
     # so 256 and -1 cannot wrap around to 0 (a killed channel).
     for mask in (
@@ -558,7 +558,7 @@ def test_kill_mask_takes_bool_and_any_integer_dtype() -> None:
         np.testing.assert_array_equal(engine.plan.kill_mask, [1, 0, 1, 1])
     assert DDMT(*args, kill_mask=[]).plan.effective_variance == pytest.approx(4.0)
 
-    plan = DDMTPlan(*args[:-1])
+    plan = DDMTPlan(*args)
     plan.kill_mask = np.array([0, 1, 0, 7])
     np.testing.assert_array_equal(plan.kill_mask, [0, 1, 0, 1])
     for bad in (
@@ -586,7 +586,7 @@ def _check_estimate(backend: str) -> None:
         for nbits, gulp in ((32, 0), (4, 300)):
             plan = DDMTPlan(1200.0, 1600.0, 16, 1e-3, 20.0, 0.5, nbits=nbits)
             est = cls.estimate_memory(plan, 1000, 2, gulp_size=gulp, backend=backend)
-            eng = cls(plan, 2, backend=backend)
+            eng = cls(plan, nthreads=2, backend=backend)
             eng.set_gulp_size(gulp)
             dtype = np.float32 if nbits == 32 else np.uint8
             nbytes = 1000 if nbits == 32 else 500

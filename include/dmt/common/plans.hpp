@@ -1052,8 +1052,6 @@ public:
     [[nodiscard]] std::vector<float> get_dm_arr() const;
     /// @brief Read-only reference to precomputed delay tables and masks
     [[nodiscard]] const DDMTPlanContainer& get_container() const noexcept;
-    /// @brief DM grid in pc/cm^3
-    [[nodiscard]] std::vector<float> get_dm_grid() const;
     /// @brief Per-channel delay rate d(delay)/d(DM) (size nchans) in bins /
     /// (pc cm^-3): K (f_c^-2 - f_ref^-2) / tsamp, negative for channels
     /// above f_ref.

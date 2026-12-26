@@ -577,13 +577,13 @@ def test_candidate_frontier(mode: PeakFindingMode) -> None:
     for block in blocks[1:3]:
         block[:] = block + 2.5  # one excursion over two blocks in most rows
     search = FDMTBoxcar(plan, config(mode))
-    assert search.get_candidate_frontier() == 0
+    assert search.candidate_frontier == 0
     frontier = 0
     held = []
     for block, mask in zip(blocks, masks, strict=True):
         result = search.execute(block, kill_mask=mask)
         assert np.all(result.candidates["begin_sample"] >= frontier)
-        nxt = search.get_candidate_frontier()
+        nxt = search.candidate_frontier
         assert frontier <= nxt <= search.searched_nsamps
         frontier = nxt
         held.append(nxt)
@@ -591,9 +591,9 @@ def test_candidate_frontier(mode: PeakFindingMode) -> None:
         assert held[1] < 300  # the excursion opened in block 1 is still open
     result = search.flush()
     assert np.all(result.candidates["begin_sample"] >= frontier)
-    assert search.get_candidate_frontier() == search.searched_nsamps
+    assert search.candidate_frontier == search.searched_nsamps
     search.reset_history()
-    assert search.get_candidate_frontier() == 0
+    assert search.candidate_frontier == 0
 
 
 def test_keep_brightest_keeps_a_late_pulse_after_a_storm() -> None:
@@ -1295,7 +1295,7 @@ def test_chan_dm_drain_and_flush_after_drain() -> None:
         parts.append(dr.candidates)
         all_cands = np.concatenate(parts)
         assert search.searched_nsamps == total + lag
-        assert search.get_candidate_frontier() == total
+        assert search.candidate_frontier == total
         best = all_cands[np.argmax(all_cands["snr"])]
         assert best["snr"] > 80.0
         assert t_pulse - 2 <= int(best["peak_sample"]) <= t_pulse + 3

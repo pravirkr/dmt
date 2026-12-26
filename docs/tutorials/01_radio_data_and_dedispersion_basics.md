@@ -190,7 +190,7 @@ from dmtlib import compute_fdmt
 dt_max = int(delays_samp[0] * 1.5)
 
 # Run the Fast Dispersion Measure Transform
-dmt_matrix, plan = compute_fdmt(
+dmt_grid, plan = compute_fdmt(
     waterfall,
     f_min=f_min,
     f_max=f_max,
@@ -202,10 +202,7 @@ dmt_matrix, plan = compute_fdmt(
     mode="valid",
 )
 
-# Reshape DMT output into (N_dm_trials, N_time_samples)
-ndms = plan.dmt_ndms
-nsamps_out = plan.dmt_nsamps
-dmt_grid = dmt_matrix.reshape(ndms, nsamps_out)
+ndms, nsamps_out = dmt_grid.shape  # (DM trials, time samples)
 
 print(f"FDMT Plan summary:")
 print(f"  Iterations: {plan.niters}")

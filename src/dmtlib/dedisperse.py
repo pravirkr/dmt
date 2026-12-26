@@ -47,10 +47,8 @@ def dispersion_delay(
     """
     f_lo = np.asarray(f_lo, dtype=np.float64)
     f_hi = np.asarray(f_hi, dtype=np.float64)
-    inv_hi = np.where(
-        np.isinf(f_hi), 0.0, 1.0 / np.where(np.isinf(f_hi), 1.0, f_hi) ** 2
-    )
-    out = DM_CONSTANT * np.asarray(dm, dtype=np.float64) * (1.0 / f_lo**2 - inv_hi)
+    dm = np.asarray(dm, dtype=np.float64)
+    out = DM_CONSTANT * dm * (1.0 / f_lo**2 - 1.0 / f_hi**2)
     return out if out.ndim else float(out)
 
 
@@ -97,22 +95,8 @@ class Dedispersed:
         """
         t_ref = (self.start + np.arange(self.data.shape[-1])) * self.tsamp
         dms = np.asarray(self.dms, dtype=np.float64)
-        if self.f_ref_neg is not None and np.any(dms < 0.0):
-            row_f_ref = np.where(dms < 0.0, self.f_ref_neg, self.f_ref)
-        else:
-            row_f_ref = np.full_like(dms, self.f_ref, dtype=np.float64)
-        if np.isinf(f_mhz):
-            shift = -dispersion_delay(dms, row_f_ref, np.inf)
-        else:
-            shift = np.where(
-                f_mhz == row_f_ref,
-                0.0,
-                np.where(
-                    f_mhz > row_f_ref,
-                    -dispersion_delay(dms, row_f_ref, f_mhz),
-                    dispersion_delay(dms, f_mhz, row_f_ref),
-                ),
-            )
+        f_neg = self.f_ref if self.f_ref_neg is None else self.f_ref_neg
+        shift = dispersion_delay(dms, f_mhz, np.where(dms < 0.0, f_neg, self.f_ref))
         return t_ref[None, :] + np.asarray(shift, dtype=np.float64)[:, None]
 
 
@@ -218,14 +202,9 @@ def dedisperse(
         if out.shape[-1] == 0:
             msg = f"{engine}: {nsamps} samples do not cover the maximum delay"
             raise ValueError(msg)
-        dms_final = (
-            np.asarray(eng.dm_grid_final, dtype=np.float64)
-            if hasattr(eng, "dm_grid_final")
-            else dm_req.astype(np.float64)
-        )
         return Dedispersed(
             data=out,
-            dms=dms_final,
+            dms=np.asarray(eng.dm_grid_final, dtype=np.float64),
             f_ref=float(eng.plan.f_ref),
             start=int(eng.plan.time_offset),
             tsamp=tsamp,

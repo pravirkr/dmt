@@ -52,24 +52,24 @@ class TestPlans:
         nchans = 64
         nsamples = 256
 
-        # Arbitrary dt_arr
-        dt_arr = np.array([15, 30, 45, 60], dtype=np.uint64)
+        # Arbitrary dt_grid
+        dt_grid = np.array([15, 30, 45, 60], dtype=np.uint64)
         plan_dt = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=dt_arr
+            1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=dt_grid
         )
         assert plan_dt.is_custom_grid
         assert plan_dt.dt_min == 15
         assert plan_dt.dt_max == 60
-        np.testing.assert_array_equal(plan_dt.dt_grid_final, dt_arr)
+        np.testing.assert_array_equal(plan_dt.dt_grid_final, dt_grid)
 
         # Standard plan is not custom grid
         plan_std = libdmt.FDMTPlan(1000.0, 1500.0, nchans, nsamples, 0.001, dt_max=60)
         assert not plan_std.is_custom_grid
 
-        # Arbitrary dm_arr
-        dm_arr = np.array([5.0, 15.0, 30.0], dtype=np.float32)
+        # Arbitrary dm_grid
+        dm_grid = np.array([5.0, 15.0, 30.0], dtype=np.float32)
         plan_dm = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dm_arr=dm_arr
+            1000.0, 1500.0, nchans, nsamples, 0.001, dm_grid=dm_grid
         )
         assert plan_dm.is_custom_grid
         assert len(plan_dm.dt_grid_final) > 0
@@ -86,19 +86,16 @@ class TestPlans:
         with pytest.raises(TypeError):
             libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, [5.0, 15.5, 30.0])
 
-        # 2. Both dt_grid and dt_arr are accepted keywords
+        # 2. dt_grid is a keyword
         plan_dt_grid = libdmt.FDMTPlan(
             1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[60, 15, 45, 30]
         )
         assert plan_dt_grid.is_custom_grid
         np.testing.assert_array_equal(plan_dt_grid.dt_grid_final, [15, 30, 45, 60])
-        np.testing.assert_array_equal(
-            plan_dt_grid.get_dt_grid_final(), [15, 30, 45, 60]
-        )
 
         # 3. Auto-sorting and deduplication for dt_grid
         plan_unsorted = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=[50, 20, 100, 20]
+            1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[50, 20, 100, 20]
         )
         np.testing.assert_array_equal(plan_unsorted.dt_grid_final, [20, 50, 100])
         assert plan_unsorted.dt_min == 20
@@ -115,16 +112,14 @@ class TestPlans:
         assert len(plan_dm_int.dt_grid_final) == 3
         # Monotonically increasing
         assert np.all(np.diff(plan_dm_int.dt_grid_final) > 0)
-        assert np.all(np.diff(plan_dm_int.get_dm_grid_final()) > 0)
+        assert np.all(np.diff(plan_dm_int.dm_grid_final) > 0)
 
         # 5. FDMT getters for dt and dm truth grids
         fdmt_cpu = libdmt.FDMT(
             1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[60, 15, 45, 30]
         )
         np.testing.assert_array_equal(fdmt_cpu.dt_grid_final, [15, 30, 45, 60])
-        np.testing.assert_array_equal(fdmt_cpu.get_dt_grid_final(), [15, 30, 45, 60])
         assert len(fdmt_cpu.dm_grid_final) == 4
-        assert len(fdmt_cpu.get_dm_grid_final()) == 4
 
         # 6. Error handling: conflicting options
         with pytest.raises(ValueError, match="Cannot provide both dt_grid and dm_grid"):
@@ -138,27 +133,8 @@ class TestPlans:
                 dm_grid=[10.0, 20.0],
             )
 
-        with pytest.raises(ValueError, match="Cannot provide both dt_grid and dt_arr"):
-            libdmt.FDMTPlan(
-                1000.0,
-                1500.0,
-                nchans,
-                nsamples,
-                0.001,
-                dt_grid=[10, 20],
-                dt_arr=[10, 20],
-            )
-
-        with pytest.raises(ValueError, match="Cannot provide both dm_grid and dm_arr"):
-            libdmt.FDMTPlan(
-                1000.0,
-                1500.0,
-                nchans,
-                nsamples,
-                0.001,
-                dm_grid=[10.0, 20.0],
-                dm_arr=[10.0, 20.0],
-            )
+        with pytest.raises(ValueError, match="Either dt_grid or dm_grid"):
+            libdmt.FDMTPlan(1000.0, 1500.0, nchans, nsamples, 0.001)
 
         # 7. Non-finite DM grid entries and Levin parameters must raise ValueError
         for bad_dm in (np.nan, np.inf, -np.inf, 1e35):
@@ -168,16 +144,15 @@ class TestPlans:
                 )
         for bad_val in (np.nan, np.inf, -np.inf):
             with pytest.raises(ValueError):
-                libdmt.DDMTPlan.generate_levin_dm_grid(
-                    bad_val, 100.0, 0.001, 0.001, 1000.0, 1500.0, 64, 1.15
+                libdmt.generate_levin_dm_grid(
+                    1000.0, 1500.0, 64, 0.001, bad_val, 100.0, tol=1.15
                 )
         # 8. A Levin grid needs a band of at least two channels.
-        for fn in (
-            libdmt.DDMTPlan.generate_levin_dm_grid,
-            libdmt.DDMTPlan.generate_levin_dm_grid_piecewise,
-        ):
+        for piecewise in (False, True):
             with pytest.raises(ValueError, match="nchans"):
-                fn(0.0, 100.0, 0.001, 0.001, 1000.0, 1500.0, 1, 1.15)
+                libdmt.generate_levin_dm_grid(
+                    1000.0, 1500.0, 1, 0.001, 0.0, 100.0, piecewise=piecewise
+                )
 
     def test_effective_variance_and_sigma(self) -> None:
         nchans = 64

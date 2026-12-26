@@ -77,9 +77,8 @@ for s0 in range(0, nsamps_file - plan.block_nsamps + 1, plan.stride_nsamps):
   narrow (`width^2 <= max_boxcar`) and wide (`width^2 > max_boxcar`) detections
   share both the per-DM and per-block quotas with a soft-floor split so wide
   red noise cannot crowd out narrow bursts.
-- **Frontier & new stream.** `search.candidate_frontier` (and
-  `search.get_candidate_frontier()`) reports the stream samples whose
-  candidates are complete (equal to `search.searched_nsamps`).
+- **Frontier & new stream.** `search.candidate_frontier` reports the stream
+  samples whose candidates are complete (equal to `search.searched_nsamps`).
   `search.reset_history()` makes the next block block 0.
 - **Finite-block normalisation (`w / N`).** Because `CohFDMT` with
   `normalize=True` subtracts each channel's block mean over the `N` output

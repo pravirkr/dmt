@@ -46,6 +46,26 @@ All notable changes to `dmt` are listed here. The format follows
 - **Breaking — unused C++ names removed:**
   `FDMTPlan::get_fft_phasor_table()`, `FDMTPlan::get_fft_buffer_size()` and
   the `IntegralDataType` concept.
+- **Breaking — keyword-only options (Python):** everything after `config`
+  (`FDMTBoxcar`, `FDMTFFTBoxcar`), after `dt_step` (`FDMT`, `FDMTFFT`,
+  `compute_fdmt`, `compute_fdmt_fft`) and after `dm_step`, the DM array,
+  `levin` or `plan` (`DDMT`, `SDMT`, `DDMTFFT`, `DDMTPlan`).
+- **Breaking — grid names (Python):** `dt_grid` and `dm_grid` everywhere;
+  `dt_arr` and `dm_arr` are removed, also as `DDMTPlan.dm_arr`. In C++
+  `DDMTPlan::get_dm_grid()` is removed; use `get_dm_arr()`.
+- **Breaking — `compute_fdmt` and `compute_fdmt_fft` (Python)** return an array
+  shaped like that of `execute()` instead of a flat one.
+- **Breaking — methods that repeat a property (Python):**
+  `get_dt_grid_final()`, `get_dm_grid_final()` and `get_candidate_frontier()`
+  are removed; use `dt_grid_final`, `dm_grid_final` and `candidate_frontier`.
+- **Breaking — `DDMTPlan.generate_levin_dm_grid()` and
+  `generate_levin_dm_grid_piecewise()` (Python)** are removed; use
+  `dmtlib.generate_levin_dm_grid(..., piecewise=...)`, whose arguments come in
+  another order.
+- **`import dmtlib`** loads `dmtlib.sensitivity`, and numba with it, only when
+  the module is used.
+- **Breaking — `sensitivity.SearchConfig`:** `nsamps_ref`, which had no effect,
+  and `as_dict()` are removed; use `dataclasses.asdict()`.
 - **Breaking — `DDMTPlanContainer::delay_table`** is removed; use `delay()`,
   `fill_delays()` or `compute_delay_table()`.
 - **CMake:** CUDA builds need CMake 3.25.2 or newer (older versions cannot

@@ -25,10 +25,9 @@ dmt, plan = compute_fdmt(
     tsamp=1e-3,     # sampling interval (s)
     dt_max=256,     # largest delay trial (samples)
 )
-dmt_plane = dmt.reshape(plan.dmt_ndms, plan.dmt_nsamps)   # (n_dm, n_times)
-dms = plan.dm_grid_final                                  # DM of each row (pc cm^-3)
+dms = plan.dm_grid_final                        # DM of each row (pc cm^-3)
 
-i_dm, t = np.unravel_index(np.argmax(dmt_plane), dmt_plane.shape)
+i_dm, t = np.unravel_index(np.argmax(dmt), dmt.shape)     # dmt: (n_dm, n_times)
 print(f"Burst at DM {dms[i_dm]:.1f} pc cm^-3, sample {t}")
 ```
 

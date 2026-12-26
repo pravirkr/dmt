@@ -224,7 +224,7 @@ def test_errors() -> None:
         fb.execute(np.zeros(fb.input_size() - 4, dtype=np.uint8))
     with pytest.raises(TypeError, match="stream"):
         fb.execute(np.zeros(fb.input_size(), dtype=np.uint8), stream=0)
-    with pytest.raises(ValueError, match="output_size"):
+    with pytest.raises(ValueError, match="elements"):
         fb.execute(
             np.zeros(fb.input_size(), dtype=np.uint8),
             out=np.empty(fb.output_size - 1, dtype=np.float32),

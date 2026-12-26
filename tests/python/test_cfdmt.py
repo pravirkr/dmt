@@ -587,7 +587,7 @@ def test_simulate_baseband_fluence_and_periodic_smear() -> None:
         nchans, nsamps, f_min, f_max, dm, tsamp, freqs, amplitude=1.0
     )
     dm_grid = np.linspace(12.0, 18.0, 121, dtype=np.float64)
-    ddmt = dmtlib.DDMT(dmtlib.DDMTPlan(f_min, f_max, nchans, tsamp, dm_arr=dm_grid))
+    ddmt = dmtlib.DDMT(dmtlib.DDMTPlan(f_min, f_max, nchans, tsamp, dm_grid=dm_grid))
     dmt = ddmt.execute(wf)
     best_dm = float(dm_grid[int(np.argmax(np.max(dmt, axis=1)))])
     assert abs(best_dm - dm) <= 2.0 * float(dm_grid[1] - dm_grid[0])

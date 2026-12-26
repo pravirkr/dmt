@@ -65,7 +65,7 @@ Both parts are kept per beam.
 ### Candidate frontier
 
 `FDMTBoxcar` and `FDMTFFTBoxcar` return a candidate when its excursion ends,
-possibly many blocks after it began. `get_candidate_frontier()` is the oldest
+possibly many blocks after it began. `candidate_frontier` is the oldest
 `begin_sample` a later call can still return. Release or group candidates
 older than it, instead of waiting a fixed lag (see the
 [Python API](../api/python_api.md)).

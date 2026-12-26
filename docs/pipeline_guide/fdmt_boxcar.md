@@ -365,7 +365,8 @@ winning peak's width.
 - **Candidate frontier.** In the contiguous modes an excursion is emitted
   only when it ends, and nothing limits how long it stays open, so a later
   call can return a candidate far older than `dt_max + max_boxcar` samples
-  (persistent RFI, a long bright event). `get_candidate_frontier()` gives
+  (persistent RFI, a long bright event). `candidate_frontier` (C++
+  `get_candidate_frontier()`) gives
   the oldest `begin_sample` any later `execute()`, `flush()` or `drain()`
   can still emit: the smallest begin of the excursions still open (any
   beam, row or width), or `get_searched_nsamps()` when none is open. It
@@ -636,7 +637,7 @@ see [Benchmarks](../benchmarks.md#parkes-uwl-search).
 ```python
 from dmtlib import FDMTPlan, FDMTFFTBoxcar, BoxcarConfig
 
-plan = FDMTPlan(704.0, 1216.0, 512, 32768, 512e-6, dm_arr=dm_trials)
+plan = FDMTPlan(704.0, 1216.0, 512, 32768, 512e-6, dm_grid=dm_trials)
 search = FDMTFFTBoxcar(plan, BoxcarConfig(max_boxcar=195, wtsp=1.5),
                        backend="cuda")
 for block in blocks:

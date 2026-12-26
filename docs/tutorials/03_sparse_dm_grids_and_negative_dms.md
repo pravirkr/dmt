@@ -43,10 +43,10 @@ trials and waste memory and compute.
 
 You can pass your own non-uniform grid:
 
-`dt_grid` / `dt_arr`
+`dt_grid`
 : Explicit sample-delay trials $[d_0, d_1, d_2, \dots]$.
 
-`dm_grid` / `dm_arr`
+`dm_grid`
 : Explicit DM trials in $\text{pc}\,\text{cm}^{-3}$.
 
 ```{note}

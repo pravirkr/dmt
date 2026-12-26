@@ -1,4 +1,5 @@
-from importlib import metadata
+from importlib import import_module, metadata
+from typing import Any
 
 try:
     __version__ = metadata.version(__name__)
@@ -6,7 +7,6 @@ except metadata.PackageNotFoundError:  # imported from a source tree, not instal
     __version__ = "unknown"
 
 from . import libdmt as _libdmt
-from . import sensitivity
 from .dedisperse import Dedispersed, dedisperse, dispersion_delay
 from .libdmt import (
     CANDIDATE_FLAG_MASK_TRANSITION,
@@ -76,6 +76,15 @@ from .libdmt import (
     simulate_baseband,
 )
 from .sigproc import Band, sigproc_band, to_ascending
+
+
+def __getattr__(name: str) -> Any:
+    """Import :mod:`dmtlib.sensitivity` when it is first used (it loads numba)."""
+    if name == "sensitivity":
+        return import_module(".sensitivity", __name__)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
 
 _LOG_LEVELS = {"off": 0, "debug": 1}
 
@@ -171,7 +180,6 @@ __all__ = [
     "get_log_level",
     "import_fft_wisdom",
     "pack_baseband",
-    "sensitivity",
     "set_fft_planner",
     "set_log_level",
     "sigproc_band",

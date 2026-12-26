@@ -353,18 +353,18 @@ def test_candidate_frontier(backend: str) -> None:
     search = FDMTFFTBoxcar(
         plan, BoxcarConfig(16, wtsp=1.5, detect_thresh=3.0), backend=backend
     )
-    frontier = search.get_candidate_frontier()
+    frontier = search.candidate_frontier
     assert frontier == 0
     for _ in range(3):
         data = rng.standard_normal((NCHANS, NSAMPS), dtype=np.float32)
         result = search.execute(data)
         assert np.all(result.candidates["begin_sample"] >= frontier)
-        nxt = search.get_candidate_frontier()
+        nxt = search.candidate_frontier
         assert frontier <= nxt <= search.searched_nsamps
         frontier = nxt
     result = search.drain()
     assert np.all(result.candidates["begin_sample"] >= frontier)
-    assert search.get_candidate_frontier() == search.searched_nsamps
+    assert search.candidate_frontier == search.searched_nsamps
 
 
 @pytest.mark.parametrize("backend", backends())

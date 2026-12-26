@@ -199,9 +199,6 @@ class TestFDMTFFT:
         dmt_conv, plan = compute_fdmt_fft(
             waterfall, f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid"
         )
-        dmt_conv = dmt_conv[: plan.dmt_ndms * plan.dmt_nsamps].reshape(
-            plan.dmt_ndms, plan.dmt_nsamps
-        )
         fdmt = FDMTFFT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid")
         dmt_direct = fdmt.execute(waterfall)
 
@@ -243,13 +240,13 @@ class TestFDMTFFT:
         nsamples = 256
         tsamp = 0.001
 
-        dt_arr = np.array([0, 5, 10, 20, 30, 45], dtype=np.int32)
+        dt_grid = np.array([0, 5, 10, 20, 30, 45], dtype=np.int32)
         fdmt_dt = FDMTFFT(
-            f_min, f_max, nchans, nsamples, tsamp, dt_arr=dt_arr, mode="roll"
+            f_min, f_max, nchans, nsamples, tsamp, dt_grid=dt_grid, mode="roll"
         )
         waterfall = np.ones((nchans, nsamples), dtype=np.float32)
         dmt = fdmt_dt.execute(waterfall)
-        assert dmt.shape[0] == len(dt_arr)
+        assert dmt.shape[0] == len(dt_grid)
         assert dmt.shape[1] == nsamples
 
     def test_fdmt_fft_stepper(self) -> None:

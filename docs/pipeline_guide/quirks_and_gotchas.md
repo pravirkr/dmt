@@ -101,18 +101,12 @@ Not counted, because only some calls need it:
   [multi-beam searches](multibeam.md).
 - **`FDMTFFT` stepper.** Its level-by-level state, allocated on first use.
 
-## Two signatures differ between engine families
+## Packed DDMT output is `int32`
 
-- **Packed DDMT output is `int32`.** `DDMT` and `SDMT` sum packed input in
-  32-bit integers, so their packed `execute()` (and `execute_time_major()`)
-  writes an `int32` DM-time array; every other engine (`FDMT`, `FDMTFFT`,
-  `DDMTFFT`, `CohFDMT`) writes `float32` for packed input too. Scale or cast
-  before mixing the two.
-- **`kill_mask` sits in different places.** In the DDMT family (`DDMT`,
-  `SDMT`, `DDMTFFT`) it comes before `nbeams` in C++ and is positional in
-  Python; in the FDMT family (`FDMTFFT`, `FDMTBoxcar`, `FDMTFFTBoxcar`) it
-  follows `nbeams` (last in C++) and is keyword-only in Python. Pass it by
-  name in Python to stay clear of the difference.
+`DDMT` and `SDMT` sum packed input in 32-bit integers, so their packed
+`execute()` (and `execute_time_major()`) writes an `int32` DM-time array; every
+other engine (`FDMT`, `FDMTFFT`, `DDMTFFT`, `CohFDMT`) writes `float32` for
+packed input too. Scale or cast before mixing the two.
 
 (stepper-rules)=
 ## Stepper rules

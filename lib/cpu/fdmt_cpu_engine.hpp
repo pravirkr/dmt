@@ -79,16 +79,16 @@ struct FDMTRowLengths {
  * @brief Per-thread scratch carved out of one engine-owned buffer allocated
  * at construction (see FDMTCpuEngine::m_workspace), so execute() never
  * allocates. Thread t's slice starts at base + t * stride and holds, at
- * fixed offsets: one unpacked packed-input row (`slice(tid)`, nsamps samples
- * of <= 8 bytes), two running level-0 box rows for mixed-sign dt grids
- * (`slice(tid) + row_bytes`), and the level-fusion ping-pong buffers
- * (`fused_a`/`fused_b`).
+ * fixed offsets: one unpacked packed-input row (`slice(tid)`), the running
+ * level-0 box sums (`slice(tid) + row_bytes`, two rows: 16-bit input can need
+ * 8 bytes per sample where a row has 4), and the level-fusion ping-pong
+ * buffers (`fused_a`/`fused_b`).
  * Every parallel region that uses it runs with exactly `nthreads` threads.
  */
 struct FDMTWorkspace {
     std::byte* base{nullptr};
     SizeType stride{0};
-    SizeType row_bytes{0};   ///< one row of nsamps samples, <= 8 bytes each
+    SizeType row_bytes{0};   ///< one row: nsamps samples of 4 or 8 bytes
     SizeType fused_bytes{0}; ///< one fusion ping-pong buffer
 
     [[nodiscard]] std::byte* slice(SizeType tid) const noexcept {

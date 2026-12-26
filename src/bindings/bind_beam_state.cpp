@@ -1,5 +1,5 @@
 #include <cstddef>
-#include <string_view>
+#include <string>
 #include <vector>
 
 #include <fmt/format.h>
@@ -14,22 +14,6 @@
 namespace dmt {
 
 namespace py = pybind11;
-
-namespace {
-
-std::string_view storage_name(BeamStorage s) noexcept {
-    switch (s) {
-    case BeamStorage::kHost:
-        return "HOST";
-    case BeamStorage::kPinnedHost:
-        return "PINNED_HOST";
-    case BeamStorage::kDevice:
-        return "DEVICE";
-    }
-    return "UNKNOWN";
-}
-
-} // namespace
 
 void bind_beam_state(py::module_& mod) {
     py::enum_<BeamStorage>(mod, "BeamStorage", R"doc(
@@ -92,11 +76,12 @@ void bind_beam_state(py::module_& mod) {
             "configuration).")
         .def("__repr__",
              [](const BeamState& s) {
-                 return fmt::format(
-                     "BeamState(payload_bytes={}, storage=BeamStorage.{}, "
-                     "device={}, stream_position={}, ended={})",
-                     s.payload_bytes(), storage_name(s.storage()), s.device(),
-                     s.stream_position(), s.ended() ? "True" : "False");
+                 return fmt::format("BeamState(payload_bytes={}, storage={}, "
+                                    "device={}, stream_position={}, ended={})",
+                                    s.payload_bytes(),
+                                    std::string(py::str(py::cast(s.storage()))),
+                                    s.device(), s.stream_position(),
+                                    s.ended() ? "True" : "False");
              })
         .def("__copy__",
              [](const BeamState&) -> py::object {

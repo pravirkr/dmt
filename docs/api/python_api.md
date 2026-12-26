@@ -28,9 +28,10 @@ backend that is not in the build raises `ValueError`. NumPy arrays work on every
 backend; a GPU backend copies them to the device and back and returns when the
 result is on the host.
 
-Packed `DDMT` / `SDMT` output is `int32` (`float32` on every other engine), and
-`kill_mask` is positional on the DDMT family but keyword-only on the FDMT
-family; see [quirks and gotchas](../pipeline_guide/quirks_and_gotchas.md).
+On the FDMT and DDMT engines, every option after the grid, plan or config is
+keyword-only. Packed `DDMT` / `SDMT` output is `int32` (`float32` on every
+other engine); see
+[quirks and gotchas](../pipeline_guide/quirks_and_gotchas.md).
 
 ```{eval-rst}
 .. autofunction:: dmtlib.available_backends

@@ -52,8 +52,6 @@ TEST_CASE("DDMTPlan construction and getters", "[ddmt][cpu]") {
         CHECK(plan.compute_delay_table().size() ==
               plan.get_dm_arr().size() * nchans);
         CHECK(plan.get_max_delay() == plan.get_container().max_delay);
-        REQUIRE_THAT(plan.get_dm_grid(),
-                     Catch::Matchers::Equals(plan.get_dm_arr()));
     }
 
     SECTION("custom dm_arr") {

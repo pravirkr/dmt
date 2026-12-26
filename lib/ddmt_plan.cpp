@@ -444,9 +444,6 @@ std::vector<float> DDMTPlan::get_dm_arr() const {
 const DDMTPlanContainer& DDMTPlan::get_container() const noexcept {
     return *m_impl->m_container;
 }
-std::vector<float> DDMTPlan::get_dm_grid() const {
-    return m_impl->m_container->dm_arr;
-}
 SizeType DDMTPlan::get_time_offset() const noexcept {
     return m_impl->m_container->time_offset;
 }

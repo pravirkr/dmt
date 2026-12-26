@@ -332,7 +332,7 @@ class TestFDMT:
         rng = np.random.default_rng(2025)
         waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
 
-        dmt_buf, plan = libdmt.compute_fdmt(
+        dmt, plan = libdmt.compute_fdmt(
             waterfall,
             1000.0,
             1500.0,
@@ -346,7 +346,6 @@ class TestFDMT:
         assert plan.dt_min == dt_min
         assert plan.dt_max == dt_max
         assert plan.dt_step == dt_step
-        dmt = dmt_buf[: plan.dmt_size].reshape(plan.dt_grid_final.size, plan.dmt_nsamps)
         assert dmt.shape == (plan.dt_grid_final.size, plan.dmt_nsamps)
 
         fdmt_sparse = libdmt.FDMT(
@@ -367,7 +366,7 @@ class TestFDMT:
         nsamples = 256
         dt_max = 64
 
-        dt_arr = np.array([12, 24, 36, 48, 64], dtype=np.uint64)
+        dt_grid = np.array([12, 24, 36, 48, 64], dtype=np.uint64)
 
         fdmt_dense = libdmt.FDMT(
             1000.0,
@@ -386,7 +385,7 @@ class TestFDMT:
             nchans,
             nsamples,
             0.001,
-            dt_arr=dt_arr,
+            dt_grid=dt_grid,
             use_box_smearing=False,
         )
 
@@ -416,30 +415,26 @@ class TestFDMT:
         rng = np.random.default_rng(999)
         waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
 
-        # Test compute_fdmt with dt_arr
-        dt_arr = np.array([10, 25, 40, 55], dtype=np.uint64)
-        dmt_buf, plan = libdmt.compute_fdmt(
-            waterfall, 1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=dt_arr
+        # Test compute_fdmt with dt_grid
+        dt_grid = np.array([10, 25, 40, 55], dtype=np.uint64)
+        dmt, plan = libdmt.compute_fdmt(
+            waterfall, 1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=dt_grid
         )
         assert plan.is_custom_grid
-        np.testing.assert_array_equal(plan.dt_grid_final, dt_arr)
-        dmt = dmt_buf[: plan.dmt_size].reshape(plan.dt_grid_final.size, plan.dmt_nsamps)
+        np.testing.assert_array_equal(plan.dt_grid_final, dt_grid)
 
-        fdmt_dt = libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=dt_arr)
+        fdmt_dt = libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=dt_grid)
         sync_dt = fdmt_dt.execute(waterfall)
         np.testing.assert_allclose(dmt, sync_dt, rtol=1e-5, atol=1e-5)
 
-        # Test compute_fdmt with dm_arr
-        dm_arr = np.array([5.0, 15.0, 30.0], dtype=np.float32)
-        dmt_buf_dm, plan_dm = libdmt.compute_fdmt(
-            waterfall, 1000.0, 1500.0, nchans, nsamples, 0.001, dm_arr=dm_arr
+        # Test compute_fdmt with dm_grid
+        dm_grid = np.array([5.0, 15.0, 30.0], dtype=np.float32)
+        dmt_dm, plan_dm = libdmt.compute_fdmt(
+            waterfall, 1000.0, 1500.0, nchans, nsamples, 0.001, dm_grid=dm_grid
         )
         assert plan_dm.is_custom_grid
-        dmt_dm = dmt_buf_dm[: plan_dm.dmt_size].reshape(
-            plan_dm.dt_grid_final.size, plan_dm.dmt_nsamps
-        )
 
-        fdmt_dm = libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, dm_arr=dm_arr)
+        fdmt_dm = libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, dm_grid=dm_grid)
         sync_dm = fdmt_dm.execute(waterfall)
         np.testing.assert_allclose(dmt_dm, sync_dm, rtol=1e-5, atol=1e-5)
 

@@ -1363,7 +1363,7 @@ class TestTorchStreams:
     def test_output_type(self, torch: Any) -> None:  # noqa: ANN401
         ddmt = DDMT(*DDMT_ARGS, nbits=8, backend="cuda")
         packed = torch.randint(0, 256, (64, 512), dtype=torch.uint8, device="cuda")
-        shape = (len(ddmt.plan.dm_arr), ddmt.get_output_nsamps(512))
+        shape = (len(ddmt.plan.dm_grid), ddmt.get_output_nsamps(512))
         got = ddmt.execute(packed, nsamps=512)
         assert type(got) is torch.Tensor
         assert got.dtype == torch.int32

@@ -206,7 +206,7 @@ def _beam_state(out: dict, backend: str, rng: np.random.Generator) -> None:
                 parts.append(r.candidates)
                 counts.append(_counts(r))
         for st in states:
-            r = eng.drain(st)
+            r = eng.drain(state=st)
             parts.append(r.candidates)
             counts.append(_counts(r))
         _store_candidates(out, f"beam_state/fdmt_boxcar/{tag}", parts, counts)

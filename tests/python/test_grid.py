@@ -4,10 +4,12 @@ import numpy as np
 import pytest
 
 import dmtlib
+import dmtlib.sensitivity
 from dmtlib import (
     FDMT,
     DDMTPlan,
     FDMTPlan,
+    LevinConfig,
     calculate_snr_loss,
     generate_dm_grid,
     generate_levin_dm_grid,
@@ -130,7 +132,7 @@ class TestGenerateDmGrid:
         steps = np.diff(pw)
         segments = np.split(steps, np.nonzero(np.abs(np.diff(steps)) > 1e-9)[0] + 1)
         assert all(s.size >= 32 for s in segments)
-        eng = dmtlib.DDMTFFT(f_min, f_max, nchans, tsamp, dm_arr=pw.astype(np.float32))
+        eng = dmtlib.DDMTFFT(f_min, f_max, nchans, tsamp, dm_grid=pw.astype(np.float32))
         assert eng.method_used in ("nufft", "piecewise_nufft")
 
     def test_invalid_parameters_raise(self) -> None:
@@ -162,12 +164,8 @@ class TestGenerateDmGrid:
 class TestGenerateLevinDmGrid:
     @pytest.mark.parametrize("piecewise", [False, True])
     def test_matches_ddmt_plan(self, piecewise: bool) -> None:
-        args = (0.0, 2000.0, 6.4e-5, 1e-4, 1100.0, 1500.0, 1024, 1.2)
-        want = (
-            DDMTPlan.generate_levin_dm_grid_piecewise(*args)
-            if piecewise
-            else DDMTPlan.generate_levin_dm_grid(*args)
-        )
+        levin = LevinConfig(0.0, 2000.0, 1e-4, 1.2, piecewise_uniform=piecewise)
+        want = DDMTPlan(1100.0, 1500.0, 1024, 6.4e-5, levin).dm_grid
         got = generate_levin_dm_grid(
             1100.0,
             1500.0,

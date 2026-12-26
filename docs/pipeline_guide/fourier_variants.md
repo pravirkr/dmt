@@ -112,8 +112,9 @@ eng = dmtlib.DDMTFFT(1200.0, 1600.0, 1024, 6.4e-5, cfg)
 assert eng.method_used == "piecewise_nufft"
 
 # Or build the same grid explicitly:
-dms = dmtlib.DDMTPlan.generate_levin_dm_grid_piecewise(
-    0.0, 2000.0, 6.4e-5, 1e-4, 1200.0, 1600.0, 1024, tol=1.2)
+dms = dmtlib.generate_levin_dm_grid(
+    1200.0, 1600.0, 1024, 6.4e-5, 0.0, 2000.0,
+    pulse_width=1e-4, tol=1.2, piecewise=True)
 ```
 :::
 :::{tab-item} C++
