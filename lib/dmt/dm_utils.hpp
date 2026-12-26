@@ -7,6 +7,8 @@
 
 #include "dmt/common/types.hpp"
 
+#include "dmt/device_macros.hpp"
+
 namespace dmt::utils {
 /**
  * @brief Compute the ratio dispersion delay of frequency range.
@@ -117,13 +119,13 @@ std::vector<float> generate_levin_dm_grid_piecewise(float dm_start,
  * read. Release builds use -ffast-math, under which std::isfinite, NaN/Inf
  * comparisons, and non-volatile bit_cast checks may be folded away.
  */
-[[nodiscard]] inline bool is_finite_bits(double v) noexcept {
+[[nodiscard]] DMT_HD inline bool is_finite_bits(double v) noexcept {
     const volatile std::uint64_t bits = std::bit_cast<std::uint64_t>(v);
     constexpr std::uint64_t kExp      = 0x7FF0000000000000ULL;
     return (bits & kExp) != kExp;
 }
 
-[[nodiscard]] inline bool is_finite_bits(float v) noexcept {
+[[nodiscard]] DMT_HD inline bool is_finite_bits(float v) noexcept {
     const volatile std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
     constexpr std::uint32_t kExp      = 0x7F800000U;
     return (bits & kExp) != kExp;

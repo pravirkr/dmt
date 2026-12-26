@@ -7,12 +7,12 @@
 #include <memory>
 #include <numbers>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include "dmt/common/types.hpp"
 
 #include "dmt/baseband_decode.cuh"
+#include "dmt/baseband_engine_gpu.cuh"
 #include "dmt/baseband_filterbank_common.hpp"
 #include "dmt/baseband_layout.hpp"
 #include "dmt/cfdmt_fused_gpu.cuh"
@@ -20,14 +20,13 @@
 #include "dmt/fft_cuda.cuh"
 #include "dmt/fourier_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
 #include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
 
 namespace dmt::algorithms {
 
 namespace {
 
+using detail::SubbandDesc;
 using fourier_gpu::DevBuf;
 using fourier_gpu::kBlock;
 
@@ -57,22 +56,6 @@ __device__ __forceinline__ constexpr uint32_t fb_slot(uint32_t p) noexcept {
     return cfdmt_gpu::fused_slot<Log2N>(p);
 }
 
-template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
-    return {span.data(), span.size()};
-}
-
-cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
-}
-
-struct SubbandDesc {
-    const uint8_t* data;
-    uint64_t base; // subband offset (elements)
-    uint64_t pol;  // element strides
-    uint64_t ri;
-    uint64_t time;
-};
-
 __device__ __forceinline__ void
 decode_sample(const SubbandDesc& d,
               uint64_t sample,
@@ -85,9 +68,8 @@ decode_sample(const SubbandDesc& d,
                                   d.ri, dec, a0, b0, a1, b1);
 }
 
-// Direct n_v == 1 path (zero scratch, zero cuFFT): one CTA per (t, s) cell
-// when tscrunch >= 32 (coalesced loads across tscrunch), or 1 thread per cell
-// when tscrunch < 32.
+// Direct n_v == 1 path: one CTA per (t, s) cell when tscrunch >= 32 (coalesced
+// loads across tscrunch), or 1 thread per cell when tscrunch < 32.
 __global__ void __launch_bounds__(128)
     nv1_detect_scrunch_wide_kernel(const SubbandDesc* __restrict__ desc,
                                    utils::BasebandDecodeParams dec,
@@ -179,12 +161,11 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
-// Fused SMEM-only pow2 filterbank for n_v = 2..4096 (zero scratch, zero cuFFT):
-// padless GF(2) forward radix-4 (+ optional radix-2) DIF FFT + double-precision
-// register scrunch accumulation across tscrunch frames. Dual-pol for n_v <=
-// 1024
-// (<= 16 KiB SMEM); single-pol for n_v = 2048/4096 (16/32 KiB static SMEM,
-// fitting all NVIDIA and AMD HIP LDS without dynamic opt-in).
+// Fused SMEM-only pow2 filterbank for n_v = 2..4096: padless GF(2) forward
+// radix-4 (+ optional radix-2) DIF FFT + double-precision register scrunch
+// accumulation across tscrunch frames. Dual-pol for n_v <= 1024 (<= 16 KiB
+// SMEM); single-pol for n_v = 2048/4096 (16/32 KiB static SMEM, fitting all
+// NVIDIA and AMD HIP LDS without dynamic opt-in).
 template <int Log2N, bool FastS8>
 __global__ void __launch_bounds__(fb_threads(Log2N))
     fused_fb_pow2_kernel(const SubbandDesc* __restrict__ desc,
@@ -749,35 +730,19 @@ enum class ChunkRegime : uint8_t {
 };
 
 class BasebandFilterbankCudaEngine final
-    : public detail::BasebandFilterbankEngine {
+    : public detail::BasebandGpuEngine<detail::BasebandFilterbankEngine,
+                                       detail::BasebandFilterbankGeometry,
+                                       BasebandFilterbankMemoryUsage,
+                                       float,
+                                       float> {
 public:
     BasebandFilterbankCudaEngine(
         const detail::BasebandFilterbankGeometry& geom,
         const detail::BasebandFilterbankEngineConfig& cfg)
-        : m_geom(geom),
-          m_device_id(cfg.exec.device),
-          m_desc_stage(cfg.exec.device),
-          m_host(cfg.exec.device),
-          m_allocated(!cfg.defer_allocation) {
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        {
-            const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
-                                                                   : nullptr);
-            initialise();
-        }
-        if (!cfg.defer_allocation) {
-            create_fft_plans();
-        }
+        : BasebandGpuEngine(detail::kFilterbankName, geom, cfg.exec.device) {
+        construct(cfg.defer_allocation);
     }
-
-    ~BasebandFilterbankCudaEngine() override {
-        const gpu_utils::ScopedDevice dev(m_device_id,
-                                          gpu_utils::ScopedDevice::kNoThrow);
-        try {
-            m_fence.wait();
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-        }
-    }
+    ~BasebandFilterbankCudaEngine() override { wait_idle(); }
     BasebandFilterbankCudaEngine(const BasebandFilterbankCudaEngine&) = delete;
     BasebandFilterbankCudaEngine&
     operator=(const BasebandFilterbankCudaEngine&)               = delete;
@@ -785,135 +750,29 @@ public:
     BasebandFilterbankCudaEngine&
     operator=(BasebandFilterbankCudaEngine&&) = delete;
 
-    void allocate() override {
-        if (m_allocated) {
-            return;
-        }
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        const auto planned = memory_usage();
-        const auto before  = gpu_utils::device_memory_info();
-        constexpr std::string_view kAdvice =
-            "free device memory before constructing BasebandFilterbank";
-        gpu_utils::check_free_memory("BasebandFilterbank (" DMT_GPU_NAME ")",
-                                     planned.total(), before, kAdvice);
-        try {
-            m_deferred.materialize();
-            create_fft_plans();
-        } catch (const std::logic_error&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw gpu_utils::allocation_failure(
-                "BasebandFilterbank (" DMT_GPU_NAME ")", planned.total(),
-                before, e, kAdvice);
-        }
-        m_allocated    = true;
-        const auto got = memory_usage();
-        if (got.workspace != planned.workspace) {
-            throw std::logic_error("BasebandFilterbank (" DMT_GPU_NAME
-                                   "): allocated memory differs from the plan");
-        }
-    }
-
-    void execute(std::span<const std::span<const uint8_t>> groups,
-                 std::span<float> out) override {
-        detail::validate_filterbank_groups(m_geom, groups);
-        detail::validate_filterbank_output(m_geom, out.size());
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        allocate_host_staging();
-        cudaStream_t stream = m_host.stream();
-        gpu_utils::ScopedDeviceWork work(m_fence, stream);
-
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (SizeType g = 0; g < groups.size(); ++g) {
-            m_host.to_device(m_raw[g].data(), groups[g].data(),
-                             groups[g].size());
-            d_groups.emplace_back(m_raw[g].data(), groups[g].size());
-        }
-
-        run(d_groups, m_out.data(), stream);
-        work.mark();
-
-        const gpu_host::ChunkedStager::Segment seg{
-            out.data(), m_out.data(), m_geom.output_size * sizeof(float)};
-        m_host.to_host(std::span(&seg, 1)); // synchronises the stream
-    }
-
-    void execute(std::span<const DeviceSpan<const uint8_t>> groups,
-                 DeviceSpan<float> out,
-                 Stream stream) override {
-        detail::validate_filterbank_groups(m_geom, groups);
-        detail::validate_filterbank_output(m_geom, out.size());
-        const gpu_utils::ScopedDevice dev(m_device_id);
-
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (const auto& g : groups) {
-            d_groups.push_back(to_cuda(g));
-        }
-
-        const cudaStream_t s = to_cuda(stream);
-        gpu_utils::ScopedDeviceWork work(m_fence, s);
-        run(d_groups, to_cuda(out).data(), s);
-        work.mark();
-    }
-
-    [[nodiscard]] BasebandFilterbankMemoryUsage
-    memory_usage() const noexcept override {
-        const SizeType workspace = m_scratch.bytes() + m_fft_work.bytes() +
-                                   m_frame_acc.bytes() + m_window.bytes() +
-                                   m_twiddle.bytes() + m_desc.bytes();
-        SizeType staging         = m_out.bytes();
-        for (const auto& r : m_raw) {
-            staging += r.bytes();
-        }
-        const SizeType output_bytes = m_geom.output_size * sizeof(float);
-        return {.workspace = workspace + staging,
-                .output    = output_bytes,
-                .pinned = m_host.pinned_bytes() + m_desc_stage.pinned_bytes(),
-                .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
-                .host_staging = staging == 0 ? host_staging_bytes() : 0};
-    }
-
-protected:
-    [[nodiscard]] Backend backend() const noexcept override {
-        return detail::kGPUBackend;
-    }
-
 private:
-    const detail::BasebandFilterbankGeometry& m_geom;
-    int m_device_id;
-    // Pending device buffers of a deferred construction (declared before
-    // them: a pending buffer leaves the list when it is destroyed).
-    gpu_utils::PendingList m_deferred;
-
     ExecMode m_mode{ExecMode::kCuFFT};
     int m_fused_log2n{0};
     FusedFbKernel m_fused_kernel{nullptr};
     ChunkRegime m_regime{ChunkRegime::kSubband};
     SizeType m_chunk{1};
-    SizeType m_rem{0};
-    SizeType m_full_frames{0};
-    SizeType m_rem_frames{0};
-    std::unique_ptr<utils::CUFFTManager> m_fft_full;
-    std::unique_ptr<utils::CUFFTManager> m_fft_rem;
+    // kCuFFT: spectra of one block and of one (full) chunk.
+    SizeType m_fft_rows{0};
+    SizeType m_fft_batch{0};
+    utils::BatchedCUFFT m_fft;
 
     DevBuf<ComplexTypeGPU> m_scratch;
     DevBuf<uint8_t> m_fft_work;
     DevBuf<double> m_frame_acc; // kFrame regime: reusable (2, n_v) FP64 sums
     DevBuf<float2> m_window;
     DevBuf<float2> m_twiddle; // kFusedPow2: (n_v / 2) exp(-2 pi i k / n_v)
-    std::vector<SubbandDesc> m_desc_h;
-    DevBuf<SubbandDesc> m_desc;
-    gpu_utils::PinnedStage<SubbandDesc> m_desc_stage;
 
-    DevBuf<float> m_out;                // host entry point only
-    std::vector<DevBuf<uint8_t>> m_raw; // host entry point only
-    gpu_host::ChunkedStager m_host;
-    gpu_utils::DeviceWorkFence m_fence;
-    bool m_allocated{false};
+    [[nodiscard]] SizeType workspace_bytes() const noexcept override {
+        return m_scratch.bytes() + m_fft_work.bytes() + m_frame_acc.bytes() +
+               m_window.bytes() + m_twiddle.bytes();
+    }
 
-    void initialise() {
+    void initialise() override {
         const auto nsub     = m_geom.config.nsub;
         const auto n_v      = m_geom.n_v;
         const auto nout     = m_geom.nout;
@@ -953,45 +812,33 @@ private:
             const auto max_frames =
                 std::max<SizeType>(1, kScratchBytes / frame_bytes);
 
-            SizeType full_frames = 0;
-            SizeType rem_frames  = 0;
+            // Frames per chunked item, and items.
+            SizeType unit  = 1;
+            SizeType total = tscrunch;
             if (frames_used <= max_frames) {
                 m_regime = ChunkRegime::kSubband;
-                m_chunk =
-                    std::clamp<SizeType>(max_frames / frames_used, 1, nsub);
-                m_rem       = nsub % m_chunk;
-                full_frames = m_chunk * frames_used;
-                rem_frames  = m_rem * frames_used;
+                unit     = frames_used;
+                total    = nsub;
             } else if (tscrunch <= max_frames) {
                 m_regime = ChunkRegime::kRow;
-                m_chunk  = std::clamp<SizeType>(max_frames / tscrunch, 1, nout);
-                m_rem    = nout % m_chunk;
-                full_frames = m_chunk * tscrunch;
-                rem_frames  = m_rem * tscrunch;
+                unit     = tscrunch;
+                total    = nout;
             } else {
-                m_regime    = ChunkRegime::kFrame;
-                m_chunk     = std::min<SizeType>(max_frames, tscrunch);
-                m_rem       = tscrunch % m_chunk;
-                full_frames = m_chunk;
-                rem_frames  = m_rem;
+                m_regime = ChunkRegime::kFrame;
             }
+            m_chunk     = std::clamp<SizeType>(max_frames / unit, 1, total);
+            m_fft_rows  = total * unit * 2;
+            m_fft_batch = m_chunk * unit * 2;
 
-            m_full_frames = full_frames;
-            m_rem_frames  = rem_frames;
-            m_scratch.reserve(full_frames * 2 * n_v);
+            m_scratch.reserve(m_fft_batch * n_v);
             if (m_regime == ChunkRegime::kFrame) {
                 m_frame_acc.reserve(2 * n_v);
             }
-            SizeType max_ws = utils::CUFFTManager::query_workspace_bytes(
-                utils::FFTKind::kC2CForward, n_v, full_frames * 2, m_device_id);
-            if (rem_frames > 0) {
-                max_ws =
-                    std::max(max_ws, utils::CUFFTManager::query_workspace_bytes(
-                                         utils::FFTKind::kC2CForward, n_v,
-                                         rem_frames * 2, m_device_id));
-            }
-            if (max_ws > 0) {
-                m_fft_work.reserve(max_ws);
+            const SizeType ws = utils::query_batched_workspace_bytes(
+                utils::FFTKind::kC2CForward, n_v, m_fft_rows, m_fft_batch,
+                m_device_id);
+            if (ws > 0) {
+                m_fft_work.reserve(ws);
             }
         }
 
@@ -1003,70 +850,15 @@ private:
             }
             m_window.upload(win_gpu);
         }
-
-        m_desc_h.resize(nsub);
-        m_desc.reserve(nsub);
-        m_raw.resize(m_geom.groups.size());
     }
 
-    void create_fft_plans() {
-        if (m_mode != ExecMode::kCuFFT || m_fft_full) {
+    void create_resources() override {
+        if (m_mode != ExecMode::kCuFFT || m_fft) {
             return;
         }
-        void* ws_ptr      = m_fft_work.data();
-        const SizeType ws = m_fft_work.bytes();
-        m_fft_full        = std::make_unique<utils::CUFFTManager>(
-            utils::FFTKind::kC2CForward, m_geom.n_v, m_full_frames * 2,
-            m_device_id, /*external_workspace=*/true);
-        if (m_fft_full->workspace_bytes() > 0) {
-            m_fft_full->set_work_area(ws_ptr, ws);
-        }
-        if (m_rem_frames > 0) {
-            m_fft_rem = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CForward, m_geom.n_v, m_rem_frames * 2,
-                m_device_id, /*external_workspace=*/true);
-            if (m_fft_rem->workspace_bytes() > 0) {
-                m_fft_rem->set_work_area(ws_ptr, ws);
-            }
-        }
-    }
-
-    [[nodiscard]] SizeType host_staging_bytes() const noexcept {
-        SizeType bytes = m_geom.output_size * sizeof(float);
-        for (const SizeType b : m_geom.input_bytes) {
-            bytes += b;
-        }
-        return bytes;
-    }
-
-    void allocate_host_staging() {
-        gpu_host::allocate_staged_buffers(
-            m_raw, [&](SizeType g) { return m_geom.input_bytes[g]; }, &m_out,
-            m_geom.output_size,
-            "BasebandFilterbank (" DMT_GPU_NAME ") host staging",
-            "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-            "shorter block_nsamps");
-    }
-
-    void prepare_descriptors(
-        std::span<const cuda::std::span<const uint8_t>> d_groups,
-        cudaStream_t stream) {
-        const auto nsub = m_geom.config.nsub;
-        const bool desc = m_geom.config.format.descending;
-        SizeType isub   = 0;
-        for (SizeType g = 0; g < d_groups.size(); ++g) {
-            const auto& st = m_geom.strides[g];
-            for (SizeType s = 0; s < m_geom.groups[g]; ++s, ++isub) {
-                const SizeType k = desc ? (nsub - 1 - isub) : isub;
-                m_desc_h[k]      = {.data = d_groups[g].data(),
-                                    .base = s * st.freq,
-                                    .pol  = st.pol,
-                                    .ri   = st.ri,
-                                    .time = st.time};
-            }
-        }
-        m_desc_stage.upload(m_desc.data(), m_desc_h.data(), nsub, stream,
-                            "BasebandFilterbank: descriptor upload failed");
+        m_fft = utils::BatchedCUFFT(utils::FFTKind::kC2CForward, m_geom.n_v,
+                                    m_fft_rows, m_fft_batch, m_device_id);
+        m_fft.set_work_area(m_fft_work.data(), m_fft_work.bytes());
     }
 
     void run_chunk(SizeType sub_begin,
@@ -1078,7 +870,6 @@ private:
                    double* frame_acc,
                    bool reset_acc,
                    bool finalize,
-                   const utils::CUFFTManager* fft,
                    float* d_out,
                    cudaStream_t stream) {
         const auto& fmt           = m_geom.config.format;
@@ -1089,9 +880,7 @@ private:
         const uint64_t total_frames = ns * nt * nf;
 
         const dim3 unpack_grid(
-            std::min<unsigned>(
-                fourier_gpu::blocks_for(static_cast<int64_t>(n_v), kBlock),
-                65535U),
+            fourier_gpu::grid_x(n_v),
             fourier_gpu::grid_y(static_cast<int64_t>(total_frames)));
         unpack_hann_kernel<<<unpack_grid, kBlock, 0, stream>>>(
             m_desc.data(), m_window.data(), utils::make_decode_params(fmt),
@@ -1101,11 +890,10 @@ private:
         gpu_utils::check_last_gpu_error(
             "BasebandFilterbank: unpack_hann kernel");
 
-        if (fft != nullptr) {
-            const cuda::std::span<ComplexTypeGPU> span(m_scratch.data(),
-                                                       total_frames * 2 * n_v);
-            fft->execute(span, stream);
-        }
+        const SizeType rows = total_frames * 2;
+        m_fft.execute_strip(
+            cuda::std::span<ComplexTypeGPU>(m_scratch.data(), rows * n_v), rows,
+            stream);
 
         const uint64_t total_cells = ns * nt * n_v;
         const uint64_t nrows       = ns * nt;
@@ -1121,9 +909,7 @@ private:
                 "BasebandFilterbank: detect_scrunch_wide kernel");
         } else {
             const dim3 det_grid(
-                std::min<unsigned>(
-                    fourier_gpu::blocks_for(static_cast<int64_t>(n_v), kBlock),
-                    65535U),
+                fourier_gpu::grid_x(n_v),
                 fourier_gpu::grid_y(static_cast<int64_t>(nrows)));
             detect_scrunch_kernel<<<det_grid, kBlock, 0, stream>>>(
                 reinterpret_cast<const float2*>(m_scratch.data()), sub_begin,
@@ -1136,8 +922,9 @@ private:
 
     void run(std::span<const cuda::std::span<const uint8_t>> d_groups,
              float* d_out,
-             cudaStream_t stream) {
-        prepare_descriptors(d_groups, stream);
+             cudaStream_t stream) override {
+        upload_descriptors(d_groups, stream,
+                           "BasebandFilterbank: descriptor upload failed");
         const auto& fmt           = m_geom.config.format;
         const auto nsub           = m_geom.config.nsub;
         const auto nout           = m_geom.nout;
@@ -1157,9 +944,7 @@ private:
                     inv_tscrunch, m_geom.config.per_pol, d_out);
             } else {
                 const dim3 grid(
-                    std::min<unsigned>(fourier_gpu::blocks_for(
-                                           static_cast<int64_t>(nout), kBlock),
-                                       65535U),
+                    fourier_gpu::grid_x(nout),
                     fourier_gpu::grid_y(static_cast<int64_t>(nsub)));
                 nv1_detect_scrunch_thin_kernel<<<grid, kBlock, 0, stream>>>(
                     m_desc.data(), dec, nsub, nout, tscrunch, plane,
@@ -1188,10 +973,8 @@ private:
         if (m_regime == ChunkRegime::kSubband) {
             for (SizeType s0 = 0; s0 < nsub; s0 += m_chunk) {
                 const SizeType ns = std::min(m_chunk, nsub - s0);
-                const auto* fft =
-                    (ns == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                 run_chunk(s0, 0, 0, ns, nout, tscrunch, nullptr, true, true,
-                          fft, d_out, stream);
+                          d_out, stream);
             }
             return;
         }
@@ -1199,10 +982,8 @@ private:
             for (SizeType s = 0; s < nsub; ++s) {
                 for (SizeType t0 = 0; t0 < nout; t0 += m_chunk) {
                     const SizeType nt = std::min(m_chunk, nout - t0);
-                    const auto* fft =
-                        (nt == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                     run_chunk(s, t0, 0, 1, nt, tscrunch, nullptr, true, true,
-                              fft, d_out, stream);
+                              d_out, stream);
                 }
             }
             return;
@@ -1211,10 +992,8 @@ private:
             for (SizeType t = 0; t < nout; ++t) {
                 for (SizeType k0 = 0; k0 < tscrunch; k0 += m_chunk) {
                     const SizeType nf = std::min(m_chunk, tscrunch - k0);
-                    const auto* fft =
-                        (nf == m_chunk) ? m_fft_full.get() : m_fft_rem.get();
                     run_chunk(s, t, k0, 1, 1, nf, m_frame_acc.data(), k0 == 0,
-                              k0 + nf == tscrunch, fft, d_out, stream);
+                              k0 + nf == tscrunch, d_out, stream);
                 }
             }
         }

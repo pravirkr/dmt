@@ -247,16 +247,7 @@ void FDMTBoxcarCpuEngine::score(const plans::BoxcarPlanePlan& plane,
     // minima follow them.
     // Packed rows under per-call masks (Noise): the integer cutoffs of
     // the tile's tables likewise.
-    TileTables tables{
-        .thr         = plane.raw_thresh_lut.data() + (dm * m_filters),
-        .inv         = plane.inv_sigma_lut.data() + (dm * m_filters),
-        .ithr        = std::is_integral_v<T>
-                           ? plane.integer_thresh_lut.data() + (dm * m_filters)
-                           : nullptr,
-        .screen_ithr = std::is_integral_v<T>
-                           ? plane.integer_thresh_lut.data() + (dm * m_filters)
-                           : nullptr,
-    };
+    TileTables tables           = row_tables<T>(plane, dm);
     const float* screen_thr     = tables.thr;
     const float* groups_for     = nullptr; // thresholds group_thresh holds
     const uint64_t* igroups_for = tables.screen_ithr;

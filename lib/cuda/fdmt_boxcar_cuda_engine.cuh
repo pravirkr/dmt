@@ -547,12 +547,11 @@ DMT_D inline void reduce_runs(BoxcarShared<T, kBlockThreads>& shared,
     __syncthreads();
 }
 
-// Per-call kill masks (float rows): the tables of the (at most two) ring
-// entries a call's endpoints can reach, older first. Per entry: its first
-// stream sample, steady [0] and transition [1] thresholds and inverse
-// sigmas (rows x filters; null: the constructor tables) and whether it has
-// a transition (its first support + W - 1 endpoints per row use [1]).
-// count 0: the constructor tables only.
+// Per-call kill masks: the tables of the (at most two) ring entries a call's
+// endpoints can reach, older first. Per entry: its first stream sample, steady
+// [0] and transition [1] thresholds and inverse sigmas (rows x filters; null:
+// the constructor tables) and whether it has a transition (its first support +
+// W - 1 endpoints per row use [1]). count 0: the constructor tables only.
 struct BlockTables {
     uint64_t first[2]{0, 0};
     const float* thr[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
@@ -1246,12 +1245,36 @@ DMT_D __forceinline__ void save_row_carry_from_ring(const T* ring,
     }
 }
 
+/// Bytes of the elements of every vector.
+template <typename... V> [[nodiscard]] SizeType bytes_of(const V&... v) {
+    return (SizeType{0} + ... + (v.size() * sizeof(typename V::value_type)));
+}
+
+/// fn(std::true_type) or fn(std::false_type).
+template <typename Fn> decltype(auto) with_bool(bool on, Fn&& fn) {
+    return on ? fn(std::true_type{}) : fn(std::false_type{});
+}
+
+/// fn(std::integral_constant<int, threads>) for a block of 64, 128 or 256.
+template <typename Fn> decltype(auto) with_block_threads(int threads, Fn&& fn) {
+    return threads == 64    ? fn(std::integral_constant<int, 64>{})
+           : threads == 128 ? fn(std::integral_constant<int, 128>{})
+                            : fn(std::integral_constant<int, 256>{});
+}
+
 template <typename T> inline T* raw(thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
 }
 
 template <typename T> inline const T* raw(const thrust::device_vector<T>& v) {
     return thrust::raw_pointer_cast(v.data());
+}
+
+template <typename V> void zero_async(V& v, cudaStream_t stream) {
+    if (!v.empty()) {
+        gpu_utils::check_gpu_call(
+            cudaMemsetAsync(raw(v), 0, bytes_of(v), stream));
+    }
 }
 
 inline constexpr SizeType kResultBatchSlots = 16;
@@ -1284,7 +1307,6 @@ public:
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
     CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
                                       Stream queue) override;
-    using FDMTBoxcarEngine::execute_driven;
     CandidateResultView execute_driven(uint64_t first_sample,
                                        SizeType n,
                                        bool flush_end,
@@ -1308,49 +1330,35 @@ public:
                             std::vector<uint32_t>& offsets,
                             std::vector<RawCandidate>& cands) override;
 
-    void set_search_stop(uint64_t stop) noexcept override;
-    void set_valid_nsamps(SizeType n_valid) noexcept override;
-    [[nodiscard]] uint64_t stream_position() const noexcept override;
-    [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
     [[nodiscard]] SizeType block_noise_bytes() const noexcept override;
     [[nodiscard]] SizeType block_noise_host_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
     void rescore_open_peaks(Stream queue) override;
-    void push_block_noise(BlockNoise entry) override;
     void drop_block_noise() noexcept override;
-    [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
     void reset_history(Stream queue) override;
     void consume(SizeType level, const FDMTSearchInput& input) override;
     using FDMTBoxcarEngine::allocate;
     void allocate(SizeType extra_budgeted) override;
     void allocate_host();
     [[nodiscard]] FDMTBoxcarMemoryUsage memory_usage() const noexcept override;
-    [[nodiscard]] SizeType chunk_nsamps() const noexcept override;
-    [[nodiscard]] FDMTPath path() const noexcept override;
     [[nodiscard]] std::string search_path() const override;
     [[nodiscard]] std::string selected_path() const override;
-    [[nodiscard]] SizeType direct_levels() const noexcept override;
-    [[nodiscard]] SizeType fuse_levels() const noexcept override;
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
     [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
     [[nodiscard]] Stream beam_host_stream() noexcept override { return {}; }
-    void validate_beam_scalars(const BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const BeamScalars& sc,
                            Stream s) override;
     void export_beam_state(void* dst, BeamScalars& sc, Stream s) const override;
-    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept override {
-        return &m_noise_ring;
-    }
     void
     restore_noise_ring(std::vector<BlockNoise> entries,
                        bool has_catch_all,
                        std::shared_ptr<const NoiseTables> catch_all) override {
-        m_noise_ring.restore(std::move(entries), has_catch_all,
-                             std::move(catch_all));
+        FDMTBoxcarEngine::restore_noise_ring(std::move(entries), has_catch_all,
+                                             std::move(catch_all));
         m_block_tables      = {};
         m_prev_block_tables = {};
     }
@@ -1415,7 +1423,8 @@ private:
     [[nodiscard]] SizeType block_shared_need(int threads,
                                              bool screen,
                                              HeaderBytes header_bytes) const {
-        const auto need = [&]<int kBlockThreads>() {
+        return with_block_threads(threads, [&](auto tag) {
+            constexpr int kBlockThreads = decltype(tag)::value;
             const SizeType ring =
                 std::bit_ceil(m_width + SizeType{kBlockThreads * kItems});
             SizeType bytes =
@@ -1427,10 +1436,7 @@ private:
                 bytes = ((bytes + 15) / 16 * 16) + (ring * sizeof(float));
             }
             return bytes;
-        };
-        return threads == 64    ? need.template operator()<64>()
-               : threads == 128 ? need.template operator()<128>()
-                                : need.template operator()<256>();
+        });
     }
 
     template <typename T>
@@ -1518,55 +1524,25 @@ private:
               typename C,
               bool kGlobalRing = false>
     void configure_variants();
+    /// Clears the width screen's tables where its ring does not fit.
+    void drop_screen();
+    /// `input` with the drain() end and the lead-in emission filter.
+    [[nodiscard]] FDMTSearchInput
+    stopped_input(const FDMTSearchInput& input) const {
+        FDMTSearchInput in = input;
+        in.search_stop     = m_search_stop;
+        in.emit_from       = m_emit_from;
+        return in;
+    }
     template <typename T, typename C = T>
     void launch_score(const FDMTSearchInput& input,
                       const LevelGroup& g,
                       dim3 grid,
                       dim3 block,
                       C* carry);
-    template <typename T, bool kBlockNoise, typename C>
-    void launch_score_global(const FDMTSearchInput& input,
-                             const LevelGroup& g,
-                             dim3 grid,
-                             dim3 block,
-                             C* carry);
-    template <typename T, int kBlockThreads, typename C>
-    void launch_score_block(const FDMTSearchInput& input,
-                            const LevelGroup& g,
-                            dim3 grid,
-                            dim3 block,
-                            C* carry);
-    template <typename T,
-              int kBlockThreads,
-              bool kScreen,
-              bool kBlockNoise,
-              typename C>
-    void launch_score_kernel(const FDMTSearchInput& input,
-                             const LevelGroup& g,
-                             dim3 grid,
-                             dim3 block,
-                             C* carry);
-    template <typename T,
-              int kBlockThreads,
-              bool kScreen,
-              bool kBlockNoise,
-              typename C,
-              bool kKeep,
-              bool kGlobalRing = false>
-    void launch_score_args(const FDMTSearchInput& stopped,
-                           const LevelGroup& g,
-                           dim3 grid,
-                           dim3 block,
-                           C* carry,
-                           cudaStream_t stream,
-                           SizeType task_base = 0);
 
     // Kadane gate path (fdmt_boxcar_cuda_kadane.cu).
-    void populate_row_int_m1(std::span<const double> means);
-    void init_kadane(bool use_box_smearing,
-                     std::span<const double> means,
-                     std::span<const uint64_t> cutoffs);
-    void reset_kadane(cudaStream_t stream);
+    void init_kadane(bool use_box_smearing, std::span<const double> means);
     template <typename T, typename SegT>
     [[nodiscard]] bool try_configure_shared_kadane();
     template <typename T, typename SegT, int kBlockThreads>
@@ -1611,9 +1587,9 @@ private:
         fn(self.m_lag_f32_d);
         fn(self.m_lag_i32_d);
     }
-    /// Killed rows read as zero by the transform itself (FDMT drivers, or
-    /// a zero block): flags set for this block, true.
-    bool keep_rows(Stream queue);
+    /// The block's row flags, for a driver that reads killed rows as zero
+    /// itself (execute_zero(): every row killed).
+    void keep_rows(Stream queue);
     /// `call_fill`: packed input under per-call masks; rows the runs kill
     /// but the constructor keeps read input_mean (flag 2).
     void set_keep(const std::vector<std::pair<SizeType, SizeType>>& runs,
@@ -1622,10 +1598,6 @@ private:
     void finish_keep(cudaStream_t stream);
     void shift_candidate_times(cudaStream_t stream);
     void update_open_begin(cudaStream_t stream, bool skip_kernel = false);
-    [[nodiscard]] SizeType ring_size() const noexcept;
-    /// Entries the search latency needs: 1 + ceil(latency / nsamps); over
-    /// ring_size() (2) the oldest kept entry takes the catch-all.
-    [[nodiscard]] SizeType ring_needed() const noexcept;
     /// max_cands_per_dm for the writers: SIZE_MAX when 0 (no cap).
     [[nodiscard]] SizeType dm_cap() const noexcept {
         return m_config.max_cands_per_dm == 0 ? SIZE_MAX
@@ -1636,13 +1608,13 @@ private:
     void plane_counts(cudaStream_t stream);
     /// A table slot's device and pinned buffers and events.
     void allocate_slot(TableSlot& slot);
+    /// noise_ring_sizes(): the kernels read two entries.
+    [[nodiscard]] NoiseRingSizes ring_sizes() const noexcept;
     [[nodiscard]] SizeType slot_count() const noexcept;
     [[nodiscard]] SizeType table_floats() const noexcept;
     /// Floats of one table set on the device: thresholds and inverse
     /// sigmas, plus the integer cutoffs (as pairs of floats) when packed.
     [[nodiscard]] SizeType slot_floats() const noexcept;
-    /// Open packed per-width peaks take their S/N (the first per-call mask).
-    void sync_peak_snr();
     void reset_block_noise();
     const float* slot_of(const NoiseTables* tables, cudaStream_t stream);
     void commit_block_noise(cudaStream_t stream);
@@ -1652,10 +1624,7 @@ private:
     void begin_result(SizeType samples, Stream queue);
     CandidateDeviceResultView device_view();
 
-    const plans::FDMTPlan& m_plan;
-    BoxcarConfig m_config;
     const std::vector<plans::BoxcarPlanePlan>& m_planes;
-    SizeType m_beams;
     int m_device;
     std::vector<BoxcarRow> m_rows;
     SizeType m_width;
@@ -1664,10 +1633,6 @@ private:
     bool m_carry32          = false;
     bool m_prefix32         = false;
     bool m_stateless_scorer = false;
-    std::unique_ptr<BoxcarDriver> m_driver;
-    /// Killed channel runs: read as zero by the transform (m_keep_d).
-    std::vector<std::pair<SizeType, SizeType>> m_kill_runs;
-    bool m_keep_in_transform = false;
     /// kKeepBrightest / kKeepBrightestByWidth: max_cands_per_dm entries per
     /// (beam, row) (2 * q when split by width), the rows' brighter() ranks,
     /// the selection state and histogram (0: kDropNew).
@@ -1751,23 +1716,16 @@ private:
         return m_plane_scratch_d.size() > 0 ? raw(m_plane_scratch_d)
                                             : raw(m_candidates_d);
     }
-    cudaStream_t util_stream();
-
     mutable gpu_utils::DeviceWorkFence m_work;
-    cudaStream_t m_util_stream = nullptr;
-    uint64_t m_position        = 0;
-    uint64_t m_search_stop     = UINT64_MAX; // drain(): end of stream
-    uint64_t m_emit_from       = 0;          // lead-in emission filter
-    uint64_t m_result_begin    = 0;
-    SizeType m_result_samples  = 0;
-    SizeType m_group_offset    = 0;
+    uint64_t m_emit_from      = 0; // lead-in emission filter
+    uint64_t m_result_begin   = 0;
+    SizeType m_result_samples = 0;
+    SizeType m_group_offset   = 0;
     gpu_utils::PlannedVector<TrialBatchHeader> m_batch_hdr_d;
     gpu_utils::PlannedVector<RawCandidate> m_batch_cands_d;
     gpu_host::PinnedBuffer<TrialBatchHeader> m_batch_hdr_h;
     gpu_utils::PlannedVector<uint64_t> m_oldest_d; ///< candidate frontier
     gpu_host::PinnedBuffer<uint64_t> m_oldest_h;
-    // Per-call kill masks: off until the first one.
-    BlockNoiseRing m_noise_ring;
     std::vector<std::unique_ptr<TableSlot>> m_slots;
     gpu_utils::PlannedVector<uint64_t> m_support_d;
     BlockTables m_block_tables{};

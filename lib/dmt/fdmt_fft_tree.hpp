@@ -30,6 +30,10 @@
 
 #include "dmt/modes.hpp"
 
+namespace dmt::algorithms::detail {
+struct FDMTFFTEngineConfig;
+} // namespace dmt::algorithms::detail
+
 namespace dmt::algorithms::fdmt_fft {
 
 struct Geometry;
@@ -173,5 +177,26 @@ void fit_segments(const Geometry& geom,
                   const std::function<void()>& rebuild,
                   const std::function<SizeType()>& bytes,
                   const std::function<SizeType()>& hop);
+
+/**
+ * @brief Fits an engine into max_memory (0: no budget) with the caps of
+ * `cfg`. A CPU engine first shortens its segments at full width, since
+ * batches repeat the tree and small slabs cap its threads. Otherwise the DM
+ * batch is halved from `ndms` down to `min_dm_batch` (no batching for
+ * `ndms` <= `dm_batch_above`), then the bin slabs and the GPU strips are cut,
+ * and last the segments. A GPU engine still over budget tries short segments
+ * at full width before short segments under every cap. The callbacks and the
+ * error are fit_segments()'s.
+ */
+void fit_budget(const Geometry& geom,
+                SizeType max_memory,
+                std::string_view who,
+                SizeType ndms,
+                SizeType min_dm_batch,
+                SizeType dm_batch_above,
+                detail::FDMTFFTEngineConfig& cfg,
+                const std::function<void()>& rebuild,
+                const std::function<SizeType()>& bytes,
+                const std::function<SizeType()>& hop);
 
 } // namespace dmt::algorithms::fdmt_fft

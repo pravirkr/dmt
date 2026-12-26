@@ -358,28 +358,35 @@ DMT_H inline void unpack_row(const uint8_t* __restrict__ row,
 /** @brief Runtime @p nbits dispatch for unpack_row (caller validates @p nbits).
  */
 template <typename T>
+// NOLINTNEXTLINE(bugprone-exception-escape): nbits is validated by the caller
 DMT_H inline void unpack_row(const uint8_t* __restrict__ row,
                              SizeType nbits,
                              SizeType nsamps,
                              T* __restrict__ out) noexcept {
-    switch (nbits) {
-    case 1:
-        unpack_row<1>(row, nsamps, out);
-        break;
-    case 2:
-        unpack_row<2>(row, nsamps, out);
-        break;
-    case 4:
-        unpack_row<4>(row, nsamps, out);
-        break;
-    case 8:
-        unpack_row<8>(row, nsamps, out);
-        break;
-    case 16:
-        unpack_row<16>(row, nsamps, out);
-        break;
-    default:
-        std::abort();
+    dispatch_nbits(nbits, [&]<unsigned NB>() {
+        if constexpr (NB != 32) {
+            unpack_row<NB>(row, nsamps, out);
+        } else {
+            std::abort();
+        }
+    });
+}
+
+/** @brief Unpack samples [first, first + count) of a packed row into @p out. */
+template <unsigned NBITS, typename T>
+DMT_H inline void unpack_range(const uint8_t* row,
+                               SizeType first,
+                               SizeType count,
+                               T* out) noexcept {
+    SizeType i = 0;
+    if constexpr (NBITS < 8) {
+        for (; i < count && (first + i) % (8 / NBITS) != 0; ++i) {
+            out[i] = static_cast<T>(read_packed_sample<NBITS>(row, first + i));
+        }
+    }
+    if (i < count) {
+        unpack_row<NBITS>(row + (((first + i) * NBITS) / 8), count - i,
+                          out + i);
     }
 }
 

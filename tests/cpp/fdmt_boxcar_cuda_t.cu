@@ -45,6 +45,109 @@ TEST_CASE("FDMTBoxcar GPU drain(tail): blocks plus a short tail equal one "
     boxcar_test::check_boxcar_tail(test::gpu_exec());
 }
 
+TEST_CASE("GPU device-memory tails match host-memory tails",
+          "[fdmt][boxcar][gpu]") {
+    constexpr SizeType kTail = 45;
+    const plans::FDMTPlan plan(1200.0F, 1600.0F, 16, 128, 0.001F,
+                               std::vector<IndexType>{0, 3, 8, 15, 24, 40},
+                               "valid");
+    const Exec exec = test::gpu_exec();
+    const Device dev{exec.backend, exec.device};
+    const SizeType n = plan.get_nchans() * plan.get_nsamps();
+    const SizeType m = plan.get_dmt_size();
+    const auto codes = test_random::uniform_int<uint8_t>(3 * n, 93, 76, 180);
+    std::vector<float> values(codes.size());
+    for (SizeType i = 0; i < codes.size(); ++i) {
+        values[i] = (static_cast<float>(codes[i]) - 128.0F) / 30.0F;
+    }
+
+    const auto check = [&]<typename T>(const std::vector<T>& in) {
+        constexpr bool kPacked = std::is_same_v<T, uint8_t>;
+        CAPTURE(kPacked);
+        const auto host_block = [&](SizeType k) {
+            return std::span<const T>(in).subspan(k * n, n);
+        };
+        thrust::device_vector<T> buf(n);
+        const auto device_block = [&](SizeType k) {
+            const auto h = host_block(k);
+            thrust::copy(h.begin(), h.end(), buf.begin());
+            return DeviceSpan<const T>(thrust::raw_pointer_cast(buf.data()), n,
+                                       dev);
+        };
+
+        // FDMT with its own history, then with a BeamState.
+        for (const bool state : {false, true}) {
+            CAPTURE(state);
+            FDMT host(plan, true, exec);
+            FDMT device(plan, true, exec);
+            auto st = device.create_beam_state();
+            std::vector<float> want(m);
+            thrust::device_vector<float> d_out(m);
+            const DeviceSpan<float> o(thrust::raw_pointer_cast(d_out.data()), m,
+                                      dev);
+            const auto run = [&](auto&&... args) {
+                state ? device.execute(args..., st) : device.execute(args...);
+            };
+            const auto run_tail = [&](auto&&... args) {
+                state ? device.execute_tail(args..., st)
+                      : device.execute_tail(args...);
+            };
+            for (SizeType k = 0; k < 3; ++k) {
+                const auto h = host_block(k);
+                const auto d = device_block(k);
+                if constexpr (kPacked) {
+                    if (k < 2) {
+                        host.execute(h, 8, want);
+                        run(d, SizeType{8}, o);
+                    } else {
+                        host.execute_tail(h, 8, kTail, want);
+                        run_tail(d, SizeType{8}, kTail, o);
+                    }
+                } else {
+                    if (k < 2) {
+                        host.execute(h, want);
+                        run(d, o);
+                    } else {
+                        host.execute_tail(h, kTail, want);
+                        run_tail(d, kTail, o);
+                    }
+                }
+                REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+                std::vector<float> got(m);
+                thrust::copy(d_out.begin(), d_out.end(), got.begin());
+                REQUIRE(got == want);
+            }
+        }
+
+        BoxcarConfig cfg;
+        cfg.max_boxcar       = 16;
+        cfg.wtsp             = 1.5F;
+        cfg.detect_thresh    = 2.5F;
+        cfg.max_candidates   = SizeType{1} << 20;
+        cfg.max_cands_per_dm = 0;
+        if constexpr (kPacked) {
+            cfg.input_nbits = 8;
+            cfg.input_mean  = 128.0F;
+            cfg.noise_sigma = 30.0F;
+        }
+        FDMTBoxcar host(plan, cfg, true, exec);
+        FDMTBoxcar device(plan, cfg, true, exec);
+        std::vector<RawCandidate> want;
+        std::vector<RawCandidate> got;
+        for (SizeType k = 0; k < 2; ++k) {
+            append(want, host.execute(host_block(k)));
+            (void)device.execute(device_block(k));
+            append(got, device.copy_result());
+        }
+        append(want, host.drain(host_block(2), kTail));
+        append(got, device.drain(device_block(2), kTail));
+        REQUIRE(want.size() > 20);
+        compare_exact(got, want);
+    };
+    check(codes);
+    check(values);
+}
+
 TEST_CASE("FDMTBoxcar GPU host and device APIs match direct reference",
           "[gpu][parity][boxcar]") {
     const plans::FDMTPlan plan(700, 1200, 7, 733, 0.001F,

@@ -141,54 +141,23 @@ inline void store_cpx_16(ComplexType* __restrict__ dst,
     }
 }
 
-template <unsigned NB>
-inline void unpack_range_u8(const uint8_t* row,
-                            SizeType s0,
-                            SizeType n,
-                            uint8_t* out) noexcept {
-    if constexpr (NB == 8) {
-        std::memcpy(out, row + s0, n);
-    } else {
-        for (SizeType i = 0; i < n; ++i) {
-            out[i] = static_cast<uint8_t>(
-                bit_pack_utils::read_packed_sample<NB>(row, s0 + i));
-        }
-    }
-}
-
+/// Input samples as history codes (T integer: float input is rounded into its
+/// range) or as floats.
 template <typename T>
 inline void
-copy_to_int(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
-    if (src.f != nullptr) {
+copy_to_hist(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
+    if constexpr (std::is_same_v<T, float>) {
+        copy_samples(src, row, s0, n, out);
+    } else if (src.f != nullptr) {
         constexpr float kMax =
             static_cast<float>(std::numeric_limits<T>::max());
         const float* in = src.f + (row * src.nsamps) + s0;
         for (SizeType i = 0; i < n; ++i) {
             out[i] = static_cast<T>(std::lround(std::clamp(in[i], 0.0F, kMax)));
         }
-        return;
-    }
-    const uint8_t* r = src.p + (row * src.row_bytes);
-    if constexpr (sizeof(T) == 2) {
-        std::memcpy(out, r + (s0 * 2), n * sizeof(uint16_t));
     } else {
-        fft_cpu::dispatch_upto8(src.nbits, [&]<unsigned NB>() {
-            unpack_range_u8<NB>(r, s0, n, out);
-        });
+        fft_cpu::copy_codes(src, row, s0, n, out);
     }
-}
-
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, uint8_t* out) {
-    copy_to_int(src, row, s0, n, out);
-}
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, uint16_t* out) {
-    copy_to_int(src, row, s0, n, out);
-}
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, float* out) {
-    copy_samples(src, row, s0, n, out);
 }
 
 struct Geometry {
@@ -299,25 +268,15 @@ public:
     // The stream is taken as zero before its first sample: a cold history
     // is `guard` zero samples of look-behind.
     void reset_history() noexcept override {
-        if (!m_hist_u8.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist_u8.size());
+        with_hist(*this, [&](auto& h) {
+            using T      = std::decay_t<decltype(h)>::value_type;
+            const auto n = static_cast<std::int64_t>(h.size());
+            T* p         = h.data();
 #pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
             for (std::int64_t i = 0; i < n; ++i) {
-                m_hist_u8[static_cast<SizeType>(i)] = 0;
+                p[i] = T{0};
             }
-        } else if (!m_hist_u16.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist_u16.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
-            for (std::int64_t i = 0; i < n; ++i) {
-                m_hist_u16[static_cast<SizeType>(i)] = 0;
-            }
-        } else if (!m_hist.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
-            for (std::int64_t i = 0; i < n; ++i) {
-                m_hist[static_cast<SizeType>(i)] = 0.0F;
-            }
-        }
+        });
         m_hist_head = 0;
         m_hist_len  = m_model.guard;
     }
@@ -384,20 +343,9 @@ public:
     }
 
     [[nodiscard]] DDMTFFTMemoryEstimate estimate(SizeType nsamps) override {
-        const SizeType guard = m_model.guard;
-        if (nsamps == 0) {
-            prepare_call(guard, 0);
-        } else {
-            const SizeType silent = (m_ctx - guard) / nsamps;
-            if (silent > 0) {
-                prepare_call(guard, nsamps); // the calls with no output
-            }
-            const SizeType first = guard + (silent * nsamps); // first output
-            prepare_call(first, nsamps);
-            if (first < m_ctx) {
-                prepare_call(m_ctx, nsamps); // the first warm call
-            }
-        }
+        ddmt_fft::replay_cold_stream(
+            nsamps, m_model.guard, m_ctx,
+            [&](SizeType len, SizeType n_new) { prepare_call(len, n_new); });
         const bool packed = m_plan.get_nbits() != 32;
         DDMTFFTMemoryEstimate e{};
         e.usage = memory_usage();
@@ -438,16 +386,8 @@ public:
             return;
         }
         const auto loaded_len =
-            static_cast<SizeType>(detail::check_fourier_history_header(
-                in.first(detail::kFourierHistHeaderFloats),
-                detail::kDDMTFFTHistMagic, m_hist_hash, m_ctx, true,
-                "DDMTFFT"));
-        if (loaded_len < m_model.guard) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_history: history length {} is less than guard "
-                "{}",
-                loaded_len, m_model.guard));
-        }
+            ddmt_fft::check_history(in.first(detail::kFourierHistHeaderFloats),
+                                    m_hist_hash, m_model.guard, m_ctx);
         const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
         const auto n       = payload.size();
         if (m_hist_nbits <= 8) {
@@ -529,14 +469,11 @@ public:
             core_beam(call, src, b, /*src_beam=*/0,
                       dmt.data() + (b * beam_out));
         }
-        advance_history_meta(nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, nsamps);
     }
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
-        const SizeType elem = m_hist_nbits <= 8    ? sizeof(uint8_t)
-                              : m_hist_nbits == 16 ? sizeof(uint16_t)
-                                                   : sizeof(float);
-        return m_nchans * m_ctx * elem;
+        return m_nchans * m_ctx * ddmt_fft::history_elem_bytes(m_hist_nbits);
     }
     [[nodiscard]] detail::BeamScalars
     default_beam_scalars() const noexcept override {
@@ -549,23 +486,16 @@ public:
         return m_hist_hash;
     }
     void validate_beam_scalars(const detail::BeamScalars& sc) const override {
-        const uint64_t head_bound =
-            static_cast<uint64_t>(std::max<SizeType>(m_ctx, 1));
-        if (sc.words[0] >= head_bound ||
-            sc.words[1] < static_cast<uint64_t>(m_model.guard) ||
-            sc.words[1] > static_cast<uint64_t>(m_ctx)) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
-                "len={}, guard={}, ctx={})",
-                sc.words[0], sc.words[1], m_model.guard, m_ctx));
-        }
+        ddmt_fft::check_beam_ring(sc.words[0], sc.words[1], m_model.guard,
+                                  m_ctx);
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream /*s*/) override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            with_hist([&](auto& h) { std::memcpy(h.data(), src, bytes); });
+            with_hist(*this,
+                      [&](auto& h) { std::memcpy(h.data(), src, bytes); });
         }
         m_hist_head = static_cast<SizeType>(sc.words[0]);
         m_hist_len  = static_cast<SizeType>(sc.words[1]);
@@ -575,8 +505,9 @@ public:
                            Stream /*s*/) const override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            with_hist(
-                [&](const auto& h) { std::memcpy(dst, h.data(), bytes); });
+            with_hist(*this, [&](const auto& h) {
+                std::memcpy(dst, h.data(), bytes);
+            });
         }
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_hist_head);
@@ -709,22 +640,14 @@ private:
         }
     }
 
-    template <class F> void with_hist(F&& f) {
-        if (m_hist_nbits <= 8) {
-            f(m_hist_u8);
-        } else if (m_hist_nbits == 16) {
-            f(m_hist_u16);
+    // f(the history vector of this bit width), const as `self` is.
+    template <class Self, class F> static void with_hist(Self& self, F&& f) {
+        if (self.m_hist_nbits <= 8) {
+            f(self.m_hist_u8);
+        } else if (self.m_hist_nbits == 16) {
+            f(self.m_hist_u16);
         } else {
-            f(m_hist);
-        }
-    }
-    template <class F> void with_hist(F&& f) const {
-        if (m_hist_nbits <= 8) {
-            f(m_hist_u8);
-        } else if (m_hist_nbits == 16) {
-            f(m_hist_u16);
-        } else {
-            f(m_hist);
+            f(self.m_hist);
         }
     }
 
@@ -1047,7 +970,7 @@ private:
         for (SizeType b = 0; b < m_nbeams; ++b) {
             core_beam(call, data, b, b, out + (b * beam_out));
         }
-        advance_history_meta(data.nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, data.nsamps);
     }
 
     // Read logical positions [pos, pos + len) from circular history of row off.
@@ -1061,7 +984,7 @@ private:
         const SizeType p0 = (m_hist_head + pos) % m_ctx;
         const SizeType n1 = std::min(len, m_ctx - p0);
         const SizeType n2 = len - n1;
-        with_hist([&](const auto& vec) {
+        with_hist(*this, [&](const auto& vec) {
             const auto* h = vec.data() + off;
             using Elem    = std::decay_t<decltype(vec)>::value_type;
             if constexpr (std::is_same_v<Elem, float>) {
@@ -1657,23 +1580,6 @@ private:
         }
     }
 
-    void advance_history_meta(SizeType n_new) noexcept {
-        if (m_ctx == 0 || n_new == 0) {
-            return;
-        }
-        const auto total   = m_hist_len + n_new;
-        const auto new_len = std::min(total, m_ctx);
-        if (n_new >= m_ctx) {
-            m_hist_head = 0;
-            m_hist_len  = m_ctx;
-            return;
-        }
-        const SizeType keep = new_len - n_new;
-        const SizeType drop = m_hist_len - keep;
-        m_hist_head         = (m_hist_head + drop) % m_ctx;
-        m_hist_len          = new_len;
-    }
-
     // In-place circular ring update for one beam.
     void
     update_history_beam(const Source& data, SizeType beam, SizeType src_beam) {
@@ -1686,7 +1592,7 @@ private:
         const auto nc      = static_cast<std::int64_t>(m_nchans);
         if (n_new >= m_ctx) {
             const SizeType src_off = n_new - m_ctx;
-            with_hist([&](auto& vec) {
+            with_hist(*this, [&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
                 for (std::int64_t ci = 0; ci < nc; ++ci) {
                     const auto c  = static_cast<SizeType>(ci);
@@ -1704,7 +1610,7 @@ private:
         const SizeType write_pos = (new_head + keep) % m_ctx;
         const SizeType n1        = std::min(n_new, m_ctx - write_pos);
         const SizeType n2        = n_new - n1;
-        with_hist([&](auto& vec) {
+        with_hist(*this, [&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
             for (std::int64_t ci = 0; ci < nc; ++ci) {
                 const auto c  = static_cast<SizeType>(ci);

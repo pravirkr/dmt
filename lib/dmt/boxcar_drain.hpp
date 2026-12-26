@@ -21,6 +21,7 @@
 #include "dmt/common/candidate.hpp"
 #include "dmt/common/plans.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/boxcar.hpp"
 #include "dmt/engines.hpp"
@@ -77,6 +78,27 @@ inline uint64_t candidate_frontier(const FDMTBoxcarEngine& engine,
                  engine.open_begin_min());
     const uint64_t lag = plan.get_level0_causal_delay();
     return raw > lag ? raw - lag : 0;
+}
+
+/// The stream position, end and frontier of a beam state after a call on it.
+/// `is_drain`: the call was drain(), which ended the state's stream.
+inline void export_search_position(BeamStateImpl& st,
+                                   FDMTBoxcarEngine& engine,
+                                   const plans::FDMTPlan& plan,
+                                   uint64_t latency,
+                                   DrainState& drain,
+                                   bool is_drain) {
+    st.stream_position = engine.stream_position();
+    if (is_drain) {
+        st.ended             = true;
+        st.scalars.words[20] = drain.end;
+    }
+    st.candidate_frontier = candidate_frontier(engine, plan, st.ended,
+                                               st.scalars.words[20], latency);
+    if (is_drain) {
+        engine.set_search_stop(std::numeric_limits<uint64_t>::max());
+        drain.reset();
+    }
 }
 
 /// Packed uint8 input, against float32.

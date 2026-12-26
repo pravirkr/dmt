@@ -52,25 +52,15 @@ namespace {
 using fourier_gpu::DevBuf;
 using fourier_gpu::kBlock;
 
-template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
-    return {span.data(), span.size()};
-}
-
-cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
-}
-
 unsigned grid_for(uint64_t n) {
     return static_cast<unsigned>(
         std::clamp<uint64_t>((n + kBlock - 1) / kBlock, 1, uint64_t{1} << 20));
 }
 
-// Fixed front-end chunk target: memory and block choices depend on arguments
-// alone, never on queried device L2 size.
+// Front-end chunk target and default cuFFT-path work buffer. Fixed sizes:
+// memory depends on the arguments only.
 constexpr SizeType kFrontEndChunkBytes = SizeType{24} << 20;
-// Default cuFFT-path work buffer (a fixed size: memory depends on the
-// arguments only, never on the device's free memory).
-constexpr SizeType kWorkBytes = SizeType{1} << 30;
+constexpr SizeType kWorkBytes          = SizeType{1} << 30;
 
 // Power partials per (subband, FFT block, channel) cell: |X0|^2, |X1|^2,
 // X0 conj(X1) (re, im), each weighted by the channel response squared.
@@ -476,10 +466,8 @@ public:
         const auto d_groups = stage_host_groups(groups);
         cudaStream_t stream = m_host.stream();
         gpu_utils::ScopedDeviceWork work(m_fence, stream);
-        upload_mask(std::move(pm), stream);
-        upload_valid(valid, stream);
-        run(d_groups, groups, m_out.data(), stream);
-        m_has_stats = true;
+        begin_block(d_groups, groups, std::move(pm), valid, stream);
+        all_trials(m_out.data(), stream);
         work.mark();
         const gpu_host::ChunkedStager::Segment seg{
             dmt.data(), m_out.data(), m_plan.get_dmt_size() * sizeof(float)};
@@ -495,13 +483,8 @@ public:
         const auto d_groups = stage_host_groups(groups);
         cudaStream_t stream = m_host.stream();
         gpu_utils::ScopedDeviceWork work(m_fence, stream);
-        upload_mask(std::move(pm), stream);
-        upload_valid(valid, stream);
-        m_prepared = false;
-        front_end(d_groups, groups, stream);
-        m_has_stats = true;
+        begin_block(d_groups, groups, std::move(pm), valid, stream);
         work.mark();
-        m_prepared = true;
     }
 
     void prepare(std::span<const DeviceSpan<const uint8_t>> groups,
@@ -511,20 +494,10 @@ public:
         validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (const auto& g : groups) {
-            d_groups.push_back(to_cuda(g));
-        }
         const cudaStream_t s = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_fence, s);
-        upload_mask(std::move(pm), s);
-        upload_valid(valid, s);
-        m_prepared = false;
-        front_end(d_groups, {}, s);
-        m_has_stats = true;
+        begin_block(device_groups(groups), {}, std::move(pm), valid, s);
         work.mark();
-        m_prepared = true;
     }
 
     [[nodiscard]] DeviceSpan<const float> trial_device(SizeType k,
@@ -553,38 +526,6 @@ public:
         return m_search_lag.bytes() == 0 ? nullptr : m_search_lag.data();
     }
 
-    // Validate group count and per-group byte sizes against the plan before
-    // mutating any engine state or staging device buffers.
-    template <typename GroupSpan>
-    void validate_groups(std::span<const GroupSpan> groups) const {
-        const auto& sizes = m_plan.get_subband_groups();
-        if (groups.size() != sizes.size()) {
-            throw std::invalid_argument(
-                fmt::format("CohFDMT: expected {} input group(s), got {}",
-                            sizes.size(), groups.size()));
-        }
-        for (SizeType g = 0; g < groups.size(); ++g) {
-            if (groups[g].size() != m_plan.get_input_size(g)) {
-                throw std::invalid_argument(fmt::format(
-                    "CohFDMT: input group {} has {} bytes, expected {}", g,
-                    groups[g].size(), m_plan.get_input_size(g)));
-            }
-        }
-    }
-
-    // Host groups' bytes in the engine's device copies (allocated by the
-    // first host call); callers validate_groups() first.
-    std::vector<cuda::std::span<const uint8_t>>
-    stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        allocate_host_staging();
-        for (SizeType g = 0; g < groups.size(); ++g) {
-            d_groups.emplace_back(m_raw[g].data(), groups[g].size());
-        }
-        return d_groups;
-    }
-
     void execute(std::span<const DeviceSpan<const uint8_t>> groups,
                  DeviceSpan<float> dmt,
                  const CohFDMTMask& mask,
@@ -594,18 +535,11 @@ public:
         validate_groups(groups);
         auto pm = prepare_mask(mask);
         const gpu_utils::ScopedDevice dev(m_device_id);
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (const auto& g : groups) {
-            d_groups.push_back(to_cuda(g));
-        }
         const cudaStream_t s = to_cuda(stream);
         // Calls on different streams share the engine's buffers.
         gpu_utils::ScopedDeviceWork work(m_fence, s);
-        upload_mask(std::move(pm), s);
-        upload_valid(valid, s);
-        run(d_groups, {}, to_cuda(dmt).data(), s);
-        m_has_stats = true;
+        begin_block(device_groups(groups), {}, std::move(pm), valid, s);
+        all_trials(dmt.data(), s);
         work.mark();
     }
 
@@ -710,7 +644,6 @@ private:
     struct Chunk {
         SizeType sub_begin;
         SizeType sub_end;
-        SizeType fwd_idx;
     };
 
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
@@ -734,21 +667,18 @@ private:
     }
 
     std::vector<Chunk> m_chunks;
-    std::vector<SizeType> m_fwd_batches; // unique subband counts for m_fwd
-    std::vector<std::unique_ptr<utils::CUFFTManager>> m_fwd; // per chunk size
-    bool m_f_outer{false}; // subbands are contiguous bytes in host baseband
+    utils::BatchedCUFFT m_fwd; // strips of one front-end chunk
+    bool m_f_outer{false};     // subbands are contiguous bytes in host baseband
 
     // Coherent stage.
     cfdmt_gpu::FusedArgs m_fused_args{};
     FusedKernel m_fused{nullptr};
     uint64_t m_fused_ctas{0};
     uint64_t m_fused_smem{0};
-    int m_log2n{0}; ///< log2(mbin) of the fused kernel
-    std::unique_ptr<utils::CUFFTManager> m_inv;     // cuFFT path (full chunk)
-    std::unique_ptr<utils::CUFFTManager> m_inv_rem; // cuFFT path (tail chunk)
+    int m_log2n{0};            ///< log2(mbin) of the fused kernel
+    utils::BatchedCUFFT m_inv; // cuFFT path: strips of m_chunk channels
     SizeType m_nwin{};
     SizeType m_chunk{};
-    SizeType m_inv_rem_chunk{0};
     DevBuf<uint8_t> m_fft_work; // shared external workspace for m_fwd & m_inv
 
     DevBuf<ComplexTypeGPU> m_spec;    // (sub, ifft, pol, nbin)
@@ -796,6 +726,38 @@ private:
     std::vector<cudaEvent_t> m_chunk_ready;
     gpu_utils::DeviceWorkFence m_fence;
 
+    // Validate group count and per-group byte sizes against the plan before
+    // mutating any engine state or staging device buffers.
+    template <typename GroupSpan>
+    void validate_groups(std::span<const GroupSpan> groups) const {
+        const auto& sizes = m_plan.get_subband_groups();
+        if (groups.size() != sizes.size()) {
+            throw std::invalid_argument(
+                fmt::format("CohFDMT: expected {} input group(s), got {}",
+                            sizes.size(), groups.size()));
+        }
+        for (SizeType g = 0; g < groups.size(); ++g) {
+            if (groups[g].size() != m_plan.get_input_size(g)) {
+                throw std::invalid_argument(fmt::format(
+                    "CohFDMT: input group {} has {} bytes, expected {}", g,
+                    groups[g].size(), m_plan.get_input_size(g)));
+            }
+        }
+    }
+
+    // Host groups' bytes in the engine's device copies (allocated by the
+    // first host call); callers validate_groups() first.
+    std::vector<cuda::std::span<const uint8_t>>
+    stage_host_groups(std::span<const std::span<const uint8_t>> groups) {
+        std::vector<cuda::std::span<const uint8_t>> d_groups;
+        d_groups.reserve(groups.size());
+        allocate_host_staging();
+        for (SizeType g = 0; g < groups.size(); ++g) {
+            d_groups.emplace_back(m_raw[g].data(), groups[g].size());
+        }
+        return d_groups;
+    }
+
     void check_output(SizeType size) const {
         if (size < m_plan.get_dmt_size()) {
             throw std::invalid_argument(
@@ -826,18 +788,12 @@ private:
             SizeType{2} * nfft * nbin * sizeof(ComplexTypeGPU);
         const SizeType per =
             std::clamp<SizeType>(kFrontEndChunkBytes / sub_bytes, 1, nsub);
-        SizeType max_fft_ws = 0;
         for (SizeType s0 = 0; s0 < nsub; s0 += per) {
-            const SizeType n = std::min(per, nsub - s0);
-            if (m_fwd_batches.empty() || m_fwd_batches.back() != n) {
-                m_fwd_batches.push_back(n);
-                max_fft_ws = std::max(
-                    max_fft_ws, utils::CUFFTManager::query_workspace_bytes(
-                                    utils::FFTKind::kC2CForward, nbin,
-                                    n * nfft * 2, m_device_id));
-            }
-            m_chunks.push_back({s0, s0 + n, m_fwd_batches.size() - 1});
+            m_chunks.push_back({s0, std::min(s0 + per, nsub)});
         }
+        SizeType max_fft_ws = utils::query_batched_workspace_bytes(
+            utils::FFTKind::kC2CForward, nbin, nsub * nfft * 2, per * nfft * 2,
+            m_device_id);
         m_f_outer = utils::parse_baseband_order(m_plan.get_format().order)[0] ==
                     utils::BasebandAxis::kFreq;
 
@@ -922,40 +878,22 @@ private:
     // Create cuFFT plans and bind them to the single shared external workspace
     // m_fft_work (skipped during estimate_memory() / deferred planning).
     void create_fft_plans() {
-        if (!m_fwd.empty()) {
+        if (m_fwd) {
             return;
         }
-        const auto nfft   = m_plan.get_nfft();
-        const auto nbin   = m_plan.get_nbin();
-        const auto mbin   = m_plan.get_mbin();
-        void* ws_ptr      = m_fft_work.data();
-        const SizeType ws = m_fft_work.bytes();
-        m_fwd.reserve(m_fwd_batches.size());
-        for (const SizeType n : m_fwd_batches) {
-            auto p = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CForward, nbin, n * nfft * 2, m_device_id,
-                /*external_workspace=*/true);
-            if (p->workspace_bytes() > 0) {
-                p->set_work_area(ws_ptr, ws);
-            }
-            m_fwd.push_back(std::move(p));
-        }
+        const auto nfft = m_plan.get_nfft();
+        // The first chunk is a full one.
+        const auto per = m_chunks.front().sub_end;
+        m_fwd          = utils::BatchedCUFFT(
+            utils::FFTKind::kC2CForward, m_plan.get_nbin(),
+            m_plan.get_nsub() * nfft * 2, per * nfft * 2, m_device_id);
+        m_fwd.set_work_area(m_fft_work.data(), m_fft_work.bytes());
         if (m_fused == nullptr) {
-            m_inv = std::make_unique<utils::CUFFTManager>(
-                utils::FFTKind::kC2CBackward, mbin, m_chunk * m_nwin * 2,
-                m_device_id, /*external_workspace=*/true);
-            if (m_inv->workspace_bytes() > 0) {
-                m_inv->set_work_area(ws_ptr, ws);
-            }
-            if (m_inv_rem_chunk != 0) {
-                m_inv_rem = std::make_unique<utils::CUFFTManager>(
-                    utils::FFTKind::kC2CBackward, mbin,
-                    m_inv_rem_chunk * m_nwin * 2, m_device_id,
-                    /*external_workspace=*/true);
-                if (m_inv_rem->workspace_bytes() > 0) {
-                    m_inv_rem->set_work_area(ws_ptr, ws);
-                }
-            }
+            m_inv = utils::BatchedCUFFT(utils::FFTKind::kC2CBackward,
+                                        m_plan.get_mbin(),
+                                        m_plan.get_nchans() * m_nwin * 2,
+                                        m_chunk * m_nwin * 2, m_device_id);
+            m_inv.set_work_area(m_fft_work.data(), m_fft_work.bytes());
         }
     }
 
@@ -1064,17 +1002,10 @@ private:
             std::min<SizeType>(nchans, fourier_gpu::kMaxGridY));
         const SizeType nchunks = (nchans + max_ch - 1) / max_ch;
         m_chunk                = (nchans + nchunks - 1) / nchunks;
-        m_inv_rem_chunk        = nchans % m_chunk;
         m_work.reserve(m_chunk * m_nwin * 2 * mbin);
-        SizeType ws = utils::CUFFTManager::query_workspace_bytes(
-            utils::FFTKind::kC2CBackward, mbin, m_chunk * m_nwin * 2,
-            m_device_id);
-        if (m_inv_rem_chunk != 0) {
-            ws = std::max(ws, utils::CUFFTManager::query_workspace_bytes(
-                                  utils::FFTKind::kC2CBackward, mbin,
-                                  m_inv_rem_chunk * m_nwin * 2, m_device_id));
-        }
-        return ws;
+        return utils::query_batched_workspace_bytes(
+            utils::FFTKind::kC2CBackward, mbin, nchans * m_nwin * 2,
+            m_chunk * m_nwin * 2, m_device_id);
     }
 
     // Bytes of subbands [s0, s1) of group g when its subbands are
@@ -1254,11 +1185,10 @@ private:
         const cuda::std::span<ComplexTypeGPU> spec(m_spec.data(),
                                                    m_unpacker->output_size());
         m_unpacker->unpack(spec, ch.sub_begin, ch.sub_end, stream);
-        const auto rows = SizeType{2} * nfft * nbin;
-        m_fwd[ch.fwd_idx]->execute(
-            spec.subspan(ch.sub_begin * rows,
-                         (ch.sub_end - ch.sub_begin) * rows),
-            stream);
+        const auto rows = SizeType{2} * nfft; // spectra per subband
+        const auto cnt  = (ch.sub_end - ch.sub_begin) * rows;
+        m_fwd.execute_strip(
+            spec.subspan(ch.sub_begin * rows * nbin, cnt * nbin), cnt, stream);
         if (m_plan.get_config().remove_dc) {
             const auto ntasks = (ch.sub_end - ch.sub_begin) * nfft;
             remove_dc_kernel<<<grid_for(ntasks), kBlock, 0, stream>>>(
@@ -1380,8 +1310,6 @@ private:
         const bool norm = m_plan.get_config().normalize;
         const int64_t* shifts = m_shifts.data() + (k * nchans);
         auto* work            = reinterpret_cast<float2*>(m_work.data());
-        const cuda::std::span<ComplexTypeGPU> work_span(
-            m_work.data(), m_chunk * m_nwin * 2 * mbin);
         for (SizeType c0 = 0; c0 < nchans; c0 += m_chunk) {
             const SizeType nc = std::min(m_chunk, nchans - c0);
             const dim3 g_gather(
@@ -1391,9 +1319,10 @@ private:
                 reinterpret_cast<const float2*>(m_spec.data()),
                 reinterpret_cast<const float2*>(m_chirp.data()), shifts, c0,
                 n_p, nfft, nbin, mbin, m_nwin, a, nf, msamp, l, work);
-            const auto& inv_plan = (nc == m_chunk) ? *m_inv : *m_inv_rem;
-            inv_plan.execute(work_span.subspan(0, nc * m_nwin * 2 * mbin),
-                             stream);
+            const SizeType rows = nc * m_nwin * 2;
+            m_inv.execute_strip(
+                cuda::std::span<ComplexTypeGPU>(m_work.data(), rows * mbin),
+                rows, stream);
             const dim3 g_detect(
                 static_cast<unsigned>((static_cast<uint64_t>(nf) + kBlock - 1) /
                                       kBlock),
@@ -1411,9 +1340,7 @@ private:
         const auto mbin   = m_plan.get_mbin();
         const auto nf     = m_plan.get_fdmt_nsamps();
         const dim3 chirp_grid(
-            std::min<unsigned>(
-                fourier_gpu::blocks_for(static_cast<int64_t>(mbin), kBlock),
-                65535U),
+            fourier_gpu::grid_x(mbin),
             fourier_gpu::grid_y(static_cast<int64_t>(nchans)));
         chirp_kernel<<<chirp_grid, kBlock, 0, stream>>>(
             m_base.data(), m_inc.data(), m_ramp.data(), m_taper.data(),
@@ -1434,27 +1361,31 @@ private:
             Stream{stream});
     }
 
-    void run(std::span<const cuda::std::span<const uint8_t>> d_groups,
-             std::span<const std::span<const uint8_t>> h_groups,
-             float* out,
-             cudaStream_t stream) {
+    // The call's masks and valid samples, then the front end of its block.
+    void begin_block(std::span<const cuda::std::span<const uint8_t>> d_groups,
+                     std::span<const std::span<const uint8_t>> h_groups,
+                     PreparedMask pm,
+                     std::span<const SizeType> valid,
+                     cudaStream_t stream) {
+        upload_mask(std::move(pm), stream);
+        upload_valid(valid, stream);
+        m_prepared = false;
+        front_end(d_groups, h_groups, stream);
+        m_has_stats = true;
+        m_prepared  = true;
+    }
+
+    // Every coarse trial of the prepared block, cropped into out.
+    void all_trials(float* out, cudaStream_t stream) {
         const auto nf    = m_plan.get_fdmt_nsamps();
         const auto nfine = m_plan.get_ndm_fine();
         const auto nout  = m_plan.get_output_nsamps();
-
-        m_prepared = false;
-        front_end(d_groups, h_groups, stream);
-        m_prepared = true;
         for (SizeType k = 0; k < m_plan.get_ndm_coh(); ++k) {
             trial_run(k, stream);
             crop_kernel<<<grid_for(nfine * nout), kBlock, 0, stream>>>(
                 m_fdmt_out.data(), m_offsets.data(), nfine, nf, nout,
                 out + (k * nfine * nout));
             gpu_utils::check_last_gpu_error("CohFDMT: crop");
-        }
-        if (!h_groups.empty()) {
-            // The copy stream's uploads are done once the front end is.
-            m_fence.mark(stream);
         }
     }
 }; // End CohFDMTCudaEngine definition

@@ -85,6 +85,36 @@ template <typename T> struct DevBuf {
     }
 };
 
+/// HostTimeMajorCalls on device memory.
+struct DeviceTimeMajorCalls {
+    template <typename Out, typename Engine, typename... State>
+    static std::vector<Out> one(Engine& eng,
+                                const std::vector<uint8_t>& in,
+                                SizeType arg,
+                                SizeType elems,
+                                State&... state) {
+        DevBuf<uint8_t> d_in(in.size());
+        DevBuf<Out> d_out(elems);
+        d_in.copy_from(in);
+        eng.execute_time_major(d_in.cspan(), arg, d_out.span(), state...);
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        return d_out.copy_to_host();
+    }
+    template <typename Out, typename Engine>
+    static std::vector<Out> batch(Engine& eng,
+                                  const std::vector<uint8_t>& in,
+                                  SizeType arg,
+                                  SizeType elems,
+                                  std::span<BeamState* const> states) {
+        DevBuf<uint8_t> d_in(in.size());
+        DevBuf<Out> d_out(elems);
+        d_in.copy_from(in);
+        eng.execute_batch_time_major(d_in.cspan(), arg, d_out.span(), states);
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        return d_out.copy_to_host();
+    }
+};
+
 } // namespace
 
 TEST_CASE("BeamState GPU all 7 intensity engines mixed storage parity",
@@ -671,49 +701,39 @@ TEST_CASE("BeamState GPU packed inputs, time-major DDMT, subband FDMTBoxcar, "
                                 solos[1].drain().candidates));
     }
 
-    SECTION("Time-major DDMT packed BeamState parity on GPU") {
-        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F, 0.0F,
-                            8);
-        const SizeType ndm = plan.get_dm_arr().size();
-        DDMT shared(plan, gexec, 1);
-        auto states = shared.create_beam_states(kBeams);
-        std::vector<DDMT> solos;
-        for (SizeType b = 0; b < kBeams; ++b) {
-            solos.emplace_back(plan, gexec, 1);
-        }
-        std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-        auto make_tm = [&](uint32_t seed) {
-            return test::random_packed(kNsamps, kNchans, 8, seed).packed;
+    SECTION("Time-major batches match per-beam calls") {
+        const auto run = [&]<typename Calls>() {
+            const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F,
+                                0.0F, 8);
+            const DDMTPlan plan4(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 2.0F, 0.0F,
+                                 4);
+            const FDMTPlan fplan(1200.0F, 1500.0F, kNchans, kNsamps, 1e-3F, 64,
+                                 0, 1, "valid");
+            const auto ddmt_elems = [&](const auto& eng, const BeamState& st) {
+                return eng.get_plan().get_dm_arr().size() *
+                       eng.get_output_nsamps(st, kNsamps);
+            };
+            using test::beam_state_cases::check_time_major_batch;
+            check_time_major_batch<int32_t, Calls>(
+                [&] { return DDMT(plan, gexec, 1); }, ddmt_elems, kNchans,
+                kNsamps, 8, kNsamps);
+            check_time_major_batch<int32_t, Calls>(
+                [&] { return SDMT(plan, gexec, 1); }, ddmt_elems, kNchans,
+                kNsamps, 8, kNsamps);
+            check_time_major_batch<float, Calls>(
+                [&] { return DDMTFFT(plan4, gexec, 1); }, ddmt_elems, 16,
+                kNsamps, 4, kNsamps);
+            for (const SizeType nbits : {SizeType{4}, SizeType{16}}) {
+                check_time_major_batch<float, Calls>(
+                    [&] { return FDMTFFT(fplan, true, gexec, 1, true); },
+                    [&](const auto&, const auto&) {
+                        return fplan.get_dmt_size();
+                    },
+                    kNchans, kNsamps, nbits, nbits);
+            }
         };
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            std::vector<std::vector<uint8_t>> per_beam(kBeams);
-            std::vector<uint8_t> flat;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                per_beam[b] = make_tm(9500 + (blk * 10) + b);
-                flat.insert(flat.end(), per_beam[b].begin(), per_beam[b].end());
-            }
-            const SizeType nout = shared.get_output_nsamps(states[0], kNsamps);
-            std::vector<int32_t> got(kBeams * ndm * nout, 0);
-            shared.execute_batch_time_major(std::span<const uint8_t>(flat),
-                                            kNsamps, got, ptrs);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                std::vector<int32_t> ref(ndm * nout, 0);
-                solos[b].execute_time_major(
-                    std::span<const uint8_t>(per_beam[b]), kNsamps, ref);
-                REQUIRE(slice_beam(got, b, ndm * nout) == ref);
-            }
-        }
-        const auto blob = states[2].save();
-        DDMT fresh(plan, gexec, 1);
-        auto st2            = fresh.load_beam_state(blob);
-        const auto nxt      = make_tm(9599);
-        const SizeType nout = fresh.get_output_nsamps(st2, kNsamps);
-        std::vector<int32_t> got(ndm * nout, 0), ref(ndm * nout, 0);
-        fresh.execute_time_major(std::span<const uint8_t>(nxt), kNsamps, got,
-                                 st2);
-        solos[2].execute_time_major(std::span<const uint8_t>(nxt), kNsamps,
-                                    ref);
-        REQUIRE(got == ref);
+        run.template operator()<test::beam_state_cases::HostTimeMajorCalls>();
+        run.template operator()<DeviceTimeMajorCalls>();
     }
 
     SECTION("FDMTBoxcar subband_depth=2 BeamState parity on GPU") {
@@ -757,6 +777,18 @@ TEST_CASE("BeamState GPU packed inputs, time-major DDMT, subband FDMTBoxcar, "
         REQUIRE(same_candidates(g1.candidates, r1.candidates));
         REQUIRE(same_candidates(fresh.drain(st1).candidates,
                                 solos[1].drain().candidates));
+    }
+}
+
+TEST_CASE("BeamState skewed-path GPU parity", "[beam_state][gpu]") {
+    if (!dmt::test::gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+    SECTION("FDMT") {
+        dmt::test::beam_state_cases::check_skewed_fdmt(dmt::test::gpu_exec());
+    }
+    SECTION("FDMTBoxcar") {
+        dmt::test::beam_state_cases::check_skewed_boxcar(dmt::test::gpu_exec());
     }
 }
 

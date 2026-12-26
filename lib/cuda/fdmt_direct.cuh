@@ -139,7 +139,7 @@ __global__ __launch_bounds__(kPrefixThreads) void kernel_direct_prefix(
     TP* __restrict__ prefix,
     int pitch,
     int valid_active = -1) {
-    // TP: DirectFloat2, float, or uint32_t for packed input (exact integer
+    // TP: DirectFloat2, or uint32_t for packed input (exact integer
     // sums; the engine checks (window + chunk) * maxval fits).
     constexpr int kWarp      = gpu_compat::kLogicalWarp;
     constexpr int kSegment   = kPrefixThreads * kPrefixRun;
@@ -520,9 +520,9 @@ __global__ void kernel_direct_write_ring(TW* __restrict__ win_ring,
  * @brief Skewed-window level-K evaluation from the ragged per-channel circular
  * ring `win_ring`: each block stages its slice's shifted channel windows into
  * shared memory, computes warp-parallel prefix sums in shared memory, and
- * accumulates the slice's rows. Grid: (nsubs, ntiles, beams).
+ * accumulates the slice's rows. Grid: (nsubs, ntiles, beams). kRound: packed
+ * input to a float-output engine (FDMTDirectRound).
  */
-/// kRound: packed input to a float-output engine (FDMTDirectRound).
 template <typename TW     = float,
           typename TP     = float,
           typename TOut   = float,
@@ -847,7 +847,7 @@ __global__ __launch_bounds__(256) void kernel_direct_top(
 /**
  * @brief Stores each level-k row's newest min(ring_len, active) samples of
  * this chunk into its ring (after the chunk's trials have read it). One warp
- * per (row, segment of kAdvanceSegment-like 256 samples); grid (rows /
+ * per (row, 256-sample segment); grid (rows /
  * warps, segments, beams). An int_tree level k is stored as float times
  * `unit` (kernel_direct_top), so the rings serve every input type.
  */

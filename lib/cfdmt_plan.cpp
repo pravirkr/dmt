@@ -404,6 +404,23 @@ public:
         return level == cache.root ? cache.root_bins : cache.below[level & 1U];
     }
 
+    /// Merges the length bins of an edge's one or two parents into `out`
+    /// (null: only counts them); returns their number.
+    static SizeType merge_parents(std::span<const VarianceCache::LengthBin> in,
+                                  std::span<const SizeType> in_off,
+                                  const TreeEdge& edge,
+                                  VarianceCache::LengthBin* out) noexcept {
+        const auto bins = [&](uint32_t k) {
+            return in.subspan(in_off[k], in_off[k + 1] - in_off[k]);
+        };
+        return algorithms::detail::merge_length_bins(
+            bins(edge.tail),
+            edge.head != TreeEdge::kNoHead
+                ? bins(edge.head)
+                : std::span<const VarianceCache::LengthBin>{},
+            out);
+    }
+
     void ensure_tree_layout(VarianceCache& cache) const {
         if (cache.tree_ready) {
             return;
@@ -454,30 +471,16 @@ public:
                         c.i_coord_head != SIZE_MAX
                             ? static_cast<uint32_t>(c.head_buf_offset / prev)
                             : TreeEdge::kNoHead;
-                    edges[i] = {a, b};
-                    const std::span<const VarianceCache::LengthBin> sa{
-                        in.data() + in_off[a], in.data() + in_off[a + 1]};
-                    std::span<const VarianceCache::LengthBin> sb;
-                    if (b != TreeEdge::kNoHead) {
-                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                    }
-                    off[i + 1] =
-                        algorithms::detail::merge_length_bins(sa, sb, nullptr);
+                    edges[i]   = {a, b};
+                    off[i + 1] = merge_parents(in, in_off, edges[i], nullptr);
                 }
                 for (SizeType i = 0; i < coords.size(); ++i) {
                     off[i + 1] += off[i];
                 }
                 out.resize(off.back());
                 for (SizeType i = 0; i < coords.size(); ++i) {
-                    const auto [a, b] = edges[i];
-                    const std::span<const VarianceCache::LengthBin> sa{
-                        in.data() + in_off[a], in.data() + in_off[a + 1]};
-                    std::span<const VarianceCache::LengthBin> sb;
-                    if (b != TreeEdge::kNoHead) {
-                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                    }
-                    static_cast<void>(algorithms::detail::merge_length_bins(
-                        sa, sb, out.data() + off[i]));
+                    static_cast<void>(merge_parents(in, in_off, edges[i],
+                                                    out.data() + off[i]));
                 }
             }
             if (l < root) {
@@ -528,15 +531,8 @@ public:
             out.resize(off.back());
             const SizeType n = edges.size();
             for (SizeType i = 0; i < n; ++i) {
-                const auto [a, b] = edges[i];
-                const std::span<const VarianceCache::LengthBin> sa{
-                    in.data() + in_off[a], in.data() + in_off[a + 1]};
-                std::span<const VarianceCache::LengthBin> sb;
-                if (b != TreeEdge::kNoHead) {
-                    sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                }
-                static_cast<void>(algorithms::detail::merge_length_bins(
-                    sa, sb, out.data() + off[i]));
+                static_cast<void>(
+                    merge_parents(in, in_off, edges[i], out.data() + off[i]));
             }
         }
         cache.hist_mask.assign(key.begin(), key.end());

@@ -268,6 +268,51 @@ def test_beam_state_fdmt_fft_boxcar_cpu() -> None:
         )
 
 
+def _check_batch_time_major(cls, backend: str, *, device: bool) -> None:
+    rng = np.random.default_rng(31)
+    nchans, nsamps, nbeams = 16, 128, 3
+    if cls is FDMTFFT:
+        plan = FDMTPlan(1200.0, 1500.0, nchans, nsamps, 1e-3, 32, 0, 1, "valid")
+        kw = {"nbits": 8}
+    else:
+        plan = DDMTPlan(1200.0, 1500.0, nchans, 1e-3, 20.0, 2.0, nbits=8)
+        kw = {"nsamps": nsamps}
+    tm = rng.integers(0, 256, size=(2, nbeams, nsamps, nchans), dtype=np.uint8)
+
+    shared = cls(plan, nbeams=1, backend=backend)
+    states = shared.create_beam_states(nbeams)
+    solos = [cls(plan, nbeams=1, backend=backend) for _ in range(nbeams)]
+    for block in tm:
+        want = np.stack(
+            [
+                eng.execute_time_major(beam, **kw)
+                for eng, beam in zip(solos, block, strict=True)
+            ]
+        )
+        if device:
+            out = _CudaArray(want.shape, want.dtype)
+            shared.execute_batch_time_major(
+                _CudaArray(block.shape, block.dtype, block), states, out=out, **kw
+            )
+            got = out.to_host()
+        else:
+            got = shared.execute_batch_time_major(block, states, **kw)
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT, FDMTFFT])
+def test_execute_batch_time_major_cpu(cls) -> None:
+    _check_batch_time_major(cls, "cpu", device=False)
+
+
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT, FDMTFFT])
+def test_execute_batch_time_major_gpu(cls, device: bool, gpu_backend: str) -> None:
+    if gpu_backend != "cuda":
+        pytest.skip("CUDA array interface helper requires cuda backend")
+    _check_batch_time_major(cls, gpu_backend, device=device)
+
+
 def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> None:
     if gpu_backend != "cuda":
         pytest.skip("CUDA array interface helper requires cuda backend")

@@ -34,7 +34,6 @@ struct BasebandDechirpGeometry : utils::BasebandGroups {
     std::vector<double> r_sub;          // fractional alignment shift (asc)
     float f_min{};
     float f_max{};
-    double f_min_d{};
     double tbin{};
     double output_time_offset{};
     SizeType noverlap{};
@@ -172,7 +171,6 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
 
     g.f_min         = static_cast<float>(f_min);
     g.f_max         = static_cast<float>(f_max);
-    g.f_min_d       = f_min;
     g.tbin          = tbin;
     g.noverlap      = noverlap;
     g.nbin          = nbin;
@@ -235,13 +233,13 @@ make_dechirp_geometry(const BasebandDechirpConfig& config) {
 }
 
 template <typename SpanType>
-inline void validate_dechirp_groups(const BasebandDechirpGeometry& geom,
-                                    std::span<const SpanType> groups) {
+inline void validate_groups(const BasebandDechirpGeometry& geom,
+                            std::span<const SpanType> groups) {
     utils::validate_input_groups(kDechirpName, geom.input_bytes, groups);
 }
 
-inline void validate_dechirp_output(const BasebandDechirpGeometry& geom,
-                                    SizeType out_elems) {
+inline void validate_output(const BasebandDechirpGeometry& geom,
+                            SizeType out_elems) {
     if (out_elems < geom.output_size) {
         throw std::invalid_argument(fmt::format(
             "BasebandDechirp: output buffer too small. Expected at least {} "

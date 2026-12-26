@@ -6,17 +6,30 @@
  * BasebandUnpackerCPU.
  */
 
-#include <memory>
+#include <cstdint>
 #include <span>
 #include <vector>
 
 #include "dmt/common/baseband.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/baseband_layout.hpp"
+#include "dmt/fourier_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_utils.cuh"
 
 namespace dmt::utils {
+
+/// Where one subband's elements live: element e of (pol, ri, t) is data[e]
+/// (8-bit) or a field of data[e / per_byte].
+struct UnpackerSubband {
+    const uint8_t* data;
+    uint64_t base; // subband offset (elements)
+    uint64_t pol;  // element strides
+    uint64_t ri;
+    uint64_t time;
+    uint64_t valid; // raw samples of the subband that are data
+};
 
 /**
  * @brief Decodes one device-resident baseband block (one device span per
@@ -31,11 +44,6 @@ public:
                          SizeType nfft,
                          SizeType noverlap,
                          int device_id = 0);
-    ~BasebandUnpackerCUDA();
-    BasebandUnpackerCUDA(BasebandUnpackerCUDA&&) noexcept;
-    BasebandUnpackerCUDA& operator=(BasebandUnpackerCUDA&&) noexcept;
-    BasebandUnpackerCUDA(const BasebandUnpackerCUDA&)            = delete;
-    BasebandUnpackerCUDA& operator=(const BasebandUnpackerCUDA&) = delete;
 
     [[nodiscard]] SizeType block_nsamps() const noexcept;
     [[nodiscard]] SizeType input_size(SizeType igroup) const;
@@ -79,8 +87,26 @@ public:
                 cudaStream_t stream = nullptr);
 
 private:
-    class Impl;
-    std::unique_ptr<Impl> m_impl;
+    // Thread blocks (tiles) per FFT block row.
+    [[nodiscard]] SizeType ntiles() const noexcept;
+
+    BasebandFormat m_format;
+    std::vector<SizeType> m_groups;
+    SizeType m_nbin;
+    SizeType m_nfft;
+    SizeType m_noverlap;
+    int m_device_id;
+    SizeType m_step{};
+    SizeType m_nsamps{};
+    SizeType m_nsub{};
+    std::vector<BasebandStrides> m_strides;
+    std::vector<UnpackerSubband> m_desc_h;
+    fourier_gpu::DevBuf<UnpackerSubband> m_desc;
+    gpu_utils::PinnedStage<UnpackerSubband> m_desc_stage;
+    fourier_gpu::DevBuf<double> m_stats;   // (nsub, 8)
+    fourier_gpu::DevBuf<float> m_partials; // (nsub, nfft, tile, warp, 8)
+    float m_level_lo{};
+    float m_level_hi{};
 };
 
 } // namespace dmt::utils

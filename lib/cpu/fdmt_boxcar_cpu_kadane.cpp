@@ -90,63 +90,20 @@ const Elem* stage_row_typed(const Elem* state_base,
 } // namespace
 
 void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
-    const SizeType n_rows  = m_rows.size();
-    const SizeType total_f = n_rows * m_filters;
-    std::vector<float> all_raw_thresh;
-    all_raw_thresh.reserve(total_f);
-    for (const auto& p : m_planes) {
-        all_raw_thresh.insert(all_raw_thresh.end(), p.raw_thresh_lut.begin(),
-                              p.raw_thresh_lut.end());
-    }
-
-    if (m_config.input_nbits != 32) {
-        std::vector<uint64_t> all_int_thresh;
-        all_int_thresh.reserve(total_f);
-        for (const auto& p : m_planes) {
-            all_int_thresh.insert(all_int_thresh.end(),
-                                  p.integer_thresh_lut.begin(),
-                                  p.integer_thresh_lut.end());
-        }
-        std::vector<float> eff_raw_thresh = all_raw_thresh;
-        for (SizeType i = 0; i < total_f; ++i) {
-            if (all_int_thresh[i] != UINT64_MAX) {
-                const double centered =
-                    (static_cast<double>(all_int_thresh[i]) -
-                     m_integer_means[i]) *
-                    m_integer_unit;
-                if (centered > 0.0) {
-                    eff_raw_thresh[i] = std::min(eff_raw_thresh[i],
-                                                 static_cast<float>(centered));
-                }
-            }
-        }
-        const uint64_t max_int_sample = max_int_search_sample(
-            m_plan, use_box_smearing, m_config.input_nbits);
-        m_kadane_plan = kadane::make_kadane_gate_plan(
-            m_planes.front().widths, m_config.use_trapezoid, n_rows,
-            eff_raw_thresh, m_integer_means, all_int_thresh, m_carry32,
-            max_int_sample, m_threads);
-        m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
-        if (!m_kadane_int32) {
-            populate_row_int_m1();
-        }
-    } else {
-        m_kadane_plan = kadane::make_kadane_gate_plan(
-            m_planes.front().widths, m_config.use_trapezoid, n_rows,
-            all_raw_thresh, {}, {}, false, 0, m_threads);
-        m_kadane_int32 = false;
+    m_kadane_plan = make_engine_gate_plan(
+        m_plan, m_config, m_planes, m_integer_means, m_integer_unit,
+        use_box_smearing, m_carry32, m_threads);
+    m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
+    if (m_config.input_nbits != 32 && !m_kadane_int32) {
+        m_row_int_m1 =
+            kadane_row_m1(m_config, m_planes.front().widths, m_integer_means);
     }
 
     const SizeType nb   = m_kadane_plan.num_buckets;
     const SizeType rs   = m_kadane_plan.row_stride;
-    const SizeType rows = m_beams * n_rows;
+    const SizeType rows = m_beams * m_rows.size();
     m_deferred.assign(m_open, rows, uint8_t{0});
-    m_any_edge_lag = false;
-    for (SizeType k = 0; k < nb; ++k) {
-        if (m_kadane_plan.max_edge_lag[k] > 0U) {
-            m_any_edge_lag = true;
-        }
-    }
+    m_any_edge_lag = m_kadane_plan.has_edge_lag();
     if (m_kadane_int32) {
         m_deferred.assign(m_kadane_ic, m_beams * nb * rs, int32_t{0});
         m_deferred.resize(m_tile_u32, static_cast<SizeType>(m_threads) *
@@ -167,18 +124,6 @@ void FDMTBoxcarCpuEngine::init_kadane(bool use_box_smearing) {
     m_hit_stride = (max_s + kGateTile - 1) / kGateTile;
     m_deferred.resize(m_hit_masks,
                       static_cast<SizeType>(m_threads) * m_hit_stride);
-}
-
-void FDMTBoxcarCpuEngine::populate_row_int_m1() {
-    const SizeType n_rows = m_rows.size();
-    const uint32_t w0     = m_planes.front().widths[0];
-    const uint32_t we0 = m_config.use_trapezoid ? trapezoid_edge_width(w0) : 0U;
-    const double g0    = we0 == 0U ? static_cast<double>(w0)
-                                   : static_cast<double>(2U * (w0 - we0));
-    m_row_int_m1.assign(n_rows, 0.0);
-    for (SizeType r = 0; r < n_rows; ++r) {
-        m_row_int_m1[r] = m_integer_means[r * m_filters] / g0;
-    }
 }
 
 const float* FDMTBoxcarCpuEngine::stage_row_f32(const FDMTSearchInput& in,
@@ -522,14 +467,7 @@ void FDMTBoxcarCpuEngine::lazy_score_tile(SizeType row_idx,
         }
     }
 
-    TileTables local_tables{
-        .thr  = plane.raw_thresh_lut.data() + (dm * m_filters),
-        .inv  = plane.inv_sigma_lut.data() + (dm * m_filters),
-        .ithr = std::is_integral_v<T>
-                    ? plane.integer_thresh_lut.data() + (dm * m_filters)
-                    : nullptr,
-    };
-    local_tables.screen_ithr = local_tables.ithr;
+    TileTables local_tables = row_tables<T>(plane, dm);
     if constexpr (!std::is_integral_v<T> || Noise) {
         if (m_noise_ring.enabled()) {
             (void)tile_tables(plane, dm, row_idx, start, n, tid, local_tables);
@@ -625,7 +563,8 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                         return;
                     }
                     for (SizeType k = 0; k < nb; ++k) {
-                        const uint32_t lag_len = m_kadane_plan.max_edge_lag[k];
+                        const uint32_t lag_len =
+                            m_kadane_plan.buckets[k].max_edge_lag;
                         if (lag_len > 0U) {
                             for (SizeType l = 0; l < sub_n; ++l) {
                                 const uint64_t s0 =
@@ -710,7 +649,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
 
                     if (m_any_edge_lag) {
                         for (SizeType k = 0; k < nb; ++k) {
-                            if (m_kadane_plan.max_edge_lag[k] > 0U) {
+                            if (m_kadane_plan.buckets[k].max_edge_lag > 0U) {
                                 for (SizeType l = 0; l < sub_n; ++l) {
                                     const uint64_t s_end =
                                         lane_in[q0 + l].sample_begin + t0 + n;
@@ -828,7 +767,7 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
                     for (SizeType k = 0; k < nb; ++k) {
                         for (SizeType l = 0; l < sub_n; ++l) {
                             float& c_ref = state_base[(k * rs) + l];
-                            if (!kadane::is_finite_monoid_f32(c_ref)) {
+                            if (!utils::is_finite_bits(c_ref)) {
                                 c_ref = 0.0F;
                                 hit_mask |= (1U << static_cast<uint32_t>(l));
                             }
@@ -837,14 +776,14 @@ void FDMTBoxcarCpuEngine::consume_kadane(SizeType row_lo,
 
                     if (m_any_edge_lag) {
                         for (SizeType k = 0; k < nb; ++k) {
-                            if (m_kadane_plan.max_edge_lag[k] > 0U) {
+                            if (m_kadane_plan.buckets[k].max_edge_lag > 0U) {
                                 for (SizeType l = 0; l < sub_n; ++l) {
                                     const uint64_t s_end =
                                         lane_in[q0 + l].sample_begin + t0 + n;
                                     const SizeType idx =
                                         (beam * m_rows.size()) + r_off + l;
                                     float m_val = max_out[(k * kBatch) + l];
-                                    if (!kadane::is_finite_monoid_f32(m_val)) {
+                                    if (!utils::is_finite_bits(m_val)) {
                                         m_val = 0.0F;
                                         hit_mask |=
                                             (1U << static_cast<uint32_t>(l));

@@ -187,11 +187,6 @@ struct BeamStateAccess {
     }
 };
 
-/// Resolve default BeamStorage for an execution target and validate CPU/GPU.
-BeamStorage resolve_beam_storage(std::optional<BeamStorage> requested,
-                                 Backend backend,
-                                 std::string_view engine_name);
-
 /// Base interface for engines that support swappable per-beam streaming state.
 struct BeamStateEngine {
     BeamStateEngine()                                  = default;
@@ -219,44 +214,6 @@ struct BeamStateEngine {
     export_beam_state(void* /*dst*/, BeamScalars& /*sc*/, Stream /*s*/) const {}
 };
 
-/// Allocate a freshly initialized BeamState (zeroed payload + default scalars).
-BeamState create_beam_state_impl(BeamEngineKind kind,
-                                 std::uint64_t layout_id,
-                                 SizeType payload_bytes,
-                                 const BeamScalars& init_scalars,
-                                 std::span<const std::byte> init_aux,
-                                 BeamStorage storage,
-                                 int device_id);
-
-/// Allocate `n` freshly initialized BeamStates.
-std::vector<BeamState>
-create_beam_states_impl(SizeType n,
-                        BeamEngineKind kind,
-                        std::uint64_t layout_id,
-                        SizeType payload_bytes,
-                        const BeamScalars& init_scalars,
-                        std::span<const std::byte> init_aux,
-                        BeamStorage storage,
-                        int device_id);
-
-/// Deserialize and validate a binary checkpoint created by BeamState::save().
-BeamState load_beam_state_impl(std::span<const std::byte> serialized,
-                               BeamEngineKind expected_kind,
-                               std::uint64_t expected_layout_id,
-                               SizeType expected_payload_bytes,
-                               BeamStorage storage,
-                               int device_id,
-                               std::string_view engine_name);
-
-/// Reset a BeamState back to initial zeroed payload + scalars + aux.
-void reset_beam_state_impl(BeamState& state,
-                           std::uint64_t expected_layout_id,
-                           const BeamScalars& init_scalars,
-                           std::span<const std::byte> init_aux,
-                           int engine_device,
-                           bool is_gpu,
-                           std::string_view engine_name);
-
 /// RAII validator & exclusive-access lock for a batch of BeamState pointers.
 /// Validates ALL states before acquiring or mutating any state.
 class BeamBatchGuard {
@@ -282,7 +239,7 @@ private:
 /// call; zero VRAM overhead when unused or using only kDevice states.
 class GpuBeamSwapper {
 public:
-    GpuBeamSwapper(int device_id, SizeType payload_bytes) noexcept;
+    GpuBeamSwapper(int device_id, SizeType payload_bytes);
     ~GpuBeamSwapper() noexcept;
 
     GpuBeamSwapper(const GpuBeamSwapper&)            = delete;
@@ -396,6 +353,113 @@ struct BeamModeLatch {
         legacy_used   = false;
         external_used = false;
     }
+};
+
+/// The BeamState calls of one facade: creating, loading and resetting states,
+/// and running batches of them. attach() binds the final engine.
+class BeamFacade {
+public:
+    BeamFacade(std::string_view name,
+               BeamEngineKind kind,
+               const Exec& exec,
+               SizeType nbeams) noexcept
+        : m_name(name),
+          m_kind(kind),
+          m_is_gpu(exec.backend != Backend::kCPU),
+          m_device(m_is_gpu ? exec.device : -1),
+          m_nbeams(nbeams) {}
+
+    /// `allocated`: false for an estimate-only engine, which runs no state.
+    /// `mix_config` adds the facade's own settings to the layout id.
+    void attach(BeamStateEngine& engine,
+                bool allocated,
+                const std::function<void(BeamLayoutHasher&)>& mix_config = {});
+
+    void require_single_beam(std::string_view where) const;
+    [[nodiscard]] BeamState create(std::optional<BeamStorage> storage) const;
+    [[nodiscard]] std::vector<BeamState>
+    create_n(SizeType n, std::optional<BeamStorage> storage) const;
+    /// Deserializes a checkpoint of BeamState::save(). Its scalars, and its
+    /// auxiliary data through `check_aux`, are checked before the payload is
+    /// allocated.
+    [[nodiscard]] BeamState
+    load(std::span<const std::byte> data,
+         std::optional<BeamStorage> storage,
+         const std::function<void(std::span<const std::byte>)>& check_aux = {})
+        const;
+    void reset(BeamState& state) const;
+    /// Scalars of a state of this engine.
+    [[nodiscard]] const BeamScalars& scalars(const BeamState& state,
+                                             std::string_view where) const;
+
+    /// Locks `states` for the call `where`, calls prepare() once, then for
+    /// each state i: import, imported(st, stream), exec(i, stream), export,
+    /// exported(st). `ended` says how a state ends, for the error on an ended
+    /// one; empty where no call ends a state.
+    template <class Prepare, class Imported, class ExecFn, class Exported>
+    void run(std::span<BeamState* const> states,
+             Stream stream,
+             std::string_view where,
+             std::string_view ended,
+             const Prepare& prepare,
+             const Imported& imported,
+             const ExecFn& exec,
+             const Exported& exported) {
+        require_single_beam(where);
+        const auto tag = std::string(m_name) + "::" + std::string(where);
+        const BeamBatchGuard guard(states, m_layout_id, m_device, m_is_gpu,
+                                   tag);
+        if (!ended.empty()) {
+            check_not_ended(states, tag, ended);
+        }
+        latch.enter_external(tag);
+        if (states.empty()) {
+            return;
+        }
+        prepare();
+        run_beam_states(
+            m_swapper.get(), states, stream,
+            [&](const void* src, const BeamStateImpl& st, Stream s) {
+                m_engine->import_beam_state(src, st.scalars, s);
+                imported(st, s);
+            },
+            exec,
+            [&](void* dst, BeamStateImpl& st, Stream s) {
+                m_engine->export_beam_state(dst, st.scalars, s);
+                exported(st);
+            });
+    }
+    template <class ExecFn, class Exported>
+    void run(std::span<BeamState* const> states,
+             Stream stream,
+             std::string_view where,
+             std::string_view ended,
+             const ExecFn& exec,
+             const Exported& exported) {
+        run(
+            states, stream, where, ended, [] {},
+            [](const BeamStateImpl& /*st*/, Stream /*s*/) {}, exec, exported);
+    }
+
+    BeamModeLatch latch;
+
+private:
+    [[nodiscard]] BeamStorage
+    resolve_storage(std::optional<BeamStorage> requested) const;
+    [[nodiscard]] std::unique_ptr<BeamStateImpl>
+    new_state(BeamStorage storage) const;
+    static void check_not_ended(std::span<BeamState* const> states,
+                                std::string_view tag,
+                                std::string_view ended);
+
+    std::string_view m_name;
+    BeamEngineKind m_kind;
+    bool m_is_gpu;
+    int m_device; ///< -1 on the CPU
+    SizeType m_nbeams;
+    BeamStateEngine* m_engine{nullptr};
+    std::uint64_t m_layout_id{0};
+    std::unique_ptr<GpuBeamSwapper> m_swapper;
 };
 
 } // namespace dmt::algorithms::detail

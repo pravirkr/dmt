@@ -141,13 +141,13 @@ make_channel_window(SizeType n_v) {
 }
 
 template <typename SpanT>
-inline void validate_filterbank_groups(const BasebandFilterbankGeometry& geom,
-                                       std::span<const SpanT> groups) {
+inline void validate_groups(const BasebandFilterbankGeometry& geom,
+                            std::span<const SpanT> groups) {
     utils::validate_input_groups(kFilterbankName, geom.input_bytes, groups);
 }
 
-inline void validate_filterbank_output(const BasebandFilterbankGeometry& geom,
-                                       SizeType out_size) {
+inline void validate_output(const BasebandFilterbankGeometry& geom,
+                            SizeType out_size) {
     if (out_size < geom.output_size) {
         throw std::invalid_argument(fmt::format(
             "BasebandFilterbank: output buffer too small. Expected at least {} "

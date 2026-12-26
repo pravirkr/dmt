@@ -52,12 +52,19 @@ namespace dmt::algorithms::detail::fdmt_cuda {
 /// Top-level ring limit every budget may use; larger budgets allow more.
 inline constexpr SizeType kMinTopRingBytes = SizeType{2} << 30;
 
-template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
-    return {span.data(), span.size()};
+/// The data of a device vector, null when it is empty.
+template <typename V> auto* data_or_null(V& v) {
+    return v.empty() ? nullptr : thrust::raw_pointer_cast(v.data());
 }
 
-inline cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
+/// Layout hash of a list of ring or carry lengths. The seed is part of the
+/// saved histories' layout hash.
+inline uint64_t hash_lengths(std::span<const int32_t> lengths) noexcept {
+    detail::BeamLayoutHasher h{1469598103934665603ULL};
+    for (const int32_t len : lengths) {
+        h.mix_u64(static_cast<uint64_t>(len));
+    }
+    return h.h;
 }
 
 class FDMTCudaEngine final : public detail::FDMTEngine {
@@ -107,29 +114,23 @@ public:
                        detail::FDMTSearchSink& sink,
                        Stream queue);
 
-    template <typename TInt, typename Source>
-    void execute_search_int_typed(const Source& chunk_at,
-                                  TInt* ring,
-                                  detail::FDMTSearchSink& sink,
-                                  Stream queue,
-                                  cudaStream_t stream);
-
     /**
-     * The packed search with the direct levels (and the direct top when
-     * configured), as the float search runs them: level K from the input's
-     * uint32_t running sums, the tree from K + 1, and either the trials (a
+     * The packed search in exact integers, one beam. The lowest level comes
+     * from the direct levels (from the input's uint32_t running sums), the
+     * fused kernel or the level-0 kernel; the tree merges the levels above
+     * it. A direct top (when configured) then gives either the trials (a
      * full-band search: materialised, as the sink's root) or level
-     * root - subband_depth - 1 summed from level k's rings. Both start at
-     * stream position 0 with all-zero windows and rings, so the tree
-     * histories of the levels they replace are never read (the integer
-     * search keeps no stepper, history export or tree fallback).
+     * root - subband_depth - 1 from level k's rings. The direct levels and
+     * the top start at stream position 0 with all-zero windows and rings, so
+     * the tree histories of the levels they replace are never read (the
+     * integer search keeps no stepper, history export or tree fallback).
      */
     template <typename TInt, typename Source>
-    void execute_search_int_direct(const Source& chunk_at,
-                                   TInt* ring,
-                                   detail::FDMTSearchSink& sink,
-                                   Stream queue,
-                                   cudaStream_t stream);
+    void execute_search_int(const Source& chunk_at,
+                            TInt* ring,
+                            detail::FDMTSearchSink& sink,
+                            Stream queue,
+                            cudaStream_t stream);
 
     /// Level K of the packed search from the input (uint32_t running sums).
     /// Writes directly to level K's storage type (uint8_t/uint16_t/TInt).
@@ -137,15 +138,6 @@ public:
     void launch_direct_int(const FDMTInputPacked& input,
                            TStore* out,
                            cudaStream_t stream);
-
-    /// The direct top of the packed search: trials (rows m_chunk apart,
-    /// beams `out_beam_stride` apart) from level k's state and rings, then
-    /// level k's rings (run_top's integer analogue).
-    template <typename TInt>
-    void run_top_int(const TInt* level_state,
-                     TInt* out,
-                     int64_t out_beam_stride,
-                     cudaStream_t stream);
 
     void reset_search_history(Stream queue) override;
 
@@ -172,10 +164,6 @@ public:
 
     void execute(std::span<const float> waterfall_h,
                  std::span<float> dmt_h) override;
-
-    void execute_d(cuda::std::span<const float> waterfall_d,
-                   cuda::std::span<float> dmt_d,
-                   cudaStream_t stream);
 
     // execute(): the block's chunks, each from level 0 (fused when
     // configured) to the root; the root writes the chunk's columns of dmt.
@@ -223,11 +211,6 @@ public:
     // Copies the (nbeams * dmt_size) result back, after the work on
     // m_host.stream().
     void copy_result_to_host(std::span<float> dmt_h);
-
-    void execute_d(cuda::std::span<const uint8_t> waterfall_d,
-                   SizeType nbits,
-                   cuda::std::span<float> dmt_d,
-                   cudaStream_t stream);
 
     void execute(DeviceSpan<const float> d_waterfall,
                  DeviceSpan<float> d_dmt,
@@ -318,8 +301,6 @@ public:
 
     [[nodiscard]] std::span<const float> view_level_data() const override;
 
-    cuda::std::span<const float> view_subband_data(SizeType subband_idx) const;
-
     [[nodiscard]] FDMTSubbandView
     view_subband(SizeType subband_idx) const override;
 
@@ -329,11 +310,7 @@ public:
     SizeType current_level() const noexcept override { return m_current_level; }
     SizeType total_levels() const noexcept { return m_plan.get_niters() + 1; }
     SizeType num_subbands() const override {
-        if (!m_is_initialized) {
-            throw std::logic_error(
-                "FDMT (" DMT_GPU_NAME
-                "): Stepper is not initialized. Call reset() first.");
-        }
+        require_stepper();
         return m_plan.get_container().grids[m_current_level].size();
     }
     bool is_finished() const noexcept override {
@@ -357,27 +334,18 @@ public:
     /// (selected by m_parity); the ring is live as a whole.
     [[nodiscard]] SizeType history_state_size() const noexcept override;
 
-    /// Copies the live streaming history out to a caller-owned device
-    /// buffer, so one shared FDMT instance can multiplex several
-    /// independent streams (each with its own history) instead of requiring
-    /// one instance per stream. Enqueued on `stream`; synchronize before
-    /// reading `out` elsewhere.
+    /// Copies the live streaming history to a device buffer, on `stream`.
     void save_history(DeviceSpan<float> out_d, Stream stream_in) const override;
 
-    /// Replaces the live streaming history with a buffer previously produced
-    /// by save_history() (from an instance built with the same plan
-    /// geometry), resuming that stream. Header validation synchronizes
-    /// `stream` on the host before replacing state; the payload copies are
-    /// enqueued asynchronously on `stream`. Use reset_history() to start a
-    /// stream cold.
+    /// Replaces the live streaming history by a saved one, on `stream`, which
+    /// is synchronized once to check the header on the host.
     void load_history(DeviceSpan<const float> in_d, Stream stream_in) override;
 
     void set_valid_nsamps(SizeType n_valid) noexcept override {
         m_valid_nsamps = n_valid;
     }
 
-    // Host-memory history: the device format through a temporary device
-    // buffer, after the stepper's queue drains.
+    // Host-memory history: same format, synchronous.
     void save_history(std::span<float> out) const override;
 
     void load_history(std::span<const float> in) override;
@@ -467,7 +435,6 @@ private:
     // (ping-pong pair)
     gpu_utils::PlannedVector<float> m_history_a_d;
     gpu_utils::PlannedVector<float> m_history_b_d;
-    thrust::device_vector<int> m_l0_scan_flag;
     float* m_level0_hist_in_ptr{nullptr};
     float* m_level0_hist_out_ptr{nullptr};
     // Tree-level (level >= 1) cross-block history, per beam in the plan's
@@ -513,9 +480,6 @@ private:
     SizeType m_search_max_fuse{SIZE_MAX};
     SizeType m_search_nbits{32};
     bool m_search_u32{false};
-    // The constructor's fuse_levels (the packed search takes the direct
-    // levels when this is automatic, under the float search's rule).
-    SizeType m_requested_fuse{kFDMTAutoFuse};
     /// 32-bit words per direct-top ring / trial element: 2 for the packed
     /// search's uint64_t state, else 1 (float or uint32_t).
     [[nodiscard]] SizeType top_words() const noexcept {
@@ -560,7 +524,6 @@ private:
         int window{0};
         int nsubs{0};
         int max_rows{0};
-        int max_extra{0};
         SizeType total_elems{0};
         int cpass{0};
         int cpass_u32{0};
@@ -608,9 +571,7 @@ private:
     uint64_t m_direct_f32_until{0};
     bool m_direct_f32_dirty{false};
     bool m_direct_f32_has_nonpacked{false};
-    /// Stream position until which earlier input of each width {1,2,4,8,16,32}
-    /// may still be read from valid-mode tree or direct history.
-    std::array<uint64_t, 6> m_width_until{};
+    detail::FDMTWidthHorizon m_width; // valid mode
     const float* m_direct_win_in{nullptr};
     float* m_direct_win_out{nullptr};
     // Real input samples in the window (a load_history() empties it).
@@ -697,106 +658,37 @@ private:
     SizeType m_active_beam{0};
     SizeType m_exec_beams{1};
 
-    struct StreamCursors {
-        bool parity{false};
-        SizeType chunk_pos{0};
-        uint64_t next_pos{0};
-        SizeType direct_nbits{0};
-        uint64_t direct_f32_until{0};
-        bool direct_f32_dirty{false};
-        bool direct_f32_has_nonpacked{false};
-        std::array<uint64_t, 6> width_until{};
-        SizeType direct_filled{0};
-        bool direct_stale{false};
-        SizeType top_filled{0};
-        bool top_stale{false};
-    };
-
-    [[nodiscard]] StreamCursors save_cursors() const noexcept {
-        return {
-            .parity                   = m_parity,
-            .chunk_pos                = m_chunk_pos,
-            .next_pos                 = m_next_pos,
-            .direct_nbits             = m_direct_nbits,
-            .direct_f32_until         = m_direct_f32_until,
-            .direct_f32_dirty         = m_direct_f32_dirty,
-            .direct_f32_has_nonpacked = m_direct_f32_has_nonpacked,
-            .width_until              = m_width_until,
-            .direct_filled            = m_direct_filled,
-            .direct_stale             = m_direct_stale,
-            .top_filled               = m_top_filled,
-            .top_stale                = m_top_stale,
-        };
+    // The stream state every beam of a block starts from. Without
+    // m_top_ring_elem and m_top_ring_empty: promote_top_ring_to_f32()
+    // converts all beams' rings at once.
+    [[nodiscard]] auto cursors() noexcept {
+        return std::tie(m_parity, m_chunk_pos, m_next_pos, m_direct_nbits,
+                        m_direct_f32_until, m_direct_f32_dirty,
+                        m_direct_f32_has_nonpacked, m_width, m_direct_filled,
+                        m_direct_stale, m_top_filled, m_top_stale);
     }
 
-    void restore_cursors(const StreamCursors& c) noexcept {
-        m_parity                   = c.parity;
-        m_chunk_pos                = c.chunk_pos;
-        m_next_pos                 = c.next_pos;
-        m_direct_nbits             = c.direct_nbits;
-        m_direct_f32_until         = c.direct_f32_until;
-        m_direct_f32_dirty         = c.direct_f32_dirty;
-        m_direct_f32_has_nonpacked = c.direct_f32_has_nonpacked;
-        m_width_until              = c.width_until;
-        m_direct_filled            = c.direct_filled;
-        m_direct_stale             = c.direct_stale;
-        m_top_filled               = c.top_filled;
-        m_top_stale                = c.top_stale;
+    // m_direct_filled of a full window and m_top_filled of full rings.
+    [[nodiscard]] SizeType direct_reach() const noexcept {
+        return m_direct ? static_cast<SizeType>(m_direct->window) : 0;
     }
-
-    static constexpr SizeType width_slot(SizeType nbits) noexcept {
-        switch (nbits) {
-        case 1:
-            return 0;
-        case 2:
-            return 1;
-        case 4:
-            return 2;
-        case 8:
-            return 3;
-        case 16:
-            return 4;
-        default:
-            return 5;
-        }
-    }
-
-    static constexpr SizeType slot_nbits(SizeType slot) noexcept {
-        constexpr SizeType kWidths[6] = {1, 2, 4, 8, 16, 32};
-        return kWidths[slot];
+    [[nodiscard]] SizeType top_reach() const noexcept {
+        return m_top ? static_cast<SizeType>(m_top->max_ring) : 0;
     }
 
     [[nodiscard]] uint64_t wide_reach() const noexcept {
-        const auto dmax = static_cast<uint64_t>(std::max<int64_t>(
-            std::abs(static_cast<int64_t>(m_plan.get_dt_max())),
-            std::abs(static_cast<int64_t>(m_plan.get_dt_min()))));
-        const uint64_t sm =
-            m_plan.get_nchans() > 0
-                ? static_cast<uint64_t>(m_plan.get_history_size() /
-                                        m_plan.get_nchans())
-                : 0ULL;
-        const uint64_t win =
-            m_direct ? static_cast<uint64_t>(m_direct->window) : 0ULL;
-        return std::max(dmax + sm, win) + 1ULL;
+        return detail::fdmt_wide_reach(m_plan, direct_reach());
     }
 
     [[nodiscard]] SizeType effective_nbits_at(uint64_t pos,
                                               SizeType nbits) const noexcept {
-        SizeType eff = nbits;
-        if (m_mode == FDMTMode::kValid) {
-            for (SizeType s = 0; s < m_width_until.size(); ++s) {
-                if (pos < m_width_until[s]) {
-                    eff = std::max(eff, slot_nbits(s));
-                }
-            }
-        }
-        return eff;
+        return m_mode == FDMTMode::kValid ? m_width.effective(pos, nbits)
+                                          : nbits;
     }
 
     void note_input_width(SizeType nbits, uint64_t block_end) noexcept {
         if (m_mode == FDMTMode::kValid) {
-            auto& u = m_width_until[width_slot(nbits)];
-            u       = std::max(u, block_end + wide_reach());
+            m_width.note(nbits, block_end + wide_reach());
         }
     }
 
@@ -835,36 +727,34 @@ private:
     }
 
     void ensure_stepper_state() {
-        const SizeType need = ((m_search_nbits == 32 || m_search_u32) ? 2 : 4) *
-                              m_nbeams * m_half_elems;
-        if (m_state_internal_d.size() < need) {
-            const SizeType extra =
-                (need - m_state_internal_d.size()) * sizeof(float);
-            const SizeType staging = (m_stage_wf_f32_d.size() * sizeof(float)) +
-                                     m_stage_wf_packed_d.size() +
-                                     (m_stage_dmt_d.size() * sizeof(float));
-            const SizeType projected =
-                get_memory_usage().total() - staging + extra;
-            if (!detail::fits_memory_budget(projected, m_max_memory)) {
-                detail::throw_memory_budget_error(
-                    fmt::format("FDMT (" DMT_GPU_NAME
-                                "): multi-beam stepper requires {:.2f} GiB, "
-                                "over max_memory_bytes ({:.2f} GiB)",
-                                detail::bytes_to_gib(projected),
-                                detail::bytes_to_gib(m_max_memory)),
-                    projected, m_max_memory);
-            }
-            const auto before = gpu_utils::device_memory_info();
-            gpu_utils::check_free_memory(
+        const SizeType extra = stepper_state_bytes();
+        if (extra == 0) {
+            return;
+        }
+        const SizeType staging   = (m_stage_wf_f32_d.size() * sizeof(float)) +
+                                   m_stage_wf_packed_d.size() +
+                                   (m_stage_dmt_d.size() * sizeof(float));
+        const SizeType projected = get_memory_usage().total() - staging + extra;
+        if (!detail::fits_memory_budget(projected, m_max_memory)) {
+            throw MemoryBudgetError(
+                fmt::format("FDMT (" DMT_GPU_NAME
+                            "): multi-beam stepper requires {:.2f} GiB, "
+                            "over max_memory_bytes ({:.2f} GiB)",
+                            detail::bytes_to_gib(projected),
+                            detail::bytes_to_gib(m_max_memory)),
+                projected, m_max_memory);
+        }
+        const auto before = gpu_utils::device_memory_info();
+        gpu_utils::check_free_memory("FDMT (" DMT_GPU_NAME
+                                     "): multi-beam stepper state",
+                                     extra, before, gpu_utils::kAdviceBudget);
+        try {
+            m_state_internal_d.resize(
+                m_state_internal_d.size() + (extra / sizeof(float)), 0.0F);
+        } catch (const std::exception& e) {
+            throw gpu_utils::allocation_failure(
                 "FDMT (" DMT_GPU_NAME "): multi-beam stepper state", extra,
-                before, gpu_utils::kAdviceBudget);
-            try {
-                m_state_internal_d.resize(need, 0.0F);
-            } catch (const std::exception& e) {
-                throw gpu_utils::allocation_failure(
-                    "FDMT (" DMT_GPU_NAME "): multi-beam stepper state", extra,
-                    before, e, gpu_utils::kAdviceBudget);
-            }
+                before, e, gpu_utils::kAdviceBudget);
         }
     }
 
@@ -927,6 +817,14 @@ private:
 
     void check_subband_idx(SizeType subband_idx) const;
 
+    void require_stepper() const {
+        if (!m_is_initialized) {
+            throw std::logic_error(
+                "FDMT (" DMT_GPU_NAME
+                "): Stepper is not initialized. Call reset() first.");
+        }
+    }
+
     // ---- skewed-window streaming history (m_direct->skewed) -------------
     //
     // The skewed path keeps no tree history: its state is the raw input
@@ -935,8 +833,6 @@ private:
     // verbatim after a header of 16-bit pieces held exactly in floats
     // (magic, version, layout hash, stream position). A buffer is accepted
     // only by an engine with the same skewed layout; anything else throws.
-    static constexpr SizeType kSkewHistHeader  = detail::kFDMTHistHeader;
-    static constexpr uint64_t kSkewHistMagic   = detail::kFDMTSkewHistMagic;
     static constexpr uint64_t kSkewHistVersion = 1;
 
     [[nodiscard]] bool skew_history() const noexcept {
@@ -954,24 +850,57 @@ private:
 
     [[nodiscard]] uint64_t skew_layout_hash() const;
 
+    using HistoryHeader = std::array<float, detail::kFDMTHistHeader>;
+
+    /// The header of this stream's history, skewed or plain tree.
+    [[nodiscard]] HistoryHeader history_header() const;
+    /// Checks a saved header; the stream position it holds.
     [[nodiscard]] uint64_t
-    check_skew_history_header(std::span<const float> hdr) const;
+    check_history_header(std::span<const float> hdr) const;
 
-    void save_skew_history_d(float* dst, cudaStream_t stream) const;
+    // Saved history after the header, between device memory and memory of
+    // `kind`, on `stream`: the skewed buffers verbatim; else level 0, then per
+    // beam the tree history in the plan layout, oldest first (the FIFOs as
+    // stored, the ring linearized; host memory gets the ring as stored).
+    void
+    save_payload(float* dst, cudaMemcpyKind kind, cudaStream_t stream) const;
 
-    void load_skew_history_d(const float* src, cudaStream_t stream);
+    // Inverse of save_payload() for a history saved at `pos`. An oldest-first
+    // tree history is the ring at stream position 0.
+    void load_payload(uint64_t pos,
+                      const float* src,
+                      cudaMemcpyKind kind,
+                      cudaStream_t stream);
 
-    // Saved history: level 0, then per beam the tree history in the plan
-    // layout, oldest first (the FIFOs as stored, the ring linearized).
-    void save_history_d(float* dst, cudaStream_t stream) const;
+    /// Stream state at `pos` of all-float histories with `direct_filled`
+    /// window and `top_filled` ring samples; drops an unfinished stepper block.
+    void reset_cursors(uint64_t pos,
+                       SizeType direct_filled,
+                       SizeType top_filled,
+                       bool top_ring_empty) noexcept;
 
-    // Inverse of save_history_d(): an oldest-first history is the ring at
-    // stream position 0.
-    void load_history_d(const float* src, cudaStream_t stream);
-
-    // f(coords, count, max delay) over the ring levels' sum coordinates,
-    // as one contiguous range of the device table.
-    template <typename F> void for_each_ring_level(F&& f) const;
+    // f(buffer) for the buffers of a beam state in serialized order (the
+    // layout of saved states): of a ping-pong pair the active one.
+    template <typename Self, typename F>
+    static void for_each_beam_buffer(Self& self, F&& f) {
+        f(self.next_level0_history());
+        f(self.next_tree_fifo());
+        f(self.m_tree_ring_d);
+        f(self.m_integer_ring);
+        f(self.m_integer32_ring);
+        if (self.m_direct) {
+            auto& d = *self.m_direct;
+            f(d.win[self.m_parity ? 1 : 0]);
+            f(d.win_ring);
+            f(d.win_ring_u8);
+            f(d.win_ring_u16);
+            f(d.nonpacked_flag);
+        }
+        if (self.m_top) {
+            f(self.m_top->ring);
+            f(self.m_top->win_top);
+        }
+    }
 
     // The ping-pong buffers the next chunk's start() reads as `in` (see the
     // parity swap there): the only live ones between chunks.
@@ -992,7 +921,6 @@ private:
         return m_tree_fifo_d[m_parity ? 1 : 0];
     }
 
-    // Tree history of level l's merges in this chunk (kernel_execute_iter).
     /// kernel_advance_tree_history over `count` coordinates of up to
     /// `max_offset` samples each.
     template <typename TIn, typename THist>
@@ -1009,6 +937,7 @@ private:
                                      float int_unit,
                                      cudaStream_t stream) const;
 
+    // Tree history of level l's merges in this chunk (kernel_execute_iter).
     struct TreeHistory {
         float* in      = nullptr;
         float* out     = nullptr;
@@ -1034,7 +963,7 @@ private:
             return {m_fifo_in_ptr, m_fifo_out_ptr,
                     static_cast<int64_t>(m_fifo_size), 0, kFifoHistory};
         }
-        if (m_direct && m_direct->skewed && m_top && level <= m_top->level) {
+        if (skewed_mid_level(level)) {
             return {nullptr, nullptr, 0, 0, m_chunk_pos};
         }
         auto* ring =
@@ -1067,8 +996,7 @@ private:
                                                          : m_half_elems);
     }
 
-    // Calls f(T{}) with the storage type of `e` (tag dispatch: plain C++14
-    // generic lambdas, the most portable form across nvcc versions).
+    // Calls f(T{}) with the storage type of `e`.
     template <typename F> static void with_elem(Elem e, F&& f) {
         switch (e) {
         case Elem::kU8:
@@ -1095,8 +1023,6 @@ private:
         return reinterpret_cast<const float*>(m_levels_d[m_current_level].base);
     }
 
-    [[nodiscard]] SizeType max_optin_smem_bytes() const;
-
     [[nodiscard]] SizeType fused_smem_limit() const;
 
     /// Opts every active fused kernel variant into `smem_bytes` dynamic shared
@@ -1104,7 +1030,7 @@ private:
     void setup_fused_smem(SizeType smem_bytes) const;
 
     /// Fixed 24 KiB per-block shared-memory budget for automatic fusion
-    /// depth, capped by kDefaultSmemBytes and fused_smem_limit().
+    /// depth, capped by fused_smem_limit().
     [[nodiscard]] SizeType auto_smem_bytes() const;
 
     /// Runs queued kernel shared-memory opt-ins once the engine allocates.
@@ -1130,8 +1056,6 @@ private:
     /// after a deferred allocation).
     void bind_fused_pointers();
 
-    template <FDMTMode Mode, bool Smear, typename Input, typename TOut>
-    void launch_fused_typed(const Input& input, TOut* out, cudaStream_t stream);
     template <FDMTMode Mode,
               bool Smear,
               typename Input,
@@ -1152,6 +1076,35 @@ private:
      * in the caller's dmt buffer at `dmt` (the chunk's first sample).
      */
     void layout_levels(const std::vector<Elem>& types, float* dmt);
+
+    /// Starts a valid-mode chunk of `active` samples: moves the stream
+    /// position and swaps the level-0 history, the fused levels' FIFOs and
+    /// the direct window, once per chunk (not per level): all levels of one
+    /// chunk must agree on which buffer is "previous" vs "this". The rings
+    /// stay put; their slots follow the stream position.
+    void start_chunk_history(SizeType active) noexcept;
+
+    /// Rebuilds the stale histories a block of `probe`'s kind on `types`
+    /// reads, for all beams.
+    template <typename Input>
+    void rebuild_stale_histories(const Input& probe,
+                                 const std::vector<Elem>& types,
+                                 cudaStream_t stream) const {
+        if (!use_direct(probe, types)) {
+            rebuild_direct_history(stream);
+        }
+        if (!use_top(types)) {
+            rebuild_top_history(stream);
+        }
+    }
+
+    /// Level types of the next packed block of `nbits`: float while wider
+    /// input is in reach.
+    [[nodiscard]] const std::vector<Elem>&
+    packed_types(SizeType nbits) const noexcept {
+        const SizeType eff = effective_nbits_at(m_next_pos, nbits);
+        return m_int_tree && eff < 32 ? m_int_levels[eff] : m_float_levels;
+    }
 
     // Level 0 of one chunk of `active` samples (the whole block for the
     // stepper), its root going to `dmt`.
@@ -1217,16 +1170,9 @@ private:
             const SizeType n_l0 = m_exec_beams * m_plan.get_history_size();
             if (m_use_box_smearing && m_mode == FDMTMode::kValid &&
                 m_level0_hist_in_ptr != nullptr && n_l0 > 0) {
-                int* flag_p = nullptr;
-                if (!m_state_internal_d.empty()) {
-                    flag_p = reinterpret_cast<int*>(
-                        thrust::raw_pointer_cast(m_state_internal_d.data()));
-                } else {
-                    if (m_l0_scan_flag.empty()) {
-                        m_l0_scan_flag.resize(1, 0);
-                    }
-                    flag_p = thrust::raw_pointer_cast(m_l0_scan_flag.data());
-                }
+                // The state is unused until level 0 is computed.
+                auto* flag_p = reinterpret_cast<int*>(
+                    thrust::raw_pointer_cast(m_state_internal_d.data()));
                 gpu_utils::check_gpu_call(
                     cudaMemsetAsync(flag_p, 0, sizeof(int), stream),
                     "FDMT (" DMT_GPU_NAME "): reset level-0 scan flag");
@@ -1252,13 +1198,32 @@ private:
         }
     }
 
-    template <typename T, typename PtrFn>
-    void
-    launch_skewed_batch_mid(SizeType b, PtrFn&& lvl_ptr, cudaStream_t stream);
+    template <typename T>
+    void launch_skewed_batch_mid(SizeType b, cudaStream_t stream);
 
     /// Checks lazily whether any float sample still in reach of the direct
-    /// window/ring lies outside exact [0, 65535] integers.
-    bool resolve_direct_nonpacked_f32(cudaStream_t stream);
+    /// window/ring lies outside exact [0, 65535] integers
+    /// (m_direct_f32_has_nonpacked).
+    void resolve_direct_nonpacked_f32(cudaStream_t stream);
+
+    /// Input width of the direct levels' exact uint32_t running sums for this
+    /// chunk; 0: DirectFloat2 sums (float input, float history in reach that
+    /// is not integers in [0, 65535], or sums over uint32_t). Integer float
+    /// history counts as 16-bit input.
+    template <typename Input>
+    [[nodiscard]] SizeType direct_sum_nbits(const Input& input) const noexcept {
+        if constexpr (detail::kFDMTPackedInput<Input>) {
+            const SizeType nbits = std::min<SizeType>(
+                effective_nbits_at(m_chunk_pos,
+                                   static_cast<SizeType>(input.nbits)),
+                16);
+            const bool nonpacked =
+                m_direct_f32_has_nonpacked && m_chunk_pos < m_direct_f32_until;
+            return nonpacked || !m_direct_packed[nbits] ? 0 : nbits;
+        } else {
+            return 0;
+        }
+    }
 
     template <typename Input>
     void launch_direct(const Input& input, cudaStream_t stream);
@@ -1305,24 +1270,12 @@ private:
     /// The windowed top's whole level, trials and emission tables.
     [[nodiscard]] SizeType windowed_top_bytes() const noexcept;
 
-    /// Level l's state: a state half, or DirectTopD::win_top for the
-    /// windowed top's level (elements of T).
-    template <typename T> [[nodiscard]] T* state_level_ptr(SizeType l) {
-        if (m_top && m_top->windowed && l == m_top->level) {
-            return reinterpret_cast<T*>(
-                       thrust::raw_pointer_cast(m_top->win_top.data())) +
-                   (m_active_beam * m_top->win_top_elems);
-        }
-        return reinterpret_cast<T*>(
-                   thrust::raw_pointer_cast(m_state_internal_d.data())) +
-               ((l % 2) * m_exec_beams * m_half_elems);
-    }
-    /// Pointer to level l's half in m_state_internal_d for packed integer
-    /// search, where half l%2 always starts at byte offset (l%2)*exec_beams*
-    /// m_half_elems*sizeof(TInt) so mixed narrow (u8/u16) and TInt levels
-    /// never overlap.
-    template <typename T, typename TInt>
-    [[nodiscard]] T* search_level_ptr(SizeType l) {
+    /// Level l's state as T: a state half, or DirectTopD::win_top for the
+    /// windowed top's level. The packed search's halves are m_half_elems TInt
+    /// apart per beam, so its narrow (uint8/uint16) and TInt levels never
+    /// overlap.
+    template <typename T, typename TInt = T>
+    [[nodiscard]] T* state_level_ptr(SizeType l) {
         if (m_top && m_top->windowed && l == m_top->level) {
             return reinterpret_cast<T*>(
                        thrust::raw_pointer_cast(m_top->win_top.data())) +
@@ -1333,6 +1286,12 @@ private:
         return reinterpret_cast<T*>(base +
                                     ((l % 2) * m_exec_beams * m_half_elems));
     }
+
+    /// Samples past the chunk in each row of level l (skewed windows).
+    [[nodiscard]] SizeType level_extra(SizeType l) const noexcept {
+        return l < m_level_max_extra.size() ? m_level_max_extra[l] : 0;
+    }
+
     template <typename TInt, typename Fn>
     void with_search_elem(SizeType l, Fn&& fn) const {
         const SizeType b = l < m_search_level_bytes.size()
@@ -1345,6 +1304,12 @@ private:
         } else {
             fn(TInt{});
         }
+    }
+
+    /// Level l is merged over the skewed windows below a direct top, without
+    /// tree history.
+    [[nodiscard]] bool skewed_mid_level(SizeType l) const noexcept {
+        return m_direct && m_direct->skewed && m_top && l <= m_top->level;
     }
 
     /// The windowed top's levels top_k + 1 .. root (merges over the full
@@ -1384,6 +1349,22 @@ private:
     void ensure_top_ring_elem(Elem st_elem, cudaStream_t stream);
     void promote_top_ring_to_f32(cudaStream_t stream);
 
+    /// f(state, TRing{}) with level k's state and the rings' element type,
+    /// which level k's type may change.
+    template <typename F> void with_top_ring(cudaStream_t stream, F&& f) {
+        const LevelBufD& lvl = m_levels_d[m_top->level];
+        ensure_top_ring_elem(lvl.type, stream);
+        with_elem(lvl.type, [&](auto tag) {
+            using TState      = decltype(tag);
+            const auto* state = reinterpret_cast<const TState*>(lvl.base);
+            if (m_top_ring_elem == lvl.type) {
+                f(state, TState{});
+            } else {
+                f(state, float{});
+            }
+        });
+    }
+
     template <typename TRing, typename TState = TRing>
     void launch_top_ring_update(const TState* level_state,
                                 int64_t level_stride,
@@ -1406,38 +1387,43 @@ private:
     void zero_history(cudaStream_t stream, bool throw_on_error);
 
     template <typename F> void for_each_beam(const F& fn) {
-        const StreamCursors saved   = save_cursors();
-        StreamCursors final_cursors = saved;
+        const auto copy    = [](const auto&... c) { return std::tuple(c...); };
+        const auto saved   = std::apply(copy, cursors());
+        auto final_cursors = saved;
         for (SizeType beam = 0; beam < m_nbeams; ++beam) {
-            restore_cursors(saved);
+            cursors()     = saved;
             m_active_beam = beam;
             m_exec_beams  = 1;
             fn(beam);
             if (beam == 0) {
-                final_cursors = save_cursors();
+                final_cursors = std::apply(copy, cursors());
             }
         }
         m_active_beam = 0;
-        restore_cursors(final_cursors);
+        cursors()     = final_cursors;
     }
 
-    template <typename Fn> void with_mode_smear(Fn&& fn) const {
-        const auto dispatch_smear = [&](auto mode_tag) {
+    /// fn(mode, box smearing, chan_dm) with the engine's kernel variant as
+    /// integral constants; chan_dm only in valid mode.
+    template <typename Fn> void with_kernel_tags(Fn&& fn) const {
+        const auto with_smear = [&](auto mode_tag, auto chandm_tag) {
             if (m_use_box_smearing) {
-                fn(mode_tag, std::true_type{});
+                fn(mode_tag, std::true_type{}, chandm_tag);
             } else {
-                fn(mode_tag, std::false_type{});
+                fn(mode_tag, std::false_type{}, chandm_tag);
             }
         };
         using Full  = std::integral_constant<FDMTMode, FDMTMode::kFull>;
         using Roll  = std::integral_constant<FDMTMode, FDMTMode::kRoll>;
         using Valid = std::integral_constant<FDMTMode, FDMTMode::kValid>;
         if (m_mode == FDMTMode::kFull) {
-            dispatch_smear(Full{});
+            with_smear(Full{}, std::false_type{});
         } else if (m_mode == FDMTMode::kRoll) {
-            dispatch_smear(Roll{});
+            with_smear(Roll{}, std::false_type{});
+        } else if (m_chan_dm) {
+            with_smear(Valid{}, std::true_type{});
         } else {
-            dispatch_smear(Valid{});
+            with_smear(Valid{}, std::false_type{});
         }
     }
 
@@ -1499,11 +1485,6 @@ private:
                             bool regular_only = false,
                             bool advance_hist = true);
 
-    int execute_iter_levels(SizeType next_level,
-                            cudaStream_t stream,
-                            bool regular_only = false,
-                            bool advance_hist = true);
-
     template <typename TIn, typename TOut>
     int execute_iter_typed(const TIn* __restrict__ in_ptr,
                            TOut* __restrict__ out_ptr,
@@ -1518,13 +1499,6 @@ private:
                               SizeType level,
                               cudaStream_t stream,
                               int coord_begin = 0);
-
-    template <FDMTMode Mode, bool Smear, typename Input, typename TOut>
-    void launch_init(const Input& waterfall_d,
-                     TOut* __restrict__ state_d,
-                     dim3 grid_size,
-                     dim3 block_size,
-                     cudaStream_t stream);
 
     template <typename Input, typename TOut>
     void initialise_device(const Input& waterfall_d,

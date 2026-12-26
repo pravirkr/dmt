@@ -569,8 +569,7 @@ detail::make_fdmt_cpu(const plans::FDMTPlan& plan,
         if (res.needed == std::numeric_limits<SizeType>::max()) {
             throw std::invalid_argument(res.error);
         }
-        detail::throw_memory_budget_error(res.error, res.needed,
-                                          cfg.max_memory_bytes);
+        throw MemoryBudgetError(res.error, res.needed, cfg.max_memory_bytes);
     }
     return std::move(res.engine);
 }

@@ -1,7 +1,9 @@
 #include "dmt/fdmt_history.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <stdexcept>
 
@@ -100,6 +102,56 @@ uint64_t check_fdmt_tree_history_header(std::span<const float> header,
             "use_box_smearing)");
     }
     return get16(header, 6, 4, kBadTreeHeader);
+}
+
+uint64_t fdmt_wide_reach(const plans::FDMTPlan& plan,
+                         uint64_t window) noexcept {
+    const auto dmax = static_cast<uint64_t>(
+        std::max(std::abs(static_cast<int64_t>(plan.get_dt_max())),
+                 std::abs(static_cast<int64_t>(plan.get_dt_min()))));
+    const uint64_t level0 = plan.get_history_size() / plan.get_nchans();
+    return std::max(dmax + level0, window) + 1;
+}
+
+SizeType FDMTWidthHorizon::effective(uint64_t pos,
+                                     SizeType nbits) const noexcept {
+    for (SizeType i = 0; i < until.size(); ++i) {
+        if (pos < until[i]) {
+            nbits = std::max(nbits, SizeType{1} << i);
+        }
+    }
+    return nbits;
+}
+
+void FDMTWidthHorizon::note(SizeType nbits, uint64_t end) noexcept {
+    auto& u = until[std::bit_width(nbits) - 1];
+    u       = std::max(u, end);
+}
+
+void FDMTWidthHorizon::load(const BeamScalars& sc) noexcept {
+    for (SizeType i = 0; i < until.size(); ++i) {
+        until[i] = sc.words[kFDMTWidthWords[i]];
+    }
+}
+
+void FDMTWidthHorizon::store(BeamScalars& sc) const noexcept {
+    for (SizeType i = 0; i < until.size(); ++i) {
+        sc.words[kFDMTWidthWords[i]] = until[i];
+    }
+}
+
+void FDMTWidthHorizon::validate(const BeamScalars& sc,
+                                uint64_t pos,
+                                uint64_t reach) {
+    for (const SizeType idx : kFDMTWidthWords) {
+        const uint64_t w = sc.words[idx];
+        if (w > pos && w - pos > reach) {
+            throw std::invalid_argument(fmt::format(
+                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
+                "(max reach {})",
+                w, pos, reach));
+        }
+    }
 }
 
 void throw_fdmt_history_size(SizeType expected, SizeType got) {

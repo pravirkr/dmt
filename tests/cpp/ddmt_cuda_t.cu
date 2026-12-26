@@ -193,13 +193,15 @@ TEST_CASE("DDMT and SDMT (gpu) estimate_memory equal the instance",
                 });
             } else {
                 const auto e = ddmt_estimate::estimate(false, c, exec);
+                if (c.name == ddmt_estimate::kBitSliceCase) {
+                    CHECK(e.selected_path == "tiled_bitslice");
+                }
                 run_dev(e, [&] { return ddmt_estimate::make(false, c, exec); });
             }
         }
     }
     // The estimate allocates nothing: one history copy alone (2^25 beams,
-    // about 50 GiB) is beyond the device; the estimate-only engine also
-    // checks it holds no device or pinned memory.
+    // about 50 GiB) is beyond the device.
     const auto& props = gpu_utils::device_properties(exec.device);
     const auto big    = ddmt_estimate::many_beams(SizeType{1} << 25);
     for (const bool sdmt : {false, true}) {

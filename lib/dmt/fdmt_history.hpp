@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -8,6 +9,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
+#include "dmt/beam_state_internal.hpp"
 #include "dmt/dm_utils.hpp"
 
 namespace dmt::algorithms::detail {
@@ -88,6 +90,28 @@ void write_fdmt_tree_history_header(std::span<float> header,
 [[nodiscard]] uint64_t
 check_fdmt_tree_history_header(std::span<const float> header,
                                uint64_t layout_hash);
+
+/// Samples (plus one) that earlier input stays readable from a valid-mode
+/// history: the tree's and level 0's, or the engine's input window.
+[[nodiscard]] uint64_t fdmt_wide_reach(const plans::FDMTPlan& plan,
+                                       uint64_t window = 0) noexcept;
+
+/// Stream position until which earlier input of each width {1, 2, 4, 8, 16,
+/// 32} may still be read from a valid-mode history.
+struct FDMTWidthHorizon {
+    std::array<uint64_t, 6> until{};
+
+    /// The widest of `nbits` and the earlier input in reach at `pos`.
+    [[nodiscard]] SizeType effective(uint64_t pos,
+                                     SizeType nbits) const noexcept;
+    /// Input of `nbits` stays in reach until `end`.
+    void note(SizeType nbits, uint64_t end) noexcept;
+
+    void load(const BeamScalars& sc) noexcept;
+    void store(BeamScalars& sc) const noexcept;
+    /// Throws std::invalid_argument for a horizon beyond `reach` past `pos`.
+    static void validate(const BeamScalars& sc, uint64_t pos, uint64_t reach);
+};
 
 /// The load_history() size error, with a hint for headerless buffers.
 [[noreturn]] void throw_fdmt_history_size(SizeType expected, SizeType got);

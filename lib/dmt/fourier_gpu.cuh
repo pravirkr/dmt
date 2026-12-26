@@ -1,7 +1,8 @@
 #pragma once
 
 // Helpers shared by the Fourier-domain GPU engines (FDMTFFT, DDMTFFT):
-// grow-only device buffers, exact fixed-point phases and a few kernels.
+// grow-only device buffers (other GPU engines use them too), exact
+// fixed-point phases and a few kernels.
 //
 // Phases: a delay of `shift` samples in an N-point transform turns bin k by
 // shift * k / N turns. phase_fixed() stores (-shift / N mod 1) as a 0.64
@@ -15,6 +16,8 @@
 #include <cstdint>
 #include <span>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "dmt/common/types.hpp"
@@ -168,17 +171,9 @@ public:
         m_cap  = 0;
         reserve(n);
         if (!host.empty()) {
-            gpu_utils::check_gpu_call(cudaMemcpy(m_ptr, host.data(),
-                                                 host.size() * sizeof(T),
-                                                 cudaMemcpyHostToDevice),
-                                      "device upload failed");
-            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
-                                      "device upload sync failed");
-        } else if (zero && n > 0) {
-            gpu_utils::check_gpu_call(cudaMemset(m_ptr, 0, n * sizeof(T)),
-                                      "device memset failed");
-            gpu_utils::check_gpu_call(cudaStreamSynchronize(nullptr),
-                                      "device memset sync failed");
+            upload(host);
+        } else if (zero) {
+            reserve_zeroed(n);
         }
     }
     void detach() noexcept override {
@@ -226,6 +221,26 @@ private:
     bool m_zero{false};
 };
 
+/// buf.reserve(n) for a buffer that earlier work on @p fence may still use:
+/// a growth waits for that work and checks the free memory first (@p what
+/// names the engine and the buffer in the error).
+template <typename T>
+void reserve_synced(DevBuf<T>& buf,
+                    SizeType n,
+                    gpu_utils::DeviceWorkFence& fence,
+                    std::string_view what) {
+    if (n <= buf.capacity()) {
+        return;
+    }
+    if (planned::active_pending() == nullptr) {
+        fence.wait();
+        gpu_utils::check_free_memory(what, (n - buf.capacity()) * sizeof(T),
+                                     gpu_utils::device_memory_info(),
+                                     gpu_utils::kAdviceBudget);
+    }
+    buf.reserve(n);
+}
+
 /// -shift / n turns per bin modulo 1, in 0.64 fixed point (see file
 /// comment). Exact for the integer part of shift.
 inline unsigned long long phase_fixed(double shift, SizeType n) {
@@ -248,6 +263,11 @@ inline unsigned blocks_for(int64_t n, int block = kBlock) {
 inline unsigned grid_y(int64_t rows) {
     return static_cast<unsigned>(
         std::clamp<int64_t>(rows, 1, static_cast<int64_t>(kMaxGridY)));
+}
+
+/// Grid x extent for n elements: kernels stride by gridDim.x blocks.
+inline unsigned grid_x(SizeType n) {
+    return std::min(blocks_for(static_cast<int64_t>(n)), kMaxGridY);
 }
 
 __device__ __forceinline__ float2 cmul(float2 a, float2 b) {
@@ -440,6 +460,62 @@ __global__ inline void kernel_trim(const float* __restrict__ time,
     }
 }
 
+/// Sample s of input row `row`: float32 (NB = 32, row_len in floats) or
+/// packed at NB bits (row_len in bytes).
+template <int NB>
+__device__ __forceinline__ float read_sample(const void* __restrict__ src,
+                                             int64_t row,
+                                             int64_t row_len,
+                                             int64_t s) {
+    if constexpr (NB == 32) {
+        return static_cast<const float*>(src)[(row * row_len) + s];
+    } else {
+        const auto* r = static_cast<const uint8_t*>(src) + (row * row_len);
+        return static_cast<float>(bit_pack_utils::read_packed_sample<NB>(
+            r, static_cast<SizeType>(s)));
+    }
+}
+
+/// In-place circular-ring history update of one beam's channel rows: writes
+/// `count` = min(new samples, len) newest samples src[src_off .. src_off +
+/// count) into slots (write_start + i) % len of `hist`, less `bias` for a
+/// float ring. Samples >= n_valid and killed channels write zero.
+template <int NB, typename HistT>
+__global__ void kernel_update_history_ring(const void* __restrict__ src,
+                                           int64_t row_len,
+                                           const uint8_t* __restrict__ keep,
+                                           HistT* __restrict__ hist,
+                                           int64_t nrows,
+                                           int64_t len,
+                                           int64_t write_start,
+                                           int64_t src_off,
+                                           int64_t count,
+                                           int64_t n_valid,
+                                           float bias) {
+    const auto i =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    int64_t dst = write_start + i;
+    if (dst >= len) {
+        dst -= len;
+    }
+    const int64_t s = src_off + i;
+    for (int64_t row = blockIdx.y; row < nrows; row += gridDim.y) {
+        const bool killed = keep != nullptr && keep[row] == 0;
+        if (killed || s >= n_valid || src == nullptr) {
+            hist[(row * len) + dst] = HistT{0};
+        } else if constexpr (std::is_same_v<HistT, float>) {
+            hist[(row * len) + dst] =
+                read_sample<NB>(src, row, row_len, s) - bias;
+        } else {
+            hist[(row * len) + dst] =
+                static_cast<HistT>(read_sample<NB>(src, row, row_len, s));
+        }
+    }
+}
+
 /// Unwraps a circular ring history [nrows][ring_len] starting at `head` into
 /// chronological float32 order [nrows][ring_len], zeroing samples >= valid_len
 /// and killed channels (keep[row % nchans] == 0 when keep != nullptr).
@@ -491,23 +567,12 @@ inline void unpack_time_major(const uint8_t* packed,
     if (nsamps == 0 || nchans == 0 || nbeams == 0) {
         return;
     }
-    switch (nbits) {
-    case 1:
-        launch_unpack_time_major<1>(packed, out, nbeams, nchans, nsamps, s);
-        break;
-    case 2:
-        launch_unpack_time_major<2>(packed, out, nbeams, nchans, nsamps, s);
-        break;
-    case 4:
-        launch_unpack_time_major<4>(packed, out, nbeams, nchans, nsamps, s);
-        break;
-    case 8:
-        launch_unpack_time_major<8>(packed, out, nbeams, nchans, nsamps, s);
-        break;
-    default:
-        launch_unpack_time_major<16>(packed, out, nbeams, nchans, nsamps, s);
-        break;
-    }
+    bit_pack_utils::dispatch_nbits(nbits, [&]<unsigned NB>() {
+        if constexpr (NB != 32) {
+            launch_unpack_time_major<NB>(packed, out, nbeams, nchans, nsamps,
+                                         s);
+        }
+    });
 }
 
 } // namespace dmt::fourier_gpu

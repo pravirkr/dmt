@@ -11,11 +11,11 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <fmt/format.h>
-#include <thrust/device_vector.h>
 
 #include "dmt/common/types.hpp"
 
@@ -23,10 +23,12 @@
 #include "dmt/ddmt_history.hpp"
 #include "dmt/ddmt_kernel.cuh"
 #include "dmt/engines.hpp"
+#include "dmt/fourier_gpu.cuh"
 #include "dmt/gpu_compat.cuh"
 #include "dmt/gpu_utils.cuh"
 #include "dmt/host_staging.cuh"
 #include "dmt/logging.hpp"
+#include "dmt/planned_vector.hpp"
 #include "dmt/sdmt_kernel.cuh"
 
 namespace dmt::algorithms {
@@ -37,20 +39,25 @@ using ddmt_gpu::DDMTAcc;
 using ddmt_gpu::DDMTSegments;
 using ddmt_gpu::TileCfg;
 using ddmt_gpu::TileShape;
+using fourier_gpu::DevBuf;
 using gpu_host::PinnedBuffer;
 
 // Default input samples per host-path chunk; bounds pinned/device staging
 // for very large inputs and lets H2D copy / kernel / D2H copy of
-// consecutive chunks overlap. Same order of magnitude as dedisp's gulp.
+// consecutive chunks overlap.
 constexpr SizeType kDefaultGulpSamples = 65536;
 // Smallest automatic chunk when not constrained by max_memory_bytes.
 constexpr SizeType kMinAutoChunk = 16384;
 // Host slab cap (bytes) when streaming delay/offset tables to the GPU.
 constexpr SizeType kUploadSlabBytes = SizeType{4} << 20;
+// Preferred per-block shared memory (capped by the kernel's dynamic limit on
+// the device): fixed, so kernel choice and memory do not depend on per-SM
+// shared memory.
+constexpr SizeType kPreferredSmemBytes = SizeType{48} << 10;
 
 // Tiled-kernel configurations (see TileCfg). "Wide" tiles 64 DM trials per
 // block, "narrow" 16; both cover 256 output samples. Chosen once per engine
-// from the plan's delay spread and the device's shared memory (select_cfg).
+// from the plan's delay spread and the device's shared memory (select_kernel).
 using FloatWide    = TileCfg<32, 4, 4, 16, 8>;
 using FloatNarrow  = TileCfg<32, 4, 4, 4, 8>;
 using ByteWide     = TileCfg<32, 8, 2, 8, 16, 2>;
@@ -58,25 +65,13 @@ using ByteNarrow   = TileCfg<32, 4, 2, 4, 16>;
 using Word16Wide   = TileCfg<32, 4, 2, 16, 8>;
 using Word16Narrow = TileCfg<32, 4, 2, 4, 8>;
 
-template <unsigned NBITS, bool kWide> struct CfgFor;
-template <> struct CfgFor<32, true> {
-    using type = FloatWide;
-};
-template <> struct CfgFor<32, false> {
-    using type = FloatNarrow;
-};
-template <> struct CfgFor<16, true> {
-    using type = Word16Wide;
-};
-template <> struct CfgFor<16, false> {
-    using type = Word16Narrow;
-};
-template <unsigned NBITS> struct CfgFor<NBITS, true> {
-    using type = ByteWide;
-};
-template <unsigned NBITS> struct CfgFor<NBITS, false> {
-    using type = ByteNarrow;
-};
+template <unsigned NBITS, bool kWide>
+using CfgFor = std::conditional_t<
+    NBITS == 32,
+    std::conditional_t<kWide, FloatWide, FloatNarrow>,
+    std::conditional_t<NBITS == 16,
+                       std::conditional_t<kWide, Word16Wide, Word16Narrow>,
+                       std::conditional_t<kWide, ByteWide, ByteNarrow>>>;
 
 enum class KernelKind : uint8_t { kWide, kNarrow, kBitSlice, kDirect, kShared };
 
@@ -102,35 +97,6 @@ template <int I = 0, typename F> void with_sdmt_cfg(int i, F&& f) {
         }
         with_sdmt_cfg<I + 1>(i, std::forward<F>(f));
     }
-}
-
-/// Grow-only raw device byte buffer (exact reserve to avoid 2x over-alloc).
-class DeviceBytes {
-public:
-    void release() { thrust::device_vector<uint8_t>().swap(m_buf); }
-    void reserve(SizeType n) {
-        if (n > m_buf.capacity()) {
-            release();
-            m_buf.reserve(n);
-        }
-        if (n > m_buf.size()) {
-            m_buf.resize(n);
-        }
-    }
-    [[nodiscard]] uint8_t* data() noexcept {
-        return thrust::raw_pointer_cast(m_buf.data());
-    }
-    [[nodiscard]] const uint8_t* data() const noexcept {
-        return thrust::raw_pointer_cast(m_buf.data());
-    }
-    [[nodiscard]] SizeType bytes() const noexcept { return m_buf.capacity(); }
-
-private:
-    thrust::device_vector<uint8_t> m_buf;
-};
-
-cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
 }
 
 using bit_pack_utils::is_packed_width;
@@ -168,9 +134,8 @@ public:
           m_nbeams(cfg.nbeams),
           m_max_memory_bytes(cfg.max_memory_bytes),
           m_shared_sums(shared_sums),
-          m_force_shared_sums(cfg.force_shared_sums),
-          m_estimate_only(cfg.defer_allocation) {
-        init();
+          m_force_shared_sums(cfg.force_shared_sums) {
+        init(cfg.defer_allocation);
     }
 
     ~DDMTCudaEngine() override { destroy_streams(); }
@@ -189,7 +154,7 @@ public:
 
     void reset_history() noexcept override {
         m_history_len = 0;
-        if (m_estimate_only || m_hist_bytes_per_buf == 0) {
+        if (m_hist_bytes_per_buf == 0) {
             return;
         }
         const gpu_utils::ScopedDevice dev(m_device_id,
@@ -219,7 +184,7 @@ public:
     }
 
     [[nodiscard]] DDMTMemoryUsage memory_usage() const noexcept override {
-        return m_estimate_only ? m_planned : held();
+        return held();
     }
 
     [[nodiscard]] std::string selected_path() const override {
@@ -254,21 +219,13 @@ public:
                 e.device_time_major_staging = tm_scratch_bytes(nsamps);
             }
         });
-        if (const auto h = held(); h.total() + h.pinned != 0) {
-            throw std::logic_error(fmt::format(
-                "{} (" DMT_GPU_NAME "): an estimate-only engine allocated "
-                "memory",
-                name()));
-        }
         return e;
     }
 
     // ---- History snapshots -----------------------------------------------
 
     template <typename T> void save_history_host_impl(std::span<T> out) const {
-        constexpr SizeType kHdr = std::is_same_v<T, float>
-                                      ? detail::kDDMTHistHeaderFloats
-                                      : detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = detail::kDDMTHistHeader<T>;
         check_size(out.size(), history_state_size(), "save_history");
         detail::write_ddmt_history_header(out.first(kHdr), m_hist_hash,
                                           m_history_len, m_hist_row_bytes);
@@ -287,9 +244,7 @@ public:
         gpu_utils::check_gpu_call(cudaStreamSynchronize(m_dtoh_stream));
     }
     template <typename T> void load_history_host_impl(std::span<const T> in) {
-        constexpr SizeType kHdr = std::is_same_v<T, float>
-                                      ? detail::kDDMTHistHeaderFloats
-                                      : detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = detail::kDDMTHistHeader<T>;
         check_size(in.size(), history_state_size(), "load_history");
         const SizeType loaded_len = detail::check_ddmt_history_header(
             in.first(kHdr), m_hist_hash, m_max_delay, m_hist_row_bytes, name());
@@ -301,9 +256,7 @@ public:
     }
     template <typename T>
     void save_history_device_impl(DeviceSpan<T> d_out, Stream stream) const {
-        constexpr SizeType kHdr = std::is_same_v<T, float>
-                                      ? detail::kDDMTHistHeaderFloats
-                                      : detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = detail::kDDMTHistHeader<T>;
         check_size(d_out.size(), history_state_size(), "save_history");
         std::array<T, kHdr> hdr{};
         detail::write_ddmt_history_header(hdr, m_hist_hash, m_history_len,
@@ -327,9 +280,7 @@ public:
     }
     template <typename T>
     void load_history_device_impl(DeviceSpan<const T> d_in, Stream stream) {
-        constexpr SizeType kHdr = std::is_same_v<T, float>
-                                      ? detail::kDDMTHistHeaderFloats
-                                      : detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = detail::kDDMTHistHeader<T>;
         check_size(d_in.size(), history_state_size(), "load_history");
         const auto s = to_cuda(stream);
         const gpu_utils::ScopedDevice dev(m_device_id);
@@ -450,17 +401,9 @@ public:
             // and reallocating it from the host.
             gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
             if (m_max_memory_bytes > 0) {
-                SizeType host_dev = 0;
-                for (int i = 0; i < 2; ++i) {
-                    host_dev += m_d_in[i].bytes() + m_d_out[i].bytes() +
-                                m_d_cm[i].bytes();
-                }
-                if (fixed + need + host_dev > m_max_memory_bytes) {
-                    for (int i = 0; i < 2; ++i) {
-                        m_d_in[i].release();
-                        m_d_out[i].release();
-                        m_d_cm[i].release();
-                    }
+                const SizeType host = held().staging - m_tm_scratch.bytes();
+                if (fixed + need + host > m_max_memory_bytes) {
+                    release_host_staging();
                 }
             }
             m_tm_scratch.release();
@@ -623,40 +566,14 @@ public:
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
-                           Stream s_in) override {
-        const SizeType bytes = beam_state_bytes();
-        const auto s         = static_cast<cudaStream_t>(s_in.native);
-        if (bytes > 0) {
-            const gpu_utils::ScopedDevice dev(m_device_id);
-            if (m_hist_ready != nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaStreamWaitEvent(s, m_hist_ready, 0));
-            }
-            gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                m_hist.data(), src, bytes, cudaMemcpyDeviceToDevice, s));
-            if (m_hist_ready != nullptr) {
-                gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
-            }
-        }
+                           Stream s) override {
+        copy_beam_history(m_hist.data(), src, s);
         m_history_len = static_cast<SizeType>(sc.words[0]);
     }
     void export_beam_state(void* dst,
                            detail::BeamScalars& sc,
-                           Stream s_in) const override {
-        const SizeType bytes = beam_state_bytes();
-        const auto s         = static_cast<cudaStream_t>(s_in.native);
-        if (bytes > 0) {
-            const gpu_utils::ScopedDevice dev(m_device_id);
-            if (m_hist_ready != nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaStreamWaitEvent(s, m_hist_ready, 0));
-            }
-            gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                dst, m_hist.data(), bytes, cudaMemcpyDeviceToDevice, s));
-            if (m_hist_ready != nullptr) {
-                gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
-            }
-        }
+                           Stream s) const override {
+        copy_beam_history(dst, m_hist.data(), s);
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_history_len);
     }
@@ -681,54 +598,55 @@ private:
     SizeType m_max_memory_bytes{kDDMTDefaultMaxMemory};
     bool m_shared_sums;       // SDMT: use the shared-sum kernel when it pays
     bool m_force_shared_sums; // SDMT: use shared-sum kernel whenever it fits
-    // Estimate-only: plan tables and history are sized into m_planned,
-    // never uploaded.
-    bool m_estimate_only;
     /// The chosen kernel's shared-memory opt-in (run by init() outside
     /// estimates).
     std::function<void()> m_kernel_setup;
-    DDMTMemoryUsage m_planned{};
     SizeType m_max_delay{0};
     SizeType m_ndm{0};
     SizeType m_gulp{kDefaultGulpSamples};
     bool m_gulp_is_default{true};
     uint64_t m_hist_hash{0};
 
-    // DM sort order (empty on device when dm_arr is already sorted).
+    // The history and plan tables sized but not (yet) allocated: during
+    // init(), and for good in estimate-only engines. Declared before every
+    // device buffer, which deregisters from it.
+    planned::PendingList m_deferred;
+
+    // DM sort order (null on the device when dm_arr is already sorted).
     std::vector<SizeType> m_order;
     bool m_is_sorted{true};
-    thrust::device_vector<int> m_order_d;
+    DevBuf<int> m_order_d;
 
     // Plan tables on the device.
-    thrust::device_vector<int> m_delay_d;  // (ndm, nchans), direct kernel
-    thrust::device_vector<int> m_active_d; // active (unmasked) channels
+    DevBuf<int> m_delay_d;  // (ndm, nchans), direct kernel
+    DevBuf<int> m_active_d; // active (unmasked) channels
     int m_nact{0};
     KernelKind m_kind{KernelKind::kDirect};
     int m_spread{0};
     int m_tiled_tdm{0};
     int m_tiled_ch{0};
-    thrust::device_vector<int16_t> m_offs_d; // [tile][active][TDM]
-    thrust::device_vector<int> m_base_d;     // [tile][active]
+    DevBuf<int16_t> m_offs_d; // [tile][active][TDM]
+    DevBuf<int> m_base_d;     // [tile][active]
     // SDMT programs (sdmt_gpu_plan.hpp).
     int m_sdmt_cfg{0};
     int m_sdmt_max_nodes{0};
     SizeType m_sdmt_smem{0};
-    thrust::device_vector<int> m_sdmt_tile_sub_d;
-    thrust::device_vector<sdmt_gpu::SubProg> m_sdmt_subs_d;
-    thrust::device_vector<sdmt_gpu::Window> m_sdmt_wins_d;
-    thrust::device_vector<sdmt_gpu::Node> m_sdmt_nodes_d;
-    thrust::device_vector<int> m_sdmt_trials_d;
+    DevBuf<int> m_sdmt_tile_sub_d;
+    DevBuf<sdmt_gpu::SubProg> m_sdmt_subs_d;
+    DevBuf<sdmt_gpu::Window> m_sdmt_wins_d;
+    DevBuf<sdmt_gpu::Node> m_sdmt_nodes_d;
+    DevBuf<int> m_sdmt_trials_d;
 
     // Retained history: single linear buffer (m_history_len samples per row,
     // row stride m_hist_row_bytes), updated in-place. m_hist_ready marks the
     // latest update.
-    DeviceBytes m_hist;
+    DevBuf<uint8_t> m_hist;
     SizeType m_hist_bytes_per_buf{0};
     SizeType m_hist_row_bytes{0};
     SizeType m_history_len{0};
     cudaEvent_t m_hist_ready{nullptr};
 
-    DeviceBytes m_tm_scratch;
+    DevBuf<uint8_t> m_tm_scratch;
 
     // Host-path pipeline (double-buffered slabs of up to 64 MiB, at least 1
     // beam, outside max_memory_bytes).
@@ -740,30 +658,21 @@ private:
     cudaEvent_t m_dtoh_done[2] = {nullptr, nullptr};
     PinnedBuffer<uint8_t> m_h_in[2];
     PinnedBuffer<uint8_t> m_h_out[2];
-    DeviceBytes m_d_in[2];
-    DeviceBytes m_d_cm[2]; // channel-major staging for time-major input
-    DeviceBytes m_d_out[2];
+    DevBuf<uint8_t> m_d_in[2];
+    DevBuf<uint8_t> m_d_cm[2]; // channel-major staging for time-major input
+    DevBuf<uint8_t> m_d_out[2];
 
-    [[nodiscard]] const int* order_d_ptr() const noexcept {
-        return m_order_d.empty() ? nullptr
-                                 : thrust::raw_pointer_cast(m_order_d.data());
-    }
-
-    // Memory the device buffers hold now.
+    // Memory the device buffers hold now (estimate-only engines: would hold).
     [[nodiscard]] DDMTMemoryUsage held() const noexcept {
-        DDMTMemoryUsage u{
-            .plan =
-                (m_delay_d.capacity() + m_active_d.capacity() +
-                 m_base_d.capacity() + m_order_d.capacity() +
-                 m_sdmt_tile_sub_d.capacity() + m_sdmt_trials_d.capacity()) *
-                    sizeof(int) +
-                (m_offs_d.capacity() * sizeof(int16_t)) +
-                (m_sdmt_subs_d.capacity() * sizeof(sdmt_gpu::SubProg)) +
-                (m_sdmt_wins_d.capacity() * sizeof(sdmt_gpu::Window)) +
-                (m_sdmt_nodes_d.capacity() * sizeof(sdmt_gpu::Node)),
-            .history = m_hist.bytes(),
-            .staging = m_tm_scratch.bytes(),
-            .pinned  = 0};
+        DDMTMemoryUsage u{.plan =
+                              m_order_d.bytes() + m_delay_d.bytes() +
+                              m_active_d.bytes() + m_offs_d.bytes() +
+                              m_base_d.bytes() + m_sdmt_tile_sub_d.bytes() +
+                              m_sdmt_subs_d.bytes() + m_sdmt_wins_d.bytes() +
+                              m_sdmt_nodes_d.bytes() + m_sdmt_trials_d.bytes(),
+                          .history = m_hist.bytes(),
+                          .staging = m_tm_scratch.bytes(),
+                          .pinned  = 0};
         for (int i = 0; i < 2; ++i) {
             u.staging +=
                 m_d_in[i].bytes() + m_d_cm[i].bytes() + m_d_out[i].bytes();
@@ -838,7 +747,7 @@ private:
                 std::clamp<SizeType>((nsamps + 2) / 3, kMinAutoChunk, m_gulp);
         }
         const SizeType desired = std::max<SizeType>(8, (gulp + 7) / 8 * 8);
-        const auto base_u      = m_estimate_only ? m_planned : held();
+        const auto base_u      = held();
         const auto fixed       = base_u.plan + base_u.history;
         const auto staging     = [&](const HostCaps& hc) {
             return 2 * (hc.in + hc.out + hc.cm);
@@ -890,6 +799,26 @@ private:
             }
         }
         return with_slab(host_caps_for<NBITS>(nsamps, lo * 8, 1, samp_bytes));
+    }
+
+    void release_host_staging() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            m_d_in[i].release();
+            m_d_out[i].release();
+            m_d_cm[i].release();
+        }
+    }
+    // Device bytes the host-path staging grows by to hold `caps`.
+    [[nodiscard]] SizeType staging_growth(const HostCaps& caps) const noexcept {
+        const auto grow = [](const DevBuf<uint8_t>& buf, SizeType n) {
+            return n > buf.bytes() ? n - buf.bytes() : SizeType{0};
+        };
+        SizeType total = 0;
+        for (int i = 0; i < 2; ++i) {
+            total += grow(m_d_in[i], caps.in) + grow(m_d_out[i], caps.out) +
+                     grow(m_d_cm[i], caps.cm);
+        }
+        return total;
     }
 
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
@@ -960,9 +889,24 @@ private:
         m_history_len = loaded_len;
     }
 
+    // One beam state <-> the history (nbeams == 1), after the engine's earlier
+    // work.
+    void copy_beam_history(void* dst, const void* src, Stream stream) const {
+        const SizeType bytes = beam_state_bytes();
+        if (bytes == 0) {
+            return;
+        }
+        const auto s = to_cuda(stream);
+        const gpu_utils::ScopedDevice dev(m_device_id);
+        gpu_utils::check_gpu_call(cudaStreamWaitEvent(s, m_hist_ready, 0));
+        gpu_utils::check_gpu_call(
+            cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s));
+        gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, s));
+    }
+
     // ---- Setup -------------------------------------------------------------
 
-    void init() {
+    void init(bool estimate_only) {
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto& pc    = m_plan.get_container();
         m_ndm             = pc.dm_arr.size();
@@ -972,7 +916,6 @@ private:
         m_hist_row_bytes  = detail::ddmt_history_row_bytes(m_max_delay, nbits);
         m_hist_hash       = detail::ddmt_history_hash(m_plan, m_nbeams);
         m_hist_bytes_per_buf = m_nbeams * nchans * m_hist_row_bytes;
-        m_planned.history    = m_hist_bytes_per_buf;
 
         // Stable DM sort so unsorted DM grids still tile & share on GPU.
         m_order.resize(m_ndm);
@@ -982,13 +925,7 @@ private:
         std::ranges::stable_sort(m_order, [&](SizeType a, SizeType b) {
             return pc.dm_arr[a] < pc.dm_arr[b];
         });
-        m_is_sorted = true;
-        for (SizeType i = 0; i < m_ndm; ++i) {
-            if (m_order[i] != i) {
-                m_is_sorted = false;
-                break;
-            }
-        }
+        m_is_sorted = std::ranges::is_sorted(m_order);
 
         std::vector<int> active;
         active.reserve(nchans);
@@ -999,8 +936,6 @@ private:
         }
         m_nact = static_cast<int>(active.size());
 
-        // Plan kernel & compute exact device plan bytes BEFORE allocating GPU
-        // memory.
         std::optional<sdmt_gpu::Plan> sdmt_plan;
         dispatch_nbits(nbits, tag(), [&]<unsigned NBITS>() {
             if (m_shared_sums) {
@@ -1011,37 +946,34 @@ private:
             }
         });
 
-        // Compute exact planned device bytes.
-        m_planned.plan = 0;
-        if (m_kind == KernelKind::kShared) {
-            const auto& sp = *sdmt_plan;
-            m_planned.plan =
-                (sp.tile_sub.size() + sp.trials.size()) * sizeof(int) +
-                (sp.subs.size() * sizeof(sdmt_gpu::SubProg)) +
-                (sp.wins.size() * sizeof(sdmt_gpu::Window)) +
-                (sp.nodes.size() * sizeof(sdmt_gpu::Node));
-            if (!m_is_sorted) {
-                m_planned.plan += m_ndm * sizeof(int);
-            }
-        } else {
-            m_planned.plan += active.size() * sizeof(int);
-            if (m_kind == KernelKind::kDirect) {
-                m_planned.plan += m_ndm * nchans * sizeof(int);
+        // Size every buffer; they are allocated only after the checks below.
+        {
+            const planned::DeferScope defer(&m_deferred);
+            m_hist.reserve_zeroed(m_hist_bytes_per_buf);
+            if (m_kind == KernelKind::kShared) {
+                m_sdmt_tile_sub_d.upload(sdmt_plan->tile_sub);
+                m_sdmt_subs_d.upload(sdmt_plan->subs);
+                m_sdmt_wins_d.upload(sdmt_plan->wins);
+                m_sdmt_nodes_d.upload(sdmt_plan->nodes);
+                m_sdmt_trials_d.upload(sdmt_plan->trials);
             } else {
-                const auto ntile =
-                    (m_ndm + static_cast<SizeType>(m_tiled_tdm) - 1) /
-                    static_cast<SizeType>(m_tiled_tdm);
-                const auto base_n = ntile * active.size();
-                m_planned.plan += (base_n * sizeof(int)) +
-                                  (base_n * static_cast<SizeType>(m_tiled_tdm) *
-                                   sizeof(int16_t));
-                if (!m_is_sorted) {
-                    m_planned.plan += m_ndm * sizeof(int);
+                m_active_d.upload(active);
+                if (m_kind == KernelKind::kDirect) {
+                    m_delay_d.reserve(m_ndm * nchans);
+                } else {
+                    const auto td     = static_cast<SizeType>(m_tiled_tdm);
+                    const auto base_n = ((m_ndm + td - 1) / td) * active.size();
+                    m_base_d.reserve(base_n);
+                    m_offs_d.reserve(base_n * td);
                 }
             }
+            if (!m_is_sorted && m_kind != KernelKind::kDirect) {
+                m_order_d.upload(
+                    std::vector<int>(m_order.begin(), m_order.end()));
+            }
         }
-
-        const SizeType fixed = m_planned.plan + m_planned.history;
+        const auto sized     = held();
+        const SizeType fixed = sized.plan + sized.history;
         if (m_max_memory_bytes > 0 && fixed > m_max_memory_bytes) {
             throw MemoryBudgetError(
                 fmt::format("{} (" DMT_GPU_NAME
@@ -1049,14 +981,14 @@ private:
                             "{:.2f} MiB + history {:.2f} MiB), exceeding "
                             "max_memory_bytes ({:.2f} MiB)",
                             name(), static_cast<double>(fixed) / 1048576.0,
-                            static_cast<double>(m_planned.plan) / 1048576.0,
-                            static_cast<double>(m_planned.history) / 1048576.0,
+                            static_cast<double>(sized.plan) / 1048576.0,
+                            static_cast<double>(sized.history) / 1048576.0,
                             static_cast<double>(m_max_memory_bytes) /
                                 1048576.0),
                 fixed, m_max_memory_bytes);
         }
 
-        if (m_estimate_only) {
+        if (estimate_only) {
             return; // estimates allocate no device memory, streams, or events
         }
 
@@ -1066,35 +998,13 @@ private:
                                      gpu_utils::kAdviceBudget);
 
         try {
-            m_hist.reserve(m_hist_bytes_per_buf);
-            if (m_hist_bytes_per_buf > 0) {
-                gpu_utils::check_gpu_call(
-                    cudaMemset(m_hist.data(), 0, m_hist_bytes_per_buf),
-                    fmt::format("{}: history memset failed", name()));
+            m_deferred.materialize();
+            // The large tables are streamed in slabs.
+            if (m_kind == KernelKind::kDirect) {
+                upload_direct_delays();
+            } else if (m_kind != KernelKind::kShared) {
+                upload_tile_tables(active);
             }
-            if (m_kind == KernelKind::kShared) {
-                const auto& sp = *sdmt_plan;
-                upload_exact(m_sdmt_tile_sub_d, sp.tile_sub);
-                upload_exact(m_sdmt_subs_d, sp.subs);
-                upload_exact(m_sdmt_wins_d, sp.wins);
-                upload_exact(m_sdmt_nodes_d, sp.nodes);
-                upload_exact(m_sdmt_trials_d, sp.trials);
-                if (!m_is_sorted) {
-                    upload_order();
-                }
-            } else {
-                upload_exact(m_active_d, active);
-                if (m_kind == KernelKind::kDirect) {
-                    upload_direct_delays();
-                } else {
-                    upload_tile_tables(active, m_tiled_tdm);
-                    if (!m_is_sorted) {
-                        upload_order();
-                    }
-                }
-            }
-        } catch (const gpu_utils::DeviceAllocationError&) {
-            throw;
         } catch (const std::exception& e) {
             throw gpu_utils::allocation_failure(tag(), fixed, mem_before, e,
                                                 gpu_utils::kAdviceBudget);
@@ -1122,35 +1032,18 @@ private:
         gpu_utils::check_gpu_call(cudaEventRecord(m_hist_ready, m_exec_stream));
     }
 
-    template <typename T>
-    static void upload_exact(thrust::device_vector<T>& d,
-                             const std::vector<T>& h) {
-        d.reserve(h.size());
-        d.assign(h.begin(), h.end());
-    }
-
-    void upload_order() {
-        std::vector<int> h_ord(m_ndm);
-        for (SizeType i = 0; i < m_ndm; ++i) {
-            h_ord[i] = static_cast<int>(m_order[i]);
-        }
-        upload_exact(m_order_d, h_ord);
-    }
-
-    /// Streams the full (ndm x nchans) int32 delay table to device in bounded
-    /// <=4 MiB host slabs (no giant host vector).
+    /// Streams the full (ndm x nchans) int32 delay table to m_delay_d in
+    /// bounded <=4 MiB host slabs (no giant host vector).
     void upload_direct_delays() {
         const auto nchans = m_plan.get_nchans();
         const auto total  = m_ndm * nchans;
-        m_delay_d.reserve(total);
-        m_delay_d.resize(total);
         if (total == 0) {
             return;
         }
         const SizeType slab_dms = std::max<SizeType>(
             1, kUploadSlabBytes / (nchans * sizeof(int32_t)));
         std::vector<int32_t> slab(std::min(slab_dms, m_ndm) * nchans);
-        auto* dst = thrust::raw_pointer_cast(m_delay_d.data());
+        auto* dst = m_delay_d.data();
         for (SizeType d0 = 0; d0 < m_ndm; d0 += slab_dms) {
             const SizeType nd = std::min(slab_dms, m_ndm - d0);
             m_plan.fill_delays(d0, nd, 0, nchans,
@@ -1163,21 +1056,12 @@ private:
         }
     }
 
-    /// Builds and streams tiled base/offs tables to device in bounded <=4 MiB
-    /// host slabs (sorted DM order).
-    void upload_tile_tables(const std::vector<int>& active, int tdm) {
-        const auto nact   = active.size();
-        const auto td     = static_cast<SizeType>(tdm);
-        const auto ntile  = (m_ndm + td - 1) / td;
-        const auto base_n = ntile * nact;
-        const auto offs_n = base_n * td;
-        m_base_d.reserve(base_n);
-        m_base_d.resize(base_n);
-        m_offs_d.reserve(offs_n);
-        m_offs_d.resize(offs_n);
-        if (base_n == 0) {
-            return;
-        }
+    /// Builds and streams the tiled tables to m_base_d and m_offs_d in bounded
+    /// <=4 MiB host slabs (sorted DM order).
+    void upload_tile_tables(const std::vector<int>& active) {
+        const auto nact           = active.size();
+        const auto td             = static_cast<SizeType>(m_tiled_tdm);
+        const auto ntile          = (m_ndm + td - 1) / td;
         const SizeType tile_bytes = (nact * sizeof(int)) +
                                     (nact * td * sizeof(int16_t)) +
                                     (td * nact * sizeof(int32_t));
@@ -1188,8 +1072,8 @@ private:
         std::vector<SizeType> tile_dms(td);
         std::vector<int32_t> tile_dly(td * nact);
 
-        auto* base_dst = thrust::raw_pointer_cast(m_base_d.data());
-        auto* offs_dst = thrust::raw_pointer_cast(m_offs_d.data());
+        auto* base_dst = m_base_d.data();
+        auto* offs_dst = m_offs_d.data();
         for (SizeType t0 = 0; t0 < ntile; t0 += slab_tiles) {
             const SizeType nt = std::min(slab_tiles, ntile - t0);
             for (SizeType ti = 0; ti < nt; ++ti) {
@@ -1273,6 +1157,36 @@ private:
         return spread;
     }
 
+    /// Chooses `kernel` with the largest channel chunk (max_ch, halved down to
+    /// min_ch) whose shared memory fits `budget`; false if none does.
+    template <class Shape, typename Kernel>
+    bool fit_tiles(const std::vector<int>& active,
+                   Kernel kernel,
+                   KernelKind kind,
+                   int max_ch,
+                   int min_ch,
+                   SizeType budget,
+                   const char* setup_error) {
+        const int spread = tile_spread(active, Shape::kTDM);
+        if (spread >= 32768) { // the tables hold int16 offsets
+            return false;
+        }
+        for (int ch = max_ch; ch >= min_ch; ch /= 2) {
+            const auto bytes = Shape::smem_bytes(spread, ch);
+            if (bytes <= budget) {
+                m_spread       = spread;
+                m_tiled_tdm    = Shape::kTDM;
+                m_tiled_ch     = ch;
+                m_kind         = kind;
+                m_kernel_setup = [kernel, bytes, setup_error] {
+                    gpu_utils::raise_dynamic_smem(kernel, bytes, setup_error);
+                };
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Picks the tiled kernel for this plan. Tries the preferred 48 KiB
     /// per-block shared-memory budget first, shrinking the channel chunk down
     /// to 1, then the device's per-block limit, then the direct kernel.
@@ -1285,10 +1199,6 @@ private:
         if (m_ndm == 0 || active.empty()) {
             return;
         }
-        // Fixed preferred per-block shared-memory budget (capped by the
-        // device's per-block dynamic limit) so kernel choice and memory do not
-        // depend on per-SM shared memory.
-        constexpr SizeType kPreferredSmemBytes = SizeType{48} << 10;
 
         if constexpr (NBITS == 1 || NBITS == 2) {
             constexpr std::uint64_t kMaxSample = (1ULL << NBITS) - 1ULL;
@@ -1299,60 +1209,30 @@ private:
                 const auto kernel  = ddmt_gpu::ddmt_bitslice_kernel<NBITS>;
                 const auto per_blk = gpu_utils::dynamic_smem_limit(
                     kernel, m_device_id, "DDMT: shared memory limit");
-                const auto budget = std::min(per_blk, kPreferredSmemBytes);
-                const int spread  = tile_spread(active, Shape::kTDM);
-                if (spread < 32768) {
-                    for (int ch = Shape::kMaxChunk; ch >= 16; ch /= 2) {
-                        const auto bytes = Shape::smem_bytes(spread, ch);
-                        if (bytes <= budget) {
-                            m_spread       = spread;
-                            m_tiled_tdm    = Shape::kTDM;
-                            m_tiled_ch     = ch;
-                            m_kind         = KernelKind::kBitSlice;
-                            m_kernel_setup = [kernel, bytes] {
-                                gpu_utils::raise_dynamic_smem(
-                                    kernel, bytes,
-                                    "DDMT: setting bitslice kernel shared "
-                                    "memory failed");
-                            };
-                            return;
-                        }
-                    }
+                if (fit_tiles<Shape>(active, kernel, KernelKind::kBitSlice,
+                                     Shape::kMaxChunk, /*min_ch=*/16,
+                                     std::min(per_blk, kPreferredSmemBytes),
+                                     "DDMT: setting bitslice kernel shared "
+                                     "memory failed")) {
+                    return;
                 }
             }
         }
 
-        auto try_cfg = [&]<bool kWide>(bool two_blocks) {
-            using Cfg          = typename CfgFor<NBITS, kWide>::type;
-            using Shape        = TileShape<NBITS, Cfg>;
+        const auto try_cfg = [&]<bool kWide>(bool two_blocks) {
+            using Cfg   = CfgFor<NBITS, kWide>;
+            using Shape = TileShape<NBITS, Cfg>;
+            if (kWide && m_ndm <= static_cast<SizeType>(Shape::kTDM / 2)) {
+                return false;
+            }
             const auto kernel  = ddmt_gpu::ddmt_tiled_kernel<NBITS, Cfg>;
             const auto per_blk = gpu_utils::dynamic_smem_limit(
                 kernel, m_device_id, "DDMT: shared memory limit");
-            const auto budget =
-                two_blocks ? std::min(per_blk, kPreferredSmemBytes) : per_blk;
-            if (!kWide || m_ndm > static_cast<SizeType>(Shape::kTDM / 2)) {
-                const int spread = tile_spread(active, Shape::kTDM);
-                if (spread < 32768) {
-                    for (int ch = Cfg::kChunk; ch >= 1; ch /= 2) {
-                        const auto bytes = Shape::smem_bytes(spread, ch);
-                        if (bytes <= budget) {
-                            m_spread    = spread;
-                            m_tiled_tdm = Shape::kTDM;
-                            m_tiled_ch  = ch;
-                            m_kind =
-                                kWide ? KernelKind::kWide : KernelKind::kNarrow;
-                            m_kernel_setup = [kernel, bytes] {
-                                gpu_utils::raise_dynamic_smem(
-                                    kernel, bytes,
-                                    "DDMT: setting tiled kernel shared memory "
-                                    "failed");
-                            };
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
+            return fit_tiles<Shape>(
+                active, kernel, kWide ? KernelKind::kWide : KernelKind::kNarrow,
+                Cfg::kChunk, /*min_ch=*/1,
+                two_blocks ? std::min(per_blk, kPreferredSmemBytes) : per_blk,
+                "DDMT: setting tiled kernel shared memory failed");
         };
         if (try_cfg.template operator()<true>(/*two_blocks=*/true)) {
             return;
@@ -1372,12 +1252,8 @@ private:
         if (m_ndm == 0 || active.empty()) {
             return std::nullopt;
         }
-        using E                                = sdmt_gpu::Elem<NBITS>;
-        constexpr int W                        = sdmt_gpu::kArenaW<NBITS>;
-        constexpr SizeType kPreferredSmemBytes = SizeType{48} << 10;
-        const auto per_blk = gpu_utils::max_shared_mem_per_block(
-            m_device_id, "SDMT: shared memory limit");
-        const auto budget = std::min(per_blk, kPreferredSmemBytes);
+        using E         = sdmt_gpu::Elem<NBITS>;
+        constexpr int W = sdmt_gpu::kArenaW<NBITS>;
 
         // Single-pass preference: build TDM=128 first when ndm > 64; only try
         // TDM=64 if TDM=128 does not fit or splits subbands heavily.
@@ -1396,6 +1272,11 @@ private:
                         m_ndm <= static_cast<SizeType>(Cfg::kTDM / 2)) {
                         return;
                     }
+                    const auto per_blk = gpu_utils::dynamic_smem_limit(
+                        sdmt_gpu::sdmt_kernel<NBITS, Cfg::kTY, Cfg::kDPT,
+                                              Cfg::kSPW>,
+                        m_device_id, "SDMT: shared memory limit");
+                    const auto budget = std::min(per_blk, kPreferredSmemBytes);
                     const auto table =
                         sdmt_gpu::trial_table_bytes(Cfg::kTDM) +
                         sdmt_gpu::node_table_bytes(sdmt_gpu::kMaxNodes);
@@ -1477,110 +1358,96 @@ private:
         return best;
     }
 
+    // ---- Kernels -----------------------------------------------------------
+
+    /// Grid (time tiles of bt samples, DM tiles of tdm trials, beams), checked
+    /// against the device limits. The kernels loop over DM tiles past 65535.
+    [[nodiscard]] dim3 launch_grid(SizeType n_out,
+                                   SizeType nbeams_run,
+                                   SizeType bt,
+                                   SizeType tdm,
+                                   dim3 block) const {
+        const dim3 grid(static_cast<unsigned>((n_out + bt - 1) / bt),
+                        static_cast<unsigned>(
+                            std::min<SizeType>((m_ndm + tdm - 1) / tdm, 65535)),
+                        static_cast<unsigned>(nbeams_run));
+        gpu_utils::check_kernel_launch_params(grid, block);
+        return grid;
+    }
+
     template <unsigned NBITS, class Cfg>
     void launch_shared(const DDMTSegments& seg,
                        SizeType n_out,
                        SizeType nbeams_run,
                        DDMTAcc<NBITS>* d_out,
-                       SizeType out_dm_stride,
-                       SizeType out_beam_stride,
                        cudaStream_t stream) const {
         const dim3 block(32, Cfg::kTY);
-        const auto ntiles = (m_ndm + Cfg::kTDM - 1) / Cfg::kTDM;
-        const dim3 grid(
-            static_cast<unsigned>((n_out + Cfg::kBT - 1) / Cfg::kBT),
-            static_cast<unsigned>(std::min<SizeType>(ntiles, 65535)),
-            static_cast<unsigned>(nbeams_run));
-        gpu_utils::check_kernel_launch_params(grid, block);
+        const dim3 grid =
+            launch_grid(n_out, nbeams_run, Cfg::kBT, Cfg::kTDM, block);
         sdmt_gpu::sdmt_kernel<NBITS, Cfg::kTY, Cfg::kDPT, Cfg::kSPW>
             <<<grid, block, m_sdmt_smem, stream>>>(
-                seg, d_out, out_dm_stride, out_beam_stride,
-                thrust::raw_pointer_cast(m_sdmt_subs_d.data()),
-                thrust::raw_pointer_cast(m_sdmt_wins_d.data()),
-                thrust::raw_pointer_cast(m_sdmt_nodes_d.data()),
-                thrust::raw_pointer_cast(m_sdmt_trials_d.data()),
-                thrust::raw_pointer_cast(m_sdmt_tile_sub_d.data()),
-                order_d_ptr(), m_sdmt_max_nodes,
+                seg, d_out, n_out, m_ndm * n_out, m_sdmt_subs_d.data(),
+                m_sdmt_wins_d.data(), m_sdmt_nodes_d.data(),
+                m_sdmt_trials_d.data(), m_sdmt_tile_sub_d.data(),
+                m_order_d.data(), m_sdmt_max_nodes,
                 static_cast<int>(m_plan.get_nchans()), static_cast<int>(m_ndm),
                 static_cast<int>(n_out));
         gpu_utils::check_last_gpu_error("sdmt_kernel launch failed");
     }
-
-    // ---- Kernels -----------------------------------------------------------
 
     template <unsigned NBITS, class Cfg>
     void launch_tiled(const DDMTSegments& seg,
                       SizeType n_out,
                       SizeType nbeams_run,
                       DDMTAcc<NBITS>* d_out,
-                      SizeType out_dm_stride,
-                      SizeType out_beam_stride,
                       cudaStream_t stream) const {
         using Shape = TileShape<NBITS, Cfg>;
         const dim3 block(Cfg::kTX, Cfg::kTY);
-        const auto ntiles = (m_ndm + Shape::kTDM - 1) / Shape::kTDM;
-        const dim3 grid(
-            static_cast<unsigned>((n_out + Shape::kBT - 1) / Shape::kBT),
-            static_cast<unsigned>(std::min<SizeType>(ntiles, 65535)),
-            static_cast<unsigned>(nbeams_run));
-        gpu_utils::check_kernel_launch_params(grid, block);
+        const dim3 grid =
+            launch_grid(n_out, nbeams_run, Shape::kBT, Shape::kTDM, block);
         ddmt_gpu::ddmt_tiled_kernel<NBITS, Cfg>
             <<<grid, block, Shape::smem_bytes(m_spread, m_tiled_ch), stream>>>(
-                seg, d_out, out_dm_stride, out_beam_stride,
-                thrust::raw_pointer_cast(m_offs_d.data()),
-                thrust::raw_pointer_cast(m_base_d.data()),
-                thrust::raw_pointer_cast(m_active_d.data()), order_d_ptr(),
-                m_nact, static_cast<int>(m_plan.get_nchans()),
-                static_cast<int>(m_ndm), static_cast<int>(n_out),
-                Shape::words(m_spread), m_tiled_ch);
+                seg, d_out, n_out, m_ndm * n_out, m_offs_d.data(),
+                m_base_d.data(), m_active_d.data(), m_order_d.data(), m_nact,
+                static_cast<int>(m_plan.get_nchans()), static_cast<int>(m_ndm),
+                static_cast<int>(n_out), Shape::words(m_spread), m_tiled_ch);
         gpu_utils::check_last_gpu_error("ddmt_tiled_kernel launch failed");
     }
 
-    /// Dedisperses output samples [0, n_out) of the stream in @p seg.
+    /// Dedisperses output samples [0, n_out) of the stream in @p seg into
+    /// @p d_out (nbeams_run, ndm, n_out).
     template <unsigned NBITS>
     void dedisperse(const DDMTSegments& seg,
                     SizeType n_out,
                     SizeType nbeams_run,
                     DDMTAcc<NBITS>* d_out,
-                    SizeType out_dm_stride,
-                    SizeType out_beam_stride,
                     cudaStream_t stream) const {
         if (n_out == 0 || m_ndm == 0) {
             return;
         }
         switch (m_kind) {
         case KernelKind::kWide:
-            launch_tiled<NBITS, typename CfgFor<NBITS, true>::type>(
-                seg, n_out, nbeams_run, d_out, out_dm_stride, out_beam_stride,
-                stream);
+            launch_tiled<NBITS, CfgFor<NBITS, true>>(seg, n_out, nbeams_run,
+                                                     d_out, stream);
             return;
         case KernelKind::kNarrow:
-            launch_tiled<NBITS, typename CfgFor<NBITS, false>::type>(
-                seg, n_out, nbeams_run, d_out, out_dm_stride, out_beam_stride,
-                stream);
+            launch_tiled<NBITS, CfgFor<NBITS, false>>(seg, n_out, nbeams_run,
+                                                      d_out, stream);
             return;
         case KernelKind::kBitSlice:
             if constexpr (NBITS == 1 || NBITS == 2) {
                 using Shape = ddmt_gpu::BitSliceShape<NBITS>;
                 const dim3 block(Shape::kTDM);
-                const auto ntiles = (m_ndm + Shape::kTDM - 1) / Shape::kTDM;
-                const dim3 grid(
-                    static_cast<unsigned>((n_out + Shape::kBT - 1) /
-                                          Shape::kBT),
-                    static_cast<unsigned>(std::min<SizeType>(ntiles, 65535)),
-                    static_cast<unsigned>(nbeams_run));
-                gpu_utils::check_kernel_launch_params(grid, block);
+                const dim3 grid = launch_grid(n_out, nbeams_run, Shape::kBT,
+                                              Shape::kTDM, block);
                 ddmt_gpu::ddmt_bitslice_kernel<NBITS>
                     <<<grid, block, Shape::smem_bytes(m_spread, m_tiled_ch),
-                       stream>>>(seg, d_out, out_dm_stride, out_beam_stride,
-                                 thrust::raw_pointer_cast(m_offs_d.data()),
-                                 thrust::raw_pointer_cast(m_base_d.data()),
-                                 thrust::raw_pointer_cast(m_active_d.data()),
-                                 order_d_ptr(), m_nact,
-                                 static_cast<int>(m_plan.get_nchans()),
-                                 static_cast<int>(m_ndm),
-                                 static_cast<int>(n_out),
-                                 Shape::row_words(m_spread), m_tiled_ch);
+                       stream>>>(
+                        seg, d_out, n_out, m_ndm * n_out, m_offs_d.data(),
+                        m_base_d.data(), m_active_d.data(), m_order_d.data(),
+                        m_nact, static_cast<int>(m_plan.get_nchans()),
+                        static_cast<int>(m_ndm), static_cast<int>(n_out),
+                        Shape::row_words(m_spread), m_tiled_ch);
                 gpu_utils::check_last_gpu_error(
                     "ddmt_bitslice_kernel launch failed");
             }
@@ -1589,7 +1456,6 @@ private:
             with_sdmt_cfg(m_sdmt_cfg, [&]<class Cfg>() {
                 if constexpr (!(Cfg::kSPW == 8 && NBITS > 4)) {
                     launch_shared<NBITS, Cfg>(seg, n_out, nbeams_run, d_out,
-                                              out_dm_stride, out_beam_stride,
                                               stream);
                 }
             });
@@ -1598,16 +1464,12 @@ private:
             break;
         }
         const dim3 block(256);
-        const dim3 grid(static_cast<unsigned>((n_out + 255) / 256),
-                        static_cast<unsigned>(std::min<SizeType>(m_ndm, 65535)),
-                        static_cast<unsigned>(nbeams_run));
-        gpu_utils::check_kernel_launch_params(grid, block);
+        const dim3 grid =
+            launch_grid(n_out, nbeams_run, /*bt=*/256, /*tdm=*/1, block);
         ddmt_gpu::ddmt_direct_kernel<NBITS><<<grid, block, 0, stream>>>(
-            seg, d_out, out_dm_stride, out_beam_stride,
-            thrust::raw_pointer_cast(m_delay_d.data()),
-            thrust::raw_pointer_cast(m_active_d.data()), m_nact,
-            static_cast<int>(m_plan.get_nchans()), static_cast<int>(m_ndm),
-            static_cast<int>(n_out));
+            seg, d_out, n_out, m_ndm * n_out, m_delay_d.data(),
+            m_active_d.data(), m_nact, static_cast<int>(m_plan.get_nchans()),
+            static_cast<int>(m_ndm), static_cast<int>(n_out));
         gpu_utils::check_last_gpu_error("ddmt_direct_kernel launch failed");
     }
 
@@ -1734,8 +1596,7 @@ private:
         seg.b           = d_new;
         seg.b_row_bytes = new_row_bytes;
         seg.total       = static_cast<int>(total);
-        dedisperse<NBITS>(seg, n_out, nbeams_run, d_out, n_out, m_ndm * n_out,
-                          stream);
+        dedisperse<NBITS>(seg, n_out, nbeams_run, d_out, stream);
         launch_update_history<NBITS>(hist_ptr, cur_len, d_new, new_row_bytes,
                                      n_new, nbeams_run * nchans, stream);
         return n_out;
@@ -1794,50 +1655,22 @@ private:
         check_int32_extents(len_at(nchunk - 1), nsamps - ((nchunk - 1) * chunk),
                             "execute(host)");
         if (m_max_memory_bytes > 0) {
-            const auto fixed    = held().plan + held().history;
-            SizeType after_host = 0;
-            bool need_grow      = false;
-            for (int i = 0; i < 2; ++i) {
-                const SizeType di  = m_d_in[i].bytes();
-                const SizeType do_ = m_d_out[i].bytes();
-                const SizeType dc  = m_d_cm[i].bytes();
-                const SizeType ni  = caps.in;
-                const SizeType no  = caps.out;
-                const SizeType nc  = samp_bytes > 0 ? caps.cm : 0;
-                if (ni > di || no > do_ || nc > dc) {
-                    need_grow = true;
-                }
-                after_host +=
-                    std::max(di, ni) + std::max(do_, no) + std::max(dc, nc);
-            }
-            if (m_tm_scratch.bytes() > 0 &&
-                fixed + after_host + m_tm_scratch.bytes() >
-                    m_max_memory_bytes) {
+            const auto fixed   = held().plan + held().history;
+            const auto host    = held().staging - m_tm_scratch.bytes();
+            const auto grow    = staging_growth(caps);
+            const auto scratch = m_tm_scratch.bytes();
+            if (scratch > 0 &&
+                fixed + host + grow + scratch > m_max_memory_bytes) {
                 gpu_utils::check_gpu_call(cudaEventSynchronize(m_hist_ready));
                 m_tm_scratch.release();
             }
-            if (need_grow && fixed + after_host > m_max_memory_bytes) {
-                for (int i = 0; i < 2; ++i) {
-                    m_d_in[i].release();
-                    m_d_out[i].release();
-                    m_d_cm[i].release();
-                }
+            if (grow > 0 && fixed + host + grow > m_max_memory_bytes) {
+                release_host_staging();
             }
         }
-        SizeType add_dev = 0;
-        for (int i = 0; i < 2; ++i) {
-            if (caps.in > m_d_in[i].bytes()) {
-                add_dev += caps.in - m_d_in[i].bytes();
-            }
-            if (caps.out > m_d_out[i].bytes()) {
-                add_dev += caps.out - m_d_out[i].bytes();
-            }
-            if (samp_bytes > 0 && caps.cm > m_d_cm[i].bytes()) {
-                add_dev += caps.cm - m_d_cm[i].bytes();
-            }
-        }
-        const auto mem_before = add_dev > 0 ? gpu_utils::device_memory_info()
-                                            : gpu_utils::DeviceMemoryInfo{};
+        const SizeType add_dev = staging_growth(caps);
+        const auto mem_before  = add_dev > 0 ? gpu_utils::device_memory_info()
+                                             : gpu_utils::DeviceMemoryInfo{};
         if (add_dev > 0) {
             gpu_utils::check_free_memory(tag(), add_dev, mem_before,
                                          gpu_utils::kAdviceBudget);
@@ -1848,16 +1681,10 @@ private:
                 m_d_in[i].reserve(caps.in);
                 m_h_out[i].reserve(caps.out);
                 m_d_out[i].reserve(caps.out);
-                if (samp_bytes > 0) {
-                    m_d_cm[i].reserve(caps.cm);
-                }
+                m_d_cm[i].reserve(caps.cm);
             }
         } catch (const std::exception& e) {
-            for (int i = 0; i < 2; ++i) {
-                m_d_in[i].release();
-                m_d_out[i].release();
-                m_d_cm[i].release();
-            }
+            release_host_staging();
             throw gpu_utils::allocation_failure(tag(), add_dev, mem_before, e,
                                                 gpu_utils::kAdviceBudget);
         }

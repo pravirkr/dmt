@@ -95,7 +95,9 @@ public:
               0,
               exec.backend == Backend::kCPU ? std::max(1, exec.nthreads) : 1)),
           kill_runs(detail::boxcar_kill_runs(kill)),
-          ctor_mask(this->plan.get_nchans(), 1) {
+          ctor_mask(this->plan.get_nchans(), 1),
+          m_beams(
+              "FDMTBoxcar", detail::BeamEngineKind::kFDMTBoxcar, exec, beams) {
         for (SizeType c = 0; c < kill.size(); ++c) {
             ctor_mask[c] = kill[c] != 0 ? 1 : 0;
         }
@@ -115,8 +117,7 @@ public:
         if (build_now) {
             const auto res = try_build(max_memory);
             if (!res.ok) {
-                detail::throw_memory_budget_error(res.error, res.needed,
-                                                  max_memory);
+                throw MemoryBudgetError(res.error, res.needed, max_memory);
             }
             finalize_build(estimate_only);
         }
@@ -127,8 +128,9 @@ public:
     /// throw).
     BuildResult try_build(SizeType budget) {
         engine.reset();
-        max_memory                = budget;
-        const SizeType eff_budget = detail::effective_memory_budget(budget);
+        max_memory = budget;
+        const SizeType eff_budget =
+            budget == 0 ? std::numeric_limits<SizeType>::max() : budget;
         if (budget > 0 && fixed >= budget) {
             return {
                 .ok     = false,
@@ -350,10 +352,6 @@ public:
     void finalize_build(bool estimate_only) {
         if (!estimate_only) {
             engine->allocate();
-            if (exec.backend != Backend::kCPU) {
-                swapper = std::make_unique<detail::GpuBeamSwapper>(
-                    exec.device, engine->beam_state_bytes());
-            }
         }
         if (per_call_model) {
             noise           = std::move(per_call_model);
@@ -363,12 +361,10 @@ public:
             prev_runs       = kill_runs;
             live.reset(ctor_mask, 0);
         }
-        detail::BeamLayoutHasher h;
-        h.mix_u64(static_cast<uint64_t>(detail::BeamEngineKind::kFDMTBoxcar));
-        h.mix_u64(engine->beam_state_layout_hash());
-        h.mix_u64(engine->beam_state_bytes());
-        detail::mix_boxcar_config(h, plan, config, planes, ctor_mask);
-        cached_beam_layout_id = h.h;
+        m_beams.attach(
+            *engine, !estimate_only, [&](detail::BeamLayoutHasher& h) {
+                detail::mix_boxcar_config(h, plan, config, planes, ctor_mask);
+            });
     }
 
     /// estimate_memory()'s result for this (estimate-only) instance.
@@ -416,21 +412,13 @@ public:
     [[nodiscard]] SizeType reach(const detail::BoxcarNoiseModel& m) const {
         return m.max_support() + planes.front().widths.back() - 1;
     }
-    /// Block entries the engine keeps for `latency`: the blocks a call's
-    /// endpoints lie in (1 + ceil(latency / nsamps)), capped at their count
-    /// for blocks of `reach` samples (a GPU: 2). Shorter blocks fold the
-    /// oldest entries into one catch-all (BlockNoise::catch_all).
+    /// Entries of the per-call mask ring, and whether the oldest takes a
+    /// catch-all (detail::noise_ring_sizes()).
     [[nodiscard]] std::pair<SizeType, bool>
     ring(uint64_t latency, uint64_t reach, Exec ex) const noexcept {
-        const uint64_t ns = plan.get_nsamps();
-        const auto blocks = [&](uint64_t n) {
-            return 1 + static_cast<SizeType>((latency + n - 1) / n);
-        };
-        const SizeType all = blocks(ns);
-        const SizeType cap = ex.backend == Backend::kCPU
-                                 ? blocks(std::max<uint64_t>(reach, 1))
-                                 : SizeType{2};
-        return {std::min(all, cap), all > cap};
+        const auto n = detail::noise_ring_sizes(
+            latency, plan.get_nsamps(), reach, ex.backend != Backend::kCPU);
+        return {n.kept, n.needed > n.kept};
     }
     [[nodiscard]] std::pair<SizeType, bool>
     ring(const detail::BoxcarNoiseModel& m) const noexcept {
@@ -636,7 +624,7 @@ public:
         const SizeType used   = engine->memory_usage().budgeted();
         const SizeType needed = used + extra;
         if (!detail::fits_memory_budget(needed, max_memory)) {
-            detail::throw_memory_budget_error(
+            throw MemoryBudgetError(
                 fmt::format("FDMTBoxcar: per-call kill masks need {:.2f} GiB "
                             "more, over max_memory_bytes ({:.2f} GiB, {:.2f} "
                             "GiB in use)",
@@ -698,24 +686,10 @@ public:
     std::vector<std::pair<std::vector<uint8_t>,
                           std::shared_ptr<const detail::NoiseTables>>>
         restored_tables;
-    std::unique_ptr<detail::GpuBeamSwapper> swapper;
-    detail::BeamModeLatch beam_latch;
-    uint64_t cached_beam_layout_id{0};
+    detail::BeamFacade m_beams;
 
     static constexpr uint32_t kBoxcarAuxMagic   = 0x424D534BU;
     static constexpr uint32_t kBoxcarAuxVersion = 1U;
-
-    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
-        return cached_beam_layout_id;
-    }
-
-    void require_single_beam(std::string_view where) const {
-        if (beams != 1) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTBoxcar::{}: BeamState API requires nbeams == 1 (got {})",
-                where, beams));
-        }
-    }
 
     static void pack_mask(std::span<const uint8_t> mask,
                           std::vector<std::byte>& out) {
@@ -1027,7 +1001,7 @@ public:
     auto execute_legacy(SpanT in,
                         std::span<const uint8_t> kill_mask,
                         Stream stream = {}) {
-        const auto legacy = beam_latch.enter_legacy("FDMTBoxcar::execute");
+        const auto legacy = m_beams.latch.enter_legacy("FDMTBoxcar::execute");
         drain_state.check_open("FDMTBoxcar::execute");
         check_input_type(in, "execute");
         if constexpr (detail::kIsDeviceSpan<SpanT>) {
@@ -1051,7 +1025,7 @@ public:
                                      SizeType n_tail,
                                      std::span<const uint8_t> kill_mask,
                                      Stream stream = {}) {
-        const auto legacy = beam_latch.enter_legacy("FDMTBoxcar::drain");
+        const auto legacy = m_beams.latch.enter_legacy("FDMTBoxcar::drain");
         drain_state.check_open("FDMTBoxcar::drain");
         check_tail(tail, n_tail);
         return drain_all(n_tail,
@@ -1137,58 +1111,32 @@ public:
                         bool masked,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        require_single_beam(where);
-        const bool is_gpu = (exec.backend != Backend::kCPU);
-        detail::BeamBatchGuard guard(states, beam_layout_id(),
-                                     is_gpu ? exec.device : -1, is_gpu,
-                                     fmt::format("FDMTBoxcar::{}", where));
-        for (SizeType i = 0; i < states.size(); ++i) {
-            if (states[i]->ended()) {
-                throw std::logic_error(fmt::format(
-                    "FDMTBoxcar::{}: BeamState {} was already drained; call "
-                    "reset_history(state) first",
-                    where, i));
-            }
-        }
-        beam_latch.enter_external(fmt::format("FDMTBoxcar::{}", where));
-        if (states.empty()) {
-            return;
-        }
         const detail::ScopeExit clear_restored(
             [&]() noexcept { restored_tables.clear(); });
-        const bool any_aux =
-            std::ranges::any_of(states, [](const BeamState* s) {
-                return !detail::BeamStateAccess::get(*s)->aux_data.empty();
+        m_beams.run(
+            states, compute_stream, where, "was already drained",
+            [&] {
+                const auto has_aux = [](const BeamState* s) {
+                    return !detail::BeamStateAccess::get(*s)->aux_data.empty();
+                };
+                if (!noise &&
+                    (masked || std::ranges::any_of(states, has_aux))) {
+                    enable_block_noise();
+                }
+            },
+            [&](const detail::BeamStateImpl& st, Stream s) {
+                restore_boxcar_aux(st);
+                if (noise && st.aux_data.empty()) {
+                    engine->rescore_open_peaks(s);
+                }
+            },
+            exec_fn,
+            [&](detail::BeamStateImpl& st) {
+                detail::export_search_position(st, *engine, plan,
+                                               engine->search_latency(),
+                                               drain_state, is_drain);
+                save_boxcar_aux(st);
             });
-        if ((masked || any_aux) && !noise) {
-            enable_block_noise();
-        }
-        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
-                             Stream s) {
-            engine->import_beam_state(src, st.scalars, s);
-            restore_boxcar_aux(st);
-            if (noise && st.aux_data.empty()) {
-                engine->rescore_open_peaks(s);
-            }
-        };
-        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
-            engine->export_beam_state(dst, st.scalars, s);
-            st.stream_position = engine->stream_position();
-            if (is_drain) {
-                st.ended             = true;
-                st.scalars.words[20] = drain_state.end;
-            }
-            st.candidate_frontier = detail::candidate_frontier(
-                *engine, plan, st.ended, st.scalars.words[20],
-                engine->search_latency());
-            save_boxcar_aux(st);
-            if (is_drain) {
-                engine->set_search_stop(std::numeric_limits<uint64_t>::max());
-                drain_state.reset();
-            }
-        };
-        detail::run_beam_states(swapper.get(), states, compute_stream,
-                                import_fn, exec_fn, export_fn);
     }
 };
 
@@ -1335,13 +1283,13 @@ FDMTBoxcar::execute(DeviceSpan<const uint8_t> waterfall,
     return m_impl->execute_legacy(waterfall, kill_mask, stream);
 }
 CandidateResultView FDMTBoxcar::flush() {
-    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTBoxcar::flush");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("FDMTBoxcar::flush");
     m_impl->drain_state.check_open("FDMTBoxcar::flush");
     return m_impl->engine->flush();
 }
 CandidateDeviceResultView FDMTBoxcar::flush_device(Stream stream) {
     const auto legacy =
-        m_impl->beam_latch.enter_legacy("FDMTBoxcar::flush_device");
+        m_impl->m_beams.latch.enter_legacy("FDMTBoxcar::flush_device");
     m_impl->drain_state.check_open("FDMTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
@@ -1354,7 +1302,7 @@ void FDMTBoxcar::reset_history(Stream stream) {
     m_impl->check_stream(stream);
     m_impl->engine->reset_history(stream);
     m_impl->drain_state.reset();
-    m_impl->beam_latch.reset();
+    m_impl->m_beams.latch.reset();
     if (m_impl->noise) {
         m_impl->prev_mask = m_impl->ctor_mask; // same size: no allocation
         m_impl->prev_runs = m_impl->kill_runs;
@@ -1362,7 +1310,7 @@ void FDMTBoxcar::reset_history(Stream stream) {
     }
 }
 CandidateResultView FDMTBoxcar::drain() {
-    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTBoxcar::drain");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("FDMTBoxcar::drain");
     return m_impl->drain_all();
 }
 
@@ -1466,48 +1414,27 @@ SizeType FDMTBoxcar::beam_state_bytes() const noexcept {
 
 BeamState
 FDMTBoxcar::create_beam_state(std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_state");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTBoxcar");
-    return detail::create_beam_state_impl(
-        detail::BeamEngineKind::kFDMTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(),
-        m_impl->engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create(storage);
 }
 
 std::vector<BeamState>
 FDMTBoxcar::create_beam_states(SizeType n,
                                std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_states");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTBoxcar");
-    return detail::create_beam_states_impl(
-        n, detail::BeamEngineKind::kFDMTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(),
-        m_impl->engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create_n(n, storage);
 }
 
 BeamState
 FDMTBoxcar::load_beam_state(std::span<const std::byte> data,
                             std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("load_beam_state");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTBoxcar");
-    auto state = detail::load_beam_state_impl(
-        data, detail::BeamEngineKind::kFDMTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(), st, device(), "FDMTBoxcar");
-    const auto* impl = detail::BeamStateAccess::get(state);
-    m_impl->engine->validate_beam_scalars(impl->scalars);
-    Impl::validate_boxcar_aux(impl->aux_data, m_impl->plan.get_nchans(),
-                              m_impl->max_ring_entries());
-    return state;
+    return m_impl->m_beams.load(
+        data, storage, [&](std::span<const std::byte> aux) {
+            Impl::validate_boxcar_aux(aux, m_impl->plan.get_nchans(),
+                                      m_impl->max_ring_entries());
+        });
 }
 
 void FDMTBoxcar::reset_history(BeamState& state) {
-    m_impl->require_single_beam("reset_history");
-    detail::reset_beam_state_impl(
-        state, m_impl->beam_layout_id(), m_impl->engine->default_beam_scalars(),
-        {}, device(), backend() != Backend::kCPU, "FDMTBoxcar");
+    m_impl->m_beams.reset(state);
 }
 
 CandidateResultView FDMTBoxcar::execute(std::span<const float> waterfall,

@@ -18,7 +18,6 @@ struct KadaneGateDeviceView {
     bool any_edge_lag    = false;
 
     KadaneGateBucket buckets[kMaxGateBuckets]{};
-    uint32_t max_edge_lag[kMaxGateBuckets]{};
 
     const float* bias           = nullptr; ///< [num_buckets * row_stride]
     const float* cut            = nullptr; ///< [num_buckets * row_stride]
@@ -35,33 +34,13 @@ struct KadaneGateDeviceView {
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
 
-/// Portable 64-bit logical-warp `shfl_up` built on 32-bit `gpu_compat::shfl_up`
-/// so all CUDA and ROCm/HIP versions work without 64-bit intrinsic gaps.
-[[nodiscard]] DMT_D inline int64_t shfl_up_i64(int64_t value, unsigned delta) {
-    const auto u  = static_cast<uint64_t>(value);
-    const auto lo = gpu_compat::shfl_up(static_cast<uint32_t>(u), delta);
-    const auto hi = gpu_compat::shfl_up(static_cast<uint32_t>(u >> 32U), delta);
-    return static_cast<int64_t>((static_cast<uint64_t>(hi) << 32U) |
-                                static_cast<uint64_t>(lo));
-}
-
-[[nodiscard]] DMT_D inline KadaneSegF32 shfl_up_seg(KadaneSegF32 s,
-                                                    unsigned delta) {
+template <typename SegT>
+[[nodiscard]] DMT_D inline SegT shfl_up_seg(const SegT& s, unsigned delta) {
     return {
         .sum  = gpu_compat::shfl_up(s.sum, delta),
         .pfx  = gpu_compat::shfl_up(s.pfx, delta),
         .sfx  = gpu_compat::shfl_up(s.sfx, delta),
         .best = gpu_compat::shfl_up(s.best, delta),
-    };
-}
-
-[[nodiscard]] DMT_D inline KadaneSegI64 shfl_up_seg(KadaneSegI64 s,
-                                                    unsigned delta) {
-    return {
-        .sum  = shfl_up_i64(s.sum, delta),
-        .pfx  = shfl_up_i64(s.pfx, delta),
-        .sfx  = shfl_up_i64(s.sfx, delta),
-        .best = shfl_up_i64(s.best, delta),
     };
 }
 

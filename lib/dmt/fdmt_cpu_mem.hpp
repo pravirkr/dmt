@@ -12,6 +12,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <omp.h>
+
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -247,6 +249,24 @@ inline void fdmt_stream_fence() noexcept {
     const auto nt      = static_cast<SizeType>(nthreads);
     const SizeType rem = nbeams % nt;
     return (2 * rem >= nt) ? nbeams : (nbeams - rem);
+}
+
+/// Calls run_beam(beam, slot, inner_threads, scratch_slot) for every beam:
+/// first the coarse beams, one per thread (slot = scratch_slot = the thread's
+/// index), then the others in turn on all threads (slot 0, scratch_slot -1).
+template <typename F>
+void fdmt_for_each_beam(SizeType nbeams, int nthreads, const F& run_beam) {
+    const SizeType nc = fdmt_coarse_beams(nbeams, nthreads);
+    if (nc > 0) {
+#pragma omp parallel for num_threads(nthreads) schedule(static)
+        for (SizeType b = 0; b < nc; ++b) {
+            const int tid = omp_get_thread_num();
+            run_beam(b, static_cast<SizeType>(tid), 1, tid);
+        }
+    }
+    for (SizeType b = nc; b < nbeams; ++b) {
+        run_beam(b, SizeType{0}, nthreads, -1);
+    }
 }
 
 } // namespace dmt::algorithms::detail

@@ -359,7 +359,7 @@ def test_filterbank_precision_nv1_odd_and_pow2_parity(gpu_backend: str) -> None:
         og = fg.execute(raw)
         np.testing.assert_allclose(og, oc, rtol=1e-5, atol=1e-4)
 
-    # kFrame non-pow2 large tscrunch FP64 accumulator precision check (<= 1e-5 rel).
+    # Non-power-of-two n_v, all 42 frames in one row: FP64 accumulator precision.
     fb_kframe = BasebandFilterbankConfig(f_c, bw_sub, 1, 65536, n_v=3000, tscrunch=0)
     raw_kf = rng.integers(0, 256, size=65536 * 4, dtype=np.uint8)
     oc_kf = BasebandFilterbank(fb_kframe, nthreads=1, backend="cpu").execute(raw_kf)

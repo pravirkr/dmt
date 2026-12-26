@@ -99,82 +99,24 @@ struct FDMTPlanContainerD {
 };
 
 namespace detail {
-__host__ inline void
-transfer_coords_impl(const std::vector<std::vector<FDMTCoord>>& host_coords,
-                     FDMTCoordD& device_coords) {
-    std::vector<int> nsamps, buf_offset, offset, tail_buf_offset, tail_nsamps,
-        head_buf_offset, head_nsamps;
-    std::vector<uint32_t> hist_offset;
-
-    // Calculate total size for efficient allocation
-    size_t total_size = 0;
-    for (const auto& host_coords_iter : host_coords) {
-        total_size += host_coords_iter.size();
+/// Uploads one member of every coordinate, level after level.
+template <typename T>
+__host__ void
+upload_field(const std::vector<std::vector<FDMTCoord>>& host_coords,
+             SizeType FDMTCoord::* field,
+             gpu_utils::PlannedVector<T>& out) {
+    SizeType total = 0;
+    for (const auto& level : host_coords) {
+        total += level.size();
     }
-
-    // Reserve space once
-    nsamps.reserve(total_size);
-    buf_offset.reserve(total_size);
-    offset.reserve(total_size);
-    tail_buf_offset.reserve(total_size);
-    tail_nsamps.reserve(total_size);
-    head_buf_offset.reserve(total_size);
-    head_nsamps.reserve(total_size);
-    hist_offset.reserve(total_size);
-
-    // Fill vectors
-    for (const auto& host_coords_iter : host_coords) {
-        for (const auto& coord : host_coords_iter) {
-            nsamps.emplace_back(coord.nsamps);
-            buf_offset.emplace_back(coord.buf_offset);
-            offset.emplace_back(coord.delay);
-            tail_buf_offset.emplace_back(coord.tail_buf_offset);
-            tail_nsamps.emplace_back(coord.tail_nsamps);
-            head_buf_offset.emplace_back(coord.head_buf_offset);
-            head_nsamps.emplace_back(coord.head_nsamps);
-            hist_offset.emplace_back(static_cast<uint32_t>(coord.hist_offset));
+    std::vector<T> values;
+    values.reserve(total);
+    for (const auto& level : host_coords) {
+        for (const auto& coord : level) {
+            values.push_back(static_cast<T>(coord.*field));
         }
     }
-
-    // Transfer to device vectors
-    device_coords.nsamps          = nsamps;
-    device_coords.buf_offset      = buf_offset;
-    device_coords.offset          = offset;
-    device_coords.tail_buf_offset = tail_buf_offset;
-    device_coords.tail_nsamps     = tail_nsamps;
-    device_coords.head_buf_offset = head_buf_offset;
-    device_coords.head_nsamps     = head_nsamps;
-    device_coords.hist_offset     = hist_offset;
-}
-
-__host__ inline void transfer_copy_coords_impl(
-    const std::vector<std::vector<FDMTCoord>>& host_coords,
-    FDMTCoordCopyD& device_coords) {
-    std::vector<int> nsamps, buf_offset, tail_buf_offset, tail_nsamps;
-
-    size_t total_size = 0;
-    for (const auto& host_coords_iter : host_coords) {
-        total_size += host_coords_iter.size();
-    }
-
-    nsamps.reserve(total_size);
-    buf_offset.reserve(total_size);
-    tail_buf_offset.reserve(total_size);
-    tail_nsamps.reserve(total_size);
-
-    for (const auto& host_coords_iter : host_coords) {
-        for (const auto& coord : host_coords_iter) {
-            nsamps.emplace_back(coord.nsamps);
-            buf_offset.emplace_back(coord.buf_offset);
-            tail_buf_offset.emplace_back(coord.tail_buf_offset);
-            tail_nsamps.emplace_back(coord.tail_nsamps);
-        }
-    }
-
-    device_coords.nsamps          = nsamps;
-    device_coords.buf_offset      = buf_offset;
-    device_coords.tail_buf_offset = tail_buf_offset;
-    device_coords.tail_nsamps     = tail_nsamps;
+    out = values;
 }
 } // namespace detail
 
@@ -199,10 +141,23 @@ __host__ inline void transfer_fdmt_plan_to_device(const FDMTPlanContainer& plan,
     plan_d.grids0.coord_offset = coord_offset;
     plan_d.grids0.dt_grid      = dt_grid;
 
-    // Merge coordinates.
-    detail::transfer_coords_impl(plan.coordinates_sum, plan_d.coordinates_sum);
-    detail::transfer_copy_coords_impl(plan.coordinates_copy,
-                                      plan_d.coordinates_copy);
+    using C          = FDMTCoord;
+    const auto& sum  = plan.coordinates_sum;
+    auto& sum_d      = plan_d.coordinates_sum;
+    const auto& copy = plan.coordinates_copy;
+    auto& copy_d     = plan_d.coordinates_copy;
+    detail::upload_field(sum, &C::nsamps, sum_d.nsamps);
+    detail::upload_field(sum, &C::buf_offset, sum_d.buf_offset);
+    detail::upload_field(sum, &C::delay, sum_d.offset);
+    detail::upload_field(sum, &C::tail_buf_offset, sum_d.tail_buf_offset);
+    detail::upload_field(sum, &C::tail_nsamps, sum_d.tail_nsamps);
+    detail::upload_field(sum, &C::head_buf_offset, sum_d.head_buf_offset);
+    detail::upload_field(sum, &C::head_nsamps, sum_d.head_nsamps);
+    detail::upload_field(sum, &C::hist_offset, sum_d.hist_offset);
+    detail::upload_field(copy, &C::nsamps, copy_d.nsamps);
+    detail::upload_field(copy, &C::buf_offset, copy_d.buf_offset);
+    detail::upload_field(copy, &C::tail_buf_offset, copy_d.tail_buf_offset);
+    detail::upload_field(copy, &C::tail_nsamps, copy_d.tail_nsamps);
 }
 
 } // namespace dmt::plans

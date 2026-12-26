@@ -41,7 +41,11 @@ public:
           exec(exec),
           beams(beams),
           frac(frac),
-          max_memory(max_memory) {
+          max_memory(max_memory),
+          m_beams("FDMTFFTBoxcar",
+                  detail::BeamEngineKind::kFDMTFFTBoxcar,
+                  exec,
+                  beams) {
         if (this->plan.get_subband_depth() != 0) {
             // The FFT engines inverse-transform only the root rows of each
             // segment; a subband search would need every searched level's
@@ -109,7 +113,7 @@ public:
                 : config.max_candidates * sizeof(RawCandidate);
         if (const SizeType fixed = used.peaks + used.candidates - host_cands;
             max_memory > 0 && fixed >= max_memory) {
-            detail::throw_memory_budget_error(
+            throw MemoryBudgetError(
                 fmt::format(
                     "FDMTFFTBoxcar: the boxcar buffers alone need {:.2f} GiB, "
                     "over max_memory_bytes ({:.2f} GiB); lower max_boxcar or "
@@ -122,97 +126,19 @@ public:
             engine.reset();
             engine = make_engine(fft_cfg);
         };
-        const auto budgeted = [&] { return engine->memory_usage().budgeted(); };
-        const auto hop      = [&] { return engine->chunk_nsamps(); };
-        const auto fit      = [&] {
-            fdmt_fft::fit_segments(geom, FDMTMode::kValid, max_memory,
-                                   "FDMTFFTBoxcar", fft_cfg.max_segment,
-                                   rebuild, budgeted, hop);
-        };
-        const auto run_ladder = [&] {
-            const SizeType ndms = this->plan.get_dmt_ndms();
-            if (ndms > 512) {
-                for (SizeType q = std::max<SizeType>(256, ndms / 2);
-                     budgeted() > max_memory;) {
-                    fft_cfg.max_dm_batch = q;
-                    rebuild();
-                    if (q <= 256) {
-                        break;
-                    }
-                    q = std::max<SizeType>(256, q / 2);
-                }
-            }
-            if (budgeted() > max_memory) {
-                fft_cfg.max_slab_bins = 32;
-                rebuild();
-            }
-            if (exec.backend == Backend::kCPU && budgeted() > max_memory) {
-                fft_cfg.max_slab_bins = 16;
-                rebuild();
-            }
-            if (exec.backend != Backend::kCPU) {
-                for (const SizeType se : {SizeType{16} << 20, SizeType{8} << 20,
-                                          SizeType{4} << 20}) {
-                    if (budgeted() <= max_memory) {
-                        break;
-                    }
-                    fft_cfg.max_strip_elems = se;
-                    rebuild();
-                }
-            }
-        };
-        if (max_memory > 0 && budgeted() > max_memory) {
-            if (exec.backend == Backend::kCPU) {
-                try {
-                    fit();
-                } catch (const MemoryBudgetError&) {
-                    fft_cfg.max_segment = 0;
-                    rebuild();
-                    run_ladder();
-                    fit();
-                }
-            } else {
-                run_ladder();
-                if (budgeted() > max_memory) {
-                    const auto q            = fft_cfg.max_dm_batch;
-                    const auto b            = fft_cfg.max_slab_bins;
-                    const auto e            = fft_cfg.max_strip_elems;
-                    fft_cfg.max_dm_batch    = 0;
-                    fft_cfg.max_slab_bins   = 0;
-                    fft_cfg.max_strip_elems = 0;
-                    rebuild();
-                    try {
-                        fit();
-                    } catch (const MemoryBudgetError&) {
-                        fft_cfg.max_dm_batch    = q;
-                        fft_cfg.max_slab_bins   = b;
-                        fft_cfg.max_strip_elems = e;
-                        fft_cfg.max_segment     = 0;
-                        rebuild();
-                        fit();
-                    }
-                } else {
-                    fit();
-                }
-            }
-        } else {
-            fit();
-        }
+        fdmt_fft::fit_budget(
+            geom, max_memory, "FDMTFFTBoxcar", this->plan.get_dmt_ndms(),
+            /*min_dm_batch=*/256, /*dm_batch_above=*/512, fft_cfg, rebuild,
+            [&] { return engine->memory_usage().budgeted(); },
+            [&] { return engine->chunk_nsamps(); });
         if (!estimate_only) {
             engine->allocate(0);
-            if (exec.backend != Backend::kCPU) {
-                swapper = std::make_unique<detail::GpuBeamSwapper>(
-                    exec.device, engine->beam_state_bytes());
-            }
         }
-        detail::BeamLayoutHasher h;
-        h.mix_u64(
-            static_cast<uint64_t>(detail::BeamEngineKind::kFDMTFFTBoxcar));
-        h.mix_u64(engine->beam_state_layout_hash());
-        h.mix_u64(engine->beam_state_bytes());
-        detail::mix_boxcar_config(h, this->plan, this->config, planes,
-                                  ctor_mask);
-        cached_beam_layout_id = h.h;
+        m_beams.attach(*engine, !estimate_only,
+                       [&](detail::BeamLayoutHasher& h) {
+                           detail::mix_boxcar_config(
+                               h, this->plan, this->config, planes, ctor_mask);
+                       });
     }
     // The search runs on float rows: packed input becomes code - mean.
     static BoxcarConfig float_search_config(const BoxcarConfig& c) {
@@ -291,7 +217,7 @@ public:
     template <typename SpanT>
     auto execute_legacy(SpanT in, Stream stream = {}) {
         constexpr const char* kWhat = "FDMTFFTBoxcar::execute";
-        const auto legacy           = beam_latch.enter_legacy(kWhat);
+        const auto legacy           = m_beams.latch.enter_legacy(kWhat);
         drain_state.check_open(kWhat);
         check_input_type(in, kWhat);
         check_device(in, kWhat);
@@ -310,7 +236,7 @@ public:
     template <typename SpanT>
     CandidateResultView
     drain_legacy(SpanT tail, SizeType n_tail, Stream stream = {}) {
-        const auto legacy = beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+        const auto legacy = m_beams.latch.enter_legacy("FDMTFFTBoxcar::drain");
         drain_state.check_open("FDMTFFTBoxcar::drain");
         check_tail(tail, n_tail);
         return drain_all(n_tail, [&] { return search_block(tail, stream); });
@@ -366,23 +292,8 @@ public:
     detail::FDMTFFTEngineConfig base_fft_cfg;
     std::unique_ptr<detail::FDMTBoxcarEngine> engine;
     detail::DrainState drain_state;
-    std::unique_ptr<detail::GpuBeamSwapper> swapper;
-    detail::BeamModeLatch beam_latch;
+    detail::BeamFacade m_beams;
     std::vector<uint8_t> ctor_mask;
-    uint64_t cached_beam_layout_id{0};
-
-    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
-        return cached_beam_layout_id;
-    }
-
-    void require_single_beam(std::string_view where) const {
-        if (beams != 1) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTFFTBoxcar::{}: BeamState API requires nbeams == 1 (got "
-                "{})",
-                where, beams));
-        }
-    }
 
     template <typename ExecFn>
     void run_beam_batch(std::span<BeamState* const> states,
@@ -390,43 +301,11 @@ public:
                         bool is_drain,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        require_single_beam(where);
-        const bool is_gpu = (exec.backend != Backend::kCPU);
-        detail::BeamBatchGuard guard(states, beam_layout_id(),
-                                     is_gpu ? exec.device : -1, is_gpu,
-                                     fmt::format("FDMTFFTBoxcar::{}", where));
-        for (SizeType i = 0; i < states.size(); ++i) {
-            if (states[i]->ended()) {
-                throw std::logic_error(fmt::format(
-                    "FDMTFFTBoxcar::{}: BeamState {} was already drained; call "
-                    "reset_history(state) first",
-                    where, i));
-            }
-        }
-        beam_latch.enter_external(fmt::format("FDMTFFTBoxcar::{}", where));
-        if (states.empty()) {
-            return;
-        }
-        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
-                             Stream s) {
-            engine->import_beam_state(src, st.scalars, s);
-        };
-        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
-            engine->export_beam_state(dst, st.scalars, s);
-            st.stream_position = engine->stream_position();
-            if (is_drain) {
-                st.ended             = true;
-                st.scalars.words[20] = drain_state.end;
-            }
-            st.candidate_frontier = detail::candidate_frontier(
-                *engine, plan, st.ended, st.scalars.words[20], latency);
-            if (is_drain) {
-                engine->set_search_stop(std::numeric_limits<uint64_t>::max());
-                drain_state.reset();
-            }
-        };
-        detail::run_beam_states(swapper.get(), states, compute_stream,
-                                import_fn, exec_fn, export_fn);
+        m_beams.run(states, compute_stream, where, "was already drained",
+                    exec_fn, [&](detail::BeamStateImpl& st) {
+                        detail::export_search_position(
+                            st, *engine, plan, latency, drain_state, is_drain);
+                    });
     }
 
     template <typename SpanT>
@@ -576,13 +455,14 @@ FDMTFFTBoxcar::execute(DeviceSpan<const uint8_t> waterfall, Stream stream) {
     return m_impl->execute_legacy(waterfall, stream);
 }
 CandidateResultView FDMTFFTBoxcar::flush() {
-    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush");
+    const auto legacy =
+        m_impl->m_beams.latch.enter_legacy("FDMTFFTBoxcar::flush");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::flush");
     return m_impl->engine->flush();
 }
 CandidateDeviceResultView FDMTFFTBoxcar::flush_device(Stream stream) {
     const auto legacy =
-        m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::flush_device");
+        m_impl->m_beams.latch.enter_legacy("FDMTFFTBoxcar::flush_device");
     m_impl->drain_state.check_open("FDMTFFTBoxcar::flush_device");
     m_impl->check_stream(stream);
     return m_impl->engine->flush_device(stream);
@@ -595,10 +475,11 @@ void FDMTFFTBoxcar::reset_history(Stream stream) {
     m_impl->check_stream(stream);
     m_impl->engine->reset_history(stream);
     m_impl->drain_state.reset();
-    m_impl->beam_latch.reset();
+    m_impl->m_beams.latch.reset();
 }
 CandidateResultView FDMTFFTBoxcar::drain() {
-    const auto legacy = m_impl->beam_latch.enter_legacy("FDMTFFTBoxcar::drain");
+    const auto legacy =
+        m_impl->m_beams.latch.enter_legacy("FDMTFFTBoxcar::drain");
     return m_impl->drain_all();
 }
 CandidateResultView FDMTFFTBoxcar::drain(std::span<const float> tail,
@@ -697,46 +578,23 @@ SizeType FDMTFFTBoxcar::beam_state_bytes() const noexcept {
 
 BeamState
 FDMTFFTBoxcar::create_beam_state(std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_state");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTFFTBoxcar");
-    return detail::create_beam_state_impl(
-        detail::BeamEngineKind::kFDMTFFTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(),
-        m_impl->engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create(storage);
 }
 
 std::vector<BeamState>
 FDMTFFTBoxcar::create_beam_states(SizeType n,
                                   std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_states");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTFFTBoxcar");
-    return detail::create_beam_states_impl(
-        n, detail::BeamEngineKind::kFDMTFFTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(),
-        m_impl->engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create_n(n, storage);
 }
 
 BeamState
 FDMTFFTBoxcar::load_beam_state(std::span<const std::byte> data,
                                std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("load_beam_state");
-    const auto st =
-        detail::resolve_beam_storage(storage, backend(), "FDMTFFTBoxcar");
-    auto state = detail::load_beam_state_impl(
-        data, detail::BeamEngineKind::kFDMTFFTBoxcar, m_impl->beam_layout_id(),
-        m_impl->engine->beam_state_bytes(), st, device(), "FDMTFFTBoxcar");
-    m_impl->engine->validate_beam_scalars(
-        detail::BeamStateAccess::get(state)->scalars);
-    return state;
+    return m_impl->m_beams.load(data, storage);
 }
 
 void FDMTFFTBoxcar::reset_history(BeamState& state) {
-    m_impl->require_single_beam("reset_history");
-    detail::reset_beam_state_impl(
-        state, m_impl->beam_layout_id(), m_impl->engine->default_beam_scalars(),
-        {}, device(), backend() != Backend::kCPU, "FDMTFFTBoxcar");
+    m_impl->m_beams.reset(state);
 }
 
 CandidateResultView FDMTFFTBoxcar::execute(std::span<const float> waterfall,

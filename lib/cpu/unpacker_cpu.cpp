@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 #include <fmt/format.h>
@@ -110,19 +111,7 @@ BasebandUnpackerCPU::BasebandUnpackerCPU(
       m_noverlap(noverlap),
       m_nthreads(std::max(1, nthreads)),
       m_table(make_decode_table(format)) {
-    // The encoding's extreme levels (clip counts; float32 has none).
-    m_level_lo = m_table.value[0][0];
-    m_level_hi = m_level_lo;
-    for (const auto& byte : m_table.value) {
-        for (SizeType k = 0; k < m_table.per_byte; ++k) {
-            m_level_lo = std::min(m_level_lo, byte[k]);
-            m_level_hi = std::max(m_level_hi, byte[k]);
-        }
-    }
-    if (format.nbits == 32) {
-        m_level_lo = std::numeric_limits<float>::lowest();
-        m_level_hi = std::numeric_limits<float>::max();
-    }
+    std::tie(m_level_lo, m_level_hi) = baseband_level_range(m_format);
     if (m_groups.empty() || noverlap >= (nbin + 1) / 2 || nfft == 0) {
         throw std::invalid_argument(fmt::format(
             "BasebandUnpackerCPU: invalid geometry (groups={}, nbin={}, "

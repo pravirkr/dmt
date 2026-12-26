@@ -18,6 +18,7 @@
 #include "dmt/device_macros.hpp"
 #include "dmt/engines.hpp"
 #include "dmt/fdmt_variance.hpp"
+#include "dmt/kadane_plan.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -158,9 +159,93 @@ boxcar_level_offsets(std::span<const plans::BoxcarPlanePlan> planes) {
     return offsets;
 }
 
+/// Bytes of the planes and their tables.
+[[nodiscard]] inline SizeType
+boxcar_plane_bytes(std::span<const plans::BoxcarPlanePlan> planes) noexcept {
+    SizeType bytes = 0;
+    for (const auto& p : planes) {
+        bytes +=
+            sizeof(p) +
+            ((p.widths.size() + p.coord_indices.size()) * sizeof(uint32_t)) +
+            (p.dm_grid.size() * sizeof(float)) +
+            ((p.warmup_samples.size() + p.integer_thresh_lut.size()) *
+             sizeof(uint64_t)) +
+            (p.integer_mean_lut.size() * sizeof(double)) +
+            ((p.inv_sigma_lut.size() + p.raw_thresh_lut.size()) *
+             sizeof(float));
+    }
+    return bytes;
+}
+
+/// Block entries of the per-call mask ring.
+struct NoiseRingSizes {
+    /// Blocks a call's endpoints lie in: 1 + ceil(latency / nsamps).
+    SizeType needed;
+    /// Entries kept: at most the blocks of `reach` samples (the largest row
+    /// support plus the widest box, less one) a call needs, or 2 on a GPU.
+    /// The oldest entry stands for older blocks (BlockNoise::catch_all).
+    SizeType kept;
+};
+[[nodiscard]] inline NoiseRingSizes noise_ring_sizes(uint64_t latency,
+                                                     uint64_t nsamps,
+                                                     uint64_t reach,
+                                                     bool is_gpu) noexcept {
+    const auto blocks = [&](uint64_t n) {
+        return 1 + static_cast<SizeType>((latency + n - 1) / n);
+    };
+    const SizeType needed = blocks(nsamps);
+    const SizeType cap =
+        is_gpu ? SizeType{2} : blocks(std::max<uint64_t>(reach, 1));
+    return {.needed = needed, .kept = std::min(needed, cap)};
+}
+
+/// Kill flags of `nbeams` x `nchans` input rows: 1 live, 0 killed (reads
+/// zero). `call_fill` (packed per-call masks): a channel of `runs` that the
+/// constructor's runs keep is 2 (reads the mean code).
+inline void fill_boxcar_keep_flags(
+    std::vector<uint8_t>& flags,
+    SizeType nbeams,
+    SizeType nchans,
+    const std::vector<std::pair<SizeType, SizeType>>& runs,
+    const std::vector<std::pair<SizeType, SizeType>>& ctor_runs,
+    bool call_fill) {
+    flags.assign(nbeams * nchans, 1);
+    const auto fill = [&](const auto& killed, uint8_t flag) {
+        for (SizeType b = 0; b < nbeams; ++b) {
+            for (const auto& [c0, c1] : killed) {
+                std::fill_n(flags.data() + (b * nchans) + c0, c1 - c0, flag);
+            }
+        }
+    };
+    fill(runs, call_fill ? 2 : 0);
+    if (call_fill) {
+        fill(ctor_runs, 0);
+    }
+}
+
 [[nodiscard]] std::vector<BoxcarRow>
 make_boxcar_rows(const plans::FDMTPlan& plan,
                  std::span<const plans::BoxcarPlanePlan> planes);
+
+/// The kKadane gate plan of an engine's rows. Packed rows (`means`: every
+/// plane's integer_mean_lut in row order) take each width's threshold down to
+/// its centred integer cutoff in units of `integer_unit`; `carry32` also asks
+/// for the exact int32 gate.
+[[nodiscard]] kadane::KadaneGatePlan
+make_engine_gate_plan(const plans::FDMTPlan& plan,
+                      const BoxcarConfig& config,
+                      std::span<const plans::BoxcarPlanePlan> planes,
+                      std::span<const double> means,
+                      double integer_unit,
+                      bool use_box_smearing,
+                      bool carry32,
+                      int nthreads);
+
+/// Each packed row's mean per sample, from the mean of its narrowest width.
+[[nodiscard]] std::vector<double>
+kadane_row_m1(const BoxcarConfig& config,
+              std::span<const uint32_t> widths,
+              std::span<const double> means);
 
 /// Ring slot of the call's first sample in an unmaterialized row's tree
 /// history (sample_begin mod delay), so readers of many samples take one
@@ -643,15 +728,22 @@ inline BoxcarDriverWrap g_boxcar_driver_wrap = nullptr; // NOLINT
 
 class FDMTBoxcarEngine : public FDMTSearchSink, public BeamStateEngine {
 public:
-    virtual CandidateResultView execute(std::span<const float>)   = 0;
-    virtual CandidateDeviceResultView execute(DeviceSpan<const float>,
-                                              Stream)             = 0;
+    // The device overloads throw unless the engine has device memory.
+    virtual CandidateResultView execute(std::span<const float>) = 0;
+    virtual CandidateDeviceResultView execute(DeviceSpan<const float> /*wf*/,
+                                              Stream /*stream*/) {
+        throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
+    }
     virtual CandidateResultView execute(std::span<const uint8_t>) = 0;
-    virtual CandidateDeviceResultView execute(DeviceSpan<const uint8_t>,
-                                              Stream)             = 0;
-    virtual CandidateResultView flush()                           = 0;
-    virtual CandidateDeviceResultView flush_device(Stream)        = 0;
-    virtual CandidateResultView copy_result(Stream)               = 0;
+    virtual CandidateDeviceResultView execute(DeviceSpan<const uint8_t> /*wf*/,
+                                              Stream /*stream*/) {
+        throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
+    }
+    virtual CandidateResultView flush() = 0;
+    virtual CandidateDeviceResultView flush_device(Stream /*stream*/) {
+        throw_no_device_memory("FDMTBoxcar::flush_device", Backend::kCPU);
+    }
+    virtual CandidateResultView copy_result(Stream) = 0;
     /// Batched async result collector (GPU stateless_scorer): stash up to
     /// result_batch_slots() consecutive trials on-device and drain them with a
     /// single host sync. Returns 0 when batching is not enabled.
@@ -705,28 +797,47 @@ public:
                                                SizeType n,
                                                bool flush_end,
                                                uint64_t emit_from) = 0;
-    virtual CandidateDeviceResultView execute_driven(uint64_t first_sample,
-                                                     SizeType n,
-                                                     bool flush_end,
-                                                     uint64_t emit_from,
-                                                     Stream)       = 0;
+    virtual CandidateDeviceResultView execute_driven(uint64_t /*first_sample*/,
+                                                     SizeType /*n*/,
+                                                     bool /*flush_end*/,
+                                                     uint64_t /*emit_from*/,
+                                                     Stream /*stream*/) {
+        throw_no_device_memory("FDMTBoxcar::execute_driven", Backend::kCPU);
+    }
 
-    virtual SizeType chunk_nsamps() const noexcept                = 0;
-    virtual SizeType fuse_levels() const noexcept                 = 0;
-    [[nodiscard]] virtual FDMTPath path() const noexcept          = 0;
-    virtual std::string search_path() const                       = 0;
-    [[nodiscard]] virtual std::string selected_path() const       = 0;
-    [[nodiscard]] virtual SizeType direct_levels() const noexcept = 0;
+    [[nodiscard]] SizeType chunk_nsamps() const noexcept {
+        return m_driver->chunk_nsamps();
+    }
+    [[nodiscard]] SizeType fuse_levels() const noexcept {
+        return m_driver->fuse_levels();
+    }
+    [[nodiscard]] SizeType direct_levels() const noexcept {
+        return m_driver->direct_levels();
+    }
+    [[nodiscard]] FDMTPath path() const noexcept { return m_driver->path(); }
+    [[nodiscard]] virtual std::string search_path() const {
+        return m_driver->search_path();
+    }
+    [[nodiscard]] virtual std::string selected_path() const {
+        return m_driver->selected_path();
+    }
     /// drain(): endpoints at or after `stop` are not searched (UINT64_MAX:
     /// none); reset_history() clears it.
-    virtual void set_search_stop(uint64_t stop) noexcept = 0;
+    void set_search_stop(uint64_t stop) noexcept { m_search_stop = stop; }
     /// drain(tail, n_tail): valid samples per channel row of `tail`
-    /// (SIZE_MAX: all nsamps).
-    virtual void set_valid_nsamps(SizeType /*n_valid*/) noexcept {}
+    /// (SIZE_MAX: all nsamps). The FDMT-FFT reads the padding after them as
+    /// zero; the causal FDMT ignores it.
+    void set_valid_nsamps(SizeType n_valid) noexcept {
+        m_driver->set_valid_nsamps(n_valid);
+    }
     /// Stream samples consumed so far (the next block's first sample).
-    [[nodiscard]] virtual uint64_t stream_position() const noexcept = 0;
+    [[nodiscard]] uint64_t stream_position() const noexcept {
+        return m_position;
+    }
     /// Input samples a sample waits for before every row has searched it.
-    [[nodiscard]] virtual uint64_t search_latency() const noexcept = 0;
+    [[nodiscard]] uint64_t search_latency() const noexcept {
+        return m_driver->search_latency();
+    }
     /// Smallest begin sample of the excursions still open after the last
     /// call (UINT64_MAX: none). GPU: valid once the last call's stream has
     /// completed.
@@ -736,9 +847,7 @@ public:
     // enabled, every
     // block uses the constructor tables and kill runs.
     /// Bytes that enable_block_noise() would add to memory_usage().
-    [[nodiscard]] virtual SizeType block_noise_bytes() const noexcept {
-        return 0;
-    }
+    [[nodiscard]] virtual SizeType block_noise_bytes() const noexcept = 0;
     /// Host bytes enable_block_noise() would add to memory_usage().total()
     /// besides block_noise_bytes() (and to its `host`): a GPU's pinned
     /// halves of the table slots; 0 on the CPU.
@@ -747,41 +856,88 @@ public:
     }
     /// Starts per-block noise: `support` holds each row's support with
     /// every channel active. The ring starts with the constructor entry.
-    // By value: overrides take ownership.
     virtual void enable_block_noise(
-        // NOLINTNEXTLINE(performance-unnecessary-value-param)
-        std::shared_ptr<const std::vector<uint64_t>> /*unused*/) {
-        throw std::invalid_argument(
-            "FDMTBoxcar: per-call kill masks are not supported here");
-    }
+        std::shared_ptr<const std::vector<uint64_t>> support) = 0;
     /// The next execute()'s block; the entry is committed only once that
     /// call passes its checks. An execute() without one (drain() padding)
     /// repeats the last block's steady tables, with no transition and the
     /// constructor kill runs.
-    // NOLINTNEXTLINE(performance-unnecessary-value-param): overrides move it
-    virtual void push_block_noise(BlockNoise /*unused*/) {
-        throw std::invalid_argument(
-            "FDMTBoxcar: per-call kill masks are not supported here");
+    void push_block_noise(BlockNoise entry) {
+        m_noise_ring.push(std::move(entry));
     }
     /// Drops an entry pushed for an execute() that threw.
-    virtual void drop_block_noise() noexcept {}
+    virtual void drop_block_noise() noexcept {
+        static_cast<void>(m_noise_ring.drop());
+    }
     /// With blocks too short for the engine's ring: the first stream sample
     /// the catch-all of the next block must cover (the oldest endpoint
     /// still searched once that block is in); UINT64_MAX when the ring
     /// holds every block it needs.
-    [[nodiscard]] virtual uint64_t noise_catch_all_begin() const noexcept {
-        return UINT64_MAX;
+    [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept {
+        return m_noise_ring.catch_all_begin(m_position, m_plan.get_nsamps());
     }
-    [[nodiscard]] virtual const BlockNoiseRing* noise_ring() const noexcept {
-        return nullptr;
+    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept {
+        return &m_noise_ring;
     }
     /// Packed per-width peaks loaded from a state saved before any per-call
     /// mask: fill S/N from the constructor tables on `stream`.
-    virtual void rescore_open_peaks(Stream /*stream*/) {}
+    virtual void rescore_open_peaks(Stream stream) = 0;
     virtual void
     restore_noise_ring(std::vector<BlockNoise> entries,
                        bool has_catch_all,
-                       std::shared_ptr<const NoiseTables> catch_all) = 0;
+                       std::shared_ptr<const NoiseTables> catch_all) {
+        m_noise_ring.restore(std::move(entries), has_catch_all,
+                             std::move(catch_all));
+    }
+    void validate_beam_scalars(const BeamScalars& sc) const override {
+        m_driver->validate_beam_scalars(sc);
+    }
+
+protected:
+    FDMTBoxcarEngine(const plans::FDMTPlan& plan,
+                     const BoxcarConfig& config,
+                     SizeType beams,
+                     std::unique_ptr<BoxcarDriver> driver,
+                     std::vector<std::pair<SizeType, SizeType>> kill_runs)
+        : m_plan(plan),
+          m_config(config),
+          m_beams(beams),
+          m_driver(std::move(driver)),
+          m_kill_runs(std::move(kill_runs)),
+          m_rows_kept(m_driver->set_search_keep(nullptr, 0.0F)) {}
+
+    /// Throws std::overflow_error where samples first + n overflow.
+    static void check_position(uint64_t first, SizeType n) {
+        if (first > UINT64_MAX - n) {
+            throw std::overflow_error(
+                "FDMTBoxcar: stream sample index overflow");
+        }
+    }
+    /// The block's kill runs: the constructor's, or its per-call mask's.
+    [[nodiscard]] const std::vector<std::pair<SizeType, SizeType>>&
+    active_kill_runs() const noexcept {
+        return m_noise_ring.enabled() ? m_noise_ring.current_kill_runs()
+                                      : m_kill_runs;
+    }
+    /// Bit depth of packed input (32: the search takes none).
+    [[nodiscard]] SizeType packed_nbits() const noexcept {
+        return m_driver->packed_float_search() ? m_driver->search_nbits()
+                                               : m_config.input_nbits;
+    }
+
+    const plans::FDMTPlan& m_plan;
+    BoxcarConfig m_config;
+    SizeType m_beams;
+    std::unique_ptr<BoxcarDriver> m_driver;
+    /// Killed channel runs of the constructor.
+    std::vector<std::pair<SizeType, SizeType>> m_kill_runs;
+    /// The driver reads killed rows as zero itself (set_search_keep()); kill
+    /// masks need it.
+    bool m_rows_kept;
+    uint64_t m_position    = 0;
+    uint64_t m_search_stop = UINT64_MAX; ///< drain(): end of stream
+    /// Per-call kill masks: off until the first one.
+    BlockNoiseRing m_noise_ring;
 };
 
 /// Hashes the boxcar configuration inputs that determine carries, thresholds,

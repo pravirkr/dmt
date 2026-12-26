@@ -8,6 +8,57 @@ TEST_CASE("BasebandFilterbank CPU behaviour", "[baseband_filterbank][cpu]") {
     test::filterbank::run_shared_behaviour(Exec::cpu(1));
 }
 
+TEST_CASE("BasebandFilterbank CPU signed 8-bit n_v=8 matches the reference",
+          "[baseband_filterbank][cpu]") {
+    // tscrunch 17: two SIMD batches of 8 frames and one frame left over.
+    auto cfg             = test::filterbank::small_config();
+    cfg.n_v              = 8;
+    cfg.tscrunch         = 17;
+    cfg.format.order     = "FTPRI";
+    cfg.format.nbits     = 8;
+    cfg.format.is_signed = true;
+    auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                      cfg.block_nsamps, {}, 20.0F, 23, 1);
+    // The reference sees the 8-bit levels.
+    for (auto& x : v) {
+        x = {std::clamp(std::round(x.real()), -128.0F, 127.0F),
+             std::clamp(std::round(x.imag()), -128.0F, 127.0F)};
+    }
+    const auto raw =
+        utils::pack_baseband(v, cfg.nsub, cfg.block_nsamps, cfg.format, 1.0F);
+    for (const bool per_pol : {false, true}) {
+        CAPTURE(per_pol);
+        cfg.per_pol = per_pol;
+        const algorithms::BasebandFilterbank fb(cfg, Exec::cpu(1));
+        std::vector<float> got(fb.get_output_size());
+        fb.execute<uint8_t>(raw, got);
+        test::filterbank::require_close(
+            got, test::filterbank::reference_filterbank(v, cfg));
+    }
+}
+
+TEST_CASE("BasebandFilterbank CPU splits one long row between threads",
+          "[baseband_filterbank][cpu]") {
+    // One output row and two threads: the frames are split, and the second
+    // chunk ends in a partial FFT batch.
+    auto cfg         = test::filterbank::small_config();
+    cfg.nsub         = 1;
+    cfg.tscrunch     = 0;
+    cfg.block_nsamps = 16 + (60 * 8);
+    const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                            cfg.block_nsamps, {}, 6.0F, 29, 1);
+    const auto raw =
+        utils::pack_baseband(v, cfg.nsub, cfg.block_nsamps, cfg.format, 1.0F);
+    const algorithms::BasebandFilterbank one(cfg, Exec::cpu(1));
+    const algorithms::BasebandFilterbank two(cfg, Exec::cpu(2));
+    REQUIRE(one.get_nframes() == 61);
+    std::vector<float> want(one.get_output_size());
+    std::vector<float> got(two.get_output_size());
+    one.execute<uint8_t>(raw, want);
+    two.execute<uint8_t>(raw, got);
+    test::filterbank::require_close(got, want, 1.0E-6);
+}
+
 TEST_CASE("BasebandFilterbank CPU large n_v=4096 line view",
           "[baseband_filterbank][cpu]") {
     constexpr SizeType kNsub    = 2;

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -20,6 +21,7 @@
 
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/dm_utils.hpp"
+#include "dmt/fourier_history.hpp"
 
 namespace dmt::algorithms::ddmt_fft {
 
@@ -303,6 +305,87 @@ inline void check_size(SizeType got, SizeType expected, std::string_view what) {
             fmt::format("DDMTFFT: {} buffer size mismatch: expected {}, "
                         "got {}",
                         what, expected, got));
+    }
+}
+
+/// @brief Bytes of one history sample at the plan's bit width.
+constexpr SizeType history_elem_bytes(SizeType nbits) noexcept {
+    return nbits <= 8 ? 1 : (nbits == 16 ? 2 : 4);
+}
+
+/// @brief Checks a saved history's header and returns its valid length, in
+/// [guard, context].
+inline SizeType check_history(std::span<const float> header,
+                              std::uint64_t layout_hash,
+                              SizeType guard,
+                              SizeType context) {
+    const auto len = static_cast<SizeType>(detail::check_fourier_history_header(
+        header, detail::kDDMTFFTHistMagic, layout_hash, context, true,
+        "DDMTFFT"));
+    if (len < guard) {
+        throw std::invalid_argument(fmt::format(
+            "DDMTFFT::load_history: history length {} is less than guard {}",
+            len, guard));
+    }
+    return len;
+}
+
+/// @brief Checks the ring head and length of a loaded beam state.
+inline void check_beam_ring(std::uint64_t head,
+                            std::uint64_t len,
+                            SizeType guard,
+                            SizeType context) {
+    if (head >= std::max<SizeType>(context, 1) || len < guard ||
+        len > context) {
+        throw std::invalid_argument(fmt::format(
+            "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
+            "len={}, guard={}, ctx={})",
+            head, len, guard, context));
+    }
+}
+
+/// @brief Moves the history ring's head and length past n_new samples.
+inline void advance_ring(SizeType& head,
+                         SizeType& len,
+                         SizeType context,
+                         SizeType n_new) noexcept {
+    if (context == 0 || n_new == 0) {
+        return;
+    }
+    if (n_new >= context) {
+        head = 0;
+        len  = context;
+    } else if (len + n_new <= context) {
+        len += n_new;
+    } else {
+        head = (head + len + n_new - context) % context;
+        len  = context;
+    }
+}
+
+/// @brief Calls prepare(history length, nsamps) for a cold stream
+/// (reset_history()) of calls of nsamps samples, up to and including its
+/// first warm call: later calls repeat that one. The calls are at history
+/// lengths guard + i * nsamps (capped at the context); those that output
+/// nothing prepare the same transforms, so one stands for all: at most three
+/// distinct calls.
+template <typename F>
+void replay_cold_stream(SizeType nsamps,
+                        SizeType guard,
+                        SizeType context,
+                        const F& prepare) {
+    if (nsamps == 0) {
+        prepare(guard, 0);
+        return;
+    }
+    const SizeType silent = (context - guard) / nsamps;
+    if (silent > 0) {
+        prepare(guard, nsamps); // the calls with no output
+    }
+    const SizeType first = guard + (silent * nsamps); // first output
+    prepare(first, nsamps);
+    if (first < context) {
+        prepare(context, nsamps); // the first warm call
     }
 }
 

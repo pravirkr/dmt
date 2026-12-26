@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -25,7 +26,6 @@ using algorithms::detail::trapezoid_edge_width;
 struct KadaneGateBucket {
     uint32_t f_lo         = 0; ///< First filter index (inclusive).
     uint32_t f_hi         = 0; ///< One past last filter index (exclusive).
-    uint32_t w_lo         = 0; ///< Smallest width in bucket (widths[f_lo]).
     uint32_t w_hi         = 0; ///< Largest width in bucket (widths[f_hi - 1]).
     uint32_t max_edge_lag = 0; ///< Max trapezoid edge lag in bucket.
 };
@@ -50,7 +50,6 @@ struct KadaneGatePlan {
 
     std::vector<uint32_t> widths;
     std::array<KadaneGateBucket, kMaxGateBuckets> buckets{};
-    std::array<uint32_t, kMaxGateBuckets> max_edge_lag{};
 
     /// Float32 gate slopes and cuts in SoA layout: [k * row_stride + r].
     std::vector<float> bias;
@@ -120,6 +119,12 @@ struct KadaneGatePlan {
                              std::span<const uint64_t> int_thr,
                              std::span<int32_t> out_cuts) const;
 
+    /// True if any bucket holds a trapezoid with an edge lag.
+    [[nodiscard]] bool has_edge_lag() const noexcept {
+        return std::ranges::any_of(
+            buckets, [](const auto& b) { return b.max_edge_lag > 0U; });
+    }
+
     [[nodiscard]] SizeType memory_bytes() const noexcept {
         return (widths.size() * sizeof(uint32_t)) +
                ((bias.size() + cut.size()) * sizeof(float)) +
@@ -127,16 +132,5 @@ struct KadaneGatePlan {
                (disabled_row.size() * sizeof(uint8_t));
     }
 };
-
-[[nodiscard]] KadaneGatePlan
-make_kadane_gate_plan(std::span<const uint32_t> widths,
-                      bool use_trapezoid,
-                      SizeType n_rows,
-                      std::span<const float> raw_thresh_lut,
-                      std::span<const double> integer_mean_lut     = {},
-                      std::span<const uint64_t> integer_thresh_lut = {},
-                      bool enable_int32_gate                       = false,
-                      uint64_t max_int_sample                      = 0,
-                      int nthreads                                 = 1);
 
 } // namespace dmt::kadane

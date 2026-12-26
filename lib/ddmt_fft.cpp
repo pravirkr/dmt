@@ -100,10 +100,9 @@ public:
                 .options          = resolve_options(m_plan, options),
                 .defer_allocation = estimate_only},
           m_engine(make_engine(m_plan, m_cfg)),
-          m_swapper((!estimate_only && exec.backend != Backend::kCPU)
-                        ? std::make_unique<detail::GpuBeamSwapper>(
-                              exec.device, m_engine->beam_state_bytes())
-                        : nullptr) {
+          m_beams(
+              engine_name(), detail::BeamEngineKind::kDDMTFFT, exec, nbeams) {
+        m_beams.attach(*m_engine, !estimate_only);
         m_plan.seal();
     }
 
@@ -111,25 +110,10 @@ public:
     plans::DDMTPlan m_plan;
     detail::DDMTFFTEngineConfig m_cfg;
     std::unique_ptr<detail::DDMTFFTEngine> m_engine;
-    std::unique_ptr<detail::GpuBeamSwapper> m_swapper;
-    detail::BeamModeLatch m_beam_latch;
+    detail::BeamFacade m_beams;
 
     [[nodiscard]] static const char* engine_name() noexcept {
         return "DDMTFFT";
-    }
-    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
-        detail::BeamLayoutHasher h;
-        h.mix_u64(static_cast<uint64_t>(detail::BeamEngineKind::kDDMTFFT));
-        h.mix_u64(m_engine->beam_state_layout_hash());
-        h.mix_u64(m_engine->beam_state_bytes());
-        return h.h;
-    }
-    void require_single_beam(std::string_view where) const {
-        if (m_cfg.nbeams != 1) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::{}: BeamState API requires nbeams == 1 (got {})",
-                where, m_cfg.nbeams));
-        }
     }
     // Once per engine: blocks short against the context waste most of every
     // transform on overlap (the time-domain engines have no such cost).
@@ -346,7 +330,7 @@ SizeType DDMTFFT::get_suggested_nsamps() const noexcept {
 }
 
 void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute");
     ddmt_fft::check_float(m_impl->m_plan.get_nbits(), "execute");
     const auto rows = m_impl->m_cfg.nbeams * m_impl->m_plan.get_nchans();
     m_impl->note_block(rows > 0 ? waterfall.size() / rows : 0);
@@ -355,7 +339,7 @@ void DDMTFFT::execute(std::span<const float> waterfall, std::span<float> dmt) {
 void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
@@ -363,7 +347,7 @@ void DDMTFFT::execute(DeviceSpan<const float> d_waterfall,
 void DDMTFFT::execute(std::span<const uint8_t> waterfall_packed,
                       SizeType nsamps,
                       std::span<float> dmt) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute");
     ddmt_fft::check_packed(m_impl->m_plan.get_nbits(), "execute");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute(waterfall_packed, nsamps, dmt);
@@ -372,7 +356,7 @@ void DDMTFFT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                       SizeType nsamps,
                       DeviceSpan<float> d_dmt,
                       Stream stream) {
-    const auto legacy = m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute");
+    const auto legacy = m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute");
     m_impl->check_device(d_waterfall_packed, "DDMTFFT::execute");
     m_impl->check_device(d_dmt, "DDMTFFT::execute");
     m_impl->m_engine->execute(d_waterfall_packed, nsamps, d_dmt, stream);
@@ -381,7 +365,7 @@ void DDMTFFT::execute_time_major(std::span<const uint8_t> filterbank_packed,
                                  SizeType nsamps,
                                  std::span<float> dmt) {
     const auto legacy =
-        m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
+        m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute_time_major");
     ddmt_fft::check_packed(m_impl->m_plan.get_nbits(), "execute_time_major");
     m_impl->note_block(nsamps);
     m_impl->m_engine->execute_time_major(filterbank_packed, nsamps, dmt);
@@ -391,7 +375,7 @@ void DDMTFFT::execute_time_major(DeviceSpan<const uint8_t> d_filterbank_packed,
                                  DeviceSpan<float> d_dmt,
                                  Stream stream) {
     const auto legacy =
-        m_impl->m_beam_latch.enter_legacy("DDMTFFT::execute_time_major");
+        m_impl->m_beams.latch.enter_legacy("DDMTFFT::execute_time_major");
     m_impl->check_device(d_filterbank_packed, "DDMTFFT::execute_time_major");
     m_impl->check_device(d_dmt, "DDMTFFT::execute_time_major");
     m_impl->m_engine->execute_time_major(d_filterbank_packed, nsamps, d_dmt,
@@ -403,28 +387,28 @@ SizeType DDMTFFT::get_output_nsamps(SizeType input_nsamps) const noexcept {
 }
 void DDMTFFT::reset_history() noexcept {
     m_impl->m_engine->reset_history();
-    m_impl->m_beam_latch.reset();
+    m_impl->m_beams.latch.reset();
 }
 SizeType DDMTFFT::history_state_size() const noexcept {
     return m_impl->m_engine->history_state_size();
 }
 void DDMTFFT::save_history(std::span<float> out) const {
-    m_impl->m_beam_latch.check_not_external("DDMTFFT::save_history");
+    m_impl->m_beams.latch.check_not_external("DDMTFFT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void DDMTFFT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 void DDMTFFT::save_history(DeviceSpan<float> d_out, Stream stream) const {
-    m_impl->m_beam_latch.check_not_external("DDMTFFT::save_history");
+    m_impl->m_beams.latch.check_not_external("DDMTFFT::save_history");
     m_impl->check_device(d_out, "DDMTFFT::save_history");
     m_impl->m_engine->save_history(d_out, stream);
 }
 void DDMTFFT::load_history(DeviceSpan<const float> d_in, Stream stream) {
     m_impl->check_device(d_in, "DDMTFFT::load_history");
     m_impl->m_engine->load_history(d_in, stream);
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 
 SizeType DDMTFFT::beam_state_bytes() const noexcept {
@@ -432,54 +416,26 @@ SizeType DDMTFFT::beam_state_bytes() const noexcept {
 }
 
 BeamState DDMTFFT::create_beam_state(std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
-    return detail::create_beam_state_impl(
-        detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create(storage);
 }
 
 std::vector<BeamState>
 DDMTFFT::create_beam_states(SizeType n,
                             std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_states");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
-    return detail::create_beam_states_impl(
-        n, detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create_n(n, storage);
 }
 
 BeamState DDMTFFT::load_beam_state(std::span<const std::byte> data,
                                    std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("load_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "DDMTFFT");
-    auto state    = detail::load_beam_state_impl(
-        data, detail::BeamEngineKind::kDDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(), st, device(), "DDMTFFT");
-    m_impl->m_engine->validate_beam_scalars(
-        detail::BeamStateAccess::get(state)->scalars);
-    return state;
+    return m_impl->m_beams.load(data, storage);
 }
 
-void DDMTFFT::reset_history(BeamState& state) {
-    m_impl->require_single_beam("reset_history");
-    detail::reset_beam_state_impl(state, m_impl->beam_layout_id(),
-                                  m_impl->m_engine->default_beam_scalars(), {},
-                                  device(), backend() != Backend::kCPU,
-                                  "DDMTFFT");
-}
+void DDMTFFT::reset_history(BeamState& state) { m_impl->m_beams.reset(state); }
 
 SizeType DDMTFFT::get_output_nsamps(const BeamState& state,
                                     SizeType input_nsamps) const {
-    m_impl->require_single_beam("get_output_nsamps");
-    if (!state || state.layout_id() != m_impl->beam_layout_id()) {
-        throw std::invalid_argument(
-            "DDMTFFT::get_output_nsamps: invalid or mismatched BeamState");
-    }
-    const auto* impl    = detail::BeamStateAccess::get(state);
-    const SizeType hlen = static_cast<SizeType>(impl->scalars.words[1]);
+    const auto& sc      = m_impl->m_beams.scalars(state, "get_output_nsamps");
+    const SizeType hlen = static_cast<SizeType>(sc.words[1]);
     const SizeType ctx =
         m_impl->m_engine->max_delay() + m_impl->m_cfg.options.guard;
     const SizeType tot = hlen + input_nsamps;

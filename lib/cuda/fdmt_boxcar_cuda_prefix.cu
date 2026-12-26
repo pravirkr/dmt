@@ -325,12 +325,12 @@ DMT_D bool detect_tile_grouped(BoxcarShared<T, kBlockThreads>& shared,
     return hit;
 }
 
-// kScreen: tiles are screened by width group (detect_tile_grouped*); a
+// kScreen: tiles are screened by width group (detect_tile_grouped); a
 // separate instantiation, so the plain kernel keeps its register budget.
 // kBlockNoise: per-call mask tables are in use (packed rows: their integer
 // cutoffs, S/N per sample and S/N-ranked runs, peaks carry their S/N). A
 // separate instance, so the common unmasked launch carries none of their
-// state (it cost ~160 B of stack per thread and 15-50% of the run time).
+// state.
 // kKeep: OverflowPolicy::kKeepBrightest (KeepWriter, per-row stores); a
 // separate instance, so kDropNew keeps its code and output.
 // kGlobalRing: the prefix ring lives in device memory (`ring_global`, one
@@ -623,34 +623,31 @@ void FDMTBoxcarCudaEngine::configure_shared_block(SizeType limit) {
     configure_shared_layout<T, kBlockThreads>(
         sizeof(BoxcarShared<T, kBlockThreads>), limit,
         !m_screen_groups_d.empty(), "FDMTBoxcar");
-    if (m_screen_groups_d.empty()) {
-        configure_variants<T, kBlockThreads, false, false, T>();
-        configure_variants<T, kBlockThreads, false, true, T>();
-    } else {
-        configure_variants<T, kBlockThreads, true, false, T>();
-        configure_variants<T, kBlockThreads, true, true, T>();
-    }
-    if constexpr (std::is_same_v<T, uint64_t>) {
-        if (m_screen_groups_d.empty()) {
-            configure_variants<T, kBlockThreads, false, false, uint32_t>();
-            configure_variants<T, kBlockThreads, false, true, uint32_t>();
-        } else {
-            configure_variants<T, kBlockThreads, true, false, uint32_t>();
-            configure_variants<T, kBlockThreads, true, true, uint32_t>();
+    with_bool(!m_screen_groups_d.empty(), [&](auto screen) {
+        constexpr bool kScreen = decltype(screen)::value;
+        configure_variants<T, kBlockThreads, kScreen, false, T>();
+        configure_variants<T, kBlockThreads, kScreen, true, T>();
+        if constexpr (std::is_same_v<T, uint64_t>) {
+            configure_variants<T, kBlockThreads, kScreen, false, uint32_t>();
+            configure_variants<T, kBlockThreads, kScreen, true, uint32_t>();
         }
-    }
+    });
+}
+
+void FDMTBoxcarCudaEngine::drop_screen() {
+    m_screen_groups_d.clear();
+    m_screen_thresholds_d.clear();
+    m_screen_m1_d.clear();
+    m_screen_groups_d.shrink_to_fit();
+    m_screen_thresholds_d.shrink_to_fit();
+    m_screen_m1_d.shrink_to_fit();
+    m_screen_dropped = true;
 }
 
 template <typename T>
 void FDMTBoxcarCudaEngine::configure_global(SizeType limit) {
     if (!m_screen_groups_d.empty()) {
-        m_screen_groups_d.clear();
-        m_screen_thresholds_d.clear();
-        m_screen_m1_d.clear();
-        m_screen_groups_d.shrink_to_fit();
-        m_screen_thresholds_d.shrink_to_fit();
-        m_screen_m1_d.shrink_to_fit();
-        m_screen_dropped = true;
+        drop_screen();
     }
     const SizeType ring =
         std::bit_ceil(m_width + SizeType{kGlobalBlock * kItems});
@@ -688,40 +685,10 @@ void FDMTBoxcarCudaEngine::configure_global(SizeType limit) {
 }
 
 template <typename T> void FDMTBoxcarCudaEngine::configure_shared() {
-    constexpr std::string_view kLimMsg = "FDMTBoxcar: shared memory limit";
-    const auto real_limit              = [&]() -> SizeType {
-        SizeType lim = gpu_utils::max_shared_mem_per_block(m_device, kLimMsg);
-        const auto query_block = [&]<int K>(std::integral_constant<int, K>) {
-            const auto q = [&](auto kernel) {
-                lim = std::min(lim, gpu_utils::dynamic_smem_limit(
-                                        kernel, m_device, kLimMsg));
-            };
-            q(kernel_fdmt_boxcar<T, K, false, false, T, false, false>);
-            q(kernel_fdmt_boxcar<T, K, false, true, T, false, false>);
-            q(kernel_fdmt_boxcar<T, K, true, false, T, false, false>);
-            q(kernel_fdmt_boxcar<T, K, true, true, T, false, false>);
-            if (m_bright_q != 0) {
-                q(kernel_fdmt_boxcar<T, K, false, false, T, true, false>);
-                q(kernel_fdmt_boxcar<T, K, false, true, T, true, false>);
-                q(kernel_fdmt_boxcar<T, K, true, false, T, true, false>);
-                q(kernel_fdmt_boxcar<T, K, true, true, T, true, false>);
-            }
-            if constexpr (std::is_same_v<T, uint64_t>) {
-                q(kernel_fdmt_boxcar<T, K, false, false, uint32_t, false,
-                                     false>);
-                q(kernel_fdmt_boxcar<T, K, true, true, uint32_t, false, false>);
-                if (m_bright_q != 0) {
-                    q(kernel_fdmt_boxcar<T, K, true, true, uint32_t, true,
-                                         false>);
-                }
-            }
-        };
-        query_block(std::integral_constant<int, 64>{});
-        query_block(std::integral_constant<int, 128>{});
-        query_block(std::integral_constant<int, 256>{});
-        return lim;
-    };
-    const SizeType limit = real_limit();
+    // No static __shared__: the limit is the same for every instance.
+    const SizeType limit = gpu_utils::dynamic_smem_limit(
+        kernel_fdmt_boxcar<T, 64, false, false, T, false, false>, m_device,
+        "FDMTBoxcar: shared memory limit");
     if (m_width > kFastMaxWidth) {
         configure_global<T>(limit);
         return;
@@ -734,13 +701,7 @@ template <typename T> void FDMTBoxcarCudaEngine::configure_shared() {
     // Configurations that fit are unchanged.
     if (!m_screen_groups_d.empty() &&
         (m_block_shrunk || shared_need<T>(threads, true) > limit)) {
-        m_screen_groups_d.clear();
-        m_screen_thresholds_d.clear();
-        m_screen_m1_d.clear();
-        m_screen_groups_d.shrink_to_fit();
-        m_screen_thresholds_d.shrink_to_fit();
-        m_screen_m1_d.shrink_to_fit();
-        m_screen_dropped = true;
+        drop_screen();
     }
     const bool screen = !m_screen_groups_d.empty();
     if (shared_need<T>(threads, screen) > limit) {
@@ -754,122 +715,9 @@ template <typename T> void FDMTBoxcarCudaEngine::configure_shared() {
                        m_width, limit, threads,
                        m_screen_dropped ? ", no width screen" : "");
     }
-    if (threads == 64) {
-        configure_shared_block<T, 64>(limit);
-    } else if (threads == 128) {
-        configure_shared_block<T, 128>(limit);
-    } else {
-        configure_shared_block<T, 256>(limit);
-    }
-}
-
-template <typename T,
-          int kBlockThreads,
-          bool kScreen,
-          bool kBlockNoise,
-          typename C,
-          bool kKeep,
-          bool kGlobalRing>
-void FDMTBoxcarCudaEngine::launch_score_args(const FDMTSearchInput& stopped,
-                                             const LevelGroup& g,
-                                             dim3 grid,
-                                             dim3 block,
-                                             C* carry,
-                                             cudaStream_t stream,
-                                             SizeType task_base) {
-    kernel_fdmt_boxcar<T, kBlockThreads, kScreen, kBlockNoise, C, kKeep,
-                       kGlobalRing>
-        <<<grid, block, kBlockNoise ? m_smem_noise : m_smem, stream>>>(
-            stopped, raw(m_rows_d), g.row_begin, g.row_count, m_rows.size(),
-            raw(m_widths_d), m_filters, m_width, raw(m_thresholds_d),
-            raw(m_scales_d), carry, raw(m_peaks_d), raw(m_open_d), m_peak_count,
-            candidate_out(), raw(m_counts_d), raw(m_slots_d), raw(m_per_dm_d),
-            m_config.max_candidates, dm_cap(), m_config.peak_mode,
-            m_config.skip_cold_prefix, g.level == m_plan.get_niters(),
-            raw(m_integer_thresholds), raw(m_integer_means), m_integer_unit,
-            m_mask, m_shared_tables, m_config.use_trapezoid,
-            raw(m_screen_groups_d), static_cast<int>(m_screen_groups_d.size()),
-            raw(m_screen_thresholds_d), raw(m_screen_m1_d), m_screen_offset,
-            kBlockNoise ? m_block_tables : BlockTables{}, m_group_offset,
-            make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
-            kGlobalRing ? reinterpret_cast<T*>(raw(m_ring_d)) : nullptr,
-            task_base, m_config.screen_mode == BoxcarScreenMode::kNone,
-            g.ring_may_wrap);
-}
-
-template <typename T,
-          int kBlockThreads,
-          bool kScreen,
-          bool kBlockNoise,
-          typename C>
-void FDMTBoxcarCudaEngine::launch_score_kernel(const FDMTSearchInput& input,
-                                               const LevelGroup& g,
-                                               dim3 grid,
-                                               dim3 block,
-                                               C* carry) {
-    const auto stream       = static_cast<cudaStream_t>(input.stream.native);
-    FDMTSearchInput stopped = input;
-    stopped.search_stop     = m_search_stop;
-    stopped.emit_from       = m_emit_from;
-    if (m_bright_q != 0) {
-        launch_score_args<T, kBlockThreads, kScreen, kBlockNoise, C, true>(
-            stopped, g, grid, block, carry, stream);
-    } else {
-        launch_score_args<T, kBlockThreads, kScreen, kBlockNoise, C, false>(
-            stopped, g, grid, block, carry, stream);
-    }
-}
-
-template <typename T, int kBlockThreads, typename C>
-void FDMTBoxcarCudaEngine::launch_score_block(const FDMTSearchInput& input,
-                                              const LevelGroup& g,
-                                              dim3 grid,
-                                              dim3 block,
-                                              C* carry) {
-    // Per-call mask tables take their own kernel instance.
-    if (m_block_tables.count > 0) {
-        if (m_screen_groups_d.empty()) {
-            launch_score_kernel<T, kBlockThreads, false, true, C>(
-                input, g, grid, block, carry);
-        } else {
-            launch_score_kernel<T, kBlockThreads, true, true, C>(input, g, grid,
-                                                                 block, carry);
-        }
-        return;
-    }
-    if (m_screen_groups_d.empty()) {
-        launch_score_kernel<T, kBlockThreads, false, false, C>(input, g, grid,
-                                                               block, carry);
-    } else {
-        launch_score_kernel<T, kBlockThreads, true, false, C>(input, g, grid,
-                                                              block, carry);
-    }
-}
-
-template <typename T, bool kBlockNoise, typename C>
-void FDMTBoxcarCudaEngine::launch_score_global(const FDMTSearchInput& input,
-                                               const LevelGroup& g,
-                                               dim3 grid,
-                                               dim3 block,
-                                               C* carry) {
-    const auto stream       = static_cast<cudaStream_t>(input.stream.native);
-    FDMTSearchInput stopped = input;
-    stopped.search_stop     = m_search_stop;
-    stopped.emit_from       = m_emit_from;
-    const SizeType tasks    = grid.x;
-    for (SizeType base = 0; base < tasks; base += m_ring_batch) {
-        const dim3 batch(
-            static_cast<unsigned>(std::min(m_ring_batch, tasks - base)));
-        if (m_bright_q != 0) {
-            launch_score_args<T, kGlobalBlock, false, kBlockNoise, C, true,
-                              true>(stopped, g, batch, block, carry, stream,
-                                    base);
-        } else {
-            launch_score_args<T, kGlobalBlock, false, kBlockNoise, C, false,
-                              true>(stopped, g, batch, block, carry, stream,
-                                    base);
-        }
-    }
+    with_block_threads(threads, [&](auto k) {
+        configure_shared_block<T, decltype(k)::value>(limit);
+    });
 }
 
 template <typename T, typename C>
@@ -878,21 +726,59 @@ void FDMTBoxcarCudaEngine::launch_score(const FDMTSearchInput& input,
                                         dim3 grid,
                                         dim3 block,
                                         C* carry) {
+    const auto stream  = static_cast<cudaStream_t>(input.stream.native);
+    const auto stopped = stopped_input(input);
+    // Per-call mask tables and the keep stores take their own instances.
+    const auto launch = [&](auto threads, auto screen, auto global_ring,
+                            dim3 blocks, SizeType task_base) {
+        with_bool(m_block_tables.count > 0, [&](auto noise) {
+            with_bool(m_bright_q != 0, [&](auto keep) {
+                constexpr bool kNoise      = decltype(noise)::value;
+                constexpr bool kGlobalRing = decltype(global_ring)::value;
+                kernel_fdmt_boxcar<T, decltype(threads)::value,
+                                   decltype(screen)::value, kNoise, C,
+                                   decltype(keep)::value, kGlobalRing>
+                    <<<blocks, block, kNoise ? m_smem_noise : m_smem, stream>>>(
+                        stopped, raw(m_rows_d), g.row_begin, g.row_count,
+                        m_rows.size(), raw(m_widths_d), m_filters, m_width,
+                        raw(m_thresholds_d), raw(m_scales_d), carry,
+                        raw(m_peaks_d), raw(m_open_d), m_peak_count,
+                        candidate_out(), raw(m_counts_d), raw(m_slots_d),
+                        raw(m_per_dm_d), m_config.max_candidates, dm_cap(),
+                        m_config.peak_mode, m_config.skip_cold_prefix,
+                        g.level == m_plan.get_niters(),
+                        raw(m_integer_thresholds), raw(m_integer_means),
+                        m_integer_unit, m_mask, m_shared_tables,
+                        m_config.use_trapezoid, raw(m_screen_groups_d),
+                        static_cast<int>(m_screen_groups_d.size()),
+                        raw(m_screen_thresholds_d), raw(m_screen_m1_d),
+                        m_screen_offset,
+                        kNoise ? m_block_tables : BlockTables{}, m_group_offset,
+                        make_keep_params(), raw(m_plane_slots_d), m_plane_cap,
+                        kGlobalRing ? reinterpret_cast<T*>(raw(m_ring_d))
+                                    : nullptr,
+                        task_base,
+                        m_config.screen_mode == BoxcarScreenMode::kNone,
+                        g.ring_may_wrap);
+            });
+        });
+    };
     if (m_global_ring) {
-        if (m_block_tables.count > 0) {
-            launch_score_global<T, true, C>(input, g, grid, block, carry);
-            return;
+        const SizeType tasks = grid.x;
+        for (SizeType base = 0; base < tasks; base += m_ring_batch) {
+            launch(std::integral_constant<int, kGlobalBlock>{},
+                   std::false_type{}, std::true_type{},
+                   dim3(static_cast<unsigned>(
+                       std::min(m_ring_batch, tasks - base))),
+                   base);
         }
-        launch_score_global<T, false, C>(input, g, grid, block, carry);
         return;
     }
-    if (m_block_threads == 64) {
-        launch_score_block<T, 64, C>(input, g, grid, block, carry);
-    } else if (m_block_threads == 128) {
-        launch_score_block<T, 128, C>(input, g, grid, block, carry);
-    } else {
-        launch_score_block<T, 256, C>(input, g, grid, block, carry);
-    }
+    with_block_threads(m_block_threads, [&](auto threads) {
+        with_bool(!m_screen_groups_d.empty(), [&](auto screen) {
+            launch(threads, screen, std::false_type{}, grid, 0);
+        });
+    });
 }
 
 template void FDMTBoxcarCudaEngine::configure_shared<float>();

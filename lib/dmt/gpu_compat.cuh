@@ -46,6 +46,8 @@ namespace thrust {
 namespace cuda = ::thrust::hip;
 } // namespace thrust
 
+// to_string(kGPUBackend) as a string literal, for error prefixes such as
+// "FDMT (" DMT_GPU_NAME "): ...".
 #define DMT_GPU_NAME "hip"
 
 // Runtime: types and constants
@@ -64,7 +66,6 @@ namespace cuda = ::thrust::hip;
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaStreamNonBlocking hipStreamNonBlocking
 #define cudaHostAllocDefault hipHostMallocDefault
-#define cudaHostAllocMapped hipHostMallocMapped
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin                                \
     hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaFuncAttributeMaxDynamicSharedMemorySize                            \
@@ -86,17 +87,14 @@ namespace cuda = ::thrust::hip;
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
 #define cudaHostAlloc hipHostMalloc
-#define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaFreeHost hipHostFree
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
-#define cudaMemcpy2D hipMemcpy2D
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
-#define cudaStreamQuery hipStreamQuery
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaStreamWaitEvent hipStreamWaitEvent
@@ -214,7 +212,7 @@ __device__ __forceinline__ float float_from_bits(uint32_t x) {
 /// Value of lane (lane - delta) of this logical warp (own value below delta).
 /// On HIP, 8-byte values move as two 32-bit shuffles: hip-clang's
 /// 64-bit __shfl overloads are ambiguous for `unsigned long` (LP64
-/// uint64_t), as in kadane_cuda.cuh.
+/// uint64_t).
 template <typename T>
 __device__ __forceinline__ T shfl_up(T value, unsigned delta) {
 #if defined(DMT_ENABLE_HIP)

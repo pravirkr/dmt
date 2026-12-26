@@ -50,67 +50,34 @@ public:
                         std::vector<std::pair<SizeType, SizeType>> kill_runs);
 
     CandidateResultView execute(std::span<const float> waterfall) override;
-    CandidateDeviceResultView execute(DeviceSpan<const float> waterfall,
-                                      Stream stream) override;
     CandidateResultView execute(std::span<const uint8_t> waterfall) override;
-    CandidateDeviceResultView execute(DeviceSpan<const uint8_t> waterfall,
-                                      Stream stream) override;
+    using FDMTBoxcarEngine::execute;
     using FDMTBoxcarEngine::execute_driven;
     CandidateResultView execute_driven(uint64_t first_sample,
                                        SizeType n,
                                        bool flush_end,
                                        uint64_t emit_from) override;
-    CandidateDeviceResultView execute_driven(uint64_t first_sample,
-                                             SizeType n,
-                                             bool flush_end,
-                                             uint64_t emit_from,
-                                             Stream stream) override;
-    CandidateDeviceResultView flush_device(Stream stream) override;
     CandidateResultView copy_result(Stream stream) override;
     CandidateResultView flush() override;
     [[nodiscard]] bool zero_blocks() const noexcept override;
     CandidateResultView execute_zero() override;
-    void set_search_stop(uint64_t stop) noexcept override;
-    void set_valid_nsamps(SizeType n_valid) noexcept override;
-    [[nodiscard]] uint64_t stream_position() const noexcept override;
-    [[nodiscard]] uint64_t search_latency() const noexcept override;
     [[nodiscard]] uint64_t open_begin_min() const noexcept override;
     [[nodiscard]] SizeType block_noise_bytes() const noexcept override;
     void enable_block_noise(
         std::shared_ptr<const std::vector<uint64_t>> support) override;
     void rescore_open_peaks(Stream stream) override;
-    void push_block_noise(BlockNoise entry) override;
-    void drop_block_noise() noexcept override;
-    [[nodiscard]] uint64_t noise_catch_all_begin() const noexcept override;
     void reset_history(Stream stream) override;
     void consume(SizeType level, const FDMTSearchInput& input) override;
     using FDMTBoxcarEngine::allocate;
     void allocate(SizeType extra_budgeted) override;
     [[nodiscard]] FDMTBoxcarMemoryUsage memory_usage() const noexcept override;
-    [[nodiscard]] SizeType chunk_nsamps() const noexcept override;
-    [[nodiscard]] FDMTPath path() const noexcept override;
-    [[nodiscard]] std::string search_path() const override;
-    [[nodiscard]] std::string selected_path() const override;
-    [[nodiscard]] SizeType direct_levels() const noexcept override;
-    [[nodiscard]] SizeType fuse_levels() const noexcept override;
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override;
     [[nodiscard]] BeamScalars default_beam_scalars() const noexcept override;
     [[nodiscard]] uint64_t beam_state_layout_hash() const noexcept override;
-    void validate_beam_scalars(const BeamScalars& sc) const override;
     void import_beam_state(const void* src,
                            const BeamScalars& sc,
                            Stream s) override;
     void export_beam_state(void* dst, BeamScalars& sc, Stream s) const override;
-    [[nodiscard]] const BlockNoiseRing* noise_ring() const noexcept override {
-        return &m_noise_ring;
-    }
-    void
-    restore_noise_ring(std::vector<BlockNoise> entries,
-                       bool has_catch_all,
-                       std::shared_ptr<const NoiseTables> catch_all) override {
-        m_noise_ring.restore(std::move(entries), has_catch_all,
-                             std::move(catch_all));
-    }
 
 private:
     /// Thresholds and inverse sigmas of a float row's tile: one table
@@ -240,10 +207,61 @@ private:
     [[nodiscard]] SampleTable sample_table(uint64_t sample,
                                            SizeType width,
                                            uint64_t support) const noexcept;
+    /// The block's kill runs as the driver's row flags; `call_fill`: packed
+    /// input under per-call masks (fill_boxcar_keep_flags()).
+    void set_keep(bool call_fill);
+    /// fn(vector) for each per-beam state vector, in beam-state order.
+    template <typename Self, typename Fn>
+    static void for_each_beam_vector(Self& self, const Fn& fn) {
+        fn(self.m_carry);
+        fn(self.m_integer_carry);
+        fn(self.m_integer_carry32);
+        fn(self.m_peaks);
+        fn(self.m_open);
+        fn(self.m_kadane_fc);
+        fn(self.m_kadane_ic);
+        fn(self.m_lag_f32);
+        fn(self.m_lag_i32);
+    }
+    /// fn(vector, elements) for each buffer per-call masks add: the row
+    /// flags (unless the constructor mask has them) and, per thread, the
+    /// screen's thresholds and gate cuts of tiles that mix tables.
+    template <typename Self, typename Fn>
+    static void for_each_noise_buffer(Self& self, const Fn& fn) {
+        const auto threads = static_cast<SizeType>(self.m_threads);
+        const SizeType cuts =
+            threads * kadane::kMaxGateBuckets * kadane::kMaxBatchRows;
+        const bool packed = self.m_config.input_nbits != 32;
+        const bool gate =
+            self.m_config.screen_mode == BoxcarScreenMode::kKadane;
+        if (self.m_deferred.size(self.m_keep_flags) == 0) {
+            fn(self.m_keep_flags, self.m_beams * self.m_plan.get_nchans());
+        }
+        fn(self.m_screen_thr, threads * self.m_filters);
+        if (packed) {
+            fn(self.m_screen_ithr, threads * self.m_filters);
+        }
+        if (gate) {
+            fn(self.m_thread_cuts, cuts);
+        }
+        if (gate && packed && self.m_kadane_int32) {
+            fn(self.m_thread_icuts, cuts);
+        } else if (gate && packed) {
+            fn(self.m_screen_eff, threads * self.m_filters);
+        }
+    }
+    /// The constructor's tables of row `dm` of `plane`.
     template <typename T>
-    std::span<const T> masked(std::span<const T> block, std::vector<T>& buffer);
-    void set_keep(const std::vector<std::pair<SizeType, SizeType>>& runs,
-                  bool call_fill);
+    [[nodiscard]] TileTables row_tables(const plans::BoxcarPlanePlan& plane,
+                                        SizeType dm) const noexcept {
+        TileTables t{.thr = plane.raw_thresh_lut.data() + (dm * m_filters),
+                     .inv = plane.inv_sigma_lut.data() + (dm * m_filters)};
+        if constexpr (std::is_integral_v<T>) {
+            t.ithr        = plane.integer_thresh_lut.data() + (dm * m_filters);
+            t.screen_ithr = t.ithr;
+        }
+        return t;
+    }
     void update_open_begin();
 
     // Prefix-sum screen & exact tile scorer (fdmt_boxcar_cpu_prefix.cpp)
@@ -305,7 +323,6 @@ private:
 
     // Kadane gate & shared row staging (fdmt_boxcar_cpu_kadane.cpp)
     void init_kadane(bool use_box_smearing);
-    void populate_row_int_m1();
     static const float* stage_row_f32(const FDMTSearchInput& in,
                                       const BoxcarRow& row,
                                       SizeType beam,
@@ -356,32 +373,17 @@ private:
                         SizeType beams,
                         const FDMTSearchInput& input);
 
-    const plans::FDMTPlan& m_plan;
-    BoxcarConfig m_config;
     const std::vector<plans::BoxcarPlanePlan>& m_planes;
     std::vector<BoxcarRow> m_rows;
-    SizeType m_beams;
     int m_threads;
     SizeType m_width;
     SizeType m_tile;
     SizeType m_filters;
     SizeType m_peak_count;
-    std::unique_ptr<BoxcarDriver> m_driver;
-    /// Killed channel runs and the staging block they are zeroed in.
-    std::vector<std::pair<SizeType, SizeType>> m_kill_runs;
-    /// Per channel: 0 live, 1 killed (zero), 2 killed by a per-call mask
-    /// only (packed input: reads the code input_mean, m_fill_row).
-    std::vector<uint8_t> m_killed;
-    std::vector<float> m_masked;
-    /// The driver reads rows it keeps itself (no waterfall): per-call
-    /// masks need no staging block.
-    bool m_rows_kept = false;
     std::vector<uint8_t> m_keep_flags;
     std::vector<std::pair<SizeType, SizeType>> m_keep_runs;
     bool m_keep_fill  = false;
     bool m_keep_valid = false;
-    std::vector<uint8_t> m_masked_packed;
-    std::vector<uint8_t> m_fill_row;
     std::vector<SizeType> m_offsets;
     /// Row range [first, second) of each level's planes, and each row's plane.
     std::vector<std::pair<SizeType, SizeType>> m_level_rows;
@@ -431,16 +433,12 @@ private:
     std::vector<double> m_group_thresh;
     CandidateCounts m_counts{};
     std::atomic<uint64_t> m_next_slot{0};
-    uint64_t m_position       = 0;
-    uint64_t m_search_stop    = UINT64_MAX; // drain(): end of stream
-    uint64_t m_emit_from      = 0;          // lead-in emission filter
+    uint64_t m_emit_from      = 0; // lead-in emission filter
     uint64_t m_result_begin   = 0;
     SizeType m_result_samples = 0;
     uint64_t m_open_begin     = UINT64_MAX; ///< see open_begin_min()
-    // Per-call kill masks: off until the first one (then the per-block
-    // tables below replace the planes' tables).
+    /// Per-call kill masks: each row's support with every channel active.
     std::shared_ptr<const std::vector<uint64_t>> m_support;
-    BlockNoiseRing m_noise_ring;
     std::vector<float> m_screen_thr; ///< per thread: min thresholds of a tile
     std::vector<uint64_t> m_screen_ithr; ///< packed: min integer cutoffs
     SizeType m_prefix_stride = 0;

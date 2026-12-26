@@ -3,6 +3,7 @@
 // Baseband block layout (dmt::BasebandFormat) -> element strides and sample
 // decoding, shared by the CPU and GPU unpackers.
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <complex>
@@ -133,9 +134,7 @@ inline void validate_baseband_format(const BasebandFormat& format) {
     }
     if (format.nbits == 2) {
         for (const float level : format.levels_2bit) {
-            // Bit test: -ffast-math folds std::isfinite.
-            const volatile auto bits = std::bit_cast<std::uint32_t>(level);
-            if ((bits & 0x7F800000U) == 0x7F800000U) {
+            if (!utils::is_finite_bits(level)) {
                 throw std::invalid_argument(
                     "BasebandFormat: levels_2bit must be finite");
             }
@@ -301,6 +300,30 @@ make_baseband_groups(std::string_view who,
     return out;
 }
 
+/// The elements of one subband of a host block.
+struct BasebandSubbandRow {
+    const uint8_t* data; ///< its group's bytes
+    SizeType base;       ///< its first element
+    const BasebandStrides* st;
+};
+
+/// Subband @p isub (ascending frequency) of a block with geometry @p geom
+/// (a BasebandGroups with its `config`).
+template <typename GeomT>
+[[nodiscard]] BasebandSubbandRow
+subband_row(const GeomT& geom,
+            std::span<const std::span<const uint8_t>> groups,
+            SizeType isub) noexcept {
+    // Its place in the input's order.
+    const SizeType m =
+        geom.config.format.descending ? geom.config.nsub - 1 - isub : isub;
+    const SizeType g = geom.sub_group[m];
+    const auto& st   = geom.strides[g];
+    return {.data = groups[g].data(),
+            .base = (m - geom.group_offset[g]) * st.freq,
+            .st   = &st};
+}
+
 /// @throws std::invalid_argument unless `groups` (host or device spans) are
 /// one span of input_bytes[g] bytes per group.
 template <typename SpanT>
@@ -360,6 +383,25 @@ make_decode_table(const BasebandFormat& format) {
         }
     }
     return table;
+}
+
+/// Lowest and highest value of the encoding, which count as clips (float32
+/// has none: the whole float range).
+/// @throws std::invalid_argument as validate_baseband_format().
+[[nodiscard]] inline std::pair<float, float>
+baseband_level_range(const BasebandFormat& format) {
+    validate_baseband_format(format);
+    if (format.nbits == 32) {
+        return {std::numeric_limits<float>::lowest(),
+                std::numeric_limits<float>::max()};
+    }
+    if (format.nbits == 2) {
+        const auto [lo, hi] = std::ranges::minmax(format.levels_2bit);
+        return {lo, hi};
+    }
+    // Two's complement and offset binary cover the same values.
+    const auto half = static_cast<float>(1U << (format.nbits - 1));
+    return {-half, half - 1.0F};
 }
 
 } // namespace dmt::utils

@@ -169,14 +169,12 @@ shift_word(DDMTWord<NBITS> x, DDMTWord<NBITS> y, int r) {
  * @brief DM-tiled brute-force dedispersion kernel.
  * @details
  * For each chunk of up to @p ch_chunk active channels the block stages, per
- * channel c, one unshifted copy of the input window
- * [t0 + base(c), t0 + base(c) + BT + spread) (plus one guard word) into
- * shared memory, and every DM of the tile reads it at offset
- * delay(dm, c) - base(c) (host-precomputed, int16, laid out
- * [tile][channel][TDM]). Sub-word offsets r = offset % V are assembled in
- * registers via warp-down shuffle + funnel shift (only lane TX-1 reads the
- * boundary word), keeping shared memory accesses stride-1 with zero bank
- * conflicts and cutting shared memory by V x.
+ * channel c, the input window [t0 + base(c), t0 + base(c) + BT + spread)
+ * (plus one guard word) into shared memory as V copies of Q words, copy r
+ * shifted by r samples. Every DM of the tile reads it at offset
+ * off = delay(dm, c) - base(c) (host-precomputed, int16, laid out
+ * [tile][channel][TDM]): word off / V of copy off % V on, so its shared
+ * memory accesses are stride-1, without bank conflicts.
  *
  * Byte-family inputs accumulate with SWAR: <=4-bit inputs use 4x uint8 lanes
  * in a single uint32 register (1 add per 4 samples, exact up to 16 channels
@@ -583,10 +581,10 @@ __device__ __forceinline__ uint32_t read_seg_bits32(const DDMTSegments& seg,
  * @brief Full-depth bit-sliced Harley-Seal CSA DDMT kernel for 1-bit and
  * 2-bit inputs (active channels with max_sum <= 65,535).
  *
- * Each of 256 threads owns 1 DM trial x 4 32-sample words (BT = 128 samples),
- * maintaining 16 bit-planes in registers across all active channels and
- * running one 16x16 in-register delta-swap transpose + coalesced SMEM store
- * at the end of the tile.
+ * Each of 256 threads owns 1 DM trial x kW 32-sample words (1-bit: kW = 4,
+ * BT = 128 samples; 2-bit: kW = 2, BT = 64), maintaining 16 bit-planes in
+ * registers across all active channels and running one 16x16 in-register
+ * delta-swap transpose + coalesced SMEM store at the end of the tile.
  */
 template <unsigned NBITS>
 __global__ void __launch_bounds__(256, 2)

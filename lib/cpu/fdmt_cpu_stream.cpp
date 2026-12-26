@@ -38,10 +38,7 @@ void FDMTCpuEngine::reset(std::span<const uint8_t> waterfall_packed,
 }
 
 void FDMTCpuEngine::advance(SizeType levels, Stream /*stream*/) {
-    if (!m_is_initialized) {
-        throw std::logic_error(
-            "FDMT: Stepper is not initialized. Call reset() first.");
-    }
+    require_stepper();
     const auto total_lvl = total_levels();
     while (levels > 0 && m_current_level < total_lvl - 1) {
         const SizeType next_level = m_current_level + 1;
@@ -53,10 +50,7 @@ void FDMTCpuEngine::advance(SizeType levels, Stream /*stream*/) {
 
 void FDMTCpuEngine::advance_until_remaining(SizeType remaining_levels,
                                             Stream stream) {
-    if (!m_is_initialized) {
-        throw std::logic_error(
-            "FDMT: Stepper is not initialized. Call reset() first.");
-    }
+    require_stepper();
     const auto total_lvl = total_levels();
     if (remaining_levels >= total_lvl) {
         return;
@@ -68,10 +62,7 @@ void FDMTCpuEngine::advance_until_remaining(SizeType remaining_levels,
 }
 
 FDMTSubbandView FDMTCpuEngine::view_subband(SizeType subband_idx) const {
-    if (!m_is_initialized) {
-        throw std::logic_error(
-            "FDMT: Stepper is not initialized. Call reset() first.");
-    }
+    require_stepper();
     const auto& plan_c = m_plan.get_container();
     if (subband_idx >= plan_c.grids[m_current_level].size()) {
         throw std::out_of_range(fmt::format(
@@ -79,30 +70,15 @@ FDMTSubbandView FDMTCpuEngine::view_subband(SizeType subband_idx) const {
             "subbands)",
             subband_idx, plan_c.grids[m_current_level].size()));
     }
-    const auto& grid  = plan_c.grids[m_current_level][subband_idx];
-    const auto len    = m_row_len[m_current_level];
-    const auto offset = grid.coord_offset * len;
-    const auto count  = grid.ndt * len;
-    return FDMTSubbandView{
-        .data = std::span<const float>(current_level_f32() + offset, count),
-        .subband_idx = subband_idx,
-        .ndt         = grid.ndt,
-        .nsamps      = len,
-        .f_start     = grid.f_start,
-        .f_end       = grid.f_end,
-        .dt_grid     = std::span<const IndexType>(grid.dt_grid.data(),
-                                                  grid.dt_grid.size()),
-        .chan_begin  = grid.chan_begin,
-        .chan_end    = grid.chan_end,
-        .staggered   = grid.staggered,
-    };
+    const auto& grid = plan_c.grids[m_current_level][subband_idx];
+    const auto len   = m_row_len[m_current_level];
+    return detail::make_subband_view<FDMTSubbandView>(
+        grid, subband_idx, len,
+        {current_level_f32() + (grid.coord_offset * len), grid.ndt * len});
 }
 
 void FDMTCpuEngine::finalize(Stream stream) {
-    if (!m_is_initialized) {
-        throw std::logic_error(
-            "FDMT: Stepper is not initialized. Call reset() first.");
-    }
+    require_stepper();
     if (!is_finished()) {
         advance_until_remaining(0, stream);
     }
@@ -120,7 +96,7 @@ void FDMTCpuEngine::reset_history() noexcept {
     std::ranges::fill(m_integer32_history, uint32_t{0});
     m_stream_pos    = 0;
     m_hist_pos_base = 0;
-    m_width_until.fill(0);
+    m_width         = {};
     // Abandons any unfinished stepper block along with its stream.
     m_is_initialized = false;
 }
@@ -175,9 +151,9 @@ void FDMTCpuEngine::load_history(std::span<const float> in) {
     }
     m_stream_pos    = 0;
     m_hist_pos_base = pos_base;
-    m_width_until.fill(0);
+    m_width         = {};
     if (!in.empty()) {
-        m_width_until[5] = wide_reach();
+        m_width.note(32, detail::fdmt_wide_reach(m_plan));
     }
     m_is_initialized = false;
 }
@@ -217,17 +193,8 @@ void FDMTCpuEngine::validate_beam_scalars(const detail::BeamScalars& sc) const {
     if (m_mode != FDMTMode::kValid) {
         return;
     }
-    const uint64_t pos   = sc.words[0];
-    const uint64_t reach = wide_reach();
-    for (const SizeType idx : detail::kFDMTWidthWords) {
-        const uint64_t w = sc.words[idx];
-        if (w > pos && w - pos > reach) {
-            throw std::invalid_argument(fmt::format(
-                "FDMT::load_beam_state: invalid width horizon {} at pos {} "
-                "(max reach {})",
-                w, pos, reach));
-        }
-    }
+    detail::FDMTWidthHorizon::validate(sc, sc.words[0],
+                                       detail::fdmt_wide_reach(m_plan));
 }
 
 std::span<std::byte> FDMTCpuEngine::tree_ring_bytes() noexcept {
@@ -271,9 +238,7 @@ void FDMTCpuEngine::import_beam_state(const void* src,
     }
     m_stream_pos    = static_cast<SizeType>(sc.words[0]);
     m_hist_pos_base = sc.words[1];
-    for (SizeType i = 0; i < m_width_until.size(); ++i) {
-        m_width_until[i] = sc.words[detail::kFDMTWidthWords[i]];
-    }
+    m_width.load(sc);
     m_is_initialized = false;
 }
 
@@ -301,9 +266,7 @@ void FDMTCpuEngine::export_beam_state(void* dst,
     }
     sc.words[0] = static_cast<uint64_t>(m_stream_pos);
     sc.words[1] = m_hist_pos_base;
-    for (SizeType i = 0; i < m_width_until.size(); ++i) {
-        sc.words[detail::kFDMTWidthWords[i]] = m_width_until[i];
-    }
+    m_width.store(sc);
 }
 
 void FDMTCpuEngine::start_stepper(const FDMTInput& input,
@@ -319,25 +282,20 @@ void FDMTCpuEngine::start_stepper(const FDMTInput& input,
     }
     check_dmt_size(dmt);
     check_previous_block_finished();
-    if (m_nbeams > m_state_slots) {
-        const SizeType need = 2 * m_nbeams * m_half_elems * m_fuse_elem;
-        if (m_state_internal.size() < need) {
-            const SizeType extra =
-                need > m_planned.state ? need - m_planned.state : SizeType{0};
-            const SizeType projected = get_memory_usage().total() + extra;
-            if (!detail::fits_memory_budget(projected, m_max_memory)) {
-                detail::throw_memory_budget_error(
-                    fmt::format("FDMT: multi-beam stepper requires {:.2f} GiB, "
-                                "over max_memory_bytes ({:.2f} GiB)",
-                                detail::bytes_to_gib(projected),
-                                detail::bytes_to_gib(m_max_memory)),
-                    projected, m_max_memory);
-            }
-            FDMTLargeArray<std::byte> grown;
-            grown.assign(need, m_nthreads);
-            m_state_internal.swap(grown);
-            m_planned.state = need;
+    if (const SizeType extra = stepper_state_bytes(); extra > 0) {
+        const SizeType projected = get_memory_usage().total() + extra;
+        if (!detail::fits_memory_budget(projected, m_max_memory)) {
+            throw MemoryBudgetError(
+                fmt::format("FDMT: multi-beam stepper requires {:.2f} GiB, "
+                            "over max_memory_bytes ({:.2f} GiB)",
+                            detail::bytes_to_gib(projected),
+                            detail::bytes_to_gib(m_max_memory)),
+                projected, m_max_memory);
         }
+        FDMTLargeArray<std::byte> grown;
+        grown.assign(m_planned.state + extra, m_nthreads);
+        m_state_internal.swap(grown);
+        m_planned.state += extra;
     }
     start_chunk(input, types, dmt, 0, m_plan.get_nsamps(), m_nbeams);
     for (SizeType b = 0; b < m_nbeams; ++b) {

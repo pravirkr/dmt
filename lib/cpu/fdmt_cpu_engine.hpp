@@ -295,10 +295,7 @@ public:
                                  Stream stream) override;
 
     [[nodiscard]] std::span<const float> view_level_data() const override {
-        if (!m_is_initialized) {
-            throw std::logic_error(
-                "FDMT: Stepper is not initialized. Call reset() first.");
-        }
+        require_stepper();
         const auto& shape = m_plan.get_container().state_shape[m_current_level];
         return {current_level_f32(),
                 shape.ncoords * m_row_len[m_current_level]};
@@ -316,10 +313,7 @@ public:
     }
 
     [[nodiscard]] SizeType num_subbands() const override {
-        if (!m_is_initialized) {
-            throw std::logic_error(
-                "FDMT: Stepper is not initialized. Call reset() first.");
-        }
+        require_stepper();
         return m_plan.get_container().grids[m_current_level].size();
     }
 
@@ -436,9 +430,7 @@ private:
     /// Stream position of the last loaded history (0 after reset_history());
     /// the saved position is this plus m_stream_pos.
     uint64_t m_hist_pos_base{0};
-    /// Stream position until which earlier input of each width {1,2,4,8,16,32}
-    /// may still be read from valid-mode tree history.
-    std::array<uint64_t, 6> m_width_until{};
+    detail::FDMTWidthHorizon m_width; // valid mode
     FDMTLargeArray<uint64_t> m_integer_history;
     FDMTLargeArray<uint32_t> m_integer32_history;
 
@@ -506,10 +498,42 @@ private:
         }
     }
 
+    /// f.operator()<TIn, TOut>() for the storage types of levels l - 1 and l.
+    /// Levels never narrow: checked at construction.
+    template <typename F> void with_merge_types(SizeType l, const F& f) const {
+        with_elem(m_levels[l - 1].type, [&]<typename TIn>() {
+            with_elem(m_levels[l].type, [&]<typename TOut>() {
+                if constexpr (sizeof(TIn) <= sizeof(TOut) &&
+                              !(std::is_floating_point_v<TIn> &&
+                                !std::is_floating_point_v<TOut>)) {
+                    f.template operator()<TIn, TOut>();
+                }
+            });
+        });
+    }
+
+    /// f.operator()<m_mode>().
+    template <typename F> void with_mode(const F& f) const {
+        if (m_mode == FDMTMode::kFull) {
+            f.template operator()<FDMTMode::kFull>();
+        } else if (m_mode == FDMTMode::kRoll) {
+            f.template operator()<FDMTMode::kRoll>();
+        } else {
+            f.template operator()<FDMTMode::kValid>();
+        }
+    }
+
     template <typename T>
     [[nodiscard]] T* level_ptr(SizeType level, SizeType beam) const noexcept {
         const auto& lb = m_levels[level];
         return reinterpret_cast<T*>(lb.base + (beam * lb.beam_stride));
+    }
+
+    void require_stepper() const {
+        if (!m_is_initialized) {
+            throw std::logic_error(
+                "FDMT: Stepper is not initialized. Call reset() first.");
+        }
     }
 
     [[nodiscard]] const float* current_level_f32() const {
@@ -532,57 +556,15 @@ private:
     [[nodiscard]] FDMTInput packed_input(std::span<const uint8_t> packed,
                                          SizeType nbits);
 
-    static constexpr SizeType width_slot(SizeType nbits) noexcept {
-        switch (nbits) {
-        case 1:
-            return 0;
-        case 2:
-            return 1;
-        case 4:
-            return 2;
-        case 8:
-            return 3;
-        case 16:
-            return 4;
-        default:
-            return 5;
-        }
-    }
-
-    static constexpr SizeType slot_nbits(SizeType slot) noexcept {
-        constexpr SizeType kWidths[6] = {1, 2, 4, 8, 16, 32};
-        return kWidths[slot];
-    }
-
-    [[nodiscard]] uint64_t wide_reach() const noexcept {
-        const auto dmax = static_cast<uint64_t>(std::max<int64_t>(
-            std::abs(static_cast<int64_t>(m_plan.get_dt_max())),
-            std::abs(static_cast<int64_t>(m_plan.get_dt_min()))));
-        const uint64_t sm =
-            m_plan.get_nchans() > 0
-                ? static_cast<uint64_t>(m_plan.get_history_size() /
-                                        m_plan.get_nchans())
-                : 0ULL;
-        return dmax + sm + 1ULL;
-    }
-
     [[nodiscard]] SizeType effective_nbits(SizeType nbits) const noexcept {
-        SizeType eff = nbits;
-        if (m_mode == FDMTMode::kValid) {
-            const auto pos = static_cast<uint64_t>(m_stream_pos);
-            for (SizeType s = 0; s < m_width_until.size(); ++s) {
-                if (pos < m_width_until[s]) {
-                    eff = std::max(eff, slot_nbits(s));
-                }
-            }
-        }
-        return eff;
+        return m_mode == FDMTMode::kValid
+                   ? m_width.effective(m_stream_pos, nbits)
+                   : nbits;
     }
 
     void note_input_width(SizeType nbits, uint64_t block_end) noexcept {
         if (m_mode == FDMTMode::kValid) {
-            auto& u = m_width_until[width_slot(nbits)];
-            u       = std::max(u, block_end + wide_reach());
+            m_width.note(nbits, block_end + detail::fdmt_wide_reach(m_plan));
         }
     }
 
@@ -712,42 +694,18 @@ private:
 
     // Merges level-l coordinates [c_begin, c_end) of one fused group. `in`
     // / `out` hold the group's rows starting at coordinates in_base /
-    // out_base (out_base 0 with `to_level`: the level's own buffer); the
-    // merge itself is the unmodified offset_add / copy used by fdmt_iter,
-    // so fused results are bit-identical.
+    // c_begin (`to_level`: `out` is the level's own buffer); the merge itself
+    // is the unmodified offset_add / copy used by fdmt_iter, so fused results
+    // are bit-identical.
     template <FDMTMode Mode, typename TIn, typename TOut>
     void fused_merge_group(const TIn* __restrict__ in,
                            SizeType in_base,
                            TOut* __restrict__ out,
-                           SizeType out_base,
                            bool to_level,
                            float* __restrict__ hist_b,
                            SizeType l,
                            SizeType c_begin,
                            SizeType c_end) const noexcept;
-
-    template <FDMTMode Mode>
-    void fused_merge_dispatch(const std::byte* in,
-                              SizeType in_base,
-                              std::byte* out,
-                              SizeType out_base,
-                              bool to_level,
-                              float* hist_b,
-                              SizeType l,
-                              SizeType c_begin,
-                              SizeType c_end) const noexcept;
-
-    // Level-0 rows of channels [ch_begin, ch_end) into `buf` (rows from
-    // coordinate `base`), plus their valid-mode input history -- exactly
-    // the per-sub-band work of initialise_beam(), for one fused group.
-    template <typename T0>
-    void fused_init_group(const FDMTInput& input_b,
-                          T0* __restrict__ buf,
-                          SizeType base,
-                          SizeType ch_begin,
-                          SizeType ch_end,
-                          SizeType beam,
-                          SizeType tid);
 
     // Largest per-group scratch level buffer for fusion depth `fuse`
     // (m_fuse_elem bytes/element covers every storage type); two are live
@@ -785,7 +743,6 @@ private:
     void fused_merge_tile(const TIn* __restrict__ in,
                           SizeType in_base,
                           TOut* __restrict__ out,
-                          SizeType out_base,
                           bool to_level,
                           float* __restrict__ hist_b,
                           SizeType l,
@@ -794,19 +751,6 @@ private:
                           SizeType ts,
                           SizeType n,
                           SizeType slot) noexcept;
-
-    // fused_merge_tile for the storage types of levels l - 1 and l.
-    void fused_tile_dispatch(const std::byte* in,
-                             SizeType in_base,
-                             std::byte* out,
-                             bool to_level,
-                             float* hist_b,
-                             SizeType l,
-                             SizeType c_begin,
-                             SizeType c_end,
-                             SizeType ts,
-                             SizeType n,
-                             SizeType slot) noexcept;
 
     void initialise_fused_tiled_beam(SizeType fuse,
                                      SizeType b,
@@ -838,13 +782,6 @@ private:
     // ---------------------------------------------------------------------
     // Tree levels
     // ---------------------------------------------------------------------
-
-    template <FDMTMode Mode, typename TIn, typename TOut>
-    void execute_iter_typed_beam(SizeType i_iter,
-                                 bool regular_only,
-                                 SizeType b,
-                                 SizeType slot,
-                                 int inner_threads);
 
     void execute_iter_beam(SizeType i_iter,
                            bool regular_only,

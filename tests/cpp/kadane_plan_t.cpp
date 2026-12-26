@@ -68,7 +68,7 @@ std::vector<bool> run_kadane_gate_tiles_f32(const KadaneGatePlan& plan,
         const SizeType t1 = std::min(stream.size(), t0 + tile_len);
         bool triggered    = false;
         for (SizeType k = 0; k < nb && !triggered; ++k) {
-            const uint32_t lag  = plan.max_edge_lag[k];
+            const uint32_t lag  = plan.buckets[k].max_edge_lag;
             const SizeType u_lo = t0 > lag ? t0 - lag : 0;
             float max_c         = 0.0F;
             for (SizeType u = u_lo; u < t1; ++u) {
@@ -119,7 +119,7 @@ std::vector<bool> run_kadane_gate_tiles_i32(const KadaneGatePlan& plan,
         const SizeType t1 = std::min(stream.size(), t0 + tile_len);
         bool triggered    = false;
         for (SizeType k = 0; k < nb && !triggered; ++k) {
-            const uint32_t lag  = plan.max_edge_lag[k];
+            const uint32_t lag  = plan.buckets[k].max_edge_lag;
             const SizeType u_lo = t0 > lag ? t0 - lag : 0;
             int32_t max_c       = 0;
             for (SizeType u = u_lo; u < t1; ++u) {
@@ -254,7 +254,7 @@ TEST_CASE("KadaneGatePlan algebraic soundness across widths, thresholds, and "
                 for (const float u : {4.5F, 6.0F, 8.0F, 10.0F}) {
                     const auto tables = make_synthetic_tables(
                         widths, use_trap, u, 1.25F, row_specs);
-                    const auto plan = kadane::make_kadane_gate_plan(
+                    const auto plan = kadane::KadaneGatePlan(
                         widths, use_trap, tables.n_rows, tables.raw_thresh);
 
                     REQUIRE(plan.num_buckets >= 1);
@@ -269,7 +269,7 @@ TEST_CASE("KadaneGatePlan algebraic soundness across widths, thresholds, and "
                     // Verify w = 1, 2 never introduce nonzero trapezoid lag or
                     // factor-of-2 threshold halving.
                     if (max_boxcar <= 2) {
-                        CHECK(plan.max_edge_lag[0] == 0U);
+                        CHECK(plan.buckets[0].max_edge_lag == 0U);
                     }
 
                     const SizeType nf = widths.size();
@@ -458,7 +458,7 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
                                           specs, true, mean_in, scale_bits);
                 const uint64_t max_samp = static_cast<uint64_t>(maxval) *
                                           nchans * (1ULL << scale_bits);
-                const auto plan         = kadane::make_kadane_gate_plan(
+                const auto plan         = kadane::KadaneGatePlan(
                     widths, use_trap, tab.n_rows, tab.raw_thresh, tab.int_mean,
                     tab.int_thresh, true, max_samp);
 
@@ -527,13 +527,13 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
             {{1, 64}}};
         const auto small_tab = make_synthetic_tables(widths, false, 6.0F, 8.0F,
                                                      small_spec, true, 64.0, 0);
-        const auto zero_max_plan = kadane::make_kadane_gate_plan(
+        const auto zero_max_plan = kadane::KadaneGatePlan(
             widths, false, 1, small_tab.raw_thresh, small_tab.int_mean,
             small_tab.int_thresh, true, 0U);
         CHECK(!zero_max_plan.has_int32);
         CHECK(zero_max_plan.ibias.empty());
 
-        const auto over_cap_plan = kadane::make_kadane_gate_plan(
+        const auto over_cap_plan = kadane::KadaneGatePlan(
             widths, false, 1, small_tab.raw_thresh, small_tab.int_mean,
             small_tab.int_thresh, true,
             static_cast<uint64_t>(kadane::kKadaneInt32Cap) + 1ULL);
@@ -543,7 +543,7 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
         const std::array<std::pair<SizeType, SizeType>, 1> big_spec{{{8, 256}}};
         const auto tab  = make_synthetic_tables(widths, false, 6.0F, 4000.0F,
                                                 big_spec, true, 32768.0, 6);
-        const auto plan = kadane::make_kadane_gate_plan(
+        const auto plan = kadane::KadaneGatePlan(
             widths, false, 1, tab.raw_thresh, tab.int_mean, tab.int_thresh,
             true, 65535ULL * 256ULL * 64ULL);
         CHECK(!plan.has_int32);
@@ -560,7 +560,7 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
         for (const bool use_trap : {false, true}) {
             const auto tab2048 = make_synthetic_tables(
                 widths, use_trap, 6.0F, 12.0F, ch2048_spec, true, 24.0, 0);
-            const auto plan2048 = kadane::make_kadane_gate_plan(
+            const auto plan2048 = kadane::KadaneGatePlan(
                 widths, use_trap, 1, tab2048.raw_thresh, tab2048.int_mean,
                 tab2048.int_thresh, true, kMax2048);
             REQUIRE(plan2048.has_int32);
@@ -742,7 +742,7 @@ TEST_CASE("KadaneGatePlan 256-sample noise tile trigger suppression < 0.5%",
             const std::array<std::pair<SizeType, SizeType>, 1> ispec{{{1, 1}}};
             const auto i_tab = make_synthetic_tables(
                 widths, use_trap, 6.0F, 8.0F, ispec, true, 64.0, 0);
-            const auto i_plan = kadane::make_kadane_gate_plan(
+            const auto i_plan = kadane::KadaneGatePlan(
                 widths, use_trap, 1, i_tab.raw_thresh, i_tab.int_mean,
                 i_tab.int_thresh, true, 255U);
             REQUIRE(i_plan.has_int32);
@@ -773,26 +773,24 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
     // 1. Validation boundaries on KadaneGatePlan.
     {
         const std::vector<float> one_thr{6.0F};
-        CHECK_THROWS_AS(
-            kadane::make_kadane_gate_plan(std::span<const uint32_t>{}, false, 1,
-                                          std::span<const float>{}),
-            std::invalid_argument);
+        CHECK_THROWS_AS(kadane::KadaneGatePlan(std::span<const uint32_t>{},
+                                               false, 1,
+                                               std::span<const float>{}),
+                        std::invalid_argument);
 
         const std::array<uint32_t, 1> zero_w{0U};
-        CHECK_THROWS_AS(
-            kadane::make_kadane_gate_plan(zero_w, false, 1, one_thr),
-            std::invalid_argument);
+        CHECK_THROWS_AS(kadane::KadaneGatePlan(zero_w, false, 1, one_thr),
+                        std::invalid_argument);
 
         const std::array<uint32_t, 2> dup_w{4U, 4U};
         const std::array<float, 2> two_thr{12.0F, 12.0F};
-        CHECK_THROWS_AS(kadane::make_kadane_gate_plan(dup_w, false, 1, two_thr),
+        CHECK_THROWS_AS(kadane::KadaneGatePlan(dup_w, false, 1, two_thr),
                         std::invalid_argument);
 
         // > 2^20 max width rejected by KadaneGatePlan.
         const std::array<uint32_t, 2> over_max_w{1U, (1U << 20) + 1U};
-        CHECK_THROWS_AS(
-            kadane::make_kadane_gate_plan(over_max_w, false, 1, two_thr),
-            std::invalid_argument);
+        CHECK_THROWS_AS(kadane::KadaneGatePlan(over_max_w, false, 1, two_thr),
+                        std::invalid_argument);
 
         // > 4096 widths (even within 1..2^20) rejected by KadaneGatePlan.
         std::vector<uint32_t> too_many_w(4097);
@@ -803,7 +801,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
                 6.0F * std::sqrt(static_cast<float>(too_many_w[i]));
         }
         CHECK_THROWS_AS(
-            kadane::make_kadane_gate_plan(too_many_w, false, 1, too_many_thr),
+            kadane::KadaneGatePlan(too_many_w, false, 1, too_many_thr),
             std::invalid_argument);
 
         // Exactly 4096 widths ending at 1048576 is accepted by KadaneGatePlan.
@@ -816,8 +814,8 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         }
         max_trials_w[4095]   = 1048576U;
         max_trials_thr[4095] = 6.0F * 1024.0F;
-        const auto ok_4096   = kadane::make_kadane_gate_plan(max_trials_w, true,
-                                                             1, max_trials_thr);
+        const auto ok_4096 =
+            kadane::KadaneGatePlan(max_trials_w, true, 1, max_trials_thr);
         CHECK(ok_4096.widths.size() == 4096);
         CHECK(ok_4096.buckets[ok_4096.num_buckets - 1].w_hi == 1048576U);
     }
@@ -833,17 +831,17 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
             for (const bool use_trap : {false, true}) {
                 const auto tab  = make_synthetic_tables(widths, use_trap, 6.0F,
                                                         1.0F, row_specs);
-                const auto plan = kadane::make_kadane_gate_plan(
+                const auto plan = kadane::KadaneGatePlan(
                     widths, use_trap, tab.n_rows, tab.raw_thresh);
 
                 REQUIRE(plan.num_buckets == 3);
                 CHECK(plan.buckets[2].w_hi == max_boxcar);
                 if (use_trap) {
-                    CHECK(plan.max_edge_lag[2] ==
+                    CHECK(plan.buckets[2].max_edge_lag ==
                           kadane::trapezoid_edge_width(
                               static_cast<uint32_t>(max_boxcar)));
                 } else {
-                    CHECK(plan.max_edge_lag[2] == 0U);
+                    CHECK(plan.buckets[2].max_edge_lag == 0U);
                 }
 
                 const auto finite_f32 = [](float x) noexcept {
@@ -991,7 +989,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         const std::array<std::pair<SizeType, SizeType>, 1> ch64_spec{{{1, 64}}};
         const auto tab_over_bcap = make_synthetic_tables(
             widths_1m, false, 6.0F, 12.0F, ch64_spec, true, 64.0, 0);
-        const auto plan_over_bcap = kadane::make_kadane_gate_plan(
+        const auto plan_over_bcap = kadane::KadaneGatePlan(
             widths_1m, false, 1, tab_over_bcap.raw_thresh,
             tab_over_bcap.int_mean, tab_over_bcap.int_thresh, true,
             255ULL * 64ULL);
@@ -1006,7 +1004,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         for (double& m : huge_mean_tab.int_mean) {
             m = 1.0e25;
         }
-        const auto plan_huge_mean = kadane::make_kadane_gate_plan(
+        const auto plan_huge_mean = kadane::KadaneGatePlan(
             widths_1m, false, 1, huge_mean_tab.raw_thresh,
             huge_mean_tab.int_mean, huge_mean_tab.int_thresh, true, 1024ULL);
         CHECK(!plan_huge_mean.has_int32);
@@ -1020,7 +1018,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
             const auto w_16k = plans::generate_box_width_trials(16384, 2.0F);
             const auto tab_16k_1bit = make_synthetic_tables(
                 w_16k, true, 6.0F, 0.5F, ch64_spec, true, 0.5, 0);
-            const auto plan_16k_1bit = kadane::make_kadane_gate_plan(
+            const auto plan_16k_1bit = kadane::KadaneGatePlan(
                 w_16k, true, 1, tab_16k_1bit.raw_thresh, tab_16k_1bit.int_mean,
                 tab_16k_1bit.int_thresh, true, 64ULL);
             REQUIRE(plan_16k_1bit.has_int32);
@@ -1064,7 +1062,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
             // so it cleanly falls back to has_int32 == false:
             const auto tab_1m_1bit = make_synthetic_tables(
                 widths_1m, true, 6.0F, 0.5F, ch64_spec, true, 0.5, 0);
-            const auto plan_1m_1bit = kadane::make_kadane_gate_plan(
+            const auto plan_1m_1bit = kadane::KadaneGatePlan(
                 widths_1m, true, 1, tab_1m_1bit.raw_thresh,
                 tab_1m_1bit.int_mean, tab_1m_1bit.int_thresh, true, 64ULL);
             CHECK(!plan_1m_1bit.has_int32);
@@ -1076,7 +1074,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
                 {{1, 4}}};
             const auto tab_1m_ok = make_synthetic_tables(
                 widths_1m, true, 6.0F, 40.0F, ch4_spec, true, 8.0, 0);
-            const auto plan_1m_ok = kadane::make_kadane_gate_plan(
+            const auto plan_1m_ok = kadane::KadaneGatePlan(
                 widths_1m, true, 1, tab_1m_ok.raw_thresh, tab_1m_ok.int_mean,
                 tab_1m_ok.int_thresh, true, 1020ULL);
             REQUIRE(plan_1m_ok.has_int32);

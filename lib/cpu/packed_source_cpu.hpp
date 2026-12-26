@@ -28,44 +28,20 @@ struct Source {
     float bias{0.0F};
 };
 
-// Calls f.operator()<NB>() for an integer width of up to 8 bits. The engines
-// validate nbits with the input, before any parallel loop.
-template <typename F>
-inline void dispatch_upto8(SizeType nbits, const F& f) noexcept {
-    switch (nbits) {
-    case 1:
-        f.template operator()<1>();
-        break;
-    case 2:
-        f.template operator()<2>();
-        break;
-    case 4:
-        f.template operator()<4>();
-        break;
-    case 8:
-        f.template operator()<8>();
-        break;
-    default:
-        std::abort();
-    }
-}
-
-// Samples [s0, s0 + n) of packed row @p row as float.
-template <unsigned NB>
-inline void
-unpack_range(const uint8_t* row, SizeType s0, SizeType n, float* out) {
-    constexpr SizeType kPer = (NB < 8) ? (8 / NB) : 1;
-    SizeType i              = 0;
-    if constexpr (NB < 8) {
-        for (; i < n && ((s0 + i) % kPer) != 0; ++i) {
-            out[i] = static_cast<float>(
-                bit_pack_utils::read_packed_sample<NB>(row, s0 + i));
+/// Samples [s0, s0 + n) of packed row @p row as codes (no bias, no n_valid).
+/// The engines validate nbits with the input, before any parallel loop.
+template <typename T>
+// NOLINTNEXTLINE(bugprone-exception-escape): nbits is validated by the caller
+inline void copy_codes(
+    const Source& src, SizeType row, SizeType s0, SizeType n, T* out) noexcept {
+    bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
+        if constexpr (NB <= 16 && NB <= 8 * sizeof(T)) {
+            bit_pack_utils::unpack_range<NB>(src.p + (row * src.row_bytes), s0,
+                                             n, out);
+        } else {
+            std::abort();
         }
-    }
-    if (i < n) {
-        const auto byte0 = ((s0 + i) * NB) / 8;
-        bit_pack_utils::unpack_row<NB>(row + byte0, n - i, out + i);
-    }
+    });
 }
 
 inline void copy_samples(
@@ -82,26 +58,7 @@ inline void copy_samples(
         std::copy_n(src.f + (row * src.nsamps) + s0, n, out);
         return;
     }
-    const uint8_t* r = src.p + (row * src.row_bytes);
-    switch (src.nbits) {
-    case 1:
-        unpack_range<1>(r, s0, n, out);
-        break;
-    case 2:
-        unpack_range<2>(r, s0, n, out);
-        break;
-    case 4:
-        unpack_range<4>(r, s0, n, out);
-        break;
-    case 8:
-        unpack_range<8>(r, s0, n, out);
-        break;
-    case 16:
-        unpack_range<16>(r, s0, n, out);
-        break;
-    default:
-        std::abort();
-    }
+    copy_codes(src, row, s0, n, out);
     if (src.bias != 0.0F) {
         const float b = src.bias;
 #pragma omp simd

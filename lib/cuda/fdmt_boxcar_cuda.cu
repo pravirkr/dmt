@@ -184,7 +184,7 @@ keep_selected(const BoxcarKeepEntry& e, uint32_t rank, const KeepSelect& sel) {
     return true;
 }
 
-// After kernel_keep_init: count entries per selection group across each
+// After the states are zeroed: count entries per selection group across each
 // bucket's contiguous row range (O(tasks) total across all planes).
 __global__ void kernel_keep_count(const BoxcarKeepEntry* keep_all,
                                   const uint64_t* per_dm,
@@ -252,14 +252,6 @@ __global__ void kernel_shift_candidate_times(RawCandidate* candidates,
         c.peak_sample  = c.peak_sample > lag ? c.peak_sample - lag : 0;
         c.begin_sample = c.begin_sample > lag ? c.begin_sample - lag : 0;
         c.end_sample   = c.end_sample > lag ? c.end_sample - lag : 0;
-    }
-}
-
-__global__ void kernel_keep_init(KeepSelect* sel, SizeType num_groups) {
-    const SizeType g =
-        (static_cast<SizeType>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    if (g < num_groups) {
-        sel[g] = KeepSelect{};
     }
 }
 
@@ -674,10 +666,9 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     const FDMTEngineConfig& cfg,
     std::unique_ptr<BoxcarDriver> driver,
     std::vector<std::pair<SizeType, SizeType>> kill_runs)
-    : m_plan(plan),
-      m_config(config),
+    : FDMTBoxcarEngine(
+          plan, config, cfg.nbeams, std::move(driver), std::move(kill_runs)),
       m_planes(planes),
-      m_beams(cfg.nbeams),
       m_device(cfg.exec.device),
       m_rows(make_boxcar_rows(plan, planes)),
       m_width(planes.front().widths.back()),
@@ -700,21 +691,16 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
         throw std::invalid_argument(
             "FDMTBoxcar: GPU search extent exceeds limits");
     }
-    m_driver    = std::move(driver);
-    m_kill_runs = std::move(kill_runs);
-    // Drivers read killed rows as zero inside the transform (one byte per
-    // channel, without a staging copy).
-    m_keep_in_transform = m_driver->set_search_keep(nullptr, 0.0F);
     // A subband search or chan_dm plan may pad the stream on drain(): its
     // zero blocks are read as killed rows (execute_zero()).
     if ((!m_kill_runs.empty() || plan.get_subband_depth() > 0 ||
          plan.get_level0_causal_delay() > 0) &&
-        m_keep_in_transform) {
+        m_rows_kept) {
         // The transform's row flags (one byte per beam and channel), filled
         // by the first call that needs them.
         m_keep_d.resize(m_beams * plan.get_nchans());
     }
-    if (!m_kill_runs.empty() && !m_keep_in_transform) {
+    if (!m_kill_runs.empty() && !m_rows_kept) {
         throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                "): kill masks need a driver with kept rows");
     }
@@ -917,7 +903,7 @@ FDMTBoxcarCudaEngine::FDMTBoxcarCudaEngine(
     }
 
     if (config.screen_mode == BoxcarScreenMode::kKadane) {
-        init_kadane(cfg.use_box_smearing, means, cutoffs);
+        init_kadane(cfg.use_box_smearing, means);
     } else {
         if (config.screen_mode == BoxcarScreenMode::kPrefix) {
             init_prefix_screen();
@@ -1036,9 +1022,6 @@ FDMTBoxcarCudaEngine::~FDMTBoxcarCudaEngine() {
             (void)cudaEventDestroy(slot->copied);
         }
     }
-    if (m_util_stream != nullptr) {
-        (void)cudaStreamDestroy(m_util_stream);
-    }
 }
 
 CandidateResultView
@@ -1055,10 +1038,7 @@ FDMTBoxcarCudaEngine::execute(std::span<const float> waterfall) {
     m_work.wait();
     // The transform copies each chunk or beam into its own staging buffer.
     (void)run_search({}, m_plan.get_nsamps(), [&] {
-        if (m_keep_in_transform && !keep_rows({})) {
-            throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
-                                   "): host staging without kept rows");
-        }
+        keep_rows({});
         m_driver->search(waterfall, *this);
     });
     return copy_result({});
@@ -1071,16 +1051,7 @@ FDMTBoxcarCudaEngine::execute(DeviceSpan<const float> waterfall, Stream queue) {
     }
     validate_input(waterfall.size());
     return run_search(queue, m_plan.get_nsamps(), [&] {
-        if (!keep_rows(queue)) {
-            const auto& runs = m_noise_ring.enabled()
-                                   ? m_noise_ring.current_kill_runs()
-                                   : m_kill_runs;
-            if (!runs.empty()) {
-                throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
-                                       "): kill masks need a driver with kept "
-                                       "rows");
-            }
-        }
+        keep_rows(queue);
         m_driver->search(waterfall, *this, queue);
     });
 }
@@ -1132,14 +1103,10 @@ FDMTBoxcarCudaEngine::execute(std::span<const uint8_t> waterfall) {
     }
     const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
-    const SizeType nbits = m_driver->packed_float_search()
-                               ? m_driver->search_nbits()
-                               : m_config.input_nbits;
+    const SizeType nbits = packed_nbits();
     (void)run_search({}, m_plan.get_nsamps(), [&] {
-        if (!m_driver->packed_float_search() && !keep_rows({})) {
-            throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
-                                   "): host staging "
-                                   "without kept rows");
+        if (!m_driver->packed_float_search()) {
+            keep_rows({});
         }
         m_driver->search(waterfall, nbits, *this);
     });
@@ -1150,15 +1117,10 @@ CandidateDeviceResultView
 FDMTBoxcarCudaEngine::execute(DeviceSpan<const uint8_t> waterfall,
                               Stream queue) {
     validate_packed(waterfall.size());
-    const SizeType nbits = m_driver->packed_float_search()
-                               ? m_driver->search_nbits()
-                               : m_config.input_nbits;
+    const SizeType nbits = packed_nbits();
     return run_search(queue, m_plan.get_nsamps(), [&] {
-        if (!m_driver->packed_float_search() && !keep_rows(queue)) {
-            throw std::logic_error(
-                "FDMTBoxcar (" DMT_GPU_NAME
-                "): packed input requires a driver with kept "
-                "rows");
+        if (!m_driver->packed_float_search()) {
+            keep_rows(queue);
         }
         m_driver->search(waterfall, nbits, *this, queue);
     });
@@ -1182,9 +1144,7 @@ FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
         throw std::invalid_argument(
             "FDMTBoxcar: driven block longer than the plan's nsamps");
     }
-    if (first_sample > UINT64_MAX - n) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
+    check_position(first_sample, n);
     const uint64_t position = m_position;
     m_position              = first_sample;
     try {
@@ -1198,8 +1158,7 @@ FDMTBoxcarCudaEngine::execute_driven(uint64_t first_sample,
 }
 
 bool FDMTBoxcarCudaEngine::zero_blocks() const noexcept {
-    return (m_keep_in_transform &&
-            m_keep_d.size() == m_beams * m_plan.get_nchans()) ||
+    return (m_rows_kept && m_keep_d.size() == m_beams * m_plan.get_nchans()) ||
            m_driver->search_zero_supported();
 }
 
@@ -1211,7 +1170,7 @@ CandidateResultView FDMTBoxcarCudaEngine::execute_zero() {
     const gpu_utils::ScopedDevice dev(m_device);
     m_work.wait();
     const SizeType rows = m_beams * m_plan.get_nchans();
-    if (!m_keep_in_transform) {
+    if (!m_rows_kept) {
         // FDMTFFTBoxcar: search one all-zero block inside the FFT engine
         // without allocating or copying a full input buffer.
         (void)run_search({}, m_plan.get_nsamps(),
@@ -1377,24 +1336,6 @@ bool FDMTBoxcarCudaEngine::drain_result_batch(
     return true;
 }
 
-void FDMTBoxcarCudaEngine::set_search_stop(uint64_t stop) noexcept {
-    m_search_stop = stop;
-}
-
-// A short last block (drain(tail)): the transform reads its padding as zero
-// where that matters (FDMT-FFT); the causal FDMT driver ignores it.
-void FDMTBoxcarCudaEngine::set_valid_nsamps(SizeType n_valid) noexcept {
-    m_driver->set_valid_nsamps(n_valid);
-}
-
-uint64_t FDMTBoxcarCudaEngine::stream_position() const noexcept {
-    return m_position;
-}
-
-uint64_t FDMTBoxcarCudaEngine::search_latency() const noexcept {
-    return m_driver->search_latency();
-}
-
 uint64_t FDMTBoxcarCudaEngine::open_begin_min() const noexcept {
     return m_oldest_h.data() != nullptr ? *m_oldest_h.data() : UINT64_MAX;
 }
@@ -1402,9 +1343,8 @@ uint64_t FDMTBoxcarCudaEngine::open_begin_min() const noexcept {
 SizeType FDMTBoxcarCudaEngine::block_noise_bytes() const noexcept {
     // Device bytes only: row flags (unless allocated), row supports, and the
     // device table slots (the host halves of the slots are not budgeted).
-    const SizeType staging = (m_keep_in_transform && m_keep_d.empty())
-                                 ? (m_beams * m_plan.get_nchans())
-                                 : 0;
+    const SizeType staging =
+        (m_rows_kept && m_keep_d.empty()) ? (m_beams * m_plan.get_nchans()) : 0;
     return staging + (m_rows.size() * sizeof(uint64_t)) +
            (slot_count() * slot_floats() * sizeof(float));
 }
@@ -1416,7 +1356,7 @@ SizeType FDMTBoxcarCudaEngine::block_noise_host_bytes() const noexcept {
 
 void FDMTBoxcarCudaEngine::enable_block_noise(
     std::shared_ptr<const std::vector<uint64_t>> support) {
-    if (!m_keep_in_transform) {
+    if (!m_rows_kept) {
         throw std::logic_error("FDMTBoxcar (" DMT_GPU_NAME
                                "): per-call kill masks need a driver with kept "
                                "rows");
@@ -1438,13 +1378,13 @@ void FDMTBoxcarCudaEngine::enable_block_noise(
             allocate_slot(*m_slots.back());
         }
     }
-    m_noise_ring.enable(ring_needed(), ring_size(), m_kill_runs);
+    const auto ring = ring_sizes();
+    m_noise_ring.enable(ring.needed, ring.kept, m_kill_runs);
     m_block_tables      = {};
     m_prev_block_tables = {};
     // Packed rows: S/N of what is open when the masks start.
-    if (m_allocated && m_config.input_nbits != 32 &&
-        m_config.peak_mode == PeakFindingMode::kContiguousPeakPerWidth) {
-        sync_peak_snr();
+    if (m_allocated) {
+        rescore_open_peaks({});
     }
 }
 
@@ -1454,10 +1394,6 @@ void FDMTBoxcarCudaEngine::allocate_slot(TableSlot& slot) {
     gpu_utils::check_gpu_call(
         cudaEventCreateWithFlags(&slot.copied, cudaEventDisableTiming),
         "FDMTBoxcar: event creation failed");
-}
-
-void FDMTBoxcarCudaEngine::push_block_noise(BlockNoise entry) {
-    m_noise_ring.push(std::move(entry));
 }
 
 void FDMTBoxcarCudaEngine::drop_block_noise() noexcept {
@@ -1475,25 +1411,7 @@ void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
     }
     m_search_stop = UINT64_MAX;
     m_driver->reset(queue);
-    if (!m_carry_d.empty()) {
-        gpu_utils::check_gpu_call(cudaMemsetAsync(
-            raw(m_carry_d), 0, m_carry_d.size() * sizeof(float), stream));
-    }
-    gpu_utils::check_gpu_call(cudaMemsetAsync(
-        raw(m_peaks_d), 0, m_peaks_d.size() * sizeof(BoxcarPeak), stream));
-    gpu_utils::check_gpu_call(
-        cudaMemsetAsync(raw(m_open_d), 0, m_open_d.size(), stream));
-    if (!m_integer_carry.empty()) {
-        gpu_utils::check_gpu_call(
-            cudaMemsetAsync(raw(m_integer_carry), 0,
-                            m_integer_carry.size() * sizeof(uint64_t), stream));
-    }
-    if (!m_integer_carry32.empty()) {
-        gpu_utils::check_gpu_call(cudaMemsetAsync(
-            raw(m_integer_carry32), 0,
-            m_integer_carry32.size() * sizeof(uint32_t), stream));
-    }
-    reset_kadane(stream);
+    for_each_beam_vector(*this, [&](auto& v) { zero_async(v, stream); });
     m_position = 0;
     if (!m_stateless_scorer) {
         begin_result(0, queue);
@@ -1504,10 +1422,8 @@ void FDMTBoxcarCudaEngine::reset_history(Stream queue) {
 
 SizeType FDMTBoxcarCudaEngine::beam_state_bytes() const noexcept {
     SizeType bytes = m_driver->beam_state_bytes();
-    for_each_beam_vector(*this, [&](const auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
-        bytes += (v.size() / m_beams) * sizeof(ElemT);
-    });
+    for_each_beam_vector(
+        *this, [&](const auto& v) { bytes += bytes_of(v) / m_beams; });
     return bytes;
 }
 
@@ -1536,10 +1452,6 @@ uint64_t FDMTBoxcarCudaEngine::beam_state_layout_hash() const noexcept {
     return h.h;
 }
 
-void FDMTBoxcarCudaEngine::validate_beam_scalars(const BeamScalars& sc) const {
-    m_driver->validate_beam_scalars(sc);
-}
-
 void FDMTBoxcarCudaEngine::import_beam_state(const void* src,
                                              const BeamScalars& sc,
                                              Stream queue) {
@@ -1551,8 +1463,7 @@ void FDMTBoxcarCudaEngine::import_beam_state(const void* src,
     m_driver->import_beam_state(p, sc, queue);
     p += drv_bytes;
     for_each_beam_vector(*this, [&](auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
-        const SizeType b = v.size() * sizeof(ElemT);
+        const SizeType b = bytes_of(v);
         if (b > 0) {
             gpu_utils::check_gpu_call(cudaMemcpyAsync(
                 raw(v), p, b, cudaMemcpyDeviceToDevice, stream));
@@ -1580,8 +1491,7 @@ void FDMTBoxcarCudaEngine::export_beam_state(void* dst,
     m_driver->export_beam_state(p, sc, queue);
     p += drv_bytes;
     for_each_beam_vector(*this, [&](const auto& v) {
-        using ElemT = typename std::remove_reference_t<decltype(v)>::value_type;
-        const SizeType b = v.size() * sizeof(ElemT);
+        const SizeType b = bytes_of(v);
         if (b > 0) {
             gpu_utils::check_gpu_call(cudaMemcpyAsync(
                 p, raw(v), b, cudaMemcpyDeviceToDevice, stream));
@@ -1623,129 +1533,67 @@ void FDMTBoxcarCudaEngine::consume(SizeType level,
         const dim3 grid(sub.row_count * beams);
         const dim3 block(m_block_threads);
         gpu_utils::check_kernel_launch_params(grid, block);
-        if (m_config.screen_mode == BoxcarScreenMode::kKadane &&
-            !m_kadane_fallback) {
-            if (m_config.input_nbits == 32) {
-                launch_score_kadane<float>(input, sub, grid, block,
-                                           m_carry_d.empty() ? nullptr
-                                                             : raw(m_carry_d));
-            } else if (m_prefix32) {
-                launch_score_kadane<uint32_t, uint32_t>(
-                    input, sub, grid, block,
-                    m_integer_carry32.empty() ? nullptr
-                                              : raw(m_integer_carry32));
-            } else if (!m_integer_carry32.empty()) {
-                launch_score_kadane<uint64_t, uint32_t>(input, sub, grid, block,
-                                                        raw(m_integer_carry32));
+        // Prefix sums of type T over the row's carry.
+        const auto score = [&]<typename T>(T /*sum*/, auto& carry_d) {
+            auto* carry = carry_d.empty() ? nullptr : raw(carry_d);
+            if (m_config.screen_mode == BoxcarScreenMode::kKadane &&
+                !m_kadane_fallback) {
+                launch_score_kadane<T>(input, sub, grid, block, carry);
             } else {
-                launch_score_kadane<uint64_t>(
-                    input, sub, grid, block,
-                    m_integer_carry.empty() ? nullptr : raw(m_integer_carry));
+                launch_score<T>(input, sub, grid, block, carry);
             }
+        };
+        if (m_config.input_nbits == 32) {
+            score(float{}, m_carry_d);
+        } else if (m_prefix32) {
+            score(uint32_t{}, m_integer_carry32);
+        } else if (!m_integer_carry32.empty()) {
+            score(uint64_t{}, m_integer_carry32);
         } else {
-            if (m_config.input_nbits == 32) {
-                launch_score<float>(input, sub, grid, block,
-                                    m_carry_d.empty() ? nullptr
-                                                      : raw(m_carry_d));
-            } else if (m_prefix32) {
-                launch_score<uint32_t, uint32_t>(input, sub, grid, block,
-                                                 m_integer_carry32.empty()
-                                                     ? nullptr
-                                                     : raw(m_integer_carry32));
-            } else if (!m_integer_carry32.empty()) {
-                launch_score<uint64_t, uint32_t>(input, sub, grid, block,
-                                                 raw(m_integer_carry32));
-            } else {
-                launch_score<uint64_t>(
-                    input, sub, grid, block,
-                    m_integer_carry.empty() ? nullptr : raw(m_integer_carry));
-            }
+            score(uint64_t{}, m_integer_carry);
         }
         gpu_utils::check_last_gpu_error("FDMTBoxcar scoring failed");
     }
 }
 
 FDMTBoxcarMemoryUsage FDMTBoxcarCudaEngine::memory_usage() const noexcept {
-    const auto fdmt    = m_driver->memory();
-    SizeType host_plan = m_plan.get_container().get_memory_usage() +
-                         (m_rows.size() * sizeof(BoxcarRow)) +
-                         (m_level_groups.size() * sizeof(LevelGroup)) +
-                         m_kadane_plan.memory_bytes();
-    for (const auto& p : m_planes) {
-        host_plan +=
-            sizeof(p) +
-            ((p.widths.size() + p.coord_indices.size()) * sizeof(uint32_t)) +
-            (p.dm_grid.size() * sizeof(float)) +
-            ((p.warmup_samples.size() + p.integer_thresh_lut.size()) *
-             sizeof(uint64_t)) +
-            (p.integer_mean_lut.size() * sizeof(double)) +
-            ((p.inv_sigma_lut.size() + p.raw_thresh_lut.size()) *
-             sizeof(float));
-    }
-    const SizeType kadane_plan_d =
-        ((m_kadane_bias_d.size() + m_kadane_cut_d.size()) * sizeof(float)) +
-        ((m_kadane_ibias_d.size() + m_kadane_icut_d.size()) * sizeof(int32_t)) +
-        (m_kadane_disabled_d.size() * sizeof(uint8_t)) +
-        (m_row_int_m1_d.size() * sizeof(double));
-    const SizeType kadane_hist_d =
-        (m_kadane_fc_d.size() * sizeof(float)) +
-        (m_kadane_ic_d.size() * sizeof(int32_t)) +
-        (m_lag_f32_d.size() * sizeof(kadane::LagWindow<float>)) +
-        (m_lag_i32_d.size() * sizeof(kadane::LagWindow<int32_t>));
+    const auto fdmt          = m_driver->memory();
+    const SizeType host_plan = m_plan.get_container().get_memory_usage() +
+                               bytes_of(m_rows, m_level_groups) +
+                               m_kadane_plan.memory_bytes() +
+                               boxcar_plane_bytes(m_planes);
+    const SizeType slot_bytes =
+        m_slots.size() * slot_floats() * sizeof(float); // device or host half
     const SizeType drv_staging = m_driver->host_staging_bytes();
+    const SizeType batch_hdr_h =
+        m_stateless_scorer ? sizeof(TrialBatchHeader) : SizeType{0};
     return {
-        .plan  = fdmt.plan + host_plan + (m_rows_d.size() * sizeof(BoxcarRow)) +
-                 (m_widths_d.size() * sizeof(uint32_t)) +
-                 (m_screen_groups_d.size() * sizeof(BoxcarScreenGroup)) +
-                 ((m_screen_thresholds_d.size() + m_screen_m1_d.size()) *
-                  sizeof(float)) +
-                 (m_integer_means.size() * sizeof(double)) +
-                 (m_integer_thresholds.size() * sizeof(uint64_t)) +
-                 ((m_thresholds_d.size() + m_scales_d.size()) * sizeof(float)) +
-                 (m_support_d.size() * sizeof(uint64_t)) +
-                 (m_slots.size() * 2 * slot_floats() * sizeof(float)) +
-                 (m_level_offset_d.size() * sizeof(uint32_t)) + kadane_plan_d,
+        .plan  = fdmt.plan + host_plan + (2 * slot_bytes) +
+                 bytes_of(m_rows_d, m_widths_d, m_screen_groups_d,
+                          m_screen_thresholds_d, m_screen_m1_d, m_integer_means,
+                          m_integer_thresholds, m_thresholds_d, m_scales_d,
+                          m_support_d, m_level_offset_d, m_kadane_bias_d,
+                          m_kadane_cut_d, m_kadane_ibias_d, m_kadane_icut_d,
+                          m_kadane_disabled_d, m_row_int_m1_d),
         .state = fdmt.state,
-        .history    = fdmt.history + (m_carry_d.size() * sizeof(float)) +
-                      (m_integer_carry.size() * sizeof(uint64_t)) +
-                      (m_integer_carry32.size() * sizeof(uint32_t)) +
-                      kadane_hist_d,
-        .peaks      = (m_peaks_d.size() * sizeof(BoxcarPeak)) + m_open_d.size(),
-        .workspace  = (fdmt.workspace - drv_staging) +
-                      (m_per_dm_d.size() * sizeof(uint64_t)) +
-                      (m_per_dm_wide_d.size() * sizeof(uint64_t)) +
-                      (m_ring_d.size() * sizeof(uint64_t)) +
-                      sizeof(CandidateCounts) +
-                      (m_row_detected_d.size() * sizeof(uint64_t)) +
-                      (m_plane_counts_d.size() * sizeof(CandidateCounts)) +
-                      (m_plane_slots_d.size() * sizeof(uint64_t)) +
-                      sizeof(uint64_t) + (2 * sizeof(uint64_t)) +
-                      ((m_batch_hdr_d.size() +
-                        (m_stateless_scorer ? SizeType{1} : SizeType{0})) *
-                       sizeof(TrialBatchHeader)), // frontier+batch
-        .candidates = ((m_candidates_d.size() + m_candidates_h.size() +
-                        m_plane_scratch_d.size() + m_batch_cands_d.size()) *
-                       sizeof(RawCandidate)) +
-                      (m_plane_counts_h.size() * sizeof(CandidateCounts)) +
-                      (m_bright_d.size() * sizeof(BoxcarKeepEntry)) +
-                      (m_bright_rank_d.size() * sizeof(uint32_t)) +
-                      (sizeof(KeepSelect) * m_bright_sel_d.size()) +
-                      (m_bright_hist_d.size() * sizeof(uint64_t)) +
-                      (m_bright_tasks_d.size() * sizeof(KeepBlockTask)),
-        .staging    = m_keep_d.size() + drv_staging,
-        .host = host_plan + (m_slots.size() * slot_floats() * sizeof(float)) +
-                sizeof(uint64_t) + // m_oldest_h
-                (m_candidates_h.size() * sizeof(RawCandidate)) +
-                (m_plane_counts_h.size() * sizeof(CandidateCounts)) +
-                (m_stateless_scorer ? sizeof(TrialBatchHeader) : SizeType{0})};
-}
-
-SizeType FDMTBoxcarCudaEngine::chunk_nsamps() const noexcept {
-    return m_driver->chunk_nsamps();
-}
-
-FDMTPath FDMTBoxcarCudaEngine::path() const noexcept {
-    return m_driver->path();
+        .history =
+            fdmt.history + bytes_of(m_carry_d, m_integer_carry,
+                                    m_integer_carry32, m_kadane_fc_d,
+                                    m_kadane_ic_d, m_lag_f32_d, m_lag_i32_d),
+        .peaks = bytes_of(m_peaks_d, m_open_d),
+        .workspace =
+            (fdmt.workspace - drv_staging) +
+            bytes_of(m_per_dm_d, m_per_dm_wide_d, m_ring_d, m_row_detected_d,
+                     m_plane_counts_d, m_plane_slots_d, m_batch_hdr_d) +
+            // m_counts_d, m_slots_d and the frontier.
+            sizeof(CandidateCounts) + (3 * sizeof(uint64_t)) + batch_hdr_h,
+        .candidates = bytes_of(
+            m_candidates_d, m_candidates_h, m_plane_scratch_d, m_batch_cands_d,
+            m_plane_counts_h, m_bright_d, m_bright_rank_d, m_bright_sel_d,
+            m_bright_hist_d, m_bright_tasks_d),
+        .staging = m_keep_d.size() + drv_staging,
+        .host    = host_plan + slot_bytes + sizeof(uint64_t) + // m_oldest_h
+                   bytes_of(m_candidates_h, m_plane_counts_h) + batch_hdr_h};
 }
 
 std::string FDMTBoxcarCudaEngine::with_boxcar_suffix(std::string path) const {
@@ -1766,31 +1614,14 @@ std::string FDMTBoxcarCudaEngine::selected_path() const {
     return with_boxcar_suffix(m_driver->selected_path());
 }
 
-SizeType FDMTBoxcarCudaEngine::direct_levels() const noexcept {
-    return m_driver->direct_levels();
-}
-
-SizeType FDMTBoxcarCudaEngine::fuse_levels() const noexcept {
-    return m_driver->fuse_levels();
-}
-
-bool FDMTBoxcarCudaEngine::keep_rows(Stream queue) {
+void FDMTBoxcarCudaEngine::keep_rows(Stream queue) {
     if (m_zero_block) {
         // Every row killed; the transform never reads the block.
-        const std::vector<std::pair<SizeType, SizeType>> all{
-            {SizeType{0}, m_plan.get_nchans()}};
-        set_keep(all, queue);
-        return true;
-    }
-    if (m_keep_in_transform) {
-        const auto& runs = m_noise_ring.enabled()
-                               ? m_noise_ring.current_kill_runs()
-                               : m_kill_runs;
-        set_keep(runs, queue,
+        set_keep({{SizeType{0}, m_plan.get_nchans()}}, queue);
+    } else if (m_rows_kept) {
+        set_keep(active_kill_runs(), queue,
                  m_noise_ring.enabled() && m_config.input_nbits != 32);
-        return true;
     }
-    return false;
 }
 
 void FDMTBoxcarCudaEngine::set_keep(
@@ -1802,25 +1633,8 @@ void FDMTBoxcarCudaEngine::set_keep(
         return;
     }
     if (m_keep_d.empty() || runs != m_keep_runs || call_fill != m_keep_fill) {
-        const SizeType nchans = m_plan.get_nchans();
-        m_keep_h.assign(m_beams * nchans, 1);
-        // Packed per-call masks: the call's kills read the mean code (2),
-        // the constructor's read zero (0).
-        const uint8_t killed = call_fill ? 2 : 0;
-        for (SizeType b = 0; b < m_beams; ++b) {
-            for (const auto& [c0, c1] : runs) {
-                std::fill_n(m_keep_h.begin() +
-                                static_cast<std::ptrdiff_t>(b * nchans + c0),
-                            c1 - c0, killed);
-            }
-            if (call_fill) {
-                for (const auto& [c0, c1] : m_kill_runs) {
-                    std::fill_n(m_keep_h.begin() + static_cast<std::ptrdiff_t>(
-                                                       b * nchans + c0),
-                                c1 - c0, uint8_t{0});
-                }
-            }
-        }
+        fill_boxcar_keep_flags(m_keep_h, m_beams, m_plan.get_nchans(), runs,
+                               m_kill_runs, call_fill);
         if (m_keep_d.empty()) {
             m_keep_d.resize(m_keep_h.size());
         }
@@ -1892,8 +1706,7 @@ void FDMTBoxcarCudaEngine::finish_keep(cudaStream_t stream) {
     const auto bucket_blocks =
         static_cast<unsigned>((nbuckets + kThreads - 1) / kThreads);
     KeepSelect* sel = raw(m_bright_sel_d);
-    kernel_keep_init<<<group_blocks, kThreads, 0, stream>>>(sel,
-                                                            m_bright_groups);
+    zero_async(m_bright_sel_d, stream);
     const auto task_grid = static_cast<unsigned>(m_bright_tasks_d.size());
     if (task_grid > 0) {
         kernel_keep_count<<<task_grid, kThreads, 0, stream>>>(
@@ -1945,38 +1758,21 @@ void FDMTBoxcarCudaEngine::update_open_begin(cudaStream_t stream,
                                               cudaMemcpyDeviceToHost, stream));
 }
 
-SizeType FDMTBoxcarCudaEngine::ring_needed() const noexcept {
-    const uint64_t ns = m_plan.get_nsamps();
-    return 1 + static_cast<SizeType>((search_latency() + ns - 1) / ns);
-}
-
-SizeType FDMTBoxcarCudaEngine::ring_size() const noexcept {
-    // The kernels read two entries; older blocks share the catch-all.
-    return std::min<SizeType>(ring_needed(), 2);
-}
-
-uint64_t FDMTBoxcarCudaEngine::noise_catch_all_begin() const noexcept {
-    return m_noise_ring.catch_all_begin(m_position, m_plan.get_nsamps());
+NoiseRingSizes FDMTBoxcarCudaEngine::ring_sizes() const noexcept {
+    return noise_ring_sizes(search_latency(), m_plan.get_nsamps(), /*reach=*/0,
+                            /*is_gpu=*/true);
 }
 
 SizeType FDMTBoxcarCudaEngine::slot_count() const noexcept {
     // With the catch-all: one more, for the replaced front's tables kept
     // until the call completes (an evicted entry, the replaced front's two,
     // the catch-all and the newest entry's two).
-    return (2 * ring_size()) + 2 + (ring_needed() > ring_size() ? 1 : 0);
+    const auto ring = ring_sizes();
+    return (2 * ring.kept) + 2 + (ring.needed > ring.kept ? 1 : 0);
 }
 
 SizeType FDMTBoxcarCudaEngine::table_floats() const noexcept {
     return m_rows.size() * m_filters;
-}
-
-cudaStream_t FDMTBoxcarCudaEngine::util_stream() {
-    if (m_util_stream == nullptr) {
-        gpu_utils::check_gpu_call(
-            cudaStreamCreateWithFlags(&m_util_stream, cudaStreamNonBlocking),
-            "FDMTBoxcar: utility stream creation failed");
-    }
-    return m_util_stream;
 }
 
 void FDMTBoxcarCudaEngine::rescore_open_peaks(Stream queue) {
@@ -1996,23 +1792,6 @@ void FDMTBoxcarCudaEngine::rescore_open_peaks(Stream queue) {
         raw(m_integer_means), raw(m_scales_d), m_integer_unit);
     gpu_utils::check_last_gpu_error("FDMTBoxcar: peak S/N sync failed");
     work.mark();
-}
-
-void FDMTBoxcarCudaEngine::sync_peak_snr() {
-    const gpu_utils::ScopedDevice dev(m_device);
-    // Queued calls may still update the peaks: after them, before the next.
-    m_work.wait();
-    const SizeType count = m_peaks_d.size();
-    if (count == 0) {
-        return;
-    }
-    const cudaStream_t s = util_stream();
-    kernel_sync_peak_snr<<<(count + 255) / 256, 256, 0, s>>>(
-        raw(m_peaks_d), count, m_peak_count, m_rows.size(), m_filters,
-        raw(m_integer_means), raw(m_scales_d), m_integer_unit);
-    gpu_utils::check_last_gpu_error("FDMTBoxcar: peak S/N sync failed");
-    gpu_utils::check_gpu_call(cudaStreamSynchronize(s),
-                              "FDMTBoxcar: peak S/N sync failed");
 }
 
 SizeType FDMTBoxcarCudaEngine::slot_floats() const noexcept {
@@ -2117,56 +1896,32 @@ void FDMTBoxcarCudaEngine::undo_commit() noexcept {
 }
 
 void FDMTBoxcarCudaEngine::validate_packed(SizeType size) const {
-    const SizeType nbits = m_driver->packed_float_search()
-                               ? m_driver->search_nbits()
-                               : m_config.input_nbits;
+    const SizeType nbits = packed_nbits();
     if (nbits == 32 || size != m_beams * m_plan.get_nchans() *
                                    bit_pack_utils::packed_row_bytes(
                                        m_plan.get_nsamps(), nbits)) {
         throw std::invalid_argument(
             "FDMTBoxcar: packed input size or bit depth mismatch");
     }
-    if (m_position > UINT64_MAX - m_plan.get_nsamps()) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
+    check_position(m_position, m_plan.get_nsamps());
 }
 
 void FDMTBoxcarCudaEngine::validate_input(SizeType size) const {
     if (size != m_beams * m_plan.get_nchans() * m_plan.get_nsamps()) {
         throw std::invalid_argument("FDMTBoxcar: wrong waterfall size");
     }
-    if (m_position > UINT64_MAX - m_plan.get_nsamps()) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
+    check_position(m_position, m_plan.get_nsamps());
 }
 
 void FDMTBoxcarCudaEngine::begin_result(SizeType samples, Stream queue) {
-    const gpu_utils::ScopedDevice dev(m_device);
     const auto stream = static_cast<cudaStream_t>(queue.native);
-    gpu_utils::check_gpu_call(
-        cudaMemsetAsync(raw(m_counts_d), 0, sizeof(CandidateCounts), stream));
-    gpu_utils::check_gpu_call(
-        cudaMemsetAsync(raw(m_slots_d), 0, sizeof(uint64_t), stream));
-    gpu_utils::check_gpu_call(cudaMemsetAsync(
-        raw(m_per_dm_d), 0, m_per_dm_d.size() * sizeof(uint64_t), stream));
-    if (m_per_dm_wide_d.size() > 0) {
-        gpu_utils::check_gpu_call(
-            cudaMemsetAsync(raw(m_per_dm_wide_d), 0,
-                            m_per_dm_wide_d.size() * sizeof(uint64_t), stream));
-    }
-    if (m_row_detected_d.size() > 0) {
-        gpu_utils::check_gpu_call(cudaMemsetAsync(
-            raw(m_row_detected_d), 0,
-            m_row_detected_d.size() * sizeof(uint64_t), stream));
-    }
-    gpu_utils::check_gpu_call(cudaMemsetAsync(
-        raw(m_plane_counts_d), 0,
-        m_plane_counts_d.size() * sizeof(CandidateCounts), stream));
-    if (m_plane_slots_d.size() > 0) {
-        gpu_utils::check_gpu_call(
-            cudaMemsetAsync(raw(m_plane_slots_d), 0,
-                            m_plane_slots_d.size() * sizeof(uint64_t), stream));
-    }
+    zero_async(m_counts_d, stream);
+    zero_async(m_slots_d, stream);
+    zero_async(m_per_dm_d, stream);
+    zero_async(m_per_dm_wide_d, stream);
+    zero_async(m_row_detected_d, stream);
+    zero_async(m_plane_counts_d, stream);
+    zero_async(m_plane_slots_d, stream);
     m_result_begin   = m_position;
     m_result_samples = samples;
 }

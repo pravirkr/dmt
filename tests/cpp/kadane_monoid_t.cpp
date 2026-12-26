@@ -270,8 +270,8 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
     for (const bool use_trap : {false, true}) {
         const auto tbl =
             make_synthetic_tables(widths, use_trap, 5.5F, 1.0F, specs);
-        const auto plan = kadane::make_kadane_gate_plan(
-            widths, use_trap, specs.size(), tbl.raw_thresh);
+        const auto plan = kadane::KadaneGatePlan(widths, use_trap, specs.size(),
+                                                 tbl.raw_thresh);
         REQUIRE(plan.num_buckets >= 1);
 
         std::mt19937 rng(use_trap ? 1337U : 2026U);
@@ -320,7 +320,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                     std::array<float, kadane::kMaxGateBuckets> seq_m{};
                     bool any_lag = false;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             any_lag = true;
                             const uint64_t w_beg =
@@ -336,7 +336,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                             1);
                     const bool seq_hit = (seq_hit_mask & 1U) != 0U;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        if (plan.max_edge_lag[k] > 0U) {
+                        if (plan.buckets[k].max_edge_lag > 0U) {
                             seq_lag[k].push(start + n, seq_m[k]);
                         }
                     }
@@ -354,7 +354,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                         const auto res      = kadane_apply(c_in, seg);
                         gpu_c[k]            = res.c_out;
                         float eff_m         = res.tile_max;
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             const uint64_t w_beg =
                                 start > mlag ? start - mlag : 0ULL;
@@ -401,7 +401,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
         const auto tbl = make_synthetic_tables(widths, use_trap, 5.0F, 15.0F,
                                                specs, true, 128.0, 0);
         const uint64_t max_samp = 255ULL * 32ULL;
-        const auto plan         = kadane::make_kadane_gate_plan(
+        const auto plan         = kadane::KadaneGatePlan(
             widths, use_trap, specs.size(), tbl.raw_thresh, tbl.int_mean,
             tbl.int_thresh, true, max_samp);
         REQUIRE(plan.has_int32);
@@ -448,7 +448,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                     std::array<int32_t, kadane::kMaxGateBuckets> seq_m{};
                     bool any_lag = false;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             any_lag = true;
                             const uint64_t w_beg =
@@ -465,7 +465,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                             1);
                     const bool seq_hit = (seq_mask & 1U) != 0U;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        if (plan.max_edge_lag[k] > 0U) {
+                        if (plan.buckets[k].max_edge_lag > 0U) {
                             seq_lag[k].push(start + n, seq_m[k]);
                         }
                     }
@@ -485,7 +485,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                         gpu_c[k]             = clamp_kadane_i32(res.c_out);
                         const int32_t tile_m = clamp_kadane_i32(res.tile_max);
                         int32_t eff_m        = tile_m;
-                        const uint32_t mlag  = plan.max_edge_lag[k];
+                        const uint32_t mlag  = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             const uint64_t w_beg =
                                 start > mlag ? start - mlag : 0ULL;
@@ -591,7 +591,7 @@ TEST_CASE("DMT_HD BlockNoise cut recomputation matches host plans bit-for-bit",
     for (const bool use_trap : {false, true}) {
         const auto tbl =
             make_synthetic_tables(widths, use_trap, 6.0F, 1.25F, specs);
-        const KadaneGatePlan gplan = kadane::make_kadane_gate_plan(
+        const KadaneGatePlan gplan = kadane::KadaneGatePlan(
             widths, use_trap, specs.size(), tbl.raw_thresh);
 
         // Perturbed BlockNoise minimum thresholds (plus a dead masked row)
@@ -640,7 +640,7 @@ TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
             for (const bool use_trap : {false, true}) {
                 const auto tbl =
                     make_synthetic_tables(widths, use_trap, 6.0F, 1.0F, specs);
-                const KadaneGatePlan gplan = kadane::make_kadane_gate_plan(
+                const KadaneGatePlan gplan = kadane::KadaneGatePlan(
                     widths, use_trap, specs.size(), tbl.raw_thresh);
                 REQUIRE(gplan.num_buckets == 3);
                 CHECK(gplan.buckets[2].w_hi == max_boxcar);
@@ -710,7 +710,7 @@ TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
             perturbed_4096[i] = thr_4096[i] * 0.91F;
         }
         const KadaneGatePlan plan_4k =
-            kadane::make_kadane_gate_plan(widths_4096, true, 1, thr_4096);
+            kadane::KadaneGatePlan(widths_4096, true, 1, thr_4096);
         std::vector<float> host_cuts(plan_4k.num_buckets, -1.0F);
         plan_4k.recompute_row_cuts(0, perturbed_4096, host_cuts);
         for (SizeType k = 0; k < plan_4k.num_buckets; ++k) {

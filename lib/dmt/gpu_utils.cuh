@@ -3,26 +3,49 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <new>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <fmt/format.h>
 #include <thrust/device_vector.h>
+
+#include "dmt/common/backend.hpp"
 
 #include "dmt/gpu_compat.cuh"
 
 namespace dmt {
 
 // Device-side complex type for shared GPU sources (never in public headers).
-using ComplexTypeGPU                     = cuda::std::complex<float>;
-template <typename T> using DeviceVector = thrust::device_vector<T>;
+using ComplexTypeGPU = cuda::std::complex<float>;
+
+inline cudaStream_t to_cuda(Stream stream) {
+    return static_cast<cudaStream_t>(stream.native);
+}
+
+template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
+    return {span.data(), span.size()};
+}
+
+/// The subband groups of a device baseband block.
+[[nodiscard]] inline std::vector<cuda::std::span<const uint8_t>>
+device_groups(std::span<const DeviceSpan<const uint8_t>> groups) {
+    std::vector<cuda::std::span<const uint8_t>> out;
+    out.reserve(groups.size());
+    for (const auto& g : groups) {
+        out.push_back(to_cuda(g));
+    }
+    return out;
+}
 
 } // namespace dmt
 
@@ -63,43 +86,35 @@ public:
         cudaError_t code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_runtime_error(code, user_msg, loc)) {}
+        : std::runtime_error(format_error("runtime",
+                                          static_cast<int>(code),
+                                          cudaGetErrorString(code),
+                                          user_msg,
+                                          loc)) {}
 
     explicit GPUException(
         cufftResult code,
         std::string_view user_msg       = "",
         const std::source_location& loc = std::source_location::current())
-        : std::runtime_error(format_fft_error(code, user_msg, loc)) {}
+        : std::runtime_error(format_error("FFT",
+                                          static_cast<int>(code),
+                                          fft_error_string(code),
+                                          user_msg,
+                                          loc)) {}
 
 private:
-    static std::string format_runtime_error(cudaError_t code,
-                                            std::string_view user_msg,
-                                            const std::source_location& loc) {
-        auto base_msg =
-            fmt::format("{} runtime error [{}]: {}", DMT_GPU_NAME,
-                        static_cast<int>(code), cudaGetErrorString(code));
-        return user_msg.empty()
-                   ? fmt::format("{} in {} ({}:{})", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line())
-                   : fmt::format("{} in {} ({}:{}): {}", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line(), user_msg);
-    }
-
-    static std::string format_fft_error(cufftResult code,
-                                        std::string_view user_msg,
-                                        const std::source_location& loc) {
-        auto base_msg =
-            fmt::format("{} FFT error [{}]: {}", DMT_GPU_NAME,
-                        static_cast<int>(code), fft_error_string(code));
-        return user_msg.empty()
-                   ? fmt::format("{} in {} ({}:{})", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line())
-                   : fmt::format("{} in {} ({}:{}): {}", base_msg,
-                                 loc.function_name(), loc.file_name(),
-                                 loc.line(), user_msg);
+    static std::string format_error(std::string_view kind,
+                                    int code,
+                                    std::string_view text,
+                                    std::string_view user_msg,
+                                    const std::source_location& loc) {
+        auto msg = fmt::format(
+            "{} {} error [{}]: {} in {} ({}:{})", DMT_GPU_NAME, kind, code,
+            text, loc.function_name(), loc.file_name(), loc.line());
+        if (!user_msg.empty()) {
+            msg += fmt::format(": {}", user_msg);
+        }
+        return msg;
     }
 };
 

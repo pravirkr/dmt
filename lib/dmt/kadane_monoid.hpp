@@ -9,6 +9,7 @@
 #include "dmt/common/types.hpp"
 
 #include "dmt/device_macros.hpp"
+#include "dmt/dm_utils.hpp"
 #include "dmt/kadane_plan.hpp"
 
 namespace dmt::kadane {
@@ -64,18 +65,6 @@ namespace dmt::kadane {
     return a > b ? a : b;
 }
 
-/// `-ffast-math`-safe finite check for float32 on host and device.
-[[nodiscard]] DMT_HD inline bool is_finite_monoid_f32(float x) noexcept {
-    const volatile uint32_t bits = std::bit_cast<uint32_t>(x);
-    return (bits & 0x7F800000U) != 0x7F800000U;
-}
-
-/// `-ffast-math`-safe finite check for float64 on host and device.
-[[nodiscard]] DMT_HD inline bool is_finite_monoid_f64(double x) noexcept {
-    const volatile uint64_t bits = std::bit_cast<uint64_t>(x);
-    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
-}
-
 /// A float32 Kadane carry crossing a call (gulp) boundary. Finite input is
 /// the contract, but one NaN or infinity from a dropped packet would otherwise
 /// stay in the carry for the rest of the stream (+NaN orders above every
@@ -83,7 +72,7 @@ namespace dmt::kadane {
 /// row's gate: such a carry restarts at 0, confining the glitch to its call.
 /// Finite carries pass unchanged (bit test, `-ffast-math` safe).
 [[nodiscard]] DMT_HD inline float sanitize_carry_f32(float c) noexcept {
-    return is_finite_monoid_f32(c) ? c : 0.0F;
+    return utils::is_finite_bits(c) ? c : 0.0F;
 }
 
 /// Step a positive float32 down by 1 ULP via bit arithmetic (`-ffast-math`
@@ -288,11 +277,11 @@ compute_bucket_cut_hd_f32(const KadaneGateBucket& bucket,
     constexpr float kDeadFloor = std::numeric_limits<float>::max();
     for (SizeType f = 0; f < nfilters; ++f) {
         const float v = thr_fn(f);
-        if (!is_finite_monoid_f32(v) || v <= 0.0F || v >= kDeadFloor) {
+        if (!utils::is_finite_bits(v) || v <= 0.0F || v >= kDeadFloor) {
             return std::numeric_limits<float>::max();
         }
     }
-    if (!is_finite_monoid_f32(b_f32) || b_f32 < 0.0F) {
+    if (!utils::is_finite_bits(b_f32) || b_f32 < 0.0F) {
         return 0.0F;
     }
     const double b_val    = static_cast<double>(b_f32);
@@ -315,7 +304,7 @@ compute_bucket_cut_hd_f32(const KadaneGateBucket& bucket,
         tau_raw               = cand < tau_raw ? cand : tau_raw;
         thr_max               = thr_f > thr_max ? thr_f : thr_max;
     }
-    if (!is_finite_monoid_f64(tau_raw) || tau_raw <= 0.0) {
+    if (!utils::is_finite_bits(tau_raw) || tau_raw <= 0.0) {
         return 0.0F;
     }
 
@@ -326,17 +315,17 @@ compute_bucket_cut_hd_f32(const KadaneGateBucket& bucket,
          (32.0 * (thr_max + (b_val * w_hi))));
     const double m1 = 0.008 * scale_1;
     const double m2 = 4.0 * fp_err;
-    if (!is_finite_monoid_f64(fp_err) || !is_finite_monoid_f64(m1) ||
-        !is_finite_monoid_f64(m2)) {
+    if (!utils::is_finite_bits(fp_err) || !utils::is_finite_bits(m1) ||
+        !utils::is_finite_bits(m2)) {
         return 0.0F;
     }
     const double margin = m1 > m2 ? m1 : m2;
     const double cut_d  = tau_raw - margin;
-    if (!is_finite_monoid_f64(cut_d) || cut_d <= 0.0) {
+    if (!utils::is_finite_bits(cut_d) || cut_d <= 0.0) {
         return 0.0F;
     }
     const auto cut_f32 = static_cast<float>(cut_d);
-    if (!is_finite_monoid_f32(cut_f32) || cut_f32 <= 0.0F) {
+    if (!utils::is_finite_bits(cut_f32) || cut_f32 <= 0.0F) {
         return 0.0F;
     }
     return step_down_pos_monoid_f32(cut_f32);

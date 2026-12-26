@@ -79,92 +79,21 @@ public:
           m_geom(fdmt_fft::make_geometry(
               m_plan, m_cfg.mode, fractional_delays, use_box_smearing)),
           m_engine(detail::make_fdmt_fft("FDMTFFT", m_plan, m_cfg)),
+          m_beams("FDMTFFT", detail::BeamEngineKind::kFDMTFFT, exec, nbeams),
           m_max_memory(max_memory) {
         const auto rebuild = [&] {
             m_engine.reset();
             m_engine = detail::make_fdmt_fft("FDMTFFT", m_plan, m_cfg);
         };
-        const auto bytes = [&] { return m_engine->memory_usage().total(); };
-        const auto hop   = [&] { return m_engine->segment_nsamps(); };
-        const auto fit   = [&] {
-            fdmt_fft::fit_segments(m_geom, m_cfg.mode, max_memory, "FDMTFFT",
-                                   m_cfg.max_segment, rebuild, bytes, hop);
-        };
-        const auto run_ladder = [&] {
-            const SizeType ndms = m_plan.get_dmt_ndms();
-            SizeType q          = ndms;
-            while (bytes() > max_memory && q > 128) {
-                q                  = std::max<SizeType>(128, q / 2);
-                m_cfg.max_dm_batch = q;
-                rebuild();
-            }
-            if (bytes() > max_memory) {
-                m_cfg.max_slab_bins = 32;
-                rebuild();
-            }
-            if (m_cfg.exec.backend == Backend::kCPU && bytes() > max_memory) {
-                m_cfg.max_slab_bins = 16;
-                rebuild();
-            }
-            if (m_cfg.exec.backend != Backend::kCPU) {
-                for (const SizeType se : {SizeType{16} << 20, SizeType{8} << 20,
-                                          SizeType{4} << 20}) {
-                    if (bytes() <= max_memory) {
-                        break;
-                    }
-                    m_cfg.max_strip_elems = se;
-                    rebuild();
-                }
-            }
-        };
-        if (max_memory > 0 && bytes() > max_memory) {
-            if (m_cfg.exec.backend == Backend::kCPU &&
-                m_cfg.mode != FDMTMode::kRoll) {
-                // On CPU, DM batching repeats the full tree per batch and
-                // tiny slabs cap tree threads: shorten segments at full width
-                // first, falling back to the cap ladder only if needed.
-                try {
-                    fit();
-                } catch (const MemoryBudgetError&) {
-                    m_cfg.max_segment = 0;
-                    rebuild();
-                    run_ladder();
-                    fit();
-                }
-            } else {
-                run_ladder();
-                if (bytes() > max_memory && m_cfg.mode != FDMTMode::kRoll) {
-                    const auto q          = m_cfg.max_dm_batch;
-                    const auto b          = m_cfg.max_slab_bins;
-                    const auto e          = m_cfg.max_strip_elems;
-                    m_cfg.max_dm_batch    = 0;
-                    m_cfg.max_slab_bins   = 0;
-                    m_cfg.max_strip_elems = 0;
-                    rebuild();
-                    try {
-                        fit();
-                    } catch (const MemoryBudgetError&) {
-                        m_cfg.max_dm_batch    = q;
-                        m_cfg.max_slab_bins   = b;
-                        m_cfg.max_strip_elems = e;
-                        m_cfg.max_segment     = 0;
-                        rebuild();
-                        fit();
-                    }
-                } else {
-                    fit();
-                }
-            }
-        } else {
-            fit();
-        }
+        fdmt_fft::fit_budget(
+            m_geom, max_memory, "FDMTFFT", m_plan.get_dmt_ndms(),
+            /*min_dm_batch=*/128, /*dm_batch_above=*/0, m_cfg, rebuild,
+            [&] { return m_engine->memory_usage().total(); },
+            [&] { return m_engine->segment_nsamps(); });
         if (!estimate_only) {
             m_engine->allocate();
-            if (m_cfg.exec.backend != Backend::kCPU) {
-                m_swapper = std::make_unique<detail::GpuBeamSwapper>(
-                    m_cfg.exec.device, m_engine->beam_state_bytes());
-            }
         }
+        m_beams.attach(*m_engine, !estimate_only);
         const auto ns = m_plan.get_nsamps();
         if (m_cfg.mode == FDMTMode::kValid && (2 * ns) < (3 * m_geom.overlap)) {
             logging::debug("FDMTFFT: blocks of {} samples against a {}-sample "
@@ -191,65 +120,25 @@ public:
     detail::FDMTFFTEngineConfig m_cfg;
     fdmt_fft::Geometry m_geom;
     std::unique_ptr<detail::FDMTFFTEngine> m_engine;
-    std::unique_ptr<detail::GpuBeamSwapper> m_swapper;
-    detail::BeamModeLatch m_beam_latch;
+    detail::BeamFacade m_beams;
     SizeType m_max_memory;
     /// execute_tail() ended the stream: its history holds padding.
     bool m_ended{false};
 
-    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
-        detail::BeamLayoutHasher h;
-        h.mix_u64(static_cast<uint64_t>(detail::BeamEngineKind::kFDMTFFT));
-        h.mix_u64(m_engine->beam_state_layout_hash());
-        h.mix_u64(m_engine->beam_state_bytes());
-        return h.h;
-    }
-
-    void require_single_beam(std::string_view where) const {
-        if (m_cfg.nbeams != 1) {
-            throw std::invalid_argument(fmt::format(
-                "FDMTFFT::{}: BeamState API requires nbeams == 1 (got {})",
-                where, m_cfg.nbeams));
-        }
-    }
-
+    /// Each of `states` through exec_fn(i, stream), advanced by
+    /// `advance_samples`.
     template <typename ExecFn>
     void run_beam_batch(std::span<BeamState* const> states,
-                        Stream compute_stream,
+                        Stream stream,
                         SizeType advance_samples,
                         bool mark_ended,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        require_single_beam(where);
-        const bool is_gpu = !on_cpu();
-        detail::BeamBatchGuard guard(states, beam_layout_id(),
-                                     is_gpu ? m_cfg.exec.device : -1, is_gpu,
-                                     fmt::format("FDMTFFT::{}", where));
-        for (SizeType i = 0; i < states.size(); ++i) {
-            if (states[i]->ended()) {
-                throw std::logic_error(fmt::format(
-                    "FDMTFFT::{}: BeamState {} already ended with "
-                    "execute_tail(); call reset_history(state) first",
-                    where, i));
-            }
-        }
-        m_beam_latch.enter_external(fmt::format("FDMTFFT::{}", where));
-        if (states.empty()) {
-            return;
-        }
-        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
-                             Stream s) {
-            m_engine->import_beam_state(src, st.scalars, s);
-        };
-        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
-            m_engine->export_beam_state(dst, st.scalars, s);
-            st.stream_position += advance_samples;
-            if (mark_ended) {
-                st.ended = true;
-            }
-        };
-        detail::run_beam_states(m_swapper.get(), states, compute_stream,
-                                import_fn, exec_fn, export_fn);
+        m_beams.run(states, stream, where, "already ended with execute_tail()",
+                    exec_fn, [&](detail::BeamStateImpl& st) {
+                        st.stream_position += advance_samples;
+                        st.ended = st.ended || mark_ended;
+                    });
     }
 
     void check_open(std::string_view what) const {
@@ -278,7 +167,7 @@ public:
     template <typename Call, typename... Spans>
     void
     run_legacy(std::string_view what, const Call& call, const Spans&... views) {
-        const auto legacy = m_beam_latch.enter_legacy(what);
+        const auto legacy = m_beams.latch.enter_legacy(what);
         check_open(what);
         (check_device(views, what), ...);
         call();
@@ -288,7 +177,7 @@ public:
     template <typename Call, typename... Spans>
     void run_tail(SizeType n_tail, const Call& call, const Spans&... views) {
         constexpr std::string_view kWhat = "FDMTFFT::execute_tail";
-        const auto legacy                = m_beam_latch.enter_legacy(kWhat);
+        const auto legacy                = m_beams.latch.enter_legacy(kWhat);
         (check_device(views, kWhat), ...);
         check_open(kWhat);
         check_tail_args(n_tail);
@@ -854,7 +743,7 @@ std::vector<float> FDMTFFT::get_subband_sigma_grid(
 void FDMTFFT::reset_history() noexcept {
     m_impl->m_engine->reset_history();
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.reset();
+    m_impl->m_beams.latch.reset();
 }
 
 SizeType FDMTFFT::history_state_size() const noexcept {
@@ -862,17 +751,17 @@ SizeType FDMTFFT::history_state_size() const noexcept {
 }
 void FDMTFFT::save_history(std::span<float> out) const {
     m_impl->check_open("FDMTFFT::save_history");
-    m_impl->m_beam_latch.check_not_external("FDMTFFT::save_history");
+    m_impl->m_beams.latch.check_not_external("FDMTFFT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void FDMTFFT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 void FDMTFFT::save_history(DeviceSpan<float> d_out, Stream stream) const {
     m_impl->check_open("FDMTFFT::save_history");
-    m_impl->m_beam_latch.check_not_external("FDMTFFT::save_history");
+    m_impl->m_beams.latch.check_not_external("FDMTFFT::save_history");
     m_impl->check_device(d_out, "FDMTFFT::save_history");
     m_impl->m_engine->save_history(d_out, stream);
 }
@@ -880,7 +769,7 @@ void FDMTFFT::load_history(DeviceSpan<const float> d_in, Stream stream) {
     m_impl->check_device(d_in, "FDMTFFT::load_history");
     m_impl->m_engine->load_history(d_in, stream);
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 
 SizeType FDMTFFT::beam_state_bytes() const noexcept {
@@ -888,43 +777,21 @@ SizeType FDMTFFT::beam_state_bytes() const noexcept {
 }
 
 BeamState FDMTFFT::create_beam_state(std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMTFFT");
-    return detail::create_beam_state_impl(
-        detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create(storage);
 }
 
 std::vector<BeamState>
 FDMTFFT::create_beam_states(SizeType n,
                             std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_states");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMTFFT");
-    return detail::create_beam_states_impl(
-        n, detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create_n(n, storage);
 }
 
 BeamState FDMTFFT::load_beam_state(std::span<const std::byte> data,
                                    std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("load_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMTFFT");
-    auto state    = detail::load_beam_state_impl(
-        data, detail::BeamEngineKind::kFDMTFFT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(), st, device(), "FDMTFFT");
-    m_impl->m_engine->validate_beam_scalars(
-        detail::BeamStateAccess::get(state)->scalars);
-    return state;
+    return m_impl->m_beams.load(data, storage);
 }
 
-void FDMTFFT::reset_history(BeamState& state) {
-    m_impl->require_single_beam("reset_history");
-    detail::reset_beam_state_impl(state, m_impl->beam_layout_id(),
-                                  m_impl->m_engine->default_beam_scalars(), {},
-                                  device(), !m_impl->on_cpu(), "FDMTFFT");
-}
+void FDMTFFT::reset_history(BeamState& state) { m_impl->m_beams.reset(state); }
 
 void FDMTFFT::execute(std::span<const float> waterfall,
                       std::span<float> dmt,

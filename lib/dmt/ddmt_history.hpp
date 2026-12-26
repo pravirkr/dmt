@@ -5,6 +5,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 
 #include <fmt/format.h>
 
@@ -39,8 +40,12 @@ namespace dmt::algorithms::detail {
  */
 inline constexpr SizeType kDDMTHistHeaderFloats = 16;
 inline constexpr SizeType kDDMTHistHeaderBytes  = 64;
-inline constexpr uint16_t kDDMTHistMagic        = 0x444DU; // "DM"
-inline constexpr uint16_t kDDMTHistVersion      = 1U;
+/// Header length in elements of a snapshot of T (float or uint8_t).
+template <typename T>
+inline constexpr SizeType kDDMTHistHeader =
+    std::is_same_v<T, float> ? kDDMTHistHeaderFloats : kDDMTHistHeaderBytes;
+inline constexpr uint16_t kDDMTHistMagic   = 0x444DU; // "DM"
+inline constexpr uint16_t kDDMTHistVersion = 1U;
 
 /// Row stride in bytes for DDMT/SDMT history storage and snapshots.
 /// Padded to a 4-byte (32-bit word) boundary so packed sub-byte junctions

@@ -44,14 +44,6 @@ inline constexpr Backend kGPUBackend = Backend::kHIP;
 inline constexpr Backend kGPUBackend = Backend::kCUDA;
 #endif
 
-// to_string(kGPUBackend) as a string literal, for error prefixes such as
-// "FDMT (" DMT_GPU_NAME "): ...".
-#ifdef DMT_ENABLE_HIP
-#define DMT_GPU_NAME "hip"
-#else
-#define DMT_GPU_NAME "cuda"
-#endif
-
 /// Throws std::invalid_argument: `what` needs device memory, which the
 /// `backend` engine does not have.
 [[noreturn]] void throw_no_device_memory(std::string_view what,
@@ -136,11 +128,6 @@ host_staging_pinned_bytes(SizeType output_bytes) noexcept {
     return output_bytes >= need ? need : 0;
 }
 
-[[nodiscard]] constexpr SizeType
-effective_memory_budget(SizeType budget) noexcept {
-    return budget == 0 ? std::numeric_limits<SizeType>::max() : budget;
-}
-
 [[nodiscard]] constexpr bool fits_memory_budget(SizeType required,
                                                 SizeType budget) noexcept {
     return budget == 0 || required <= budget;
@@ -152,12 +139,6 @@ effective_memory_budget(SizeType budget) noexcept {
 
 [[nodiscard]] constexpr double bytes_to_gib(SizeType bytes) noexcept {
     return static_cast<double>(bytes) / static_cast<double>(SizeType{1} << 30U);
-}
-
-[[noreturn]] inline void throw_memory_budget_error(const std::string& message,
-                                                   SizeType required,
-                                                   SizeType budget) {
-    throw MemoryBudgetError(message, required, budget);
 }
 
 // ---------------------------------------------------------------------------
@@ -337,6 +318,27 @@ struct FDMTEngineConfig {
     /// batch.
     bool stateless_scorer{false};
 };
+
+/// The view (host or device) of subband `idx` of a level: its grid's
+/// metadata around `data`.
+template <typename View>
+[[nodiscard]] View make_subband_view(const plans::FDMTCoordGrid& grid,
+                                     SizeType idx,
+                                     SizeType nsamps,
+                                     decltype(View::data) data) {
+    return {
+        .data        = data,
+        .subband_idx = idx,
+        .ndt         = grid.ndt,
+        .nsamps      = nsamps,
+        .f_start     = grid.f_start,
+        .f_end       = grid.f_end,
+        .dt_grid     = grid.dt_grid,
+        .chan_begin  = grid.chan_begin,
+        .chan_end    = grid.chan_end,
+        .staggered   = grid.staggered,
+    };
+}
 
 class FDMTEngine : public TreeEngine {
 public:

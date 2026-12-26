@@ -1488,21 +1488,7 @@ private:
             std::fill_n(dst, keep, T{0});
             return;
         }
-        const uint8_t* r = src.p + (src_row * src.row_bytes);
-        if constexpr (sizeof(T) == 2) {
-            std::memcpy(dst, r + (s0 * 2), keep * sizeof(uint16_t));
-        } else {
-            fft_cpu::dispatch_upto8(src.nbits, [&]<unsigned NB>() {
-                if constexpr (NB == 8) {
-                    std::memcpy(dst, r + s0, keep);
-                } else {
-                    for (SizeType i = 0; i < keep; ++i) {
-                        dst[i] = static_cast<uint8_t>(
-                            bit_pack_utils::read_packed_sample<NB>(r, s0 + i));
-                    }
-                }
-            });
-        }
+        fft_cpu::copy_codes(src, src_row, s0, keep, dst);
     }
 
     void update_overlap(const Source& src, SizeType beam, SizeType src_beam) {

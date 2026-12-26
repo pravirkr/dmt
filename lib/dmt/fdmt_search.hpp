@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
@@ -66,6 +67,27 @@ struct FDMTSearchInput {
     /// When >= 0, caller already runs a coarse beam-parallel OpenMP loop on
     /// CPU; the sink runs serially using this preallocated scratch slot.
     int scratch_slot = -1;
+
+    /// Sets the state, previous-state and history pointers of T's type.
+    template <typename T>
+    void set_rows(const T* rows,
+                  const T* prev = nullptr,
+                  const T* hist = nullptr) noexcept {
+        if constexpr (std::is_same_v<T, float>) {
+            state      = rows;
+            prev_state = prev;
+            history    = hist;
+        } else if constexpr (std::is_same_v<T, uint32_t>) {
+            integer32_state      = rows;
+            integer32_prev_state = prev;
+            integer32_history    = hist;
+        } else {
+            static_assert(std::is_same_v<T, uint64_t>);
+            integer_state      = rows;
+            integer_prev_state = prev;
+            integer_history    = hist;
+        }
+    }
 };
 
 /// Clamps `in` (one row's or every row's samples, after lagged_row_input) to

@@ -2,9 +2,8 @@
 
 // Private: the BeamState batches of the DDMT, SDMT and DDMTFFT facades.
 //
-// `Impl` is the facade's Impl: m_plan, m_cfg, m_engine, m_swapper,
-// m_beam_latch, engine_name(), beam_layout_id(), require_single_beam(), and
-// the two hooks check_batch_input() (before anything else on the input) and
+// `Impl` is the facade's Impl: m_plan, m_beams, engine_name(), and the two
+// hooks check_batch_input() (before anything else on the input) and
 // note_block() (before the first beam runs). `owner` is the facade, for
 // get_output_nsamps(state, nsamps).
 
@@ -23,33 +22,6 @@
 #include "dmt/engines.hpp"
 
 namespace dmt::algorithms::detail {
-
-template <class Impl, class ExecFn>
-void run_delay_beams(Impl& impl,
-                     std::span<BeamState* const> states,
-                     Stream stream,
-                     SizeType nsamps,
-                     std::string_view method,
-                     const ExecFn& exec_fn) {
-    impl.require_single_beam(method);
-    const auto tag    = fmt::format("{}::{}", impl.engine_name(), method);
-    const Exec& exec  = impl.m_cfg.exec;
-    const bool is_gpu = exec.backend != Backend::kCPU;
-    const BeamBatchGuard guard(states, impl.beam_layout_id(),
-                               is_gpu ? exec.device : -1, is_gpu, tag);
-    impl.m_beam_latch.enter_external(tag);
-    auto& engine         = *impl.m_engine;
-    const auto import_fn = [&](const void* src, const BeamStateImpl& st,
-                               Stream s) {
-        engine.import_beam_state(src, st.scalars, s);
-    };
-    const auto export_fn = [&](void* dst, BeamStateImpl& st, Stream s) {
-        engine.export_beam_state(dst, st.scalars, s);
-        st.stream_position += nsamps;
-    };
-    run_beam_states(impl.m_swapper.get(), states, stream, import_fn, exec_fn,
-                    export_fn);
-}
 
 /// Checks the states and the output size, then calls run(in_i, out_i, stream)
 /// for each beam i, `beam_in` elements of `in` apiece.
@@ -92,11 +64,13 @@ void dispatch_delay_batch(const Facade& owner,
             kFloats ? "floats" : "int32s", out.size()));
     }
     impl.note_block(nsamps);
-    run_delay_beams(impl, states, stream, nsamps, method,
-                    [&](SizeType i, Stream s) {
-                        run(in.subspan(i * beam_in, beam_in),
-                            out.subspan(i * beam_out, beam_out), s);
-                    });
+    impl.m_beams.run(
+        states, stream, method, /*ended=*/{},
+        [&](SizeType i, Stream s) {
+            run(in.subspan(i * beam_in, beam_in),
+                out.subspan(i * beam_out, beam_out), s);
+        },
+        [&](BeamStateImpl& st) { st.stream_position += nsamps; });
 }
 
 /// execute_batch() on float waterfalls: run(waterfall, dmt, stream) per beam.

@@ -23,6 +23,15 @@
 
 namespace dmt::algorithms::detail::fdmt_boxcar_cpu {
 
+namespace {
+
+/// brighter() as an inlinable heap order: the dimmest candidate on top.
+constexpr auto kDimmer = [](const RawCandidate& a, const RawCandidate& b) {
+    return brighter(a, b);
+};
+
+} // namespace
+
 FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     const plans::FDMTPlan& plan,
     const BoxcarConfig& config,
@@ -30,11 +39,10 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
     const FDMTEngineConfig& cfg,
     std::unique_ptr<BoxcarDriver> driver,
     std::vector<std::pair<SizeType, SizeType>> kill_runs)
-    : m_plan(plan),
-      m_config(config),
+    : FDMTBoxcarEngine(
+          plan, config, cfg.nbeams, std::move(driver), std::move(kill_runs)),
       m_planes(planes),
       m_rows(make_boxcar_rows(plan, planes)),
-      m_beams(cfg.nbeams),
       m_threads(std::max(1, cfg.exec.nthreads)),
       m_width(planes.front().widths.back()),
       m_tile(config.screen_mode == BoxcarScreenMode::kKadane
@@ -44,30 +52,16 @@ FDMTBoxcarCpuEngine::FDMTBoxcarCpuEngine(
       m_peak_count(config.peak_mode == PeakFindingMode::kContiguousPeakPerWidth
                        ? m_filters
                        : 1),
-      m_driver(std::move(driver)),
-      m_kill_runs(std::move(kill_runs)),
       m_stateless_scorer(cfg.stateless_scorer) {
     // Deferred: the buffers below are sized, not allocated, until
     // allocate().
     m_deferred.defer(cfg.defer_allocation);
-    m_rows_kept = m_driver->set_search_keep(nullptr, 0.0F);
     if (!m_kill_runs.empty()) {
-        m_killed.assign(plan.get_nchans(), 0);
-        for (const auto& [c0, c1] : m_kill_runs) {
-            std::fill(m_killed.begin() + static_cast<std::ptrdiff_t>(c0),
-                      m_killed.begin() + static_cast<std::ptrdiff_t>(c1), 1);
+        if (!m_rows_kept) {
+            throw std::logic_error(
+                "FDMTBoxcar (cpu): kill masks need a driver with kept rows");
         }
-        if (m_rows_kept) {
-            m_deferred.resize(m_keep_flags, m_beams * plan.get_nchans());
-        } else if (config.input_nbits == 32) {
-            m_deferred.resize(m_masked,
-                              m_beams * plan.get_nchans() * plan.get_nsamps());
-        } else {
-            m_deferred.resize(m_masked_packed,
-                              m_beams * plan.get_nchans() *
-                                  bit_pack_utils::packed_row_bytes(
-                                      plan.get_nsamps(), config.input_nbits));
-        }
+        m_deferred.resize(m_keep_flags, m_beams * plan.get_nchans());
     }
     if (m_rows.size() > SIZE_MAX / m_beams / m_width ||
         m_rows.size() > SIZE_MAX / m_beams / m_peak_count) {
@@ -194,9 +188,7 @@ CandidateResultView FDMTBoxcarCpuEngine::run_search(uint64_t first,
                                                     const Search& search,
                                                     bool flush_end,
                                                     uint64_t emit_from) {
-    if (first > UINT64_MAX - n) {
-        throw std::overflow_error("FDMTBoxcar: stream sample index overflow");
-    }
+    check_position(first, n);
     const uint64_t position = m_position;
     m_position              = first;
     try {
@@ -234,29 +226,14 @@ FDMTBoxcarCpuEngine::execute(std::span<const float> waterfall) {
         throw std::invalid_argument("FDMTBoxcar: wrong waterfall size");
     }
     return run_search(m_position, m_plan.get_nsamps(), [&] {
-        if (m_rows_kept) {
-            const auto& runs = m_noise_ring.enabled()
-                                   ? m_noise_ring.current_kill_runs()
-                                   : m_kill_runs;
-            set_keep(runs, /*call_fill=*/false);
-            m_driver->search(waterfall, *this);
-        } else {
-            m_driver->search(masked(waterfall, m_masked), *this);
-        }
+        set_keep(/*call_fill=*/false);
+        m_driver->search(waterfall, *this);
     });
-}
-
-CandidateDeviceResultView
-FDMTBoxcarCpuEngine::execute(DeviceSpan<const float> /*unused*/,
-                             Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
 }
 
 CandidateResultView
 FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
-    const bool packed_float = m_driver->packed_float_search();
-    const SizeType nbits =
-        packed_float ? m_driver->search_nbits() : m_config.input_nbits;
+    const SizeType nbits = packed_nbits();
     if (nbits == 32 ||
         waterfall.size() !=
             m_beams * m_plan.get_nchans() *
@@ -265,24 +242,11 @@ FDMTBoxcarCpuEngine::execute(std::span<const uint8_t> waterfall) {
             "FDMTBoxcar: packed input size or bit depth mismatch");
     }
     return run_search(m_position, m_plan.get_nsamps(), [&] {
-        if (packed_float) {
-            m_driver->search(waterfall, nbits, *this);
-        } else if (m_rows_kept) {
-            const auto& runs = m_noise_ring.enabled()
-                                   ? m_noise_ring.current_kill_runs()
-                                   : m_kill_runs;
-            set_keep(runs, /*call_fill=*/m_noise_ring.enabled());
-            m_driver->search(waterfall, nbits, *this);
-        } else {
-            m_driver->search(masked(waterfall, m_masked_packed), nbits, *this);
+        if (!m_driver->packed_float_search()) {
+            set_keep(/*call_fill=*/m_noise_ring.enabled());
         }
+        m_driver->search(waterfall, nbits, *this);
     });
-}
-
-CandidateDeviceResultView
-FDMTBoxcarCpuEngine::execute(DeviceSpan<const uint8_t> /*unused*/,
-                             Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::execute", Backend::kCPU);
 }
 
 CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
@@ -298,28 +262,15 @@ CandidateResultView FDMTBoxcarCpuEngine::execute_driven(uint64_t first_sample,
         emit_from);
 }
 
-CandidateDeviceResultView
-FDMTBoxcarCpuEngine::execute_driven(uint64_t /*unused*/,
-                                    SizeType /*unused*/,
-                                    bool /*unused*/,
-                                    uint64_t /*unused*/,
-                                    Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::execute_driven", Backend::kCPU);
-}
-
 bool FDMTBoxcarCpuEngine::zero_blocks() const noexcept {
     return m_driver->search_zero_supported();
 }
 
 CandidateResultView FDMTBoxcarCpuEngine::execute_zero() {
-    // As execute() on a zero block: killed rows of zeros are zeros, so the
-    // staging copy is skipped; the noise ring repeats the last tables.
+    // As execute() on a zero block: killed rows of zeros are zeros; the noise
+    // ring repeats the last tables.
     return run_search(m_position, m_plan.get_nsamps(),
                       [&] { m_driver->search_zero(*this); });
-}
-
-CandidateDeviceResultView FDMTBoxcarCpuEngine::flush_device(Stream /*unused*/) {
-    throw_no_device_memory("FDMTBoxcar::flush_device", Backend::kCPU);
 }
 
 CandidateResultView FDMTBoxcarCpuEngine::copy_result(Stream /*unused*/) {
@@ -350,153 +301,35 @@ CandidateResultView FDMTBoxcarCpuEngine::flush() {
     return view();
 }
 
-void FDMTBoxcarCpuEngine::set_search_stop(uint64_t stop) noexcept {
-    m_search_stop = stop;
-}
-
-void FDMTBoxcarCpuEngine::set_valid_nsamps(SizeType n_valid) noexcept {
-    m_driver->set_valid_nsamps(n_valid);
-}
-
-uint64_t FDMTBoxcarCpuEngine::stream_position() const noexcept {
-    return m_position;
-}
-
-uint64_t FDMTBoxcarCpuEngine::search_latency() const noexcept {
-    return m_driver->search_latency();
-}
-
 uint64_t FDMTBoxcarCpuEngine::open_begin_min() const noexcept {
     return m_open_begin;
 }
 
 SizeType FDMTBoxcarCpuEngine::block_noise_bytes() const noexcept {
-    // The staging block (when the constructor mask has none and the
-    // driver reads a waterfall) and the per-thread screen thresholds of
-    // tiles that mix tables.
-    const bool packed      = m_config.input_nbits != 32;
-    const SizeType row     = packed ? bit_pack_utils::packed_row_bytes(
-                                          m_plan.get_nsamps(), m_config.input_nbits)
-                                    : m_plan.get_nsamps() * sizeof(float);
-    const SizeType staging = m_rows_kept
-                                 ? (m_deferred.size(m_keep_flags) == 0
-                                        ? m_beams * m_plan.get_nchans()
-                                        : 0)
-                                 : ((packed ? m_deferred.size(m_masked_packed)
-                                            : m_deferred.size(m_masked)) == 0
-                                        ? m_beams * m_plan.get_nchans() * row
-                                        : 0);
-    // Packed: the fill row (if staging) and per-thread integer screen cutoffs.
-    const SizeType fill = packed ? ((m_rows_kept ? SizeType{0} : row) +
-                                    (static_cast<SizeType>(m_threads) *
-                                     m_filters * sizeof(uint64_t)))
-                                 : 0;
-    // Packed Kadane: the int32 gate's cuts, or the float gate's cutoffs.
-    SizeType gate = 0;
-    if (packed && m_config.screen_mode == BoxcarScreenMode::kKadane) {
-        gate =
-            m_kadane_int32
-                ? static_cast<SizeType>(m_threads) * kadane::kMaxGateBuckets *
-                      kadane::kMaxBatchRows * sizeof(int32_t)
-                : static_cast<SizeType>(m_threads) * m_filters * sizeof(float);
-    }
-    const SizeType cuts =
-        m_config.screen_mode == BoxcarScreenMode::kKadane
-            ? (static_cast<SizeType>(m_threads) * kadane::kMaxGateBuckets *
-               kadane::kMaxBatchRows * sizeof(float))
-            : 0;
-    return staging + fill + gate + cuts +
-           (static_cast<SizeType>(m_threads) * m_filters * sizeof(float));
+    SizeType bytes = 0;
+    for_each_noise_buffer(
+        *this, [&](const auto& v, SizeType n) { bytes += n * sizeof(v[0]); });
+    return bytes;
 }
 
 void FDMTBoxcarCpuEngine::enable_block_noise(
     std::shared_ptr<const std::vector<uint64_t>> support) {
-    const bool packed = m_config.input_nbits != 32;
+    if (!m_rows_kept) {
+        throw std::logic_error("FDMTBoxcar (cpu): per-call kill masks need a "
+                               "driver with kept rows");
+    }
     // Sized, not allocated, while the construction is deferred
     // (BoxcarConfig::per_call_masks): allocate() makes them.
-    if (m_rows_kept && m_deferred.size(m_keep_flags) == 0) {
-        m_deferred.resize(m_keep_flags, m_beams * m_plan.get_nchans());
-    }
-    if (packed) {
-        const SizeType row = bit_pack_utils::packed_row_bytes(
-            m_plan.get_nsamps(), m_config.input_nbits);
-        const SizeType full = m_beams * m_plan.get_nchans() * row;
-        if (!m_rows_kept) {
-            if (m_deferred.size(m_masked_packed) < full) {
-                m_deferred.resize(m_masked_packed, full);
-            }
-            // Channels a per-call mask kills read the code input_mean (an
-            // integer code, checked by the noise model).
-            m_fill_row.assign(row, uint8_t{0});
-            const auto code = static_cast<uint32_t>(m_config.input_mean);
-            const auto fill = [&]<unsigned NB>() {
-                for (SizeType t = 0; t < m_plan.get_nsamps(); ++t) {
-                    bit_pack_utils::write_packed_sample<NB>(m_fill_row.data(),
-                                                            t, code);
-                }
-            };
-            switch (m_config.input_nbits) {
-            case 1:
-                fill.template operator()<1>();
-                break;
-            case 2:
-                fill.template operator()<2>();
-                break;
-            case 4:
-                fill.template operator()<4>();
-                break;
-            case 8:
-                fill.template operator()<8>();
-                break;
-            default:
-                fill.template operator()<16>();
-                break;
-            }
-        }
-        m_deferred.resize(m_screen_ithr,
-                          static_cast<SizeType>(m_threads) * m_filters);
-        if (m_config.screen_mode == BoxcarScreenMode::kKadane) {
-            if (m_kadane_int32) {
-                m_deferred.resize(m_thread_icuts,
-                                  static_cast<SizeType>(m_threads) *
-                                      kadane::kMaxGateBuckets *
-                                      kadane::kMaxBatchRows);
-            } else {
-                m_deferred.resize(m_screen_eff,
-                                  static_cast<SizeType>(m_threads) * m_filters);
-            }
-        }
-    } else if (!m_rows_kept) {
-        const SizeType full =
-            m_beams * m_plan.get_nchans() * m_plan.get_nsamps();
-        if (m_deferred.size(m_masked) < full) {
-            m_deferred.resize(m_masked, full);
-        }
-    }
-    m_killed.resize(m_plan.get_nchans());
-    m_deferred.resize(m_screen_thr,
-                      static_cast<SizeType>(m_threads) * m_filters);
-    if (m_config.screen_mode == BoxcarScreenMode::kKadane) {
-        m_deferred.resize(m_thread_cuts, static_cast<SizeType>(m_threads) *
-                                             kadane::kMaxGateBuckets *
-                                             kadane::kMaxBatchRows);
-    }
-    m_support         = std::move(support);
-    const uint64_t ns = m_plan.get_nsamps();
-    // Blocks shorter than the largest reach: at most the entries blocks of
-    // that reach would need; older blocks share the catch-all.
-    uint64_t reach = 0;
-    for (const uint64_t s : *m_support) {
-        reach = std::max(reach, s);
-    }
-    reach += m_width - 1;
-    const auto blocks = [&](uint64_t n) {
-        return 1 + static_cast<SizeType>((search_latency() + n - 1) / n);
-    };
-    const SizeType ring_needed = blocks(ns);
-    const SizeType ring_size =
-        std::min(ring_needed, blocks(std::max<uint64_t>(reach, 1)));
-    m_noise_ring.enable(ring_needed, ring_size, m_kill_runs);
+    for_each_noise_buffer(
+        *this, [&](auto& v, SizeType n) { m_deferred.resize(v, n); });
+    m_support              = std::move(support);
+    const auto support_max = m_support->empty()
+                                 ? uint64_t{0}
+                                 : *std::ranges::max_element(*m_support);
+    const auto ring =
+        noise_ring_sizes(search_latency(), m_plan.get_nsamps(),
+                         support_max + m_width - 1, /*is_gpu=*/false);
+    m_noise_ring.enable(ring.needed, ring.kept, m_kill_runs);
     // Packed per-width peaks rank by S/N from now on: give the open ones
     // theirs (the constructor's tables so far).
     rescore_open_peaks({});
@@ -518,18 +351,6 @@ void FDMTBoxcarCpuEngine::rescore_open_peaks(Stream /*stream*/) {
                 m_integer_scales[i]);
         }
     }
-}
-
-void FDMTBoxcarCpuEngine::push_block_noise(BlockNoise entry) {
-    m_noise_ring.push(std::move(entry));
-}
-
-void FDMTBoxcarCpuEngine::drop_block_noise() noexcept {
-    (void)m_noise_ring.drop();
-}
-
-uint64_t FDMTBoxcarCpuEngine::noise_catch_all_begin() const noexcept {
-    return m_noise_ring.catch_all_begin(m_position, m_plan.get_nsamps());
 }
 
 void FDMTBoxcarCpuEngine::reset_history(Stream /*unused*/) {
@@ -559,19 +380,9 @@ void FDMTBoxcarCpuEngine::reset_history(Stream /*unused*/) {
 
 SizeType FDMTBoxcarCpuEngine::beam_state_bytes() const noexcept {
     SizeType bytes = m_driver->beam_state_bytes();
-    const auto add = [&](const auto& v) {
-        using ElemT = std::remove_reference_t<decltype(v)>::value_type;
-        bytes += (m_deferred.size(v) / m_beams) * sizeof(ElemT);
-    };
-    add(m_carry);
-    add(m_integer_carry);
-    add(m_integer_carry32);
-    add(m_peaks);
-    add(m_open);
-    add(m_kadane_fc);
-    add(m_kadane_ic);
-    add(m_lag_f32);
-    add(m_lag_i32);
+    for_each_beam_vector(*this, [&](const auto& v) {
+        bytes += (m_deferred.size(v) / m_beams) * sizeof(v[0]);
+    });
     return bytes;
 }
 
@@ -599,10 +410,6 @@ uint64_t FDMTBoxcarCpuEngine::beam_state_layout_hash() const noexcept {
     return h.h;
 }
 
-void FDMTBoxcarCpuEngine::validate_beam_scalars(const BeamScalars& sc) const {
-    m_driver->validate_beam_scalars(sc);
-}
-
 void FDMTBoxcarCpuEngine::import_beam_state(const void* src,
                                             const BeamScalars& sc,
                                             Stream s) {
@@ -610,23 +417,13 @@ void FDMTBoxcarCpuEngine::import_beam_state(const void* src,
     const SizeType drv_bytes = m_driver->beam_state_bytes();
     m_driver->import_beam_state(p, sc, s);
     p += drv_bytes;
-    const auto copy_in = [&](auto& v) {
-        using ElemT      = std::remove_reference_t<decltype(v)>::value_type;
-        const SizeType b = v.size() * sizeof(ElemT);
+    for_each_beam_vector(*this, [&](auto& v) {
+        const SizeType b = v.size() * sizeof(v[0]);
         if (b > 0) {
             std::memcpy(v.data(), p, b);
             p += b;
         }
-    };
-    copy_in(m_carry);
-    copy_in(m_integer_carry);
-    copy_in(m_integer_carry32);
-    copy_in(m_peaks);
-    copy_in(m_open);
-    copy_in(m_kadane_fc);
-    copy_in(m_kadane_ic);
-    copy_in(m_lag_f32);
-    copy_in(m_lag_i32);
+    });
     m_position    = sc.words[16];
     m_search_stop = sc.words[17];
     m_open_begin  = sc.words[18];
@@ -641,23 +438,13 @@ void FDMTBoxcarCpuEngine::export_beam_state(void* dst,
     const SizeType drv_bytes = m_driver->beam_state_bytes();
     m_driver->export_beam_state(p, sc, s);
     p += drv_bytes;
-    const auto copy_out = [&](const auto& v) {
-        using ElemT      = std::remove_reference_t<decltype(v)>::value_type;
-        const SizeType b = v.size() * sizeof(ElemT);
+    for_each_beam_vector(*this, [&](const auto& v) {
+        const SizeType b = v.size() * sizeof(v[0]);
         if (b > 0) {
             std::memcpy(p, v.data(), b);
             p += b;
         }
-    };
-    copy_out(m_carry);
-    copy_out(m_integer_carry);
-    copy_out(m_integer_carry32);
-    copy_out(m_peaks);
-    copy_out(m_open);
-    copy_out(m_kadane_fc);
-    copy_out(m_kadane_ic);
-    copy_out(m_lag_f32);
-    copy_out(m_lag_i32);
+    });
     sc.words[16] = m_position;
     sc.words[17] = m_search_stop;
     sc.words[18] = m_open_begin;
@@ -715,23 +502,12 @@ void FDMTBoxcarCpuEngine::consume(SizeType level,
 }
 
 FDMTBoxcarMemoryUsage FDMTBoxcarCpuEngine::memory_usage() const noexcept {
-    const auto fdmt     = m_driver->memory();
-    SizeType plan_bytes = (m_rows.size() * sizeof(BoxcarRow)) +
-                          (m_offsets.size() * sizeof(SizeType)) +
-                          (m_row_plane.size() * sizeof(uint32_t)) +
-                          m_kadane_plan.memory_bytes() +
-                          (m_row_int_m1.size() * sizeof(double));
-    for (const auto& p : m_planes) {
-        plan_bytes +=
-            sizeof(p) +
-            ((p.widths.size() + p.coord_indices.size()) * sizeof(uint32_t)) +
-            (p.dm_grid.size() * sizeof(float)) +
-            ((p.warmup_samples.size() + p.integer_thresh_lut.size()) *
-             sizeof(uint64_t)) +
-            (p.integer_mean_lut.size() * sizeof(double)) +
-            ((p.inv_sigma_lut.size() + p.raw_thresh_lut.size()) *
-             sizeof(float));
-    }
+    const auto fdmt = m_driver->memory();
+    const SizeType plan_bytes =
+        (m_rows.size() * sizeof(BoxcarRow)) +
+        (m_offsets.size() * sizeof(SizeType)) +
+        (m_row_plane.size() * sizeof(uint32_t)) + m_kadane_plan.memory_bytes() +
+        (m_row_int_m1.size() * sizeof(double)) + boxcar_plane_bytes(m_planes);
     const SizeType kadane_hist =
         (m_deferred.size(m_kadane_fc) * sizeof(float)) +
         (m_deferred.size(m_kadane_ic) * sizeof(int32_t)) +
@@ -773,31 +549,7 @@ FDMTBoxcarMemoryUsage FDMTBoxcarCpuEngine::memory_usage() const noexcept {
         .candidates = (m_deferred.size(m_candidates) + m_deferred.size(m_keep) +
                        m_deferred.size(m_plane_scratch)) *
                       sizeof(RawCandidate),
-        .staging    = (m_deferred.size(m_masked) * sizeof(float)) +
-                      m_deferred.size(m_masked_packed) +
-                      m_deferred.size(m_keep_flags) + m_fill_row.size()};
-}
-
-SizeType FDMTBoxcarCpuEngine::chunk_nsamps() const noexcept {
-    return m_driver->chunk_nsamps();
-}
-
-FDMTPath FDMTBoxcarCpuEngine::path() const noexcept { return m_driver->path(); }
-
-std::string FDMTBoxcarCpuEngine::search_path() const {
-    return m_driver->search_path();
-}
-
-std::string FDMTBoxcarCpuEngine::selected_path() const {
-    return m_driver->selected_path();
-}
-
-SizeType FDMTBoxcarCpuEngine::direct_levels() const noexcept {
-    return m_driver->direct_levels();
-}
-
-SizeType FDMTBoxcarCpuEngine::fuse_levels() const noexcept {
-    return m_driver->fuse_levels();
+        .staging    = m_deferred.size(m_keep_flags)};
 }
 
 void FDMTBoxcarCpuEngine::begin_result(SizeType samples) {
@@ -906,23 +658,20 @@ RawCandidate FDMTBoxcarCpuEngine::candidate_of(SizeType row,
 void FDMTBoxcarCpuEngine::keep(SizeType index, const RawCandidate& candidate) {
     const bool wide =
         m_keep_split_filter != 0 && candidate.filter_idx >= m_keep_split_filter;
-    auto* store       = m_keep.data() + (index * m_keep_stride) +
-                        (wide ? m_keep_q : SizeType{0});
-    uint64_t& count   = wide ? m_per_dm_wide[index] : m_per_dm[index];
-    const auto dimmer = [](const RawCandidate& a, const RawCandidate& b) {
-        return brighter(a, b);
-    };
+    auto* store     = m_keep.data() + (index * m_keep_stride) +
+                      (wide ? m_keep_q : SizeType{0});
+    uint64_t& count = wide ? m_per_dm_wide[index] : m_per_dm[index];
     if (count < m_keep_q) {
         store[count++] = candidate;
-        std::push_heap(store, store + count, dimmer);
+        std::push_heap(store, store + count, kDimmer);
         return;
     }
 #pragma omp atomic
     ++m_counts.dropped_per_dm;
     if (brighter(candidate, store[0])) {
-        std::pop_heap(store, store + m_keep_q, dimmer);
+        std::pop_heap(store, store + m_keep_q, kDimmer);
         store[m_keep_q - 1] = candidate;
-        std::push_heap(store, store + m_keep_q, dimmer);
+        std::push_heap(store, store + m_keep_q, kDimmer);
     }
 }
 
@@ -1007,9 +756,6 @@ void FDMTBoxcarCpuEngine::finish_keep_result() {
             n += count;
         }
     } else {
-        const auto dimmer = [](const RawCandidate& a, const RawCandidate& b) {
-            return brighter(a, b);
-        };
         for (SizeType index = 0; index < m_per_dm.size(); ++index) {
             uint64_t n_narrow = m_per_dm[index];
             uint64_t n_wide   = m_per_dm_wide[index];
@@ -1022,11 +768,11 @@ void FDMTBoxcarCpuEngine::finish_keep_result() {
             auto* narrow             = m_keep.data() + (index * m_keep_stride);
             auto* wide               = narrow + m_keep_q;
             while (n_narrow > keep_n) {
-                std::pop_heap(narrow, narrow + n_narrow, dimmer);
+                std::pop_heap(narrow, narrow + n_narrow, kDimmer);
                 --n_narrow;
             }
             while (n_wide > keep_w) {
-                std::pop_heap(wide, wide + n_wide, dimmer);
+                std::pop_heap(wide, wide + n_wide, kDimmer);
                 --n_wide;
             }
             if (n != index * m_keep_stride) {
@@ -1188,87 +934,15 @@ FDMTBoxcarCpuEngine::SampleTable FDMTBoxcarCpuEngine::sample_table(
     return {e.steady.get(), next, false};
 }
 
-template <typename T>
-std::span<const T> FDMTBoxcarCpuEngine::masked(std::span<const T> block,
-                                               std::vector<T>& buffer) {
-    // The block's own kill runs under per-call masks.
-    const auto& runs =
-        m_noise_ring.enabled() ? m_noise_ring.current_kill_runs() : m_kill_runs;
-    if (runs.empty()) {
-        return block;
-    }
-    if (m_noise_ring.enabled()) {
-        // Packed: channels only the per-call mask kills read the mean code
-        // (2); the constructor's read zero (1).
-        const uint8_t call_killed = std::is_same_v<T, float> ? 1 : 2;
-        std::ranges::fill(m_killed, uint8_t{0});
-        for (const auto& [c0, c1] : runs) {
-            std::fill(m_killed.begin() + static_cast<std::ptrdiff_t>(c0),
-                      m_killed.begin() + static_cast<std::ptrdiff_t>(c1),
-                      call_killed);
-        }
-        if (call_killed == 2) {
-            for (const auto& [c0, c1] : m_kill_runs) {
-                std::fill(m_killed.begin() + static_cast<std::ptrdiff_t>(c0),
-                          m_killed.begin() + static_cast<std::ptrdiff_t>(c1),
-                          uint8_t{1});
-            }
-        }
-    }
-    const SizeType nchans = m_plan.get_nchans();
-    const SizeType rows   = m_beams * nchans;
-    const SizeType row    = block.size() / rows;
-    const T* src          = block.data();
-    T* dst                = buffer.data();
-#pragma omp parallel for num_threads(m_threads) schedule(static)
-    for (SizeType r = 0; r < rows; ++r) {
-        const uint8_t k = m_killed[r % nchans];
-        if (k == 2) {
-            if constexpr (std::is_same_v<T, uint8_t>) {
-                std::copy_n(m_fill_row.data(), row, dst + (r * row));
-            }
-        } else if (k != 0) {
-            T* out_row = dst + (r * row);
-            for (SizeType j = 0; j < row; ++j) {
-                out_row[j] = T{0};
-            }
-        } else {
-            std::copy_n(src + (r * row), row, dst + (r * row));
-        }
-    }
-    return buffer;
-}
-
-void FDMTBoxcarCpuEngine::set_keep(
-    const std::vector<std::pair<SizeType, SizeType>>& runs, bool call_fill) {
+void FDMTBoxcarCpuEngine::set_keep(bool call_fill) {
+    const auto& runs = active_kill_runs();
     if (runs.empty()) {
         (void)m_driver->set_search_keep(nullptr, 0.0F);
         return;
     }
     if (!m_keep_valid || runs != m_keep_runs || call_fill != m_keep_fill) {
-        const SizeType nchans = m_plan.get_nchans();
-        if (m_keep_flags.size() != m_beams * nchans) {
-            m_keep_flags.resize(m_beams * nchans);
-        }
-        std::ranges::fill(m_keep_flags, uint8_t{1});
-        // Packed per-call masks: the call's kills read the mean code (2),
-        // the constructor's read zero (0).
-        const uint8_t killed = call_fill ? uint8_t{2} : uint8_t{0};
-        for (SizeType b = 0; b < m_beams; ++b) {
-            const auto base = static_cast<std::ptrdiff_t>(b * nchans);
-            for (const auto& [c0, c1] : runs) {
-                std::fill_n(m_keep_flags.begin() + base +
-                                static_cast<std::ptrdiff_t>(c0),
-                            c1 - c0, killed);
-            }
-            if (call_fill) {
-                for (const auto& [c0, c1] : m_kill_runs) {
-                    std::fill_n(m_keep_flags.begin() + base +
-                                    static_cast<std::ptrdiff_t>(c0),
-                                c1 - c0, uint8_t{0});
-                }
-            }
-        }
+        fill_boxcar_keep_flags(m_keep_flags, m_beams, m_plan.get_nchans(), runs,
+                               m_kill_runs, call_fill);
         m_keep_runs  = runs;
         m_keep_fill  = call_fill;
         m_keep_valid = true;

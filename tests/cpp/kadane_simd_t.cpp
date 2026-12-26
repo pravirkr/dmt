@@ -568,7 +568,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
         {
             const auto tables = make_synthetic_tables(
                 widths, use_trapezoid, 6.0F, 1.0F, row_specs, false);
-            const auto plan = kadane::make_kadane_gate_plan(
+            const auto plan = kadane::KadaneGatePlan(
                 widths, use_trapezoid, tables.n_rows, tables.raw_thresh);
             REQUIRE(plan.num_buckets >= 2);
 
@@ -670,7 +670,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
         {
             const auto tables = make_synthetic_tables(
                 widths, use_trapezoid, 6.0F, 2.0F, row_specs, true, 64.0, 0);
-            const auto plan = kadane::make_kadane_gate_plan(
+            const auto plan = kadane::KadaneGatePlan(
                 widths, use_trapezoid, tables.n_rows, tables.raw_thresh,
                 tables.int_mean, tables.int_thresh, true, 4096ULL);
             REQUIRE(plan.has_int32);

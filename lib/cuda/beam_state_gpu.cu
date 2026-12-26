@@ -2,6 +2,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "dmt/beam_state_internal.hpp"
@@ -101,8 +102,6 @@ void beam_copy_d2h_sync(void* dst,
 struct GpuBeamSwapper::Impl {
     int device_id{0};
     SizeType payload_bytes{0};
-    bool initialized{false};
-    bool pinned_initialized{false};
 
     std::array<void*, 2> dev_slot{nullptr, nullptr};
     std::array<void*, 2> pin_slot{nullptr, nullptr};
@@ -123,14 +122,10 @@ struct GpuBeamSwapper::Impl {
             (void)cudaStreamDestroy(copy_stream);
         }
         for (int s = 0; s < 2; ++s) {
-            if (h2d_done[s] != nullptr) {
-                (void)cudaEventDestroy(h2d_done[s]);
-            }
-            if (compute_done[s] != nullptr) {
-                (void)cudaEventDestroy(compute_done[s]);
-            }
-            if (d2h_done[s] != nullptr) {
-                (void)cudaEventDestroy(d2h_done[s]);
+            for (auto* event : {h2d_done[s], compute_done[s], d2h_done[s]}) {
+                if (event != nullptr) {
+                    (void)cudaEventDestroy(event);
+                }
             }
             if (dev_slot[s] != nullptr) {
                 (void)cudaFree(dev_slot[s]);
@@ -141,10 +136,9 @@ struct GpuBeamSwapper::Impl {
         }
     }
 
+    // Both ensure_*() allocate only what is missing, so a call after a
+    // partial failure completes the set.
     void ensure_device_slots() {
-        if (initialized || payload_bytes == 0) {
-            return;
-        }
         const gpu_utils::ScopedDevice dev(device_id);
         SizeType need = 0;
         for (int s = 0; s < 2; ++s) {
@@ -169,32 +163,25 @@ struct GpuBeamSwapper::Impl {
                     cudaMalloc(&dev_slot[s], payload_bytes), payload_bytes,
                     "BeamState (" DMT_GPU_NAME "): allocate swap slot");
             }
-            if (h2d_done[s] == nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaEventCreateWithFlags(&h2d_done[s],
-                                             cudaEventDisableTiming),
-                    "BeamState (" DMT_GPU_NAME "): create h2d event");
-            }
-            if (compute_done[s] == nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaEventCreateWithFlags(&compute_done[s],
-                                             cudaEventDisableTiming),
-                    "BeamState (" DMT_GPU_NAME "): create compute event");
-            }
-            if (d2h_done[s] == nullptr) {
-                gpu_utils::check_gpu_call(
-                    cudaEventCreateWithFlags(&d2h_done[s],
-                                             cudaEventDisableTiming),
-                    "BeamState (" DMT_GPU_NAME "): create d2h event");
+            const std::array<std::pair<cudaEvent_t*, const char*>, 3> events{{
+                {&h2d_done[s],
+                 "BeamState (" DMT_GPU_NAME "): create h2d event"},
+                {&compute_done[s],
+                 "BeamState (" DMT_GPU_NAME "): create compute event"},
+                {&d2h_done[s],
+                 "BeamState (" DMT_GPU_NAME "): create d2h event"},
+            }};
+            for (const auto& [event, what] : events) {
+                if (*event == nullptr) {
+                    gpu_utils::check_gpu_call(
+                        cudaEventCreateWithFlags(event, cudaEventDisableTiming),
+                        what);
+                }
             }
         }
-        initialized = true;
     }
 
     void ensure_pinned_bounce() {
-        if (pinned_initialized || payload_bytes == 0) {
-            return;
-        }
         const gpu_utils::ScopedDevice dev(device_id);
         for (int s = 0; s < 2; ++s) {
             if (pin_slot[s] == nullptr) {
@@ -206,11 +193,10 @@ struct GpuBeamSwapper::Impl {
                                             "): allocate pinned bounce slot");
             }
         }
-        pinned_initialized = true;
     }
 };
 
-GpuBeamSwapper::GpuBeamSwapper(int device_id, SizeType payload_bytes) noexcept
+GpuBeamSwapper::GpuBeamSwapper(int device_id, SizeType payload_bytes)
     : m_impl(std::make_unique<Impl>(device_id, payload_bytes)) {}
 
 GpuBeamSwapper::~GpuBeamSwapper() noexcept = default;
@@ -257,6 +243,15 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
     std::array<bool, 2> slot_d2h_pending{false, false};
     std::array<BeamStateImpl*, 2> slot_bounce_dst{nullptr, nullptr};
 
+    // Copies a finished bounce download to its host state, if there is one.
+    const auto flush_bounce = [&](int slot) {
+        if (slot_bounce_dst[slot] != nullptr) {
+            std::memcpy(slot_bounce_dst[slot]->host_data.data(),
+                        m_impl->pin_slot[slot], pbyt);
+            slot_bounce_dst[slot] = nullptr;
+        }
+    };
+
     const auto finish_slot_d2h = [&](int slot) {
         if (!slot_d2h_pending[slot]) {
             return;
@@ -265,9 +260,7 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
             gpu_utils::check_gpu_call(
                 cudaEventSynchronize(m_impl->d2h_done[slot]),
                 "BeamState (" DMT_GPU_NAME "): sync bounce d2h");
-            std::memcpy(slot_bounce_dst[slot]->host_data.data(),
-                        m_impl->pin_slot[slot], pbyt);
-            slot_bounce_dst[slot] = nullptr;
+            flush_bounce(slot);
         } else {
             gpu_utils::check_gpu_call(
                 cudaStreamWaitEvent(copy_s, m_impl->d2h_done[slot], 0),
@@ -302,7 +295,7 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
 
         for (SizeType i = 0; i < n; ++i) {
             auto* st = BeamStateAccess::get(*states[i]);
-            if (st->storage == BeamStorage::kDevice || pbyt == 0) {
+            if (st->storage == BeamStorage::kDevice) {
                 import_fn(st->data_ptr(), *st, compute_stream);
                 exec_fn(i, compute_stream);
                 export_fn(st->data_ptr(), *st, compute_stream);
@@ -361,11 +354,7 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
                 gpu_utils::check_gpu_call(
                     cudaEventSynchronize(m_impl->d2h_done[s]),
                     "BeamState (" DMT_GPU_NAME "): sync final d2h");
-                if (slot_bounce_dst[s] != nullptr) {
-                    std::memcpy(slot_bounce_dst[s]->host_data.data(),
-                                m_impl->pin_slot[s], pbyt);
-                    slot_bounce_dst[s] = nullptr;
-                }
+                flush_bounce(s);
                 slot_d2h_pending[s] = false;
             }
         }
@@ -377,10 +366,8 @@ void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
         const cudaError_t copy_rc = cudaStreamSynchronize(copy_s);
         if (copy_rc == cudaSuccess) {
             for (int s = 0; s < 2; ++s) {
-                if (slot_d2h_pending[s] && slot_bounce_dst[s] != nullptr) {
-                    std::memcpy(slot_bounce_dst[s]->host_data.data(),
-                                m_impl->pin_slot[s], pbyt);
-                    slot_bounce_dst[s] = nullptr;
+                if (slot_d2h_pending[s]) {
+                    flush_bounce(s);
                 }
             }
         }

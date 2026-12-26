@@ -31,35 +31,22 @@ public:
      * @brief Plan a batched 1D transform on @p device_id.
      * @param kind Transform kind.
      * @param length Real or complex length of one transform.
-     * @param howmany Number of contiguous transforms.
+     * @param howmany Number of transforms.
      * @param device_id CUDA device that owns the plan and its workspace.
+     * @param external_workspace Allocate no device work area: the caller
+     *        binds one of at least workspace_bytes() via set_work_area()
+     *        before execute().
+     * @param real_dist Floats between real rows (0: packed, @p length).
+     * @param freq_dist Complex values between spectra (0: packed). Spans
+     *        passed to execute() hold (howmany - 1) * dist + row elements.
      */
     CUFFTManager(FFTKind kind,
                  SizeType length,
                  SizeType howmany,
                  int device_id,
-                 bool external_workspace = false);
-
-    /**
-     * @brief As above, with row distances: @p real_dist floats between real
-     *        rows and @p freq_dist complex values between spectra (0: packed,
-     *        i.e. the length and length / 2 + 1), and element strides within
-     *        a row (e.g. freq_stride = howmany, freq_dist = 1 for a
-     *        bin-major spectrum). Spans passed to execute() must then hold
-     *        (howmany - 1) * dist + (row - 1) * stride + 1 elements at least.
-     *        When @p external_workspace is true, no device work area is
-     *        allocated internally; the caller must bind a shared buffer of at
-     *        least workspace_bytes() via set_work_area() before execute().
-     */
-    CUFFTManager(FFTKind kind,
-                 SizeType length,
-                 SizeType howmany,
-                 int device_id,
-                 SizeType real_dist,
-                 SizeType freq_dist,
-                 SizeType real_stride    = 1,
-                 SizeType freq_stride    = 1,
-                 bool external_workspace = false);
+                 bool external_workspace = false,
+                 SizeType real_dist      = 0,
+                 SizeType freq_dist      = 0);
 
     /// @brief Bytes of the plan's device work area.
     [[nodiscard]] SizeType workspace_bytes() const noexcept;
@@ -161,9 +148,7 @@ struct BatchedCUFFT {
                  SizeType max_batch,
                  int device_id,
                  SizeType rdist = 0,
-                 SizeType fdist = 0,
-                 SizeType rstr  = 1,
-                 SizeType fstr  = 1)
+                 SizeType fdist = 0)
         : total_rows(total),
           batch_rows(std::min(total, std::max<SizeType>(max_batch, 1))),
           real_dist(rdist == 0 ? length : rdist),
@@ -176,13 +161,13 @@ struct BatchedCUFFT {
             return;
         }
         full = std::make_unique<CUFFTManager>(
-            kind, length, batch_rows, device_id, rdist, fdist, rstr, fstr,
-            /*external_workspace=*/true);
+            kind, length, batch_rows, device_id,
+            /*external_workspace=*/true, rdist, fdist);
         const SizeType rem = total % batch_rows;
         if (rem != 0) {
             tail = std::make_unique<CUFFTManager>(kind, length, rem, device_id,
-                                                  rdist, fdist, rstr, fstr,
-                                                  /*external_workspace=*/true);
+                                                  /*external_workspace=*/true,
+                                                  rdist, fdist);
         }
     }
 

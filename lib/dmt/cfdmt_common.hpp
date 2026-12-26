@@ -232,27 +232,23 @@ struct ChannelNorm {
     bool live;
 };
 
-DMT_HD inline bool is_finite_f64_hd(double v) noexcept {
-    const volatile uint64_t bits = std::bit_cast<uint64_t>(v);
-    return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
-}
-
 DMT_HD inline ChannelNorm
 channel_norm(double m0, double m1, double c_re, double c_im, bool keep) {
-    const bool l0 = keep && is_finite_f64_hd(m0) && m0 > 0.0;
-    const bool l1 = keep && is_finite_f64_hd(m1) && m1 > 0.0;
+    const bool l0 = keep && utils::is_finite_bits(m0) && m0 > 0.0;
+    const bool l1 = keep && utils::is_finite_bits(m1) && m1 > 0.0;
     if (!l0 && !l1) {
         return {0.0F, 0.0F, 0.0F, false};
     }
     const double n = (l0 ? 1.0 : 0.0) + (l1 ? 1.0 : 0.0);
     double rho2    = 0.0;
-    if (l0 && l1 && is_finite_f64_hd(c_re) && is_finite_f64_hd(c_im)) {
+    if (l0 && l1 && utils::is_finite_bits(c_re) &&
+        utils::is_finite_bits(c_im)) {
         const double denom = m0 * m1;
-        if (is_finite_f64_hd(denom) && denom > 0.0) {
+        if (utils::is_finite_bits(denom) && denom > 0.0) {
             const double num = (c_re * c_re) + (c_im * c_im);
-            if (is_finite_f64_hd(num) && num >= 0.0) {
+            if (utils::is_finite_bits(num) && num >= 0.0) {
                 const double ratio = num / denom;
-                if (is_finite_f64_hd(ratio) && ratio >= 0.0) {
+                if (utils::is_finite_bits(ratio) && ratio >= 0.0) {
                     rho2 = ratio > 1.0 ? 1.0 : ratio;
                 }
             }
@@ -262,11 +258,8 @@ channel_norm(double m0, double m1, double c_re, double c_im, bool keep) {
     const float w0         = l0 ? static_cast<float>(inv_sigma / m0) : 0.0F;
     const float w1         = l1 ? static_cast<float>(inv_sigma / m1) : 0.0F;
     const float off        = static_cast<float>(n * inv_sigma);
-    const auto fin_f32     = [](float x) noexcept {
-        const volatile uint32_t bits = std::bit_cast<uint32_t>(x);
-        return (bits & 0x7F800000U) != 0x7F800000U;
-    };
-    if (!fin_f32(w0) || !fin_f32(w1) || !fin_f32(off)) {
+    if (!utils::is_finite_bits(w0) || !utils::is_finite_bits(w1) ||
+        !utils::is_finite_bits(off)) {
         return {0.0F, 0.0F, 0.0F, false};
     }
     return {w0, w1, off, true};

@@ -98,34 +98,8 @@ void unpack_range(const uint8_t* row, SizeType first, SizeType count, T* out) {
     if constexpr (NBITS == 32) {
         std::memcpy(out, reinterpret_cast<const float*>(row) + first,
                     count * sizeof(float));
-    } else if constexpr (NBITS >= 8) {
-        bit_pack_utils::unpack_row<NBITS>(row + (first * (NBITS / 8)), count,
-                                          out);
     } else {
-        constexpr SizeType kPer = 8 / NBITS;
-        SizeType i              = 0;
-        for (; i < count && (first + i) % kPer != 0; ++i) {
-            out[i] = static_cast<T>(
-                bit_pack_utils::read_packed_sample<NBITS>(row, first + i));
-        }
-        if (i < count) {
-            if constexpr (std::is_same_v<T, uint8_t>) {
-                const auto* bytes = row + ((first + i) / kPer);
-                const auto nfull  = (count - i) / kPer;
-                bit_pack_utils::detail::unpack_bytes_u8<NBITS>(bytes, nfull,
-                                                               out + i);
-                for (SizeType s = i + (nfull * kPer); s < count; ++s) {
-                    out[s] = static_cast<T>(
-                        bit_pack_utils::read_packed_sample<NBITS>(row,
-                                                                  first + s));
-                }
-            } else {
-                static_assert(!std::is_same_v<T, uint16_t>,
-                              "sub-byte staging uses uint8_t");
-                bit_pack_utils::unpack_row<NBITS>(row + ((first + i) / kPer),
-                                                  count - i, out + i);
-            }
-        }
+        bit_pack_utils::unpack_range<NBITS>(row, first, count, out);
     }
 }
 
@@ -175,72 +149,57 @@ void update_history_inplace(uint8_t* hist,
     for (SizeType r = 0; r < nrows; ++r) {
         uint8_t* drow       = hist + (r * hist_row_bytes);
         const uint8_t* brow = b + (r * b_row_bytes);
-        if (start >= a_len) {
-            const SizeType b_from = start - a_len;
-            if constexpr (NBITS == 32) {
-                std::memcpy(drow, brow + (b_from * sizeof(float)),
-                            new_len * sizeof(float));
+        const SizeType keep = start < a_len ? a_len - start : 0;
+        const SizeType n_in = new_len - keep;
+        if (keep > 0 && start > 0) {
+            if constexpr (NBITS >= 8) {
+                constexpr SizeType kBytes = NBITS / 8;
+                std::memmove(drow, drow + (start * kBytes), keep * kBytes);
             } else {
-                bit_pack_utils::copy_packed_samples<NBITS>(brow, b_from, drow,
-                                                           0, new_len);
-            }
-        } else {
-            const SizeType keep = a_len - start;
-            if (start > 0) {
-                if constexpr (NBITS >= 8) {
-                    constexpr SizeType kBytes = NBITS / 8;
-                    std::memmove(drow, drow + (start * kBytes), keep * kBytes);
+                constexpr SizeType kPer = 8 / NBITS;
+                if (start % kPer == 0) {
+                    std::memmove(drow, drow + (start / kPer),
+                                 (keep + kPer - 1) / kPer);
                 } else {
-                    constexpr SizeType kPer = 8 / NBITS;
-                    if (start % kPer == 0) {
-                        std::memmove(drow, drow + (start / kPer),
-                                     (keep + kPer - 1) / kPer);
-                    } else {
-                        const SizeType byte_off = start / kPer;
-                        const auto bit_shift =
-                            static_cast<unsigned>((start % kPer) * NBITS);
-                        const SizeType a_bytes    = (a_len + kPer - 1) / kPer;
-                        const SizeType keep_bytes = (keep + kPer - 1) / kPer;
-                        for (SizeType u = 0; u < keep_bytes; ++u) {
-                            const uint32_t lo = drow[u + byte_off];
-                            const uint32_t hi = (u + byte_off + 1 < a_bytes)
-                                                    ? drow[u + byte_off + 1]
-                                                    : 0U;
-                            drow[u]           = static_cast<uint8_t>(
-                                ((lo | (hi << 8U)) >> bit_shift) & 0xFFU);
-                        }
+                    const SizeType byte_off = start / kPer;
+                    const auto bit_shift =
+                        static_cast<unsigned>((start % kPer) * NBITS);
+                    const SizeType a_bytes    = (a_len + kPer - 1) / kPer;
+                    const SizeType keep_bytes = (keep + kPer - 1) / kPer;
+                    for (SizeType u = 0; u < keep_bytes; ++u) {
+                        const uint32_t lo = drow[u + byte_off];
+                        const uint32_t hi = (u + byte_off + 1 < a_bytes)
+                                                ? drow[u + byte_off + 1]
+                                                : 0U;
+                        drow[u]           = static_cast<uint8_t>(
+                            ((lo | (hi << 8U)) >> bit_shift) & 0xFFU);
                     }
                 }
             }
-            if (n_new > 0) {
-                if constexpr (NBITS == 32) {
-                    std::memcpy(drow + (keep * sizeof(float)), brow,
-                                n_new * sizeof(float));
-                } else {
-                    bit_pack_utils::copy_packed_samples<NBITS>(brow, 0, drow,
-                                                               keep, n_new);
-                }
+        }
+        if (n_in > 0) {
+            if constexpr (NBITS == 32) {
+                std::memcpy(drow + (keep * sizeof(float)),
+                            brow + ((n_new - n_in) * sizeof(float)),
+                            n_in * sizeof(float));
+            } else {
+                bit_pack_utils::copy_packed_samples<NBITS>(brow, n_new - n_in,
+                                                           drow, keep, n_in);
             }
         }
         // Zero-pad unused high bits in the final partial byte and any trailing
         // bytes so cold/partial save_history() snapshots stay deterministic.
         if constexpr (NBITS < 8) {
-            constexpr SizeType kPer   = 8 / NBITS;
-            const SizeType full_bytes = new_len / kPer;
-            const SizeType rem        = new_len % kPer;
-            if (rem != 0) {
-                drow[full_bytes] &= static_cast<uint8_t>(
-                    (1U << static_cast<unsigned>(rem * NBITS)) - 1U);
+            constexpr SizeType kPer = 8 / NBITS;
+            if (new_len % kPer != 0) {
+                drow[new_len / kPer] &= static_cast<uint8_t>(
+                    (1U << static_cast<unsigned>((new_len % kPer) * NBITS)) -
+                    1U);
             }
-            const SizeType used_bytes = full_bytes + (rem != 0 ? 1 : 0);
-            if (used_bytes < hist_row_bytes) {
-                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
-            }
-        } else {
-            const SizeType used_bytes = new_len * (NBITS / 8);
-            if (used_bytes < hist_row_bytes) {
-                std::memset(drow + used_bytes, 0, hist_row_bytes - used_bytes);
-            }
+        }
+        const SizeType used = bit_pack_utils::row_bytes_for(new_len, NBITS);
+        if (used < hist_row_bytes) {
+            std::memset(drow + used, 0, hist_row_bytes - used);
         }
     }
 }
@@ -562,9 +521,7 @@ public:
     }
 
     template <typename T> void save_history_impl(std::span<T> out) const {
-        constexpr SizeType kHdr =
-            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
-                                     : algorithms::detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = algorithms::detail::kDDMTHistHeader<T>;
         check_size(out.size(), history_state_size(), "save_history");
         algorithms::detail::write_ddmt_history_header(
             out.first(kHdr), m_hist_hash, m_history_len, m_hist_row_bytes);
@@ -575,9 +532,7 @@ public:
     }
 
     template <typename T> void load_history_impl(std::span<const T> in) {
-        constexpr SizeType kHdr =
-            std::is_same_v<T, float> ? algorithms::detail::kDDMTHistHeaderFloats
-                                     : algorithms::detail::kDDMTHistHeaderBytes;
+        constexpr SizeType kHdr = algorithms::detail::kDDMTHistHeader<T>;
         check_size(in.size(), history_state_size(), "load_history");
         const SizeType loaded_len =
             algorithms::detail::check_ddmt_history_header(

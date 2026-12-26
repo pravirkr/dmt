@@ -34,6 +34,8 @@ struct Case {
     SizeType gulp{0}; // set_gulp_size (0: default)
 };
 
+inline constexpr const char* kBitSliceCase = "1-bit 128 channels";
+
 inline plans::DDMTPlan
 plan_of(float dm_max, SizeType nbits, std::vector<uint8_t> mask = {}) {
     return {1200.0F, 1600.0F, 16, 1.0E-3F, dm_max, 0.5F, 0.0F, nbits, mask};
@@ -41,15 +43,26 @@ plan_of(float dm_max, SizeType nbits, std::vector<uint8_t> mask = {}) {
 
 /// Formats, beams, kill mask, and the host path's chunking: an explicit
 /// gulp below the call (not a multiple of 8), above it, and the default
-/// gulp splitting a long call into three chunks.
+/// gulp splitting a long call into three chunks. Then the plans whose GPU
+/// tables differ: enough 1-bit channels for the bit-sliced kernel, an
+/// unsorted DM grid (order table) and no live channel (direct kernel).
 inline std::vector<Case> cases() {
     std::vector<uint8_t> mask(16, 1);
     mask[5] = 0;
+    const std::vector<float> dms{15.0F, 0.0F, 20.0F, 5.0F, 10.0F};
     return {
         {"float", plan_of(20.0F, 32), 1, 1000, 0},
         {"4-bit 2 beams gulp 300", plan_of(20.0F, 4), 2, 1000, 300},
         {"8-bit masked gulp 4096", plan_of(20.0F, 8, mask), 1, 1000, 4096},
         {"2-bit auto chunks", plan_of(20.0F, 2), 1, 60000, 0},
+        {kBitSliceCase,
+         {1200.0F, 1600.0F, 128, 1.0E-3F, 20.0F, 0.5F, 0.0F, 1},
+         1,
+         1000,
+         0},
+        {"8-bit unsorted", {1200.0F, 1600.0F, 16, 1.0E-3F, dms, 8}, 1, 1000, 0},
+        {"8-bit all killed", plan_of(20.0F, 8, std::vector<uint8_t>(16, 0)), 1,
+         1000, 0},
     };
 }
 

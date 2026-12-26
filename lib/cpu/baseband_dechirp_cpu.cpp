@@ -52,8 +52,8 @@ public:
 
     void execute(std::span<const std::span<const uint8_t>> groups,
                  std::span<ComplexType> out) override {
-        detail::validate_dechirp_groups(m_geom, groups);
-        detail::validate_dechirp_output(m_geom, out.size());
+        detail::validate_groups(m_geom, groups);
+        detail::validate_output(m_geom, out.size());
 
         const auto nsub          = m_geom.config.nsub;
         const auto nbin          = m_geom.nbin;
@@ -63,7 +63,6 @@ public:
         const auto block_nsamps  = m_geom.block_nsamps;
         const auto output_nsamps = m_geom.output_nsamps;
         const auto nfft          = m_geom.nfft;
-        const bool desc          = m_geom.config.format.descending;
         const double bw_sub      = static_cast<double>(m_geom.config.bw_sub);
         const double bw_bin      = bw_sub / static_cast<double>(nbin);
         const double inv_bw_sub  = 1.0 / bw_sub;
@@ -86,14 +85,9 @@ public:
 
 #pragma omp for schedule(static)
             for (SizeType task = 0; task < total_tasks; ++task) {
-                const SizeType s    = task / nfft;
-                const SizeType j    = task % nfft;
-                const SizeType m    = desc ? (nsub - 1 - s) : s;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType sub_base =
-                    (m - m_geom.group_offset[g]) * st.freq;
+                const SizeType s = task / nfft;
+                const SizeType j = task % nfft;
+                const auto row   = utils::subband_row(m_geom, groups, s);
 
                 const SizeType out_start = j * step;
                 const bool last          = (j + 1 == nfft);
@@ -103,10 +97,10 @@ public:
                 const SizeType keep_offset =
                     last ? (nbin - noverlap - keep) : noverlap;
 
-                utils::decode_baseband_block(m_geom.config.format, m_table,
-                                             data,
-                                             sub_base + (in_start * st.time),
-                                             st, nbin, m_im_sign, pol0, pol1);
+                utils::decode_baseband_block(
+                    m_geom.config.format, m_table, row.data,
+                    row.base + (in_start * row.st->time), *row.st, nbin,
+                    m_im_sign, pol0, pol1);
                 m_fwd->c2c(scratch);
 
                 if (s != cached_sub) {
