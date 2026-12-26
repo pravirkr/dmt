@@ -5,12 +5,9 @@ import pytest
 
 import dmtlib
 
-
-def _backends() -> list[str]:
-    return list(dmtlib.available_backends())
+from ._helpers import two_stage_block
 
 
-@pytest.mark.parametrize("backend", _backends())
 def test_geometry_and_memory_estimate(backend: str) -> None:
     cfg = dmtlib.BasebandDechirpConfig(801.46484375, 2.9296875, 8, 50.0)
     est = dmtlib.BasebandDechirp.estimate_memory(cfg, nthreads=1, backend=backend)
@@ -80,7 +77,6 @@ def _pack_skewed_blocks(
     return dmtlib.pack_baseband(v_skew, in_fmt, scale).view(np.complex64)
 
 
-@pytest.mark.parametrize("backend", _backends())
 @pytest.mark.parametrize("guppi_packed", [False, True])
 def test_two_stage_matches_single_stage_cohfdmt(
     backend: str, guppi_packed: bool
@@ -203,7 +199,6 @@ def test_two_stage_matches_single_stage_cohfdmt(
     assert rel_db < -60.0
 
 
-@pytest.mark.parametrize("backend", _backends())
 def test_zero_dm_identity_and_out_buffer(backend: str) -> None:
     cfg = dmtlib.BasebandDechirpConfig(
         1400.0,
@@ -230,7 +225,6 @@ def test_zero_dm_identity_and_out_buffer(backend: str) -> None:
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-5 * np.abs(want).max())
 
 
-@pytest.mark.parametrize("backend", _backends())
 def test_two_stage_boxcar_detection(backend: str) -> None:
     f_center = 400.0
     bw_sub = 1.0
@@ -252,39 +246,10 @@ def test_two_stage_boxcar_detection(backend: str) -> None:
         dmtlib.BoxcarConfig(64, detect_thresh=7.0),
     )
     search = dmtlib.CohFDMTBoxcar(box_cfg, nthreads=1, backend=backend)
-    req_in = dmtlib.BasebandDechirp.required_block_nsamps(
-        f_center, bw_sub, nsub, dm_ref, search.block_nsamps
-    )
-    dc_cfg = dmtlib.BasebandDechirpConfig(
-        f_center, bw_sub, nsub, dm_ref, block_nsamps=req_in
-    )
-    dc = dmtlib.BasebandDechirp(dc_cfg, nthreads=1, backend=backend)
-    offsets = dc.subband_read_offsets
-    total_nsamps = req_in + int(offsets.max())
-
-    plan = search.plan
     dm_true = dm_ref + 0.5 * delta_dm
-    t_fmin = (
-        dc.output_time_offset
-        + plan.output_time_offset
-        + 0.5 * plan.output_nsamps * plan.tsamp
+    dc, raw = two_stage_block(
+        search.plan, search.block_nsamps, dm_ref, dm_true, backend, seed=19
     )
-    t_inf = t_fmin - dm_true / 2.41e-4 / (plan.f_min**2)
-    v = dmtlib.simulate_baseband(
-        f_center,
-        bw_sub,
-        nsub,
-        total_nsamps,
-        [(dm_true, t_inf, 1.5e4, 0.0)],
-        noise_sigma=16.0,
-        seed=19,
-        nthreads=1,
-    )
-    v_skew = np.empty((2, nsub, req_in), dtype=np.complex64)
-    for s in range(nsub):
-        off = int(offsets[s])
-        v_skew[:, s, :] = v[:, s, off : off + req_in]
-    raw = dmtlib.pack_baseband(v_skew, dc_cfg.format, 1.0)
 
     dechirped = dc.execute(raw)
     res = search.execute(dechirped)

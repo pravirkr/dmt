@@ -157,7 +157,7 @@ def test_piecewise_grid_and_method_used():
     assert eng.plan.dm_grid.size == pw.size
 
 
-def _check_estimate(backend: str) -> None:
+def test_estimate_memory_matches_warm_stream(backend: str) -> None:
     # A cold stream of equal calls, run until warm, holds the estimate (plus
     # the host-call staging); short calls take several warm-up calls.
     for dm_max, nbits, nsamps in ((20.0, 32, 800), (200.0, 32, 100), (20.0, 8, 700)):
@@ -179,14 +179,6 @@ def _check_estimate(backend: str) -> None:
         assert want.staging == 0
         assert got.staging == est.host_staging
         assert want.total > 0
-
-
-def test_estimate_memory_matches_warm_stream_cpu() -> None:
-    _check_estimate("cpu")
-
-
-def test_estimate_memory_matches_warm_stream_gpu(gpu_backend: str) -> None:
-    _check_estimate(gpu_backend)
 
 
 def test_dm_grid_final_and_dedisperse() -> None:

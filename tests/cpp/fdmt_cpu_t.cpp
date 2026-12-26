@@ -609,8 +609,7 @@ TEST_CASE("FDMT negative and symmetric dispersion", "[fdmt_cpu][cpu]") {
 }
 
 TEST_CASE("FDMT purely negative dt range", "[fdmt_cpu][cpu]") {
-    // Regression test for a range with no positive/zero trials at all --
-    // promised in the original implementation plan but never delivered.
+    // A range with no zero or positive trial.
     const float f_min      = 1000.0F;
     const float f_max      = 1500.0F;
     const SizeType nchans  = 64;
@@ -647,14 +646,8 @@ TEST_CASE("FDMT purely negative dt range", "[fdmt_cpu][cpu]") {
 
 TEST_CASE("FDMT use_box_smearing=false with coarse channelization",
           "[fdmt_cpu][cpu]") {
-    // Regression test: with few channels relative to dt_max, a single
-    // channel's own bandwidth induces a level-0 dt range spanning more than
-    // one row. An earlier refactor of the level-0 init dispatcher
-    // accidentally copied the *unshifted* raw waterfall into every such row
-    // when use_box_smearing=false, instead of shifting each row by its own
-    // |dt| samples as fdmt_init_impl_row0/row do -- this test exercises
-    // exactly that path (few channels, moderate dt_max) and would have
-    // caught the regression via add_frb_track's exact-recovery check below.
+    // With few channels a channel's own band spans several level-0 rows;
+    // without box smearing each row must be shifted by its own |dt|.
     const float f_min      = 1000.0F;
     const float f_max      = 1500.0F;
     const SizeType nsamps  = 256;

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import ctypes
-import ctypes.util
 import pickle
 
 import numpy as np
@@ -25,6 +24,8 @@ from dmtlib import (
     FDMTPlan,
     add_frb_track,
 )
+
+from ._helpers import assert_same_candidates
 
 
 class _CudaArray:
@@ -85,23 +86,6 @@ class _CudaArray:
         if getattr(self, "_ptr", 0):
             self.drv().cuMemFree_v2(self._ptr)
             self._ptr = 0
-
-
-def _same_cands(a: np.ndarray, b: np.ndarray) -> bool:
-    if a.shape != b.shape:
-        return False
-    order = [
-        "beam_idx",
-        "subband_level",
-        "subband_idx",
-        "dm_idx",
-        "filter_idx",
-        "peak_sample",
-        "begin_sample",
-        "end_sample",
-        "flags",
-    ]
-    return bool(np.array_equal(np.sort(a, order=order), np.sort(b, order=order)))
 
 
 @pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT])
@@ -222,8 +206,8 @@ def test_beam_state_fdmt_boxcar_cpu_masks_and_owned_result() -> None:
     snap0_copy = snap0.candidates.copy()
     for b in range(nbeams):
         ref = solos[b].execute(wf[b], masks[b])
-        assert _same_cands(results[b].candidates, ref.candidates)
-        assert _same_cands(states[b].result.candidates, ref.candidates)
+        assert_same_candidates(results[b].candidates, ref.candidates)
+        assert_same_candidates(states[b].result.candidates, ref.candidates)
         assert states[b].candidate_frontier == solos[b].candidate_frontier
 
     # Non-contiguous / negative-stride checkpoint buffer rejected cleanly.
@@ -234,7 +218,7 @@ def test_beam_state_fdmt_boxcar_cpu_masks_and_owned_result() -> None:
     # Mutate states[0] via drain and verify prior snap0 is unchanged!
     d0 = shared.drain(wf[0], n_tail=200, kill_mask=masks[0], state=states[0])
     ref_d0 = solos[0].drain(wf[0], n_tail=200, kill_mask=masks[0])
-    assert _same_cands(d0.candidates, ref_d0.candidates)
+    assert_same_candidates(d0.candidates, ref_d0.candidates)
     assert states[0].ended
     np.testing.assert_array_equal(snap0.candidates, snap0_copy)
 
@@ -262,8 +246,8 @@ def test_beam_state_fdmt_fft_boxcar_cpu() -> None:
     results = shared.execute_batch(wf, states)
     for b in range(nbeams):
         ref = solos[b].execute(wf[b])
-        assert _same_cands(results[b].candidates, ref.candidates)
-        assert _same_cands(
+        assert_same_candidates(results[b].candidates, ref.candidates)
+        assert_same_candidates(
             shared.drain(state=states[b]).candidates, solos[b].drain().candidates
         )
 
@@ -345,14 +329,14 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     res_batch = shared_box.execute_batch(d_wf, states)
     for b in range(nbeams):
         ref = solos[b].execute(wf[b])
-        assert _same_cands(res_batch[b].candidates, ref.candidates)
+        assert_same_candidates(res_batch[b].candidates, ref.candidates)
 
     # 2. Legacy multibeam device-array parity for FDMTBoxcar & SDMT (nbeams=4)
     multi_box = FDMTBoxcar(plan, cfg, nbeams=nbeams, backend=gpu_backend)
     r_dev = multi_box.execute(d_wf)
     multi_box_h = FDMTBoxcar(plan, cfg, nbeams=nbeams, backend=gpu_backend)
     r_host = multi_box_h.execute(wf)
-    assert _same_cands(r_dev.candidates, r_host.candidates)
+    assert_same_candidates(r_dev.candidates, r_host.candidates)
 
     dd_plan = DDMTPlan(1200.0, 1500.0, nchans, 1e-3, 40.0, 4.0)
     sdmt_multi = SDMT(dd_plan, nthreads=1, nbeams=nbeams, backend=gpu_backend)

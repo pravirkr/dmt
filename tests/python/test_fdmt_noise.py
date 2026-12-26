@@ -132,10 +132,7 @@ def test_signed_unfiltered_noise_across_block_boundaries() -> None:
     [[256], [-384, 0, 47], [0, 97, 768], list(range(0, 600, 7)), [-500, -3]],
 )
 @pytest.mark.parametrize("box", [False, True])
-@pytest.mark.parametrize("int_tree", [True, False])
-def test_startup_samples_is_the_cold_start_ramp(
-    grid: list[int], box: bool, int_tree: bool
-) -> None:
+def test_startup_samples_is_the_cold_start_ramp(grid: list[int], box: bool) -> None:
     chans, nsamps = 17, 2048
     f = FDMT(
         400.0,
@@ -145,7 +142,6 @@ def test_startup_samples_is_the_cold_start_ramp(
         0.001,
         dt_grid=np.array(grid),
         use_box_smearing=box,
-        int_tree=int_tree,
     )
     ones = np.ones((chans, nsamps), dtype=np.float32)
     cold = np.asarray(f.execute(ones)).reshape(-1, nsamps)

@@ -12,12 +12,10 @@ import numpy as np
 import pytest
 
 import dmtlib
+import dmtlib.simulate
 from dmtlib import sensitivity as sens
 
-try:
-    from ._dispersed_pulse import make_dispersed_pulse
-except ImportError:
-    from _dispersed_pulse import make_dispersed_pulse
+from ._dispersed_pulse import make_dispersed_pulse
 
 F_MIN, F_MAX, NCHANS, TSAMP, DM_MAX = 704.0, 1216.0, 64, 1e-3, 50.0
 CFG = sens.SearchConfig(F_MIN, F_MAX, NCHANS, TSAMP, dm_max=DM_MAX, name="test")

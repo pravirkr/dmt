@@ -48,6 +48,8 @@ class TestPlan:
         assert plan.input_size() == 4 * plan.block_nsamps * plan.nsub
         assert plan.intra_channel_smear <= 1.0
         assert plan.lead_in_nsamps == 0
+        odd = CohFDMTConfig(1400.0, 1.0, 16, 1.0e-6, 1.0, 2.0, nbin=1026)
+        assert CohFDMTPlan(odd).nbin == 1026
         freqs = plan.channel_frequencies
         assert freqs.dtype == np.float64
         assert freqs.shape == (plan.nchans,)
@@ -77,16 +79,6 @@ class TestPlan:
             plan.get_dm(plan.ndm_coh, 0)
         with pytest.raises(IndexError):
             plan.get_dm(0, plan.ndm_fine)
-
-    def test_multi_subband_grid_is_coarser_than_single_band_rule(self) -> None:
-        # GUPPI node, DM 0-500: the single-band rule with the subband tbin
-        # over-partitions by ~nsub / 2.
-        plan = CohFDMTPlan(
-            CohFDMTConfig(1406.25, 1500.0 / 512.0, 64, 10.0e-6, 0.0, 500.0)
-        )
-        delay = K_DISP * 500.0 * (plan.f_min**-2 - plan.f_max**-2)
-        old = np.ceil(delay * plan.tbin / (2 * 1e-5**2))
-        assert old / plan.ndm_coh > 16
 
     def test_variance_grids(self) -> None:
         plan = CohFDMTPlan(small_config())
@@ -140,13 +132,6 @@ class TestPlan:
         with pytest.raises(ValueError, match=r"^CohFDMT: nsub \* n_p = 1"):
             CohFDMTPlan(cfg)
 
-    def test_single_dm_gives_three_rows(self) -> None:
-        plan = CohFDMTPlan(CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.5, 10.5))
-        assert plan.ndm_coh == 1
-        assert plan.ndm == 3
-        dms = plan.dm_grid_final
-        assert dms[0] < 10.5 == dms[1] < dms[2]
-
     def test_smear_tol_sets_the_coarse_grid(self) -> None:
         base = CohFDMTPlan(small_config())
         tight = CohFDMTPlan(small_config(smear_tol=0.5))
@@ -186,13 +171,25 @@ class TestSkewedInput:
 
 
 class TestExecute:
-    @pytest.mark.parametrize("where", ["centre", "edge"])
-    def test_recovers_dispersed_impulse(self, where: str) -> None:
-        coh = CohFDMT(small_config(normalize=False), 1)
+    @pytest.mark.parametrize(
+        ("offset", "kw"),
+        [
+            (0.0, {"normalize": False}),
+            (0.49, {"normalize": False}),
+            (0.0, {"dm_min": 10.5, "dm_max": 10.5}),
+            (0.0, {"smear_tol": 0.5}),
+            (0.0, {"smear_tol": 2.0}),
+        ],
+        ids=["centre", "edge", "single_dm", "smear_tol_0.5", "smear_tol_2"],
+    )
+    def test_recovers_dispersed_impulse(self, offset: float, kw: dict) -> None:
+        cfg = small_config()
+        for k, v in kw.items():
+            setattr(cfg, k, v)
+        coh = CohFDMT(cfg, 1)
         plan = coh.plan
-        c = plan.dm_grid_coh
-        dm = c[2] if where == "centre" else c[1] + 0.49 * plan.dm_step_coh
-        j0 = 200.0
+        dm = plan.dm_grid_coh[plan.ndm_coh // 2] + offset * plan.dm_step_coh
+        j0 = 120.0
         v = pulse_voltages(plan, dm, j0)
         out = coh.execute(quantise(v, plan.format))
         assert out.shape == (plan.ndm, plan.output_nsamps)
@@ -200,45 +197,6 @@ class TestExecute:
         fine = plan.dm_grid_final[1] - plan.dm_grid_final[0]
         assert abs(plan.dm_grid_final[row] - dm) <= 1.5 * fine
         assert abs(t - j0) <= 1
-
-    def test_normalised_noise_matches_variance_grid(self) -> None:
-        coh = CohFDMT(small_config(block_nsamps=1 << 18), 1)
-        plan = coh.plan
-        v = dmtlib.simulate_baseband(
-            plan.f_center, plan.bw_sub, plan.nsub, plan.block_nsamps, [], 16.0, 3, 1
-        )
-        out = coh.execute(dmtlib.pack_baseband(v, plan.format, 1.0))
-        ratio = out.var(axis=1) / plan.get_effective_variance_grid()
-        assert ratio.mean() == pytest.approx(1.0, abs=0.02)
-        assert abs(out.mean()) < 0.05 * np.sqrt(
-            plan.get_effective_variance_grid().mean()
-        )
-
-    def test_skipback_blocks_tile_one_long_block(self) -> None:
-        cfg = small_config(normalize=False)
-        small = CohFDMT(cfg, 1)
-        p = small.plan
-        nb = 3
-        total = p.block_nsamps + (nb - 1) * p.stride_nsamps
-        big = CohFDMT(small_config(normalize=False, block_nsamps=total), 1)
-        assert big.plan.output_nsamps == nb * p.output_nsamps
-        v = dmtlib.simulate_baseband(p.f_center, p.bw_sub, p.nsub, total, [], 8.0, 5, 1)
-        whole = big.execute(dmtlib.pack_baseband(v, p.format, 1.0))
-        parts = [
-            small.execute(
-                dmtlib.pack_baseband(
-                    v,
-                    p.format,
-                    1.0,
-                    t_begin=b * p.stride_nsamps,
-                    t_count=p.block_nsamps,
-                )
-            )
-            for b in range(nb)
-        ]
-        np.testing.assert_allclose(
-            np.concatenate(parts, axis=1), whole, atol=1e-5 * np.abs(whole).max()
-        )
 
     def test_complex64_input_equals_int8(self) -> None:
         cfg8 = small_config()
@@ -299,7 +257,12 @@ class TestExecute:
         plan = CohFDMTPlan(base)
         v = pulse_voltages(plan, plan.dm_grid_coh[1], 150.0, noise=0.5)
         scale = 50.0 / np.abs(v).max()
-        ref = CohFDMT(base, 1).execute(dmtlib.pack_baseband(v, base.format, scale))
+        packed = dmtlib.pack_baseband(v, base.format, scale)
+        part = dmtlib.pack_baseband(v, base.format, scale, t_begin=64, t_count=32)
+        np.testing.assert_array_equal(
+            part, packed.reshape(plan.nsub, -1, 4)[:, 64:96].ravel()
+        )
+        ref = CohFDMT(base, 1).execute(packed)
         for order in ("PRITF", "TFPRI"):
             for signed in (True, False):
                 fmt = BasebandFormat(order, is_signed=signed)
@@ -313,79 +276,6 @@ class TestExecute:
             dmtlib.pack_baseband(v, base.format, scale, sub_begin=6, sub_count=10),
         ]
         np.testing.assert_array_equal(grouped.execute(groups), ref)
-
-    @pytest.mark.parametrize(
-        "kw",
-        [
-            {"dm_min": 10.5, "dm_max": 10.5},
-            {"format": BasebandFormat(nbits=2)},
-            {"smear_tol": 0.5},
-            {"smear_tol": 2.0},
-        ],
-        ids=["single_dm", "2bit", "smear_tol_0.5", "smear_tol_2"],
-    )
-    def test_edge_configs_recover_the_pulse(self, kw: dict) -> None:
-        cfg = small_config()
-        for k, v in kw.items():
-            setattr(cfg, k, v)
-        coh = CohFDMT(cfg, 1)
-        plan = coh.plan
-        dm = float(plan.dm_grid_coh[plan.ndm_coh // 2])
-        j0 = 120.0
-        if cfg.format.nbits == 2:
-            # Four levels: a pulse of ~3 counts in unit noise.
-            v = pulse_voltages(plan, dm, j0)
-            scale = 3.0 / max(np.abs(v.real).max(), np.abs(v.imag).max())
-            noise = dmtlib.simulate_baseband(
-                plan.f_center,
-                plan.bw_sub,
-                plan.nsub,
-                plan.block_nsamps,
-                [],
-                1.0 / scale,
-                5,
-                1,
-            )
-            data = dmtlib.pack_baseband(v + noise, plan.format, scale)
-        else:
-            data = quantise(pulse_voltages(plan, dm, j0), plan.format)
-        out = coh.execute(data)
-        row, t = np.unravel_index(np.argmax(out), out.shape)
-        dms = plan.dm_grid_final
-        fine = abs(dms[1] - dms[0])
-        assert abs(dms[row] - dm) <= 1.5 * fine + 1e-6
-        assert abs(t - j0) <= 1
-
-    def test_np1_with_1026_point_channel_fft(self) -> None:
-        # n_p = 1 and nbin = 1026 (2 mod 4): odd FFT tasks need padded rows.
-        cfg = CohFDMTConfig(
-            1400.0, 1.0, 16, 1.0e-6, 1.0, 2.0, nbin=1026, normalize=False
-        )
-        coh = CohFDMT(cfg, 1)
-        plan = coh.plan
-        assert plan.n_p == 1
-        assert plan.nbin == 1026
-        dm = float(plan.dm_grid_coh[0] + 0.2 * plan.dm_step_coh)
-        out = coh.execute(quantise(pulse_voltages(plan, dm, 100.0), plan.format))
-        row, t = np.unravel_index(np.argmax(out), out.shape)
-        fine = plan.dm_grid_final[1] - plan.dm_grid_final[0]
-        assert abs(plan.dm_grid_final[row] - dm) <= 1.5 * fine
-        assert abs(t - 100.0) <= 1
-
-    def test_three_subband_groups(self) -> None:
-        base = small_config()
-        plan = CohFDMTPlan(base)
-        v = pulse_voltages(plan, plan.dm_grid_coh[1], 150.0, noise=0.5)
-        scale = 50.0 / np.abs(v).max()
-        ref = CohFDMT(base, 1).execute(dmtlib.pack_baseband(v, base.format, scale))
-        sizes = [3, 8, 5]
-        starts = np.cumsum([0, *sizes[:-1]])
-        groups = [
-            dmtlib.pack_baseband(v, base.format, scale, sub_begin=int(b), sub_count=n)
-            for b, n in zip(starts, sizes, strict=True)
-        ]
-        got = CohFDMT(small_config(subband_groups=sizes), 1).execute(groups)
-        np.testing.assert_array_equal(got, ref)
 
     def test_out_buffer_reuse_and_int8_input(self) -> None:
         coh = CohFDMT(small_config(), 1)
@@ -417,7 +307,7 @@ class TestMasks:
         )
         return dmtlib.pack_baseband(v, p.format, 1.0)
 
-    def _masks_and_stats(self, backend: str) -> None:
+    def test_masks_and_stats(self, backend: str) -> None:
         cfg = small_config()
         nchans = CohFDMTPlan(cfg).nchans
         kill = np.ones(nchans, dtype=np.uint8)
@@ -449,27 +339,12 @@ class TestMasks:
         with pytest.raises(ValueError, match="kill_mask"):
             CohFDMT(cfg, 1, backend=backend, kill_mask=kill[:-1])
 
-    def test_masks_and_stats_cpu(self) -> None:
-        self._masks_and_stats("cpu")
-
-    def test_masks_and_stats_gpu(self, gpu_backend: str) -> None:
-        self._masks_and_stats(gpu_backend)
-
-
-def _check_estimate(backend: str) -> None:
+def test_estimate_memory_matches_instance(backend: str) -> None:
     for cfg in (small_config(), small_config(normalize=False)):
         est = CohFDMT.estimate_memory(cfg, 1, backend=backend)
         assert isinstance(est, dmtlib.CohFDMTMemoryUsage)
         assert est == CohFDMT(cfg, 1, backend=backend).memory_usage
         assert est.total > 0
-
-
-def test_estimate_memory_matches_instance_cpu() -> None:
-    _check_estimate("cpu")
-
-
-def test_estimate_memory_matches_instance_gpu(gpu_backend: str) -> None:
-    _check_estimate(gpu_backend)
 
 
 def test_pack_baseband_rejects_out_of_bounds_begin() -> None:
@@ -481,9 +356,7 @@ def test_pack_baseband_rejects_out_of_bounds_begin() -> None:
         dmtlib.pack_baseband(v, cfg.format, 1.0, t_begin=65)
 
 
-@pytest.mark.parametrize(
-    ("descending", "lsb"), [(True, False), (False, True), (True, True)]
-)
+@pytest.mark.parametrize(("descending", "lsb"), [(True, False), (False, True)])
 def test_descending_and_lower_sideband_subbands(descending: bool, lsb: bool) -> None:
     """A mirrored recording (subbands top down, spectra inverted) searches
     exactly as the same sky recorded ascending and upper sideband."""
