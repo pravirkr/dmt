@@ -6,104 +6,64 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
 ### Added
 
-- **Many beams on one engine:** a `BeamState` holds one beam's streaming
-  state, in device, pinned host or host memory (`BeamStorage`), so a single
-  `nbeams = 1` engine serves any number of beams. On all seven intensity
-  engines, C++ and Python: `create_beam_state(s)`, `execute_batch()`,
-  `save()` and `load_beam_state()`.
+- **Many beams on one engine:** a `BeamState` holds one beam's streaming state
+  in device, pinned host or host memory, so one `nbeams = 1` engine serves any
+  number of beams: `create_beam_state(s)`, `execute_batch()`, `save()` and
+  `load_beam_state()` on all seven intensity engines (C++ and Python).
 - **Memory:** `estimate_minimum_memory()` on every engine except
-  `BasebandFilterbank` and `BasebandDechirp`, `stepper_state` in
-  `FDMTMemoryEstimate`, `max_memory_bytes` in `DDMTMemoryEstimate`, plan
-  `memory_usage`, and `==` on `FDMTBoxcarMemoryUsage`,
-  `CohFDMTBoxcarMemoryUsage`, `BasebandFilterbankMemoryUsage` and
-  `BasebandDechirpMemoryUsage`.
+  `BasebandFilterbank` and `BasebandDechirp`, and `memory_usage` on plans.
 - **Path reporting:** `selected_path` on the intensity engines and their
   estimates; `direct_levels()` on `FDMT` and `FDMTBoxcar`.
-- `DMT_VERSION_*` macros, `CohFDMT.config`,
-  `BeamState.candidate_frontier`, and a default `boxcar_width` of 1 in the
-  C++ `FDMTPlan` noise methods.
-- **Benchmarks and docs:** the `dsa_full` preset, 4-bit `FDMTBoxcar` points,
-  and guide pages on direct dedispersion and multi-beam searches.
+- **Other:** `DMT_VERSION_*` macros, `CohFDMT.config`, the `dsa_full` benchmark
+  preset, and guide pages on direct dedispersion and multi-beam searches.
 
 ### Changed
 
-- **Breaking — `DDMT`, `SDMT` and `DDMTFFT` memory:** `max_memory_bytes`
-  defaults to 10 GiB (was unlimited) and raises `MemoryBudgetError` over it.
-  Pass `0` for no limit.
-- **Breaking — saved histories:** `DDMT`, `SDMT`, `DDMTFFT` and `FDMTFFT` use
-  a new validated format. `load_history()` rejects histories saved by 0.9.5.
-- **Breaking — `CohFDMTBoxcarPlan`** (returned by
-  `CohFDMTBoxcar::estimate_plan()`) is renamed `CohFDMTBoxcarPlanEstimate`.
-- **Breaking — `FDMT` and `FDMTFFT` estimates:** `estimate_memory()` and
-  `estimate_minimum_memory()` take a plan only. For band arguments pass
-  `FDMTPlan(...)`.
-- **Breaking — boxcar estimates:** `search_path` is removed; use
-  `selected_path`, which is never empty.
-- **Breaking — `CohFDMT` and `CohFDMTPlan`:** `buffer_size` is removed; use
-  `dmt_size`.
-- **Breaking — unused C++ names removed:**
-  `FDMTPlan::get_fft_phasor_table()`, `FDMTPlan::get_fft_buffer_size()` and
-  the `IntegralDataType` concept.
-- **Breaking — keyword-only options (Python):** everything after `config`
-  (`FDMTBoxcar`, `FDMTFFTBoxcar`), after `dt_step` (`FDMT`, `FDMTFFT`,
-  `compute_fdmt`, `compute_fdmt_fft`) and after `dm_step`, the DM array,
-  `levin` or `plan` (`DDMT`, `SDMT`, `DDMTFFT`, `DDMTPlan`).
-- **Breaking — grid names (Python):** `dt_grid` and `dm_grid` everywhere;
-  `dt_arr` and `dm_arr` are removed, also as `DDMTPlan.dm_arr`. In C++
-  `DDMTPlan::get_dm_grid()` is removed; use `get_dm_arr()`.
-- **Breaking — merged C++ overloads:** engine calls on host memory take
-  `std::span` only, so a braced list such as `execute({1.0F, 2.0F}, out)` no
-  longer compiles. In `CohFDMT` and `CohFDMTBoxcar` the mask is a default
-  argument instead of a second overload, which matters only to code that takes
-  the address of these functions.
-- **Baseband memory:** `BasebandFilterbankMemoryUsage` and
-  `BasebandDechirpMemoryUsage` are two names of one type,
-  `BasebandMemoryUsage`.
-- **Breaking — `compute_fdmt` and `compute_fdmt_fft` (Python)** return an array
-  shaped like that of `execute()` instead of a flat one.
-- **Breaking — methods that repeat a property (Python):**
-  `get_dt_grid_final()`, `get_dm_grid_final()` and `get_candidate_frontier()`
-  are removed; use `dt_grid_final`, `dm_grid_final` and `candidate_frontier`.
-- **Breaking — `DDMTPlan.generate_levin_dm_grid()` and
-  `generate_levin_dm_grid_piecewise()` (Python)** are removed; use
-  `dmtlib.generate_levin_dm_grid(..., piecewise=...)`, whose arguments come in
-  another order.
-- **`import dmtlib`** loads `dmtlib.sensitivity`, and numba with it, only when
-  the module is used; `from dmtlib import *` no longer imports it.
-- **Breaking — `sensitivity.SearchConfig`:** `nsamps_ref`, which had no effect,
-  and `as_dict()` are removed; use `dataclasses.asdict()`.
-- **Breaking — `DDMTPlanContainer::delay_table`** is removed; use `delay()`,
-  `fill_delays()` or `compute_delay_table()`.
-- **CMake:** CUDA builds need CMake 3.25.2 or newer (older versions cannot
-  compile C++20 with nvcc). `find_package(dmt 0.x)` accepts only the same
-  minor version. The installed `FindFFTW.cmake` finds the float library only
-  (`FLOAT_LIB`). `RelWithDebInfo` uses the Release math and CPU flags.
-- **Python errors:** `compute_fdmt`, `compute_fdmt_fft` and `add_frb_track`
-  reject mismatched shapes; bad notches, non-numeric `FDMT` grids and a
-  negative or overflowing `stream` raise `ValueError`.
-- **Baseband simulation:** `simulate_baseband()` rejects non-finite parameters
-  and a negative noise level, fluence or width; `pack_baseband()` rejects a
-  non-finite scale.
+- **Breaking — memory budget:** `max_memory_bytes` on `DDMT`, `SDMT` and
+  `DDMTFFT` defaults to 10 GiB (was unlimited); pass `0` for no limit.
+- **Breaking — saved histories:** `DDMT`, `SDMT`, `DDMTFFT` and `FDMTFFT`
+  reject histories saved by 0.9.5.
+- **Breaking — estimates and names:** `FDMT` and `FDMTFFT` estimates take a
+  plan only. `search_path` is now `selected_path`, `CohFDMT` `buffer_size` is
+  `dmt_size`, and `CohFDMTBoxcarPlan` is `CohFDMTBoxcarPlanEstimate`.
+- **Breaking — C++:** host overloads take `std::span` only (no braced lists).
+  `DDMTPlan::get_dm_grid()` is now `get_dm_arr()`, and
+  `DDMTPlanContainer::delay_table` is `DDMTPlan::compute_delay_table()`. The
+  unused `FDMTPlan` FFT phasor and buffer-size getters and `IntegralDataType`
+  are removed.
+- **Breaking — Python calls:** engine options are keyword-only after the grid,
+  plan or config; `compute_fdmt` and `compute_fdmt_fft` return shaped arrays.
+- **Breaking — Python names:** `dt_arr` and `dm_arr` are now `dt_grid` and
+  `dm_grid`. Getters that repeat a property (`get_dt_grid_final()`,
+  `get_dm_grid_final()`, `get_candidate_frontier()`), the `DDMTPlan` Levin grid
+  methods (use `dmtlib.generate_levin_dm_grid()`), and `SearchConfig`
+  `nsamps_ref` and `as_dict()` are removed.
+- **Breaking — build:** CUDA builds need CMake 3.25.2, and
+  `find_package(dmt 0.x)` accepts only the same minor version.
+- **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, `FDMTBoxcar`,
+  `CohFDMTBoxcar` and `BasebandFilterbank`. `FDMTFFT` and `DDMTFFT` outputs
+  change at the float rounding level.
 - **`nbeams > 1`:** GPU working memory no longer grows with the number of
-  beams (the history still does); CPU engines run beams in parallel.
-- **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, the
-  `FDMTBoxcar` search, `CohFDMTBoxcar` and `BasebandFilterbank`. `FDMTFFT` and
-  `DDMTFFT` outputs change at the float rounding level.
+  beams, and CPU engines run beams in parallel.
+- **Python:** `dmtlib.sensitivity` loads on first use and is no longer part of
+  `import *`, the GIL is released while plans and grids are built, and more
+  invalid inputs raise `ValueError`.
 
 ### Fixed
 
-- **`FDMT`:** padding in `execute_tail()` and histories from a different DM
-  grid, both on the low-memory path for very large plans.
-- **`DDMT` / `DDMTFFT`:** unsorted DM grids on the GPU, and outputs left
-  unsynchronised when a call returns no samples.
-- **`CohFDMT`:** automatic block length under a tight memory budget, notch and
-  mask checks, and NaN samples in complex float input.
-- **Boxcar search:** searches that stayed off after a NaN or Inf in the input.
-- **`pack_baseband()`:** samples beyond the 32-bit integer range, which came
-  out with the wrong sign, are clipped.
-- **Python:** device arrays released before the GPU had read them.
+- **`FDMT`:** `execute_tail()` padding and histories from another DM grid, on
+  the low-memory path for very large plans.
+- **`DDMT` / `DDMTFFT`:** unsorted DM grids on the GPU, calls that return no
+  samples, and the reported method when every channel is killed.
+- **`CohFDMT`:** automatic block length under a tight budget, notch and mask
+  checks, and NaN samples in complex float input.
+- **Other:** boxcar searches that stayed off after a NaN or Inf, the sign of
+  clipped samples in `pack_baseband()`, and Python device arrays released
+  before the GPU had read them.
 
 ## [0.9.5] - 2026-12-10
 
@@ -387,7 +347,8 @@ their changes are included here.
 
 - FDMT on the CPU (`FDMTCPU`) and GPU (`FDMTGPU`) with Python bindings.
 
-[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/pravirkr/dmt/compare/v0.9.5...v0.10.0
 [0.9.5]: https://github.com/pravirkr/dmt/compare/v0.9.0...v0.9.5
 [0.9.0]: https://github.com/pravirkr/dmt/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/pravirkr/dmt/compare/v0.7.0...v0.8.0

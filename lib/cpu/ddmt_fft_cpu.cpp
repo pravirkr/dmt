@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <span>
@@ -620,8 +621,28 @@ private:
         for (const auto& r : m_runs) {
             nu = std::max(nu, r.plan->scratch_size());
         }
-        for (auto& w : m_ws) {
-            size_scratch(w, acc, nph, nu);
+        for_each_worker([&](Workspace& w) { size_scratch(w, acc, nph, nu); });
+    }
+    // Calls fn(workspace) on the thread that uses it, so each thread allocates
+    // its own scratch: with all of it from one thread, blocks with few trials
+    // run 13-30% slower. An exception is passed on to the caller.
+    template <class F> void for_each_worker(const F& fn) {
+        const auto nws = static_cast<std::int64_t>(m_ws.size());
+        std::exception_ptr err;
+#pragma omp parallel for schedule(static, 1)                                   \
+    num_threads(m_nthreads) if (!m_deferred.deferring())
+        for (std::int64_t i = 0; i < nws; ++i) {
+            try {
+                fn(m_ws[static_cast<SizeType>(i)]);
+            } catch (...) {
+#pragma omp critical
+                if (!err) {
+                    err = std::current_exception();
+                }
+            }
+        }
+        if (err) {
+            std::rethrow_exception(err);
         }
     }
     void size_scratch(Workspace& w, SizeType acc, SizeType nph, SizeType nu) {
@@ -706,39 +727,46 @@ private:
         const auto cur = memory_usage();
         SizeType total =
             cur.total() - cur.staging + extra_plan_bytes_for(dm_cap);
-        for_each_grown(
-            *this, n_fft, ch_slab, dm_cap, [&](const auto& v, SizeType need) {
-                const SizeType held = m_deferred.size(v);
-                total += (std::max(held, need) - held) * sizeof(v[0]);
-            });
+        const auto add = [&](const auto& v, SizeType need) {
+            const SizeType held = m_deferred.size(v);
+            total += (std::max(held, need) - held) * sizeof(v[0]);
+        };
+        for_each_shared(*this, n_fft, ch_slab, dm_cap, add);
+        for (const auto& w : m_ws) {
+            for_each_scratch(w, n_fft, ch_slab, dm_cap, add);
+        }
         return total;
     }
 
-    // Calls fn(buffer, elements needed) for every buffer that grows with a
-    // call's transform length, channel slab or DM batch.
+    // for_each_shared() and for_each_scratch() call fn(buffer, elements
+    // needed) for the shared buffers, and for those of one workspace, that
+    // grow with a call's transform length, channel slab or DM batch.
     template <class Self, class F>
-    static void for_each_grown(Self& self,
-                               SizeType n_fft,
-                               SizeType ch_slab,
-                               SizeType dm_cap,
-                               const F& fn) {
-        const SizeType bs = bins_stride_for(n_fft);
+    static void for_each_shared(Self& self,
+                                SizeType n_fft,
+                                SizeType ch_slab,
+                                SizeType dm_cap,
+                                const F& fn) {
         fn(self.m_spectra, self.spectra_floats_for(n_fft, ch_slab));
-        fn(self.m_out_spec, dm_cap * bs);
-        const auto nt     = utils::fft_row_stride<float>(n_fft);
-        const bool is_nu  = !self.m_runs.empty();
+        fn(self.m_out_spec, dm_cap * bins_stride_for(n_fft));
+    }
+    template <class W, class F>
+    void for_each_scratch(W& w,
+                          SizeType n_fft,
+                          SizeType ch_slab,
+                          SizeType dm_cap,
+                          const F& fn) const {
+        const bool is_nu  = !m_runs.empty();
         const SizeType np = is_nu ? ch_slab : SizeType{0};
         const SizeType ny =
             is_nu ? static_cast<SizeType>(kNuBins) * dm_cap : SizeType{0};
-        for (auto& w : self.m_ws) {
-            fn(w.time, nt);
-            fn(w.batch, self.fwd_batch() * bs);
-            fn(w.nu_l0, np);
-            fn(w.nu_u, np);
-            fn(w.nu_ar, np);
-            fn(w.nu_ai, np);
-            fn(w.nu_ybuf, ny);
-        }
+        fn(w.time, utils::fft_row_stride<float>(n_fft));
+        fn(w.batch, fwd_batch() * bins_stride_for(n_fft));
+        fn(w.nu_l0, np);
+        fn(w.nu_u, np);
+        fn(w.nu_ar, np);
+        fn(w.nu_ai, np);
+        fn(w.nu_ybuf, ny);
     }
 
     struct CallPlan {
@@ -846,11 +874,15 @@ private:
                 }
             }
         }
-        for_each_grown(*this, n, ch_slab, dm_cap, [&](auto& v, SizeType need) {
+        const auto grow = [&](auto& v, SizeType need) {
             using Elem = std::decay_t<decltype(v)>::value_type;
             if (m_deferred.size(v) < need) {
                 m_deferred.assign(v, need, Elem{});
             }
+        };
+        for_each_shared(*this, n, ch_slab, dm_cap, grow);
+        for_each_worker([&](Workspace& w) {
+            for_each_scratch(w, n, ch_slab, dm_cap, grow);
         });
         m_last_seg_n   = n;
         m_last_ch_slab = ch_slab;
