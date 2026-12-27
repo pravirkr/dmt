@@ -16,8 +16,8 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/fdmt_fft_boxcar.hpp"
 
-#include "dmt/boxcar.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/boxcar.hpp"
 
 #include "bench_gpu_utils.cuh"
 #include "suite/suite_common.hpp"

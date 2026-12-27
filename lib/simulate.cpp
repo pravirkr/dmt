@@ -13,9 +13,9 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fft.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fft.hpp"
 
 namespace dmt::utils {
 std::tuple<std::vector<float>, SizeType> generate_pure_frb(SizeType nchans,

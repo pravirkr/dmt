@@ -4,8 +4,8 @@
 #include <span>
 #include <vector>
 
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_fft_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
 

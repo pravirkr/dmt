@@ -19,7 +19,7 @@
 
 #include "dmt/algorithms/fdmt_boxcar.hpp"
 
-#include "dmt/boxcar.hpp"
+#include "lib/internal/boxcar.hpp"
 
 #include "suite_common.hpp"
 #include "suite_memory.hpp"

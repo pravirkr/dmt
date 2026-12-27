@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/boxcar.hpp"
+#include "lib/internal/boxcar.hpp"
 
 namespace dmt::algorithms::detail {
 namespace {

@@ -5,9 +5,9 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/beam_state_internal.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/beam_state_internal.hpp"
 
 namespace dmt::algorithms::detail {
 

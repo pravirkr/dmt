@@ -1,4 +1,4 @@
-#include "dmt/fdmt_history.hpp"
+#include "lib/internal/fdmt_history.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -12,7 +12,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/plan_hasher.hpp"
+#include "lib/internal/plan_hasher.hpp"
 
 namespace dmt::algorithms::detail {
 

@@ -1,4 +1,4 @@
-#include "dmt/unpacker.hpp"
+#include "lib/internal/unpacker.hpp"
 
 #include <algorithm>
 #include <complex>
@@ -10,9 +10,9 @@
 
 #include <fmt/format.h>
 
-#include "dmt/baseband_decode.hpp"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/baseband_decode.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 namespace dmt::utils {
 

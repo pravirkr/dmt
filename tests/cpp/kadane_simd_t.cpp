@@ -1,4 +1,4 @@
-#include "dmt/kadane_simd.hpp"
+#include "lib/internal/kadane_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +16,7 @@
 #include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/kadane_plan.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 #include "kadane_test_tables.hpp"
 

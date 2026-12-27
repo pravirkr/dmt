@@ -1,4 +1,4 @@
-#include "dmt/fft.hpp"
+#include "lib/internal/fft.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +19,7 @@
 
 #include "dmt/common/fft_config.hpp"
 
-#include "dmt/logging.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::utils {
 

@@ -1,7 +1,7 @@
 #include <bit>
 #include <optional>
 
-#include "fdmt_cuda_engine.cuh"
+#include "lib/cuda/fdmt_cuda_engine.cuh"
 
 // CUDA FDMT engine: the stepper and the stream history.
 

@@ -5,8 +5,8 @@
 
 #include <catch2/matchers/catch_matchers_string.hpp>
 
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
 #include "fdmt_fft_boxcar_cases.hpp"

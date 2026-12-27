@@ -22,7 +22,7 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/sdmt.hpp"
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "bench_gpu_utils.cuh"
 #include "suite_common.hpp"

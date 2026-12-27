@@ -17,11 +17,11 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/boxcar.hpp"
-#include "dmt/cfdmt_boxcar.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_box_weights.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/cfdmt_boxcar.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
 
 #include "cfdmt_behaviour.hpp"
 #include "cfdmt_boxcar_candidates.hpp"

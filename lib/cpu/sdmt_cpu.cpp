@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "ddmt_cpu_engine.hpp"
+#include "lib/internal/ddmt_cpu_engine.hpp"
 
 namespace dmt::algorithms {
 

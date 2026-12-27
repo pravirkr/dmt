@@ -20,8 +20,8 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/algorithms/cfdmt_boxcar.hpp"
 
-#include "dmt/cfdmt_fused_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/cfdmt_fused_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "bench_gpu_utils.cuh"
 #include "suite_cfdmt_boxcar_common.hpp"

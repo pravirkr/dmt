@@ -19,9 +19,9 @@
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/bitslice_csa.hpp"
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/bitslice_csa.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 #include "ddmt_estimate_cases.hpp"
 #include "delay_table_helper.hpp"

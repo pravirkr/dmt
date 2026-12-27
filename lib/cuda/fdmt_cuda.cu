@@ -1,4 +1,4 @@
-#include "fdmt_cuda_engine.cuh"
+#include "lib/cuda/fdmt_cuda_engine.cuh"
 
 // CUDA FDMT engine: construction, path and memory planning.
 

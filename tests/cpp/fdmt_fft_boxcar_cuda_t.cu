@@ -3,9 +3,9 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <thrust/device_vector.h>
 
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/engines.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
 #include "fdmt_boxcar_stream_run.cuh"

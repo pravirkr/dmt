@@ -10,7 +10,7 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 
-#include "dmt/engines.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "summary_cases.hpp"
 #include "test_helpers.hpp"

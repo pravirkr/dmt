@@ -8,11 +8,11 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/cfdmt_fused_gpu.cuh"
-#include "dmt/engines.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/unpacker_cuda.cuh"
+#include "lib/cuda/cfdmt_fused_gpu.cuh"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/unpacker_cuda.cuh"
+#include "lib/internal/engines.hpp"
 
 #include "bench_gpu_utils.cuh"
 

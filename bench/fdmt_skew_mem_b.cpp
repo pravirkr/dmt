@@ -1,7 +1,8 @@
-// Peak memory of the skewed-window CPU engine (lib/dmt/fdmt_skew.hpp) against
-// the tree engine at the reference point of the preset (DMT_BENCH_CONFIG),
-// 8 threads, float and packed 8-bit input: peak_rss_bytes (reset per
-// benchmark, suite_memory.hpp) and the engines' own accounting (engine_MB).
+// Peak memory of the skewed-window CPU engine (lib/internal/fdmt_skew.hpp)
+// against the tree engine at the reference point of the preset
+// (DMT_BENCH_CONFIG), 8 threads, float and packed 8-bit input: peak_rss_bytes
+// (reset per benchmark, suite_memory.hpp) and the engines' own accounting
+// (engine_MB).
 
 #include <cstdint>
 #include <cstdlib>
@@ -13,7 +14,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/fdmt_skew.hpp"
+#include "lib/internal/fdmt_skew.hpp"
 
 #include "suite/suite_common.hpp"
 #include "suite/suite_memory.hpp"

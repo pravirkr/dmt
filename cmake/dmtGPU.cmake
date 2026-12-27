@@ -3,7 +3,7 @@
 #   DMT_GPU_BACKEND    "CUDA", "HIP" or "" (no GPU backend)
 #   DMT_GPU_OPTIONS    interface target with the GPU compile options (if any)
 #   DMT_GPU_LIBRARIES  the GPU runtime, FFT and thrust targets to link
-# The same CUDA sources are compiled by either toolchain: dmt/gpu_compat.cuh
+# The same CUDA sources are compiled by either toolchain: lib/cuda/gpu_compat.cuh
 # maps the CUDA runtime, cuFFT and thrust names onto HIP, hipFFT and
 # rocThrust.
 

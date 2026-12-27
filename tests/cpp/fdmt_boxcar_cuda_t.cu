@@ -15,12 +15,12 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <thrust/device_vector.h>
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
 
 #include "fdmt_boxcar_nan_cases.hpp"
 #include "fdmt_boxcar_reference.hpp"

@@ -13,8 +13,8 @@
 #include "dmt/common/baseband.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/unpacker.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/unpacker.hpp"
 
 #include "test_helpers.hpp"
 

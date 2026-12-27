@@ -17,7 +17,7 @@
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/engines.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "ddmt_call_cases.hpp"
 

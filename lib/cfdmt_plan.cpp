@@ -21,13 +21,13 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_tree.hpp"
-#include "dmt/logging.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_tree.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::plans {
 

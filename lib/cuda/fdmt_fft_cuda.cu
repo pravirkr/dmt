@@ -19,26 +19,24 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fdmt_fft_tree.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/fourier_history.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-#include "dmt/logging.hpp"
-#include "dmt/modes.hpp"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/fourier_history.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/modes.hpp"
 
 // FDMT-FFT on the GPU.
 //
 // Every frequency bin runs the same tree, node = tail + head * W^(s * k), so
 // the tree is run as programs over tiles of 32 bins (one bin per lane): each
 // warp applies one merge to 32 bins at a time, so the merge list is read
-// once per 32 bins. The tree is cut into stages (fdmt_fft_tree.hpp); a
+// once per 32 bins. The tree is cut into stages (fdmt_fft_common.hpp); a
 // stage's programs keep their intermediate levels in shared memory and only
 // the stage boundaries go through device memory. One beam at a time, per
 // overlap-save segment (the segment rule every engine shares):
@@ -197,7 +195,7 @@ kernel_level0_windows_lag(const unsigned long long* __restrict__ sfx,
     }
 }
 
-// One tree stage (fdmt_fft_tree.hpp): program (prog_ids ? prog_ids[blockIdx.x]
+// One tree stage (TreeStage): program (prog_ids ? prog_ids[blockIdx.x]
 // : blockIdx.x) on bins [32 * (blockIdx.y + tile0), + 32) of beam blockIdx.z.
 // Warps take the ops of a level in turn; intermediate levels live in shared
 // memory (two buffers of max_nodes x 32 bins, pointer-swapped in registers to

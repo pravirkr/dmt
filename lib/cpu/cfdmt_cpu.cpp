@@ -15,12 +15,12 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/simd_math.hpp"
-#include "dmt/unpacker.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/planned_vector.hpp"
+#include "lib/internal/simd_math.hpp"
+#include "lib/internal/unpacker.hpp"
 
 namespace dmt::algorithms {
 

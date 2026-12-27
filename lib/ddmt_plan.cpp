@@ -17,8 +17,8 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/logging.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/logging.hpp"
 
 // DDMTPlan and the DM grid generators.
 

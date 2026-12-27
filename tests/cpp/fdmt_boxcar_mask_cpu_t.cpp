@@ -15,9 +15,9 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 #include "fdmt_boxcar_mask_cases.hpp"
 #include "fdmt_boxcar_reference.hpp"

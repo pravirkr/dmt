@@ -11,9 +11,8 @@
 #include <memory>
 #include <vector>
 
-#include "dmt/bitslice_csa.hpp"
-
-#include "ddmt_cpu_engine.hpp"
+#include "lib/internal/bitslice_csa.hpp"
+#include "lib/internal/ddmt_cpu_engine.hpp"
 
 namespace dmt::algorithms {
 

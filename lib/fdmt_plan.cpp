@@ -18,9 +18,10 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
-
-#include "fdmt_plan_impl.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_plan_impl.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 // FDMTPlan: shapes, queries and the public forwarders.
 
@@ -448,6 +449,192 @@ FDMTPlan& FDMTPlan::operator=(const FDMTPlan& other) {
         m_impl = std::make_unique<Impl>(*other.m_impl);
     }
     return *this;
+}
+
+// FDMTPlan: the noise model (variance of every row, box weights).
+
+float FDMTPlan::Impl::variance_from_smearing_row(
+    const float* smearing_row,
+    float w,
+    std::span<const uint8_t> kill_mask) const noexcept {
+    // Each channel's level-0 box of L samples carries the box-mean
+    // weight round(2^b / L) * 2^-b (see get_box_fraction_bits()).
+    // Killed channels read as zero and add nothing.
+    const auto bits  = get_box_fraction_bits();
+    const double inv = std::ldexp(1.0, -static_cast<int>(bits));
+    double total_var = 0.0;
+    for (SizeType c = 0; c < m_nchans; ++c) {
+        if (!is_active(kill_mask, c)) {
+            continue;
+        }
+        const auto box_len = static_cast<SizeType>(smearing_row[c]) + 1;
+        const double weight =
+            static_cast<double>(algorithms::detail::box_weight(box_len, bits)) *
+            inv;
+        total_var += algorithms::detail::fdmt_box_variance(box_len, w, weight);
+    }
+    return static_cast<float>(total_var);
+}
+
+std::vector<uint32_t> FDMTPlan::Impl::get_box_weights() const {
+    const auto bits    = get_box_fraction_bits();
+    const auto box_max = max_box_s() + 1;
+    std::vector<uint32_t> weights(box_max);
+    for (SizeType len = 1; len <= box_max; ++len) {
+        weights[len - 1] = algorithms::detail::box_weight(len, bits);
+    }
+    return weights;
+}
+
+void FDMTPlan::Impl::check_noise_args(
+    SizeType boxcar_width, std::span<const uint8_t> kill_mask) const {
+    if (boxcar_width == 0) {
+        throw std::invalid_argument("boxcar_width must be greater than 0");
+    }
+    if (!kill_mask.empty() && kill_mask.size() != m_nchans) {
+        throw std::invalid_argument(
+            fmt::format("FDMTPlan: kill_mask size={} must be 0 or "
+                        "nchans={}",
+                        kill_mask.size(), m_nchans));
+    }
+}
+
+SizeType FDMTPlan::Impl::count_active(std::span<const uint8_t> kill_mask,
+                                      SizeType begin,
+                                      SizeType end) noexcept {
+    SizeType n = 0;
+    for (SizeType c = begin; c < end; ++c) {
+        n += is_active(kill_mask, c) ? 1 : 0;
+    }
+    return n;
+}
+
+float FDMTPlan::Impl::get_effective_variance(
+    SizeType dm_idx,
+    SizeType boxcar_width,
+    bool use_box_smearing,
+    std::span<const uint8_t> kill_mask) const {
+    check_noise_args(boxcar_width, kill_mask);
+    const auto ndms = get_dmt_ndms();
+    if (dm_idx >= ndms) {
+        throw std::out_of_range("dm_idx " + std::to_string(dm_idx) +
+                                " out of range [0, " + std::to_string(ndms) +
+                                ")");
+    }
+    const float w = static_cast<float>(boxcar_width);
+    if (!use_box_smearing) {
+        return static_cast<float>(count_active(kill_mask, 0, m_nchans)) * w;
+    }
+    std::vector<float> row(m_nchans, 0.0F);
+    smearing_row(m_niters, dm_idx, row);
+    return variance_from_smearing_row(row.data(), w, kill_mask);
+}
+
+std::vector<double>
+FDMTPlan::Impl::variance_dp(float box_w_f,
+                            std::span<const uint8_t> kill_mask,
+                            SizeType chan_begin,
+                            SizeType chan_end,
+                            SizeType top_level) const {
+    const auto bits   = get_box_fraction_bits();
+    const double inv  = std::ldexp(1.0, -static_cast<int>(bits));
+    const auto box_w  = get_box_weights();
+    const auto& boxes = m_container.level0_boxes;
+    const auto& c0    = m_container.coordinates[0];
+    std::vector<double> cur(c0.size(), 0.0);
+    for (SizeType idx = 0; idx < c0.size(); ++idx) {
+        const auto& coord = c0[idx];
+        const auto chan   = coord.i_sub;
+        if (chan < chan_begin || chan >= chan_end ||
+            !is_active(kill_mask, chan) ||
+            coord.i_dt >= m_container.grids[0][chan].dt_grid.size()) {
+            continue;
+        }
+        const auto smear_len =
+            boxes.empty() ? static_cast<SizeType>(std::abs(
+                                m_container.grids[0][chan].dt_grid[coord.i_dt]))
+                          : static_cast<SizeType>(boxes[idx].s);
+        const SizeType box_len = smear_len + 1;
+        const double weight    = static_cast<double>(box_w[box_len - 1]) * inv;
+        cur[idx] =
+            algorithms::detail::fdmt_box_variance(box_len, box_w_f, weight);
+    }
+    std::vector<double> next;
+    for (SizeType l = 1; l <= top_level; ++l) {
+        const auto& coords = m_container.coordinates[l];
+        next.resize(coords.size());
+        for (SizeType idx = 0; idx < coords.size(); ++idx) {
+            const auto& c = coords[idx];
+            double s      = 0.0;
+            if (c.i_coord_tail != SIZE_MAX) {
+                s += cur[c.i_coord_tail];
+            }
+            if (c.i_coord_head != SIZE_MAX) {
+                s += cur[c.i_coord_head];
+            }
+            next[idx] = s;
+        }
+        cur.swap(next);
+    }
+    return cur;
+}
+
+std::vector<float> FDMTPlan::Impl::get_effective_variance_grid(
+    SizeType boxcar_width,
+    bool use_box_smearing,
+    std::span<const uint8_t> kill_mask) const {
+    check_noise_args(boxcar_width, kill_mask);
+    const auto ndms = get_dmt_ndms();
+    std::vector<float> grid(ndms, 0.0F);
+    const auto w = static_cast<float>(boxcar_width);
+    if (!use_box_smearing) {
+        std::ranges::fill(
+            grid, static_cast<float>(count_active(kill_mask, 0, m_nchans)) * w);
+        return grid;
+    }
+    // Bottom-up double DP across the FDMT tree: O(sum ncoords) instead of
+    // O(ndms * nchans), matching variance_from_smearing_row() to float32.
+    const auto cur = variance_dp(w, kill_mask, 0, m_nchans, m_niters);
+    for (SizeType i = 0; i < ndms; ++i) {
+        grid[i] = static_cast<float>(cur[i]);
+    }
+    return grid;
+}
+
+std::vector<float> FDMTPlan::Impl::get_subband_variance_grid(
+    SizeType level,
+    SizeType subband,
+    SizeType boxcar_width,
+    bool use_box_smearing,
+    std::span<const uint8_t> kill_mask) const {
+    check_noise_args(boxcar_width, kill_mask);
+    if (level > m_niters) {
+        throw std::out_of_range(fmt::format(
+            "FDMTPlan: level {} out of range [0, {}]", level, m_niters));
+    }
+    const auto& grids = m_container.grids[level];
+    if (subband >= grids.size()) {
+        throw std::out_of_range(
+            fmt::format("FDMTPlan: subband {} out of range [0, {}) at "
+                        "level {}",
+                        subband, grids.size(), level));
+    }
+    const auto& g = grids[subband];
+    const auto w  = static_cast<float>(boxcar_width);
+    std::vector<float> out(g.ndt, 0.0F);
+    if (!use_box_smearing) {
+        std::ranges::fill(out, static_cast<float>(count_active(
+                                   kill_mask, g.chan_begin, g.chan_end)) *
+                                   w);
+        return out;
+    }
+    // Bottom-up double DP through `level`, restricting level-0 active channels
+    // to [g.chan_begin, g.chan_end).
+    const auto cur = variance_dp(w, kill_mask, g.chan_begin, g.chan_end, level);
+    for (SizeType d = 0; d < g.ndt; ++d) {
+        out[d] = static_cast<float>(cur[g.coord_offset + d]);
+    }
+    return out;
 }
 
 namespace {

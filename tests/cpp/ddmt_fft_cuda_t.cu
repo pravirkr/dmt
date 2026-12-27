@@ -11,9 +11,8 @@
 
 #include "dmt/algorithms/ddmt_fft.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
 
 #include "ddmt_call_cases.cuh"
 #include "ddmt_fft_cases.hpp"

@@ -12,9 +12,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <thrust/device_vector.h>
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
 
 #include "cfdmt_boxcar_behaviour.hpp"
 #include "cfdmt_boxcar_cases.hpp"

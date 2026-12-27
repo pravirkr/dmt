@@ -20,9 +20,8 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/common/fft_config.hpp"
 
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fdmt_fft_tree.hpp"
-#include "dmt/fft.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/fft.hpp"
 
 #include "fdmt_fft_stepper_cases.hpp"
 #include "fft_estimate_cases.hpp"

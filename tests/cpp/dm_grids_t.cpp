@@ -16,7 +16,7 @@
 
 #include "dmt/common/plans.hpp"
 
-#include "dmt/ddmt_fft_common.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
 
 namespace dmt {
 

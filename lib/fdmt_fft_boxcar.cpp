@@ -13,14 +13,13 @@
 
 #include <fmt/format.h>
 
-#include "dmt/beam_state_internal.hpp"
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_drain.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fdmt_fft_tree.hpp"
+#include "lib/internal/beam_state_internal.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_drain.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
 
 namespace dmt::algorithms {
 

@@ -11,8 +11,8 @@
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
 
 #include "ddmt_call_cases.cuh"
 #include "ddmt_estimate_cases.hpp"

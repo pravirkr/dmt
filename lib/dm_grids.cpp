@@ -11,7 +11,7 @@
 
 #include <fmt/format.h>
 
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 namespace dmt::plans {
 

@@ -9,7 +9,7 @@ CPMFindPackage(
 function(dmt_add_benchmark target main_lib)
   add_executable(${target} ${ARGN})
   target_include_directories(
-    ${target} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
+    ${target} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}
                       ${CMAKE_CURRENT_SOURCE_DIR}
   )
   target_compile_definitions(${target} PRIVATE ${DMT_BACKEND_DEFINITIONS})

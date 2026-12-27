@@ -1,4 +1,4 @@
-#include "dmt/cfdmt_boxcar.hpp"
+#include "lib/internal/cfdmt_boxcar.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,13 +18,13 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_search.hpp"
-#include "dmt/logging.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_search.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::algorithms::detail {
 

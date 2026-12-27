@@ -1,5 +1,5 @@
-#include "fdmt_cuda_engine.cuh"
-#include "fdmt_direct.cuh"
+#include "lib/cuda/fdmt_cuda_engine.cuh"
+#include "lib/cuda/fdmt_direct.cuh"
 
 // CUDA FDMT engine: the direct levels and the direct top, with
 // their shared-memory opt-ins next to their launches.

@@ -17,25 +17,23 @@
 #include <omp.h>
 
 #if defined(__AVX2__)
-#include "dmt/x86_intrinsics.hpp"
+#include "lib/internal/x86_intrinsics.hpp"
 #endif
 
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/ddmt_fft_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/fourier_history.hpp"
-#include "dmt/logging.hpp"
-#include "dmt/nufft.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/simd_math.hpp"
-#include "dmt/time_major_transpose.hpp"
-
-#include "fdmt_fft_cpu_kernels.hpp"
-#include "packed_source_cpu.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_cpu_kernels.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/fourier_history.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/nufft.hpp"
+#include "lib/internal/planned_vector.hpp"
+#include "lib/internal/simd_math.hpp"
+#include "lib/internal/time_major_transpose.hpp"
 
 // DDMT-FFT on the CPU.
 //

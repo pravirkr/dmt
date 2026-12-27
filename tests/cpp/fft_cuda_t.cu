@@ -1,4 +1,4 @@
-#include "dmt/fft_cuda.cuh"
+#include "lib/cuda/fft_cuda.cuh"
 
 #include <vector>
 
@@ -7,7 +7,7 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "test_helpers.hpp"
 

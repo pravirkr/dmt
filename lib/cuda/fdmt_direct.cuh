@@ -3,9 +3,9 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_direct.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_direct.hpp"
 
 // Device side of the direct low levels (see fdmt_direct.hpp). Per chunk:
 // kernel_direct_prefix writes every channel's running sum over the input

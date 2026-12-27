@@ -11,7 +11,7 @@
 
 #include "dmt/algorithms/cfdmt.hpp"
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "bench_gpu_utils.cuh"
 #include "suite_cfdmt_common.hpp"

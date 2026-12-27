@@ -1,4 +1,4 @@
-#include "dmt/fft_cuda.cuh"
+#include "lib/cuda/fft_cuda.cuh"
 
 #include <algorithm>
 #include <limits>
@@ -12,9 +12,9 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/logging.hpp"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::utils {
 

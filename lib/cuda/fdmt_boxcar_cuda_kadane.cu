@@ -9,16 +9,15 @@
 
 #include <fmt/format.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/kadane_cuda.cuh"
-#include "dmt/kadane_monoid.hpp"
-#include "dmt/kadane_plan.hpp"
-#include "dmt/logging.hpp"
-
-#include "fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/kadane_cuda.cuh"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/kadane_monoid.hpp"
+#include "lib/internal/kadane_plan.hpp"
+#include "lib/internal/logging.hpp"
 
 // GPU FDMTBoxcar engine: shared-memory-lean tropical Kadane monoid gate
 // (`BoxcarScreenMode::kKadane`) with lazy carry & prefix-ring bootstrap,

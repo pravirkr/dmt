@@ -17,15 +17,14 @@
 #include <fmt/format.h>
 #include <thrust/device_vector.h>
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_runs.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-
-#include "fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_runs.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
 
 // GPU FDMTBoxcar engine: lifecycle, memory accounting, per-block noise ring,
 // kKeepBrightest radix selection, streaming entrypoints, flush, candidate

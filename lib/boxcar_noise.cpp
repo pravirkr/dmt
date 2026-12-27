@@ -1,4 +1,4 @@
-#include "dmt/boxcar_noise.hpp"
+#include "lib/internal/boxcar_noise.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_tree.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_tree.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 namespace dmt::algorithms::detail {
 

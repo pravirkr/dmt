@@ -5,10 +5,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
 
 #include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"

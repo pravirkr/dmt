@@ -1,4 +1,4 @@
-#include "dmt/unpacker_cuda.cuh"
+#include "lib/cuda/unpacker_cuda.cuh"
 
 #include <array>
 #include <cmath>
@@ -18,8 +18,8 @@
 
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/unpacker.hpp"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/unpacker.hpp"
 
 #include "test_helpers.hpp"
 

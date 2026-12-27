@@ -33,7 +33,7 @@ include(Catch)
 
 # Test executables:
 # - dmt_tests: public API tests (compiles against include/ only, no lib/).
-# - dmt_internal_tests: internal/white-box unit tests (keeps lib/ on include path).
+# - dmt_internal_tests: internal/white-box unit tests (include "lib/..." headers).
 # - dmt_alloc_tests: replaces global operator new (include/ only, no lib/).
 set(TARGET_TESTS ${PROJECT_NAME}_tests)
 set(TARGET_INTERNAL_TESTS ${PROJECT_NAME}_internal_tests)
@@ -89,7 +89,7 @@ set(
 )
 
 # Any new test file added to tests/cpp/ defaults to the public-API target
-# (no lib/ include path), enforcing the public header boundary by default.
+# (cannot include "lib/..." headers), enforcing the public header boundary by default.
 file(GLOB PUBLIC_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 list(REMOVE_ITEM PUBLIC_TEST_SOURCES ${ALLOC_TEST_SOURCE} ${INTERNAL_TEST_SOURCES_CPU})
 
@@ -104,11 +104,11 @@ if(DMT_GPU_BACKEND)
   list(APPEND INTERNAL_TEST_SOURCES ${INTERNAL_TEST_SOURCES_GPU})
 endif()
 
-# Common settings of a test executable; include_lib adds lib/ to its include path.
+# Common settings of a test executable; include_lib allows "lib/..." includes.
 function(dmt_configure_test_target target_name include_lib)
   if(include_lib)
     target_include_directories(
-      ${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
+      ${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}
                              ${CMAKE_CURRENT_SOURCE_DIR}
     )
   else()

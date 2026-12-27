@@ -9,7 +9,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
 
 #include "test_helpers.hpp"
 #include "test_random.hpp"

@@ -12,9 +12,9 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "cfdmt_behaviour.hpp"
 

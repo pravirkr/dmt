@@ -12,15 +12,15 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/baseband_decode.cuh"
-#include "dmt/baseband_engine_gpu.cuh"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/baseband_decode.cuh"
+#include "lib/cuda/baseband_engine_gpu.cuh"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 

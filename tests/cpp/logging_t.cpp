@@ -7,7 +7,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/logging.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt {
 

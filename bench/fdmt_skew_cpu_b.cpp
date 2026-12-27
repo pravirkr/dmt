@@ -1,7 +1,7 @@
-// Throughput of the skewed-window CPU engine (lib/dmt/fdmt_skew.hpp) against
-// the tree engine at the reference point of the preset (DMT_BENCH_CONFIG),
-// float and packed 8-bit input, steady-state streaming (one warm-up block,
-// then one block per iteration).
+// Throughput of the skewed-window CPU engine (lib/internal/fdmt_skew.hpp)
+// against the tree engine at the reference point of the preset
+// (DMT_BENCH_CONFIG), float and packed 8-bit input, steady-state streaming (one
+// warm-up block, then one block per iteration).
 
 #include <cstdint>
 #include <cstdlib>
@@ -13,7 +13,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/fdmt_skew.hpp"
+#include "lib/internal/fdmt_skew.hpp"
 
 #include "suite/suite_common.hpp"
 

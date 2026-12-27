@@ -1,4 +1,4 @@
-#include "dmt/kadane_plan.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,8 +11,8 @@
 
 #include <fmt/format.h>
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/kadane_monoid.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/kadane_monoid.hpp"
 
 namespace dmt::kadane {
 

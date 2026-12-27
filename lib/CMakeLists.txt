@@ -20,7 +20,7 @@ target_link_libraries(${DMT_COMPILE_OPTIONS} INTERFACE fmt::fmt-header-only)
 # Collect source files: backend-neutral facades and plans in lib/, one
 # directory per backend (lib/cpu always; lib/cuda for the GPU toolchain).
 # lib/cuda/ holds GPU device sources (CUDA dialect): nvcc for CUDA, hip-clang
-# for HIP (dmt/gpu_compat.cuh maps runtime/FFT names onto HIP).
+# for HIP (lib/cuda/gpu_compat.cuh maps runtime/FFT names onto HIP).
 file(
   GLOB
   DMT_LIBRARY_CXX_SOURCES
@@ -75,13 +75,14 @@ configure_file(
   @ONLY
 )
 
-# Set include directories
+# Set include directories. Private headers are included from the repository root:
+# "lib/internal/..." and "lib/cuda/...".
 target_include_directories(
   ${DMT_LIBRARY_NAME}
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/>
          $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated/include/>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+  PRIVATE ${PROJECT_SOURCE_DIR}
 )
 
 # Header-only internal deps (not part of the installed export set, so even a

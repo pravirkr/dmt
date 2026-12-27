@@ -14,8 +14,8 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/ddmt_fft_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "ddmt_call_cases.hpp"
 

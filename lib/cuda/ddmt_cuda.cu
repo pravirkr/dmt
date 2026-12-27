@@ -19,17 +19,17 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/ddmt_history.hpp"
-#include "dmt/ddmt_kernel.cuh"
-#include "dmt/engines.hpp"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-#include "dmt/logging.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/sdmt_kernel.cuh"
+#include "lib/cuda/ddmt_kernel.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/cuda/sdmt_kernel.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/ddmt_history.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/planned_vector.hpp"
 
 namespace dmt::algorithms {
 
@@ -627,7 +627,7 @@ private:
     int m_tiled_ch{0};
     DevBuf<int16_t> m_offs_d; // [tile][active][TDM]
     DevBuf<int> m_base_d;     // [tile][active]
-    // SDMT programs (sdmt_gpu_plan.hpp).
+    // SDMT programs (sdmt_kernel.cuh).
     int m_sdmt_cfg{0};
     int m_sdmt_max_nodes{0};
     SizeType m_sdmt_smem{0};

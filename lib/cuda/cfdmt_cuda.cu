@@ -17,17 +17,16 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/cfdmt_fused_gpu.cuh"
-#include "dmt/engines.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-#include "dmt/unpacker_cuda.cuh"
+#include "lib/cuda/cfdmt_fused_gpu.cuh"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/cuda/unpacker_cuda.cuh"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
 
 // GPU engine: the CPU engine's pipeline (lib/cpu/cfdmt_cpu.cpp) as kernels.
 // Per block:
@@ -213,7 +212,7 @@ __device__ __forceinline__ Window channel_window(
 
 /// chirp[c, b] = taper[b] * exp(i 2 pi frac(base[c, b] + k inc[c, b] +
 /// (b - mbin / 2) ramp[k, c])): the trial's exact fixed-point phases
-/// (lib/dmt/cfdmt_common.hpp). 2D grid (b tiles, channels) avoids 64-bit
+/// (lib/internal/cfdmt_common.hpp). 2D grid (b tiles, channels) avoids 64-bit
 /// divisions and loads ramp_k[c] uniformly per channel.
 __global__ void chirp_kernel(const uint64_t* __restrict__ base,
                              const uint64_t* __restrict__ inc,

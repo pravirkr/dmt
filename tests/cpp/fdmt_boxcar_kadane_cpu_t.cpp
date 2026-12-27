@@ -17,8 +17,8 @@
 #include "dmt/common/candidate.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/fdmt_int_tree.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
 
 #include "fdmt_boxcar_reference.hpp"
 #include "test_helpers.hpp"

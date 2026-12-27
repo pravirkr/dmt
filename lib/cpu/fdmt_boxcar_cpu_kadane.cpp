@@ -7,10 +7,9 @@
 
 #include <omp.h>
 
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/fdmt_variance.hpp"
-
-#include "fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 // CPU FDMTBoxcar engine: batched multi-row SIMD Kadane bound gate (kKadane),
 // branchless row staging, and lazy exact prefix + score_tile().

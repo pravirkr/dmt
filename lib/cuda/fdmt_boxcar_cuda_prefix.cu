@@ -9,14 +9,13 @@
 
 #include <fmt/format.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_runs.hpp"
-#include "dmt/fdmt_variance.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/logging.hpp"
-
-#include "fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_runs.hpp"
+#include "lib/internal/fdmt_variance.hpp"
+#include "lib/internal/logging.hpp"
 
 // GPU FDMTBoxcar engine: prefix-sum & sparse-table screen (`kPrefix`),
 // unscreened (`kNone`), and wide-boxcar / small-SMEM `kGlobalRing` scorers.

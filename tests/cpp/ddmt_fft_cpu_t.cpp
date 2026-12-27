@@ -16,9 +16,9 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/nufft.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/nufft.hpp"
 
 #include "ddmt_fft_cases.hpp"
 #include "ddmt_fft_estimate_cases.hpp"

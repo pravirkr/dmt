@@ -15,8 +15,8 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 

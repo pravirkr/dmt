@@ -1,4 +1,4 @@
-#include "dmt/unpacker_cuda.cuh"
+#include "lib/cuda/unpacker_cuda.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -9,9 +9,9 @@
 
 #include <fmt/format.h>
 
-#include "dmt/baseband_decode.cuh"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/fourier_gpu.cuh"
+#include "lib/cuda/baseband_decode.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/internal/baseband_layout.hpp"
 
 namespace dmt::utils {
 

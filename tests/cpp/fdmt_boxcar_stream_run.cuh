@@ -1,7 +1,7 @@
 #pragma once
 
 // Boxcar searches on device input and a caller's stream. Include
-// dmt/gpu_compat.cuh first: it defines the runtime names under HIP.
+// lib/cuda/gpu_compat.cuh first: it defines the runtime names under HIP.
 
 #include <vector>
 

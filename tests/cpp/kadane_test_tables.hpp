@@ -14,9 +14,9 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/fdmt_variance.hpp"
-#include "dmt/kadane_plan.hpp"
-#include "dmt/kadane_simd.hpp"
+#include "lib/internal/fdmt_variance.hpp"
+#include "lib/internal/kadane_plan.hpp"
+#include "lib/internal/kadane_simd.hpp"
 
 #include "test_helpers.hpp"
 

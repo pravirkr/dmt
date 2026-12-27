@@ -16,11 +16,11 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/ddmt_fft_common.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/facade_batch.hpp"
-#include "dmt/logging.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/facade_batch.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::algorithms {
 

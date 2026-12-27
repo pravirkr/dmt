@@ -21,12 +21,11 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/cfdmt_fused_gpu.cuh"
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/cfdmt_fused_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "cfdmt_behaviour.hpp"
 #include "cfdmt_estimate_cases.hpp"

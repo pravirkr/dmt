@@ -8,8 +8,8 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
 
 #include "bench_gpu_utils.cuh"
 

@@ -15,17 +15,16 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_chunk.hpp"
-#include "dmt/fdmt_search.hpp"
-#include "dmt/fdmt_tree.hpp"
-
-#include "fdmt_cpu_engine.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_search.hpp"
+#include "lib/internal/fdmt_tree.hpp"
 
 #if defined(__AVX__)
-#include "dmt/x86_intrinsics.hpp"
+#include "lib/internal/x86_intrinsics.hpp"
 #endif
 
 // CPU FDMT engine: execute(), the boxcar search input and the tree

@@ -16,11 +16,11 @@
 #include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/fdmt_history.hpp"
-#include "dmt/fdmt_skew.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/fdmt_history.hpp"
+#include "lib/internal/fdmt_skew.hpp"
 
 #include "boxcar_driver_hook.hpp"
 #include "fdmt_boxcar_overflow_reference.hpp"
@@ -28,7 +28,7 @@
 #include "test_helpers.hpp"
 #include "test_random.hpp"
 
-// Skewed-window streaming FDMT path (lib/dmt/fdmt_skew.hpp): on the
+// Skewed-window streaming FDMT path (lib/internal/fdmt_skew.hpp): on the
 // benchmark presets' geometry it must reproduce the streaming tree engine
 // bit for bit across consecutive blocks, for float input holding integers
 // and for packed 8-bit input, at any chunk length and switch level.

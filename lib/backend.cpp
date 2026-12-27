@@ -12,7 +12,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/engines.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt {
 

@@ -18,7 +18,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/fdmt_history.hpp"
+#include "lib/internal/fdmt_history.hpp"
 
 #include "test_helpers.hpp"
 #include "test_random.hpp"

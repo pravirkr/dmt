@@ -12,9 +12,8 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/fdmt_history.hpp"
-
-#include "fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_history.hpp"
 
 // CPU FDMT engine: the stepper and the stream history.
 

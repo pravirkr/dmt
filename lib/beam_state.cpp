@@ -16,7 +16,7 @@
 
 #include <fmt/format.h>
 
-#include "dmt/beam_state_internal.hpp"
+#include "lib/internal/beam_state_internal.hpp"
 
 namespace dmt {
 

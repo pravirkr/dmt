@@ -21,9 +21,9 @@
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/sdmt.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"

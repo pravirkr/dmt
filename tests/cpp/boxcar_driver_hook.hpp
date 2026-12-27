@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/fdmt_search.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/fdmt_search.hpp"
 
 namespace dmt::test {
 

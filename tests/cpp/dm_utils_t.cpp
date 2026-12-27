@@ -1,4 +1,4 @@
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 #include <algorithm>
 #include <cmath>

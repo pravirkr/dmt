@@ -11,12 +11,12 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_decode.hpp"
-#include "dmt/baseband_filterbank_common.hpp"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/planned_vector.hpp"
+#include "lib/internal/baseband_decode.hpp"
+#include "lib/internal/baseband_filterbank_common.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/planned_vector.hpp"
 
 namespace dmt::algorithms {
 

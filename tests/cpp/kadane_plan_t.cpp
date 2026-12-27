@@ -1,4 +1,4 @@
-#include "dmt/kadane_plan.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,7 +21,7 @@
 #include "dmt/common/candidate.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/boxcar.hpp"
+#include "lib/internal/boxcar.hpp"
 
 #include "kadane_test_tables.hpp"
 

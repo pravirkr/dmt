@@ -16,10 +16,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_search.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_search.hpp"
 
 #include "boxcar_driver_hook.hpp"
 #include "fdmt_boxcar_reference.hpp"

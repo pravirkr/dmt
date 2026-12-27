@@ -19,14 +19,13 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/beam_state_internal.hpp"
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fdmt_fft_tree.hpp"
-#include "dmt/logging.hpp"
-#include "dmt/modes.hpp"
+#include "lib/internal/beam_state_internal.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/modes.hpp"
 
 namespace dmt::algorithms {
 

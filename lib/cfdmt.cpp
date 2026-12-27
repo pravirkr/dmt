@@ -18,9 +18,9 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 

@@ -8,7 +8,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
 
 namespace dmt {
 using algorithms::FDMT;

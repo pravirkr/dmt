@@ -10,7 +10,7 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
 
 namespace dmt::ddmt_call {
 

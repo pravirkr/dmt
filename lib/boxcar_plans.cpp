@@ -11,11 +11,11 @@
 
 #include <fmt/format.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 namespace dmt::plans {
 

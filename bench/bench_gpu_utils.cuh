@@ -17,7 +17,7 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 // Shared by the GPU benchmarks (dmt_bench and dmt_bench_suite), built for
 // CUDA or HIP.

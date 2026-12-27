@@ -1,4 +1,4 @@
-#include "dmt/nufft.hpp"
+#include "lib/internal/nufft.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,14 +15,14 @@
 #include <fmt/format.h>
 
 #if defined(__AVX2__)
-#include "dmt/x86_intrinsics.hpp"
+#include "lib/internal/x86_intrinsics.hpp"
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/simd_math.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/simd_math.hpp"
 
 namespace dmt::nufft {
 

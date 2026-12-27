@@ -14,8 +14,8 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/engines.hpp"
 
 #include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"

@@ -6,10 +6,11 @@
 #include <bit>
 #include <cstdint>
 
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/modes.hpp"
-#include "dmt/plans_cuda.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/plans_cuda.cuh"
+#include "lib/internal/fdmt_fused_tile.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/modes.hpp"
 
 namespace dmt::algorithms::detail::fdmt_cuda {
 

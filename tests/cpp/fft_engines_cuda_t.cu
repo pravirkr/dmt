@@ -19,8 +19,8 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/engines.hpp"
 
 #include "fdmt_fft_stepper_cases.hpp"
 #include "fft_estimate_cases.hpp"

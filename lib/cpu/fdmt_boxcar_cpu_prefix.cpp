@@ -8,9 +8,8 @@
 
 #include <omp.h>
 
-#include "dmt/fdmt_variance.hpp"
-
-#include "fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 // CPU FDMTBoxcar engine: prefix-sum sparse width screen (kPrefix, kNone) and
 // the exact per-tile multi-width scorer (score_tile, shared with kKadane).

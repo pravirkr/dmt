@@ -16,17 +16,16 @@
 #include <fmt/format.h>
 #include <thrust/device_vector.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_runs.hpp"
-#include "dmt/device_macros.hpp"
-#include "dmt/fdmt_variance.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-#include "dmt/kadane_cuda.cuh"
-#include "dmt/kadane_monoid.hpp"
-#include "dmt/kadane_plan.hpp"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/cuda/kadane_cuda.cuh"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_runs.hpp"
+#include "lib/internal/device_macros.hpp"
+#include "lib/internal/fdmt_variance.hpp"
+#include "lib/internal/kadane_monoid.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 namespace dmt::algorithms::detail::fdmt_boxcar_cuda {
 

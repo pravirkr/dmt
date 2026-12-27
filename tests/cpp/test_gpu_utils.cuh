@@ -1,7 +1,7 @@
 #pragma once
 
 // Device-memory helpers of the GPU tests. Include a GPU portability header
-// first: test_gpu_compat.cuh (public-API tests) or dmt/gpu_compat.cuh
+// first: test_gpu_compat.cuh (public-API tests) or lib/cuda/gpu_compat.cuh
 // (internal tests). Both define the same macros under HIP, so this header
 // includes neither.
 

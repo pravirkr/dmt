@@ -17,11 +17,10 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/logging.hpp"
-#include "dmt/modes.hpp"
-
-#include "fdmt_plan_impl.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_plan_impl.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/modes.hpp"
 
 // FDMTPlan: the subband tree, its DM grids and merge plan.
 

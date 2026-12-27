@@ -11,16 +11,16 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/fdmt_chunk.hpp"
-#include "dmt/fdmt_fused_tile.hpp"
-#include "dmt/fdmt_history.hpp"
-#include "dmt/modes.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_fused_tile.hpp"
+#include "lib/internal/fdmt_history.hpp"
+#include "lib/internal/modes.hpp"
 
-#include "cpu/fdmt_cpu_engine.hpp"
 #include "test_random.hpp"
 
-// The CUDA backend's fused-level tile (lib/dmt/fdmt_fused_tile.hpp), run
+// The CUDA backend's fused-level tile (lib/internal/fdmt_fused_tile.hpp), run
 // sequentially on the host -- one "thread", barriers as no-ops -- over every
 // (group, tile) of a block, against FDMT's original level-by-level path.
 // This checks the tile geometry (halos, boundaries, history ownership)

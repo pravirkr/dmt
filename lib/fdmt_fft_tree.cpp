@@ -1,5 +1,3 @@
-#include "dmt/fdmt_fft_tree.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -17,11 +15,11 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/modes.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/modes.hpp"
 
 namespace dmt::algorithms::fdmt_fft {
 

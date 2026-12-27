@@ -5,9 +5,9 @@
 
 #include "dmt/common/backend.hpp"
 
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/engines.hpp"
 
 namespace dmt {
 

@@ -13,10 +13,9 @@
 
 #include <omp.h>
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-
-#include "fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/fdmt_boxcar_cpu_engine.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
 
 // CPU FDMTBoxcar engine: construction, memory accounting, per-block kill-mask
 // ring, streaming entrypoints, and consume() dispatch.

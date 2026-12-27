@@ -16,16 +16,15 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_chunk.hpp"
-#include "dmt/fdmt_history.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/fdmt_skew.hpp"
-#include "dmt/modes.hpp"
-
-#include "fdmt_cpu_engine.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_history.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/fdmt_skew.hpp"
+#include "lib/internal/modes.hpp"
 
 // CPU FDMT engine: construction, path and memory planning.
 
