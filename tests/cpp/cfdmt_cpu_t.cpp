@@ -313,7 +313,7 @@ DMT_BACKEND_TEST("CohFDMT recovers an injected dispersed impulse",
                  check_impulse_recovery)
 
 DMT_BACKEND_TEST("CohFDMT fractional-delay ramp keeps sub-sample impulses",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_phase_ramp)
 
 DMT_BACKEND_TEST("CohFDMT execute_tail searches a zero-padded last block",
@@ -388,7 +388,7 @@ DMT_BACKEND_TEST("CohFDMT skewed input matches unskewed input",
                  })
 
 DMT_BACKEND_TEST("CohFDMT skewed input recovers a pulse at DM 500",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_skewed_high_dm)
 
 DMT_BACKEND_TEST("CohFDMT useful-fraction floor and memory budget",
@@ -712,7 +712,7 @@ DMT_BACKEND_TEST("CohFDMT notch removes a tone and keeps the noise model",
 
 DMT_BACKEND_TEST(
     "CohFDMT notch is the same under lower sideband and descending order",
-    "[cfdmt][mask]",
+    "[cfdmt][mask][long]",
     check_notch_sideband_and_order)
 
 DMT_BACKEND_TEST("CohFDMT block statistics count the raw samples",

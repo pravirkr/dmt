@@ -235,7 +235,7 @@ void check_minimum_equals_default(Exec exec) {
 } // namespace
 
 TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
-          "[boxcar][memory][cpu]") {
+          "[boxcar][memory][cpu][long]") {
     check_backend(Exec::cpu());
     SECTION("an instance built at the minimum stays within it") {
         const auto plan = grid_plan(256, 4096, 600, 1);
@@ -250,7 +250,7 @@ TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
 
 TEST_CASE("FDMTBoxcar candidates at estimate_minimum_memory match default "
           "budget (CPU)",
-          "[boxcar][memory][cpu]") {
+          "[boxcar][memory][cpu][long]") {
     check_minimum_equals_default(Exec::cpu());
 }
 

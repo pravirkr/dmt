@@ -119,7 +119,7 @@ TEST_CASE("FDMTBoxcar CPU searches boxes wider than 4096", "[boxcar][cpu]") {
 }
 
 TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
-          "[boxcar][cpu]") {
+          "[boxcar][cpu][long]") {
     // chan_dm 20: coherently dedispersed channels (plan level-0 boxes);
     // subband loss 0.3: subband DM grids (pruned tree-subband rows).
     for (const auto [chan_dm, sub_loss] :

@@ -145,7 +145,9 @@ dmt_configure_test_target(${TARGET_ALLOC_TESTS} FALSE)
 # backend (test names prefixed with it) and are labelled `gpu`, so
 # `ctest -LE gpu` runs the host tests only. Host tests that need a long run
 # to exercise their logic are tagged [slow] and labelled `slow` instead of
-# `cpu`; the CI test presets skip them. One label each:
+# `cpu`; the CI test presets skip them. Those tagged [long] take over 12 s
+# under gcov and add (almost) no line coverage: they are labelled `cpu-long`,
+# and only the coverage preset skips them. One label each:
 # catch_discover_tests does not pass a label list through. Every test runs
 # on one thread (OMP_NUM_THREADS=1): ctest runs tests in parallel, one per
 # core. The exception is the few host tests tagged [threads]: they run on two
@@ -166,7 +168,8 @@ if(DMT_GPU_BACKEND)
   string(TOLOWER "${DMT_GPU_BACKEND}:" _dmt_gpu_prefix)
 endif()
 foreach(target IN ITEMS ${TARGET_TESTS} ${TARGET_INTERNAL_TESTS})
-  dmt_discover(${target} "~[gpu]~[slow]~[threads]" "${_dmt_cpu_prefix}" cpu)
+  dmt_discover(${target} "~[gpu]~[slow]~[threads]~[long]" "${_dmt_cpu_prefix}" cpu)
+  dmt_discover(${target} "[long]~[gpu]~[threads]" "${_dmt_cpu_prefix}" cpu-long)
   dmt_discover(${target} "[slow]~[gpu]" "${_dmt_cpu_prefix}" slow)
   if(DMT_GPU_BACKEND)
     dmt_discover(${target} "[gpu]~[oom]" "${_dmt_gpu_prefix}" gpu)
@@ -176,13 +179,10 @@ endforeach()
 dmt_discover(${TARGET_ALLOC_TESTS} "~[gpu]" "${_dmt_cpu_prefix}" cpu)
 # The test presets set OMP_THREAD_LIMIT=1, which would keep these on one
 # thread. Before CMake 3.22 the override is ignored and they still pass there.
+set(_dmt_two_threads PROCESSORS 2 ENVIRONMENT_MODIFICATION "OMP_THREAD_LIMIT=set:2")
 dmt_discover(
-  ${TARGET_INTERNAL_TESTS}
-  "[threads]"
-  "${_dmt_cpu_prefix}"
-  cpu
-  PROCESSORS
-  2
-  ENVIRONMENT_MODIFICATION
-  "OMP_THREAD_LIMIT=set:2"
+  ${TARGET_INTERNAL_TESTS} "[threads]~[long]" "${_dmt_cpu_prefix}" cpu ${_dmt_two_threads}
+)
+dmt_discover(
+  ${TARGET_INTERNAL_TESTS} "[threads][long]" "${_dmt_cpu_prefix}" cpu-long ${_dmt_two_threads}
 )

@@ -213,7 +213,7 @@ TEST_CASE("FDMTFFT integer delays match FDMT with chan_dm",
     }
 }
 
-TEST_CASE("FDMTBoxcar searches a chan_dm plan", "[fdmt_chan_dm][cpu]") {
+TEST_CASE("FDMTBoxcar searches a chan_dm plan", "[fdmt_chan_dm][cpu][long]") {
     // A 4-sample burst at DM = chan_dm, coherently dedispersed about each
     // channel's centre (so it is sharp within every channel), in noise.
     const SizeType nchans = 128;

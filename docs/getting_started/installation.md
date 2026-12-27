@@ -199,7 +199,7 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-Tests run on one thread each, apart from a few CPU tests that use two; ctest runs them in parallel. The `ci`, `asan` and `coverage` test presets skip those labelled `slow`; a plain
+Tests run on one thread each, apart from a few CPU tests that use two; ctest runs them in parallel. The `ci`, `asan` and `coverage` test presets skip those labelled `slow`, and `coverage` also skips `cpu-long`; a plain
 `ctest` runs them too.
 
 (find-package)=

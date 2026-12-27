@@ -362,7 +362,7 @@ BoxcarConfig packed_cfg(SizeType nbits, float thresh) {
 } // namespace
 
 TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
-          "[fdmt_boxcar][packed][fusion][cpu][threads]") {
+          "[fdmt_boxcar][packed][fusion][cpu][threads][long]") {
     // Tree path (explicit chunk; two beams never take the skewed window):
     // delays up to 900 samples exceed the 512-sample fusion tile, and 2000
     // samples in chunks of 1024 leave a partial tile.

@@ -1007,7 +1007,7 @@ void check_zero_drain(const plans::FDMTPlan& plan,
 } // namespace
 
 TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
-          "[fdmt_cpu][cpu][skew][boxcar]") {
+          "[fdmt_cpu][cpu][skew][boxcar][long]") {
     for (const SizeType depth : {SizeType{1}, SizeType{3}, SizeType{5}}) {
         const auto plan = make_plan(kCryopafLband, 2048, 250.0F, depth);
         for (const bool packed : {false, true}) {
@@ -1019,7 +1019,7 @@ TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
 }
 
 TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
-          "[fdmt_cpu][cpu][skew][boxcar]") {
+          "[fdmt_cpu][cpu][skew][boxcar][long]") {
     constexpr SizeType kBlocks = 3;
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
         const auto plan  = make_plan(kCryopafLband, 4096, 250.0F, depth);
@@ -1040,7 +1040,7 @@ TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
 }
 
 TEST_CASE("FDMTBoxcar skewed path: drain() pads without an input block",
-          "[fdmt_cpu][cpu][skew][boxcar][drain]") {
+          "[fdmt_cpu][cpu][skew][boxcar][drain][long]") {
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
         const auto plan  = make_plan(kCryopafLband, 2048, 250.0F, depth);
         const auto masks = changing_masks(plan.get_nchans(), 4);
@@ -1079,7 +1079,7 @@ TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
 
 TEST_CASE("FDMTBoxcar skewed path: per-call masks on short blocks use the "
           "catch-all",
-          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+          "[fdmt_cpu][cpu][skew][boxcar][mask][long]") {
     // 128-sample blocks evict ring entries from the second call on; longer
     // blocks add no path and their reference is costly (DM 600 is what
     // makes this geometry take the skewed path).
@@ -1307,7 +1307,7 @@ TEST_CASE("FDMTBoxcar skewed path: a rejected or failed masked call leaves the "
 }
 
 TEST_CASE("FDMTBoxcar skewed path: per-call masks with the width screen",
-          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+          "[fdmt_cpu][cpu][skew][boxcar][mask][long]") {
     // Every width up to 24 turns the width screen on, and 4096-sample
     // chunks give each row call several scoring tiles. A lagged row then
     // has consecutive tiles that each mix the tables of several blocks;
