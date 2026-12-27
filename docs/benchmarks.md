@@ -31,10 +31,11 @@ differently.
 :::{dropdown} Measurement details
 :icon: info
 
-- **CPU placement.** One thread per core complex (`OMP_PROC_BIND=true
-  OMP_PLACES='{8}:8:8'`), so each thread has its own 32 MiB L3 slice. The node
-  is shared; the runner checks that those core complexes (and the GPU) are
-  idle before each run and records the check with the results.
+- **CPU placement.** One thread on each of eight core complexes of one socket
+  (`OMP_PROC_BIND=true` and, for example, `OMP_PLACES='{8}:8:8'`), so each
+  thread has its own 32 MiB L3 slice. The node is shared; the runner checks
+  that those core complexes (and the GPU) are idle before each run and records
+  the check with the results.
 - **FFTs.** CPU FFTs are planned with `FFTW_MEASURE` and saved wisdom, as a
   long-running pipeline would. `FDMT-FFT` and `DDMT-FFT` use fractional
   delays (`DDMT-FFT` with the NUFFT over the DM axis).
@@ -140,7 +141,7 @@ with many channels.
   grows faster than the number of trials. FDMT-FFT does too, except on
   `dsa_full`.
 - **DDMT** on the GPU is close to linear in the trial count (up to 1.3× more per
-  trial on `cryopaf_low`). On the CPU a trial costs 1.2–2.4× more at DM 5000
+  trial on `cryopaf_low`). On the CPU a trial costs 1.2–2.9× more at DM 5000
   than at DM 250.
 - **SDMT** shares partial sums within subbands, which helps most on dense
   grids. On the GPU it runs the DDMT kernel where the grid gets sparse
@@ -260,11 +261,11 @@ with many channels.
 ::::
 
 - **FDMT** runs its early tree levels in narrow integer lanes on 1–4-bit input:
-  1.2–1.4× faster than float32 on the CPU and 1.3–1.5× on the GPU. `dsa_full`
+  1.2–1.5× faster than float32 on the CPU and 1.3–1.5× on the GPU. `dsa_full`
   gains nothing on the CPU and up to 1.8× on the GPU. 16-bit input runs at about
   float32 speed.
 - **DDMT and SDMT** use bit-parallel and narrow integer kernels and gain most:
-  1-bit DDMT is 6–9× faster than float32 on the CPU and 6–12× on the GPU. On
+  1-bit DDMT is 6–9× faster than float32 on the CPU and 6–13× on the GPU. On
   1-bit input they are the fastest GPU engines on every preset except
   `dsa_full`.
 - **The Fourier-domain engines** transform floats whatever the input, so their
@@ -338,7 +339,7 @@ At L-band a DM range of a few tens of pc cm⁻³ needs a single coherent trial,
 and on the GPU the forward transform shared by all trials is the largest
 stage. Each extra coarse trial for a wider range adds its own inverse
 transforms and one fine FDMT. 2-bit and 4-bit input run at the speed of 8-bit
-on the GPU and about 15–20% slower on the CPU.
+on the GPU and about 25% slower on the CPU.
 
 ### High-DM baseband search (GBT 820 MHz)
 
@@ -363,7 +364,7 @@ from DM 500 up to 520, 505 or 502 with boxcars to 128 samples
 - **Eight CPU threads** keep up at 10.9 µs and coarser for DM ranges up to 5, and
   at 5.5 µs for a range of 2.
 - **`BasebandFilterbank`** makes a spectrogram of a 179 ms block in 1.4–3.9 ms
-  on the GPU and 31–41 ms on 8 CPU threads.
+  on the GPU and 28–41 ms on 8 CPU threads.
 
 The one-stage search was not run at 0.7 µs, and the CPU only down to 5.5 µs
 (one stage) and 2.7 µs (two stages).

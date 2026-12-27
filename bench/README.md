@@ -207,17 +207,17 @@ The docs reference these files directly. Brute-force DDMT takes most of a
   dmt version, and `plot_suite.py` warns when result files disagree.
 - CPU threads are pinned with `OMP_PROC_BIND=true` and `OMP_PLACES='{8}:8:8'`
   (`--places`; one thread on each of CCDs 1-8; `--places none` leaves them
-  unbound). Before each CPU run the runner measures the busy fraction of
-  every core complex those places touch, and before each GPU run the GPU's
-  utilisation and other compute processes; it refuses to start when either
-  is busy (`--ignore-gate` runs anyway). The JSON records the placement,
+  unbound). Any eight idle CCDs of one socket serve. Before each CPU run the
+  runner measures the busy fraction of every core complex those places touch,
+  and before each GPU run the GPU's utilisation and other compute processes;
+  it refuses to start when either is busy (`--ignore-gate` runs anyway). The JSON records the placement,
   the check, a SHA-256 of the benchmarked sources (`lib/`, `include/`,
   `bench/` without `bench/results/`), virtualisation and the load average
   before and after each run.
 - The FDMT is L3-bound. On CPUs whose L3 is split per core complex (AMD
   EPYC: 32 MiB per 8-core CCD), `OMP_PLACES=cores` packs 8 threads into one
   CCD: the `cryopaf_low` transform (32768 samples, DM 0–3000, 8 threads)
-  takes 743 ms on the eight cores of one CCD (`'{8}:8'`) against 311 ms with
+  takes 743 ms on the eight cores of one CCD (`'{8}:8'`) against 310 ms with
   one thread per CCD (`'{8}:8:8'`; studies `cpu_place_88` and `cpu_place_888`).
 - The runner starts the binaries under `setarch -R`. Google Benchmark
   re-executes itself to turn off ASLR, and the re-executed process inherits

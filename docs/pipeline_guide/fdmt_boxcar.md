@@ -611,19 +611,19 @@ The `FDMT` bars are the reference point of the main suite, which writes the
 DM-time plane.
 
 - **Full band.** The search saves the root merge, which on the GPU costs about as
-  much as scoring a dozen widths. It adds 4–20% to the float32 transform on the
-  GPU and 3–9% on the CPU, where the scorer is a separate pass over each chunk.
+  much as scoring a dozen widths. It adds 3–19% to the float32 transform on the
+  GPU and 1–8% on the CPU, where the scorer is a separate pass over each chunk.
 - **Subband depth 3** (64–163 MHz subbands) takes 1.6–2.9× the transform time on
-  the GPU and 1.7–2.0× on the CPU.
-- **Every integer width** up to 100 ms (`wtsp = 1.0`) costs 2–4% more on the GPU
-  and up to 19% more on the CPU.
+  the GPU and 1.7–2.1× on the CPU.
+- **Every integer width** up to 100 ms (`wtsp = 1.0`) costs 3–5% more on the GPU
+  and up to 18% more on the CPU.
 - **4-bit input** is as fast or faster, except on `cryopaf_low` on the CPU, which takes the
   [skewed-window path](#packed-integer-input).
 
 Stage-1 tile screening (`screen_mode="auto"`, default) cuts deep subband
 scoring sharply — on 4-bit wide-band depth-4 search (`gpu_boxcar_screen` and
 `cpu_boxcar_screen` studies in `bench/results/studies/`), it delivers a 2.5×
-GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.2× CPU at
+GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.1× CPU at
 threshold 4 with over $10^6$ detections per block), while
 `use_trapezoid=True` adds 3% at full band and 18% at depth 4 on the GPU.
 `working_bytes` in the results is the allocation plus the input block, not

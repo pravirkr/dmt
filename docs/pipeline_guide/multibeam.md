@@ -161,5 +161,5 @@ memory (128 beams).
   beams `PINNED_HOST` is 1.4–1.6× faster than one batch, whose larger history
   leaves room only for short chunks.
 - **CPU.** Eight threads search about 73 beams in real time over the full band
-  and 43 at subband depth 3, with `nbeams = 8`; that is 1.1–1.2× faster per beam
+  and 44 at subband depth 3, with `nbeams = 8`; that is 1.1–1.2× faster per beam
   than one beam at a time.

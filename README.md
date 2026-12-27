@@ -161,8 +161,8 @@ from DM 0 to 3000 pc cm⁻³ (5% max S/N loss) on a stream of 32 768-sample bloc
   <img alt="Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on 8 CPU threads and on the GPU" src="bench/results/plots/light/reference_rtf.png">
 </picture>
 
-On `meerkat_lband` (4096 channels) FDMT is the fastest engine: 68× real time
-on 8 CPU threads (23× faster than brute-force DDMT) and 417× on the GPU (7×
+On `meerkat_lband` (4096 channels) FDMT is the fastest engine: 69× real time
+on 8 CPU threads (23× faster than brute-force DDMT) and 410× on the GPU (7×
 faster than DDMT). With fewer channels the order changes. The
 [Benchmarks](https://dmt.readthedocs.io/en/latest/benchmarks.html) page has
 the other presets, input widths, the Parkes UWL search and CohFDMT;

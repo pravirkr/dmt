@@ -157,7 +157,7 @@ channels, `dt_max=2048`, valid mode; studies `cpu_fused` and `gpu_packed`):
 - **CPU.** The automatic depth of 8 is 1.7–2.1× faster than no fusion, and at or
   near the best fixed depth at every block length.
 - **GPU.** The automatic depth of 3 is the best for float and 1-bit input, the
-  two that were swept: 1.3× faster than no fusion on float, 1.1× on 1-bit.
+  two that were swept: 1.4× faster than no fusion on float, 1.1× on 1-bit.
 - **Packed input gains less from fusion**, because the integer tree has already
   made the early levels small. At depth 4 the tile shrinks to 160 samples, which
   slows every input down.
@@ -227,7 +227,7 @@ The big buffers are first-touched in parallel with huge pages requested.
 For the best throughput, run one engine per socket, or split the beams
 across sockets, and on AMD EPYC CPUs place one thread per CCD
 (`OMP_PLACES='{0}:8:8'`) so each thread gets its own 32 MiB L3 cache: the
-`cryopaf_low` reference-point FDMT (DM 0–3000, 8 threads) takes 311 ms with
+`cryopaf_low` reference-point FDMT (DM 0–3000, 8 threads) takes 310 ms with
 one thread per CCD against 743 ms on the eight cores of one CCD (studies
 `cpu_place_888` and `cpu_place_88`).
 
@@ -309,8 +309,9 @@ Speedup over float input, at the automatic fusion depth (studies `cpu_packed` an
 
 Packed input without the integer tree is at most 1.1× faster than float
 input: **the gain comes from the narrow tree state**. At 16 bits nearly
-every level stays float, so the per-channel unpack becomes a small net
-cost; pass 16-bit data as float if you already have it in that form.
+every level stays float, so the per-channel unpack becomes a net cost
+(about 15% on the GPU); pass 16-bit data as float if you already have it in
+that form.
 
 :::{dropdown} Streaming stores on the integer levels
 :icon: info
@@ -468,8 +469,8 @@ automatic 4096-sample chunk, with identical output.
 
 | constructor argument | default | applies to | effect |
 | :--- | :--- | :--- | :--- |
-| `int_tree` | `True` | packed input, CPU + CUDA | uint8/uint16 tree levels where exact; 1.1–1.3× over float for ≤ 8-bit input on CUDA, 1.3–1.8× on 8 CPU threads |
-| `fuse_levels` | automatic (`None` in Python, `kFDMTAutoFuse` in C++) | `execute()`, CPU + CUDA | first levels computed on-chip; 1.7–2.1× on 8 CPU threads, 1.1–1.3× on CUDA |
+| `int_tree` | `True` | packed input, CPU + CUDA | uint8/uint16 tree levels where exact; 1.0–1.2× over float for ≤ 8-bit input on CUDA, 1.3–1.9× on 8 CPU threads |
+| `fuse_levels` | automatic (`None` in Python, `kFDMTAutoFuse` in C++) | `execute()`, CPU + CUDA | first levels computed on-chip; 1.7–2.1× on 8 CPU threads, 1.1–1.4× on CUDA |
 | `chunk_nsamps` | automatic (`None` in Python, `0` in C++) | `execute()` in valid mode, CPU + CUDA | tree state of one chunk instead of one block; bounds memory at high DM |
 
 Pass `fuse_levels=0, int_tree=False` to get the level-by-level float path, for
