@@ -20,7 +20,7 @@ target_link_libraries(${DMT_COMPILE_OPTIONS} INTERFACE fmt::fmt-header-only)
 # Collect source files: backend-neutral facades and plans in lib/, one
 # directory per backend (lib/cpu always; lib/cuda for the GPU toolchain).
 # lib/cuda/ holds GPU device sources (CUDA dialect): nvcc for CUDA, hip-clang
-# for HIP (dmt/gpu_compat.cuh maps runtime/FFT names onto HIP).
+# for HIP (lib/cuda/gpu_compat.cuh maps runtime/FFT names onto HIP).
 file(
   GLOB
   DMT_LIBRARY_CXX_SOURCES
@@ -52,21 +52,10 @@ dmt_add_build_info(${DMT_LIBRARY_NAME})
 # The backend macros are private: they only select which engines the facades
 # can build. The installed headers are identical in every build; callers ask
 # dmt::available_backends() at run time. The tests reuse the same list.
+# DMT_GPU_BACKEND is CUDA, HIP or empty: DMT_ENABLE_CUDA or DMT_ENABLE_HIP.
 set(DMT_BACKEND_DEFINITIONS "")
-if(DMT_GPU_BACKEND STREQUAL "CUDA")
-  list(
-    APPEND
-    DMT_BACKEND_DEFINITIONS
-    DMT_ENABLE_CUDA
-    DMT_ENABLE_GPU
-  )
-elseif(DMT_GPU_BACKEND STREQUAL "HIP")
-  list(
-    APPEND
-    DMT_BACKEND_DEFINITIONS
-    DMT_ENABLE_HIP
-    DMT_ENABLE_GPU
-  )
+if(DMT_GPU_BACKEND)
+  set(DMT_BACKEND_DEFINITIONS DMT_ENABLE_${DMT_GPU_BACKEND} DMT_ENABLE_GPU)
 endif()
 set(DMT_BACKEND_DEFINITIONS
     ${DMT_BACKEND_DEFINITIONS}
@@ -86,13 +75,14 @@ configure_file(
   @ONLY
 )
 
-# Set include directories
+# Set include directories. Private headers are included from the repository root:
+# "lib/internal/..." and "lib/cuda/...".
 target_include_directories(
   ${DMT_LIBRARY_NAME}
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/>
          $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/generated/include/>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+  PRIVATE ${PROJECT_SOURCE_DIR}
 )
 
 # Header-only internal deps (not part of the installed export set, so even a

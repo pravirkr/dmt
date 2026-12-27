@@ -81,8 +81,9 @@ struct BoxcarConfig {
     float noise_sigma         = 1.0F;
     PeakFindingMode peak_mode = PeakFindingMode::kContiguousPeakPerWidth;
     SizeType max_candidates   = 131072;
-    /// Per plane/beam/DM/call; 0 disables (kDropNew). Under kKeepBrightest
-    /// the size of each row's store of brightest candidates (must be > 0).
+    /// Per plane/beam/DM/call; 0 disables (kDropNew). Under kKeepBrightest and
+    /// kKeepBrightestByWidth the size of each row's store of brightest
+    /// candidates, which must be in 1..1024 (so lower the default).
     SizeType max_cands_per_dm = 4096;
     /// Default true: a window reaching before the row's cold support
     /// (warmup_samples) sums an incomplete sweep, whose S/N the noise model
@@ -91,8 +92,7 @@ struct BoxcarConfig {
     SizeType input_nbits  = 32;   ///< 32: float32; otherwise packed 1/2/4/8/16.
     float input_mean      = 0.0F; ///< Common mean in input code units.
     /// Half-weight edge taper for widths >= 3, replacing the boxcar there.
-    /// Default false (boxcar-only); searching trapezoids alongside the
-    /// boxcars would come as a separate option.
+    /// Default false (boxcar only).
     bool use_trapezoid = false;
     /// Default kDropNew; see OverflowPolicy.
     OverflowPolicy overflow_policy = OverflowPolicy::kDropNew;

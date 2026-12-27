@@ -10,12 +10,11 @@ Python:
 |---|---|
 | `dmt::plans::generate_dm_grid(config, dm_min, dm_max)` | trial DMs by dmt's rule |
 | `dmt::plans::generate_levin_dm_grid(config, dm_min, dm_max)` | trial DMs by the Levin rule |
-| `dmt::plans::calculate_snr_loss(config, trials, dms)` | the S/N a grid loses at any DM |
+| `dmt::plans::calculate_snr_loss(config, trial_dms, dm_test)` | the S/N a grid loses at any DM |
 | `dmtlib.generate_dm_grid`, `dmtlib.generate_levin_dm_grid`, `dmtlib.calculate_snr_loss` | the same, from Python |
 
 All take frequencies in MHz and times (`tsamp`, `pulse_width`) in seconds,
-and return DMs in pc cm⁻³ (float64). Both C++ and Python take
-`(trial_dms, dm_test, ...)` on `calculate_snr_loss`.
+and return DMs in pc cm⁻³ (float64).
 
 ## Two rules
 
@@ -79,14 +78,9 @@ are the true arrival times.
 
 Don't switch box smearing off instead: on simulated UWL bursts at
 `chan_dm` 413 that keeps less S/N than the default at every DM and width
-tried. Recovered S/N as a fraction of the ideal `sqrt(nchans * width)`, at
-DM 413:
-
-| Pulse width | `use_box_smearing=False` | default | `chan_dm` plan |
-|---:|---:|---:|---:|
-| 1 sample | 0.37 | 0.52 | 0.58 |
-| 4 samples | 0.64 | 0.80 | 0.89 |
-| 16 samples | 0.83 | 0.94 | 0.97 |
+tried. For a one-sample pulse at DM 413 the `chan_dm` plan keeps 0.58 of the
+ideal S/N, `sqrt(nchans * width)`, against 0.52 by default. The gap closes at
+wide pulses.
 
 The gain is largest near `chan_dm` and on wide bands. Far from it, or on
 narrower bands, the `chan_dm` plan can keep slightly less than the default
@@ -159,6 +153,9 @@ cfg.pulse_width = 64e-6;   // s
 cfg.chan_dm     = 413.0;   // coherently dedispersed at DM 413
 cfg.max_snr_loss = 0.05;
 const auto dms  = dmt::plans::generate_dm_grid(cfg, 0.0, 2000.0);
+const std::vector<float> grid(dms.begin(), dms.end());  // plans take float DMs
+const dmt::plans::FDMTPlan plan(704.0F, 4032.0F, 6656, 65536, 64e-6F, grid,
+                                "valid", /*subband_depth=*/0, cfg.chan_dm);
 cfg.chan_dm     = 0.0;     // the Levin rule does not take chan_dm
 cfg.piecewise   = true;    // piecewise uniform, for DDMTFFT
 const auto pw   = dmt::plans::generate_levin_dm_grid(cfg, 0.0, 2000.0);

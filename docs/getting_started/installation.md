@@ -15,7 +15,8 @@ Compilers and dependencies:
 
 - A C++20 compiler: GCC 11+ (the system compiler of Ubuntu 22.04, Debian 12
   and RHEL 9) or Clang 17+.
-- CMake 3.18+ (3.21+ for the presets and HIP) and Ninja or Make.
+- CMake 3.18+ (3.21+ for the presets and HIP, 3.25.2+ for CUDA) and Ninja or
+  Make.
 - Python 3.12 or newer.
 - System libraries:
   - `libfftw3-dev` (FFTW 3.3+)
@@ -128,6 +129,8 @@ CMAKE_ARGS="-DDMT_ENABLE_NATIVE_ARCH=OFF -DDMT_CPU_ARCH=x86-64-v3 \
 `x86-64-v4` only where every node has AVX-512. List the compute capability
 of each GPU model the jobs will use (`80` A100, `89` L40S/RTX Ada, `90`
 H100). The `portable` CMake preset sets the same options for C++ builds.
+`DMT_ENABLE_NATIVE_ARCH=OFF` without `DMT_CPU_ARCH` builds for the baseline CPU
+(SSE2 on x86-64), without the AVX2 and AVX-512 paths.
 
 To check the install:
 
@@ -196,10 +199,8 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-Every test runs on one thread; ctest runs them in parallel. Tests use small
-examples. A test that needs a long run to exercise its logic gets the label
-`slow`: the `ci`, `asan` and `coverage` test presets skip it, and a plain
-`ctest` or `ctest --preset release` runs it too.
+Tests run on one thread each, apart from a few CPU tests that use two; ctest runs them in parallel. The `ci`, `asan` and `coverage` test presets skip those labelled `slow`, and `coverage` also skips `cpu-long`; a plain
+`ctest` runs them too.
 
 (find-package)=
 ### Using `find_package(dmt)`
@@ -254,8 +255,8 @@ With CPM: `CPMAddPackage("gh:pravirkr/dmt#main")`. With a vendored copy:
 | :--- | :--- | :--- |
 | `DMT_BUILD_PYTHON` | `ON` under `pip install` (scikit-build-core), else `OFF` | Build Python bindings via pybind11 (the presets that need them set it) |
 | `DMT_BUILD_TESTING` | `ON` (top level), `OFF` (subproject) | Build the Catch2 C++ unit tests |
-| `DMT_BUILD_BENCHMARKS` | `OFF` | Build the Google Benchmark suites (`dmt_bench`) |
-| `DMT_BUILD_DOCS` | `OFF` | Configure Doxygen and Sphinx documentation targets |
+| `DMT_BUILD_BENCHMARKS` | `OFF` | Build the benchmark programs (see `bench/README.md`) |
+| `DMT_BUILD_DOCS` | `OFF` | Add the `docs` target, which builds this site (needs Sphinx and Doxygen) |
 | `DMT_GPU` | `AUTO` | GPU backend: `AUTO` (CUDA if nvcc is found, else HIP if ROCm is found), `CUDA`, `HIP` (require one), `OFF`. One per build |
 | `DMT_GPU_CHECK_DEVICE` | `ON` | With `DMT_GPU=CUDA`/`HIP`, require a visible GPU at configure time (`OFF` for build-only machines) |
 | `DMT_CUDA_ARCHITECTURES` | `native` | CUDA architectures, e.g. `80` or `86;90` (passed to `CMAKE_CUDA_ARCHITECTURES`) |
@@ -266,14 +267,3 @@ With CPM: `CPMAddPackage("gh:pravirkr/dmt#main")`. With a vendored copy:
 | `DMT_USE_SYSTEM_DEPS` | `OFF` | Prefer compatible system packages over the pinned bundled dependencies (fmt) |
 | `DMT_ENABLE_COVERAGE` | `OFF` | Coverage instrumentation |
 | `BUILD_SHARED_LIBS` | `OFF` | Build shared library (`ON`) or static library (`OFF`) |
-
-```{warning}
-`DMT_ENABLE_NATIVE_ARCH` is `ON` by default, so Release builds use
-`-march=native`. For binaries that must run on other CPUs (containers, shared
-cluster installs, a login node that differs from the compute nodes), set
-`DMT_CPU_ARCH` instead, or use the `portable` preset. The SIMD kernels are
-chosen at compile time, so `DMT_ENABLE_NATIVE_ARCH=OFF` without `DMT_CPU_ARCH`
-builds for the baseline CPU (SSE2 on x86-64) and leaves out the AVX2 and
-AVX-512 paths. On build-only machines without a GPU, also set
-`DMT_GPU_CHECK_DEVICE=OFF` when you require `DMT_GPU=CUDA` or `HIP`.
-```

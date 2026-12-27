@@ -9,16 +9,15 @@
 
 #include <fmt/format.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/kadane_cuda.cuh"
-#include "dmt/kadane_monoid.hpp"
-#include "dmt/kadane_plan.hpp"
-#include "dmt/logging.hpp"
-
-#include "fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/fdmt_boxcar_cuda_engine.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/kadane_cuda.cuh"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/kadane_monoid.hpp"
+#include "lib/internal/kadane_plan.hpp"
+#include "lib/internal/logging.hpp"
 
 // GPU FDMTBoxcar engine: shared-memory-lean tropical Kadane monoid gate
 // (`BoxcarScreenMode::kKadane`) with lazy carry & prefix-ring bootstrap,
@@ -44,9 +43,7 @@ struct alignas(16) KadaneBlockShared {
                                     float>;
     SegT warp_segs[kadane::kMaxGateBuckets][kBlockThreads / kWarp];
     LagV row_cuts[kadane::kMaxGateBuckets];
-    // Edge-lag windows of the leader thread: one per block in shared memory
-    // (per-thread arrays were zero-filled in local memory by every thread of
-    // every block, ~0.5 KB each, costing more than the whole gate).
+    // Edge-lag windows of the leader thread: one per block, not one per thread.
     kadane::LagWindow<LagV> lag[kadane::kMaxGateBuckets];
     BoxcarShared<T, kBlockThreads> boxcar;
 };
@@ -332,7 +329,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                     kadane::warp_totals_kadane_reduce<SegT, kBlockWarps>(
                         kshared.warp_segs[k], lane);
                 if (lane == kLeaderTid) {
-                    const uint32_t lag_len = gate.max_edge_lag[k];
+                    const uint32_t lag_len = gate.buckets[k].max_edge_lag;
                     if constexpr (kUseIntGate) {
                         const int32_t c_in =
                             has_cold_start ? int32_t{0} : c_state_i32[k];
@@ -357,10 +354,9 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
                         const float c_in =
                             has_cold_start ? 0.0F : c_state_f32[k];
                         const auto app = kadane::kadane_apply(c_in, total_seg);
-                        const bool c_finite =
-                            kadane::is_finite_monoid_f32(app.c_out);
+                        const bool c_finite = utils::is_finite_bits(app.c_out);
                         const bool m_finite =
-                            kadane::is_finite_monoid_f32(app.tile_max);
+                            utils::is_finite_bits(app.tile_max);
                         c_state_f32[k] = c_finite ? app.c_out : 0.0F;
                         float eff_m    = m_finite ? app.tile_max : 0.0F;
                         if (lag_len > 0U) {
@@ -522,22 +518,6 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
 
 } // namespace
 
-void FDMTBoxcarCudaEngine::populate_row_int_m1(std::span<const double> means) {
-    if (!m_row_int_m1_d.empty()) {
-        return;
-    }
-    const SizeType n_rows = m_rows.size();
-    const uint32_t w0     = m_planes.front().widths[0];
-    const uint32_t we0 = m_config.use_trapezoid ? trapezoid_edge_width(w0) : 0U;
-    const double g0    = we0 == 0U ? static_cast<double>(w0)
-                                   : static_cast<double>(2U * (w0 - we0));
-    std::vector<double> row_m1(n_rows, 0.0);
-    for (SizeType r = 0; r < n_rows; ++r) {
-        row_m1[r] = means[r * m_filters] / g0;
-    }
-    m_row_int_m1_d = row_m1;
-}
-
 template <typename T,
           typename SegT,
           int kBlockThreads,
@@ -564,7 +544,7 @@ void FDMTBoxcarCudaEngine::configure_shared_kadane_block(SizeType limit) {
         "FDMTBoxcar (kKadane)");
     configure_kadane_variants<T, SegT, kBlockThreads, kUseIntGate, false, T>();
     configure_kadane_variants<T, SegT, kBlockThreads, kUseIntGate, true, T>();
-    if constexpr (std::is_integral_v<T>) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
         configure_kadane_variants<T, SegT, kBlockThreads, kUseIntGate, false,
                                   uint32_t>();
         configure_kadane_variants<T, SegT, kBlockThreads, kUseIntGate, true,
@@ -575,47 +555,11 @@ void FDMTBoxcarCudaEngine::configure_shared_kadane_block(SizeType limit) {
 template <typename T, typename SegT>
 bool FDMTBoxcarCudaEngine::try_configure_shared_kadane() {
     constexpr bool kUseIntGate = std::is_same_v<SegT, kadane::KadaneSegI64>;
-    constexpr std::string_view kLimMsg = "FDMTBoxcar: shared memory limit";
-    const auto real_limit              = [&]() -> SizeType {
-        SizeType lim = gpu_utils::max_shared_mem_per_block(m_device, kLimMsg);
-        const auto query_block = [&]<int K>(std::integral_constant<int, K>) {
-            const auto q = [&](auto kernel) {
-                lim = std::min(lim, gpu_utils::dynamic_smem_limit(
-                                        kernel, m_device, kLimMsg));
-            };
-            q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false, T,
-                                        false>);
-            q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true, T,
-                                        false>);
-            if (m_bright_q != 0) {
-                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false, T,
-                                            true>);
-                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true, T,
-                                            true>);
-            }
-            if constexpr (std::is_same_v<T, uint64_t>) {
-                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false,
-                                            uint32_t, false>);
-                q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
-                                            uint32_t, false>);
-                if (m_bright_q != 0) {
-                    q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, false,
-                                                uint32_t, true>);
-                    q(kernel_fdmt_boxcar_kadane<T, SegT, K, kUseIntGate, true,
-                                                uint32_t, true>);
-                }
-            }
-        };
-        if constexpr (std::is_integral_v<T>) {
-            query_block(std::integral_constant<int, kKadaneThreads>{});
-        } else {
-            query_block(std::integral_constant<int, 64>{});
-            query_block(std::integral_constant<int, 128>{});
-            query_block(std::integral_constant<int, 256>{});
-        }
-        return lim;
-    };
-    const SizeType limit   = real_limit();
+    // No static __shared__: the limit is the same for every instance.
+    const SizeType limit = gpu_utils::dynamic_smem_limit(
+        kernel_fdmt_boxcar_kadane<T, SegT, kKadaneThreads, kUseIntGate, false,
+                                  T, false>,
+        m_device, "FDMTBoxcar: shared memory limit");
     const auto kadane_need = [&](int threads) {
         return block_shared_need<T>(
             threads, false, []<int K>(std::integral_constant<int, K>) {
@@ -629,9 +573,8 @@ bool FDMTBoxcarCudaEngine::try_configure_shared_kadane() {
         configure_shared_kadane_block<T, SegT, kKadaneThreads>(limit);
         return true;
     } else {
-        // Exactly the kPrefix kernel's block size (shared policy): bit-exact
-        // float S/N. Where the Kadane kernel does not fit at that size, fall
-        // back to kPrefix.
+        // Same block size as kPrefix (select_prefix_block_threads); falls back
+        // to kPrefix where it does not fit.
         const int threads =
             select_prefix_block_threads<T>(limit, m_block_shrunk);
         if (kadane_need(threads) > limit) {
@@ -642,20 +585,15 @@ bool FDMTBoxcarCudaEngine::try_configure_shared_kadane() {
                            "shared memory: {}-thread blocks",
                            m_width, limit, threads);
         }
-        if (threads == 64) {
-            configure_shared_kadane_block<T, SegT, 64>(limit);
-        } else if (threads == 128) {
-            configure_shared_kadane_block<T, SegT, 128>(limit);
-        } else {
-            configure_shared_kadane_block<T, SegT, 256>(limit);
-        }
+        with_block_threads(threads, [&](auto k) {
+            configure_shared_kadane_block<T, SegT, decltype(k)::value>(limit);
+        });
         return true;
     }
 }
 
 void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
-                                       std::span<const double> means,
-                                       std::span<const uint64_t> cutoffs) {
+                                       std::span<const double> means) {
     // Wide boxcars (> 4096) use the device-memory prefix-ring path directly.
     if (m_width > kFastMaxWidth) {
         m_kadane_fallback = true;
@@ -663,40 +601,10 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
         return;
     }
 
-    const SizeType n_rows  = m_rows.size();
-    const SizeType total_f = n_rows * m_filters;
-    std::vector<float> all_raw_thresh;
-    all_raw_thresh.reserve(total_f);
-    for (const auto& p : m_planes) {
-        all_raw_thresh.insert(all_raw_thresh.end(), p.raw_thresh_lut.begin(),
-                              p.raw_thresh_lut.end());
-    }
-
-    if (m_config.input_nbits != 32) {
-        std::vector<float> eff_raw_thresh = all_raw_thresh;
-        for (SizeType i = 0; i < total_f; ++i) {
-            if (cutoffs[i] != UINT64_MAX) {
-                const double centered =
-                    (static_cast<double>(cutoffs[i]) - means[i]) *
-                    m_integer_unit;
-                if (centered > 0.0) {
-                    eff_raw_thresh[i] = std::min(eff_raw_thresh[i],
-                                                 static_cast<float>(centered));
-                }
-            }
-        }
-        const uint64_t max_int_sample = max_int_search_sample(
-            m_plan, use_box_smearing, m_config.input_nbits);
-        m_kadane_plan = kadane::make_kadane_gate_plan(
-            m_planes.front().widths, m_config.use_trapezoid, n_rows,
-            eff_raw_thresh, means, cutoffs, m_carry32, max_int_sample);
-        m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
-    } else {
-        m_kadane_plan  = kadane::make_kadane_gate_plan(m_planes.front().widths,
-                                                       m_config.use_trapezoid,
-                                                       n_rows, all_raw_thresh);
-        m_kadane_int32 = false;
-    }
+    m_kadane_plan =
+        make_engine_gate_plan(m_plan, m_config, m_planes, means, m_integer_unit,
+                              use_box_smearing, m_carry32, /*nthreads=*/1);
+    m_kadane_int32 = m_carry32 && m_kadane_plan.has_int32;
 
     const bool configured =
         m_config.input_nbits == 32
@@ -723,18 +631,15 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
         return;
     }
 
-    if (m_config.input_nbits != 32 && !m_kadane_int32) {
-        populate_row_int_m1(means);
+    if (m_config.input_nbits != 32 && !m_kadane_int32 &&
+        m_row_int_m1_d.empty()) {
+        m_row_int_m1_d =
+            kadane_row_m1(m_config, m_planes.front().widths, means);
     }
 
     const SizeType nb    = m_kadane_plan.num_buckets;
     const SizeType tasks = m_rows.size() * m_beams;
-    m_any_edge_lag       = false;
-    for (SizeType k = 0; k < nb; ++k) {
-        if (m_kadane_plan.max_edge_lag[k] > 0U) {
-            m_any_edge_lag = true;
-        }
-    }
+    m_any_edge_lag       = m_kadane_plan.has_edge_lag();
 
     m_kadane_disabled_d = m_kadane_plan.disabled_row;
     if (m_kadane_int32) {
@@ -754,29 +659,6 @@ void FDMTBoxcarCudaEngine::init_kadane(bool use_box_smearing,
     }
 }
 
-void FDMTBoxcarCudaEngine::reset_kadane(cudaStream_t stream) {
-    if (!m_kadane_fc_d.empty()) {
-        gpu_utils::check_gpu_call(
-            cudaMemsetAsync(raw(m_kadane_fc_d), 0,
-                            m_kadane_fc_d.size() * sizeof(float), stream));
-    }
-    if (!m_kadane_ic_d.empty()) {
-        gpu_utils::check_gpu_call(
-            cudaMemsetAsync(raw(m_kadane_ic_d), 0,
-                            m_kadane_ic_d.size() * sizeof(int32_t), stream));
-    }
-    if (!m_lag_f32_d.empty()) {
-        gpu_utils::check_gpu_call(cudaMemsetAsync(
-            raw(m_lag_f32_d), 0,
-            m_lag_f32_d.size() * sizeof(kadane::LagWindow<float>), stream));
-    }
-    if (!m_lag_i32_d.empty()) {
-        gpu_utils::check_gpu_call(cudaMemsetAsync(
-            raw(m_lag_i32_d), 0,
-            m_lag_i32_d.size() * sizeof(kadane::LagWindow<int32_t>), stream));
-    }
-}
-
 kadane::KadaneGateDeviceView FDMTBoxcarCudaEngine::make_kadane_view() noexcept {
     kadane::KadaneGateDeviceView view;
     view.num_buckets  = m_kadane_plan.num_buckets;
@@ -784,8 +666,7 @@ kadane::KadaneGateDeviceView FDMTBoxcarCudaEngine::make_kadane_view() noexcept {
     view.int_shift    = m_kadane_plan.int_shift;
     view.any_edge_lag = m_any_edge_lag;
     for (SizeType k = 0; k < m_kadane_plan.num_buckets; ++k) {
-        view.buckets[k]      = m_kadane_plan.buckets[k];
-        view.max_edge_lag[k] = m_kadane_plan.max_edge_lag[k];
+        view.buckets[k] = m_kadane_plan.buckets[k];
     }
     view.bias         = raw(m_kadane_bias_d);
     view.cut          = raw(m_kadane_cut_d);
@@ -806,78 +687,45 @@ void FDMTBoxcarCudaEngine::launch_score_kadane(const FDMTSearchInput& input,
                                                dim3 grid,
                                                dim3 block,
                                                C* carry) {
-    const auto stream       = static_cast<cudaStream_t>(input.stream.native);
-    FDMTSearchInput stopped = input;
-    stopped.search_stop     = m_search_stop;
-    stopped.emit_from       = m_emit_from;
-    const auto gate         = make_kadane_view();
-    const bool root         = g.level == m_plan.get_niters();
-
-    const auto dispatch_keep = [&](auto seg_tag, auto int_gate_tag,
-                                   auto noise_tag, auto keep_tag) {
-        using SegT                 = decltype(seg_tag);
-        constexpr bool kUseIntGate = decltype(int_gate_tag)::value;
-        constexpr bool kNoise      = decltype(noise_tag)::value;
-        constexpr bool kKeep       = decltype(keep_tag)::value;
-        const BlockTables bt       = kNoise ? m_block_tables : BlockTables{};
-        const auto launch          = [&](auto threads_tag) {
-            constexpr int kThreads = decltype(threads_tag)::value;
-            kernel_fdmt_boxcar_kadane<T, SegT, kThreads, kUseIntGate, kNoise, C,
-                                      kKeep><<<grid, block, m_smem, stream>>>(
-                stopped, raw(m_rows_d), g.row_begin, g.row_count, m_rows.size(),
-                raw(m_widths_d), m_filters, m_width, raw(m_thresholds_d),
-                raw(m_scales_d), carry, raw(m_peaks_d), raw(m_open_d),
-                m_peak_count, candidate_out(), raw(m_counts_d), raw(m_slots_d),
-                raw(m_per_dm_d), m_config.max_candidates, dm_cap(),
-                m_config.peak_mode, m_config.skip_cold_prefix, root,
-                raw(m_integer_thresholds), raw(m_integer_means), m_integer_unit,
-                m_mask, m_shared_tables, m_config.use_trapezoid, gate, bt,
-                make_keep_params(), raw(m_plane_slots_d), m_plane_cap);
-        };
-        if constexpr (std::is_integral_v<T>) {
-            launch(std::integral_constant<int, kKadaneThreads>{});
-        } else if (m_block_threads == 64) {
-            launch(std::integral_constant<int, 64>{});
-        } else if (m_block_threads == 128) {
-            launch(std::integral_constant<int, 128>{});
-        } else {
-            launch(std::integral_constant<int, 256>{});
-        }
+    const auto stream  = static_cast<cudaStream_t>(input.stream.native);
+    const auto stopped = stopped_input(input);
+    const auto gate    = make_kadane_view();
+    const bool root    = g.level == m_plan.get_niters();
+    // Per-call mask tables and the keep stores take their own instances.
+    const auto launch = [&](auto threads, auto int_gate) {
+        with_bool(m_block_tables.count > 0, [&](auto noise) {
+            with_bool(m_bright_q != 0, [&](auto keep) {
+                constexpr bool kIntGate = decltype(int_gate)::value;
+                constexpr bool kNoise   = decltype(noise)::value;
+                using SegT = std::conditional_t<kIntGate, kadane::KadaneSegI64,
+                                                kadane::KadaneSegF32>;
+                kernel_fdmt_boxcar_kadane<T, SegT, decltype(threads)::value,
+                                          kIntGate, kNoise, C,
+                                          decltype(keep)::value>
+                    <<<grid, block, m_smem, stream>>>(
+                        stopped, raw(m_rows_d), g.row_begin, g.row_count,
+                        m_rows.size(), raw(m_widths_d), m_filters, m_width,
+                        raw(m_thresholds_d), raw(m_scales_d), carry,
+                        raw(m_peaks_d), raw(m_open_d), m_peak_count,
+                        candidate_out(), raw(m_counts_d), raw(m_slots_d),
+                        raw(m_per_dm_d), m_config.max_candidates, dm_cap(),
+                        m_config.peak_mode, m_config.skip_cold_prefix, root,
+                        raw(m_integer_thresholds), raw(m_integer_means),
+                        m_integer_unit, m_mask, m_shared_tables,
+                        m_config.use_trapezoid, gate,
+                        kNoise ? m_block_tables : BlockTables{},
+                        make_keep_params(), raw(m_plane_slots_d), m_plane_cap);
+            });
+        });
     };
-
-    const auto dispatch_threads = [&](auto seg_tag, auto int_gate_tag,
-                                      auto noise_tag) {
-        if (m_bright_q != 0) {
-            dispatch_keep(seg_tag, int_gate_tag, noise_tag, std::true_type{});
-        } else {
-            dispatch_keep(seg_tag, int_gate_tag, noise_tag, std::false_type{});
-        }
-    };
-
     if constexpr (std::is_integral_v<T>) {
-        // Per-call mask tables take their own kernel instance.
-        const bool noise = m_block_tables.count > 0;
-        if (m_kadane_int32) {
-            if (noise) {
-                dispatch_threads(kadane::KadaneSegI64{}, std::true_type{},
-                                 std::true_type{});
-            } else {
-                dispatch_threads(kadane::KadaneSegI64{}, std::true_type{},
-                                 std::false_type{});
-            }
-        } else if (noise) {
-            dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
-                             std::true_type{});
-        } else {
-            dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
-                             std::false_type{});
-        }
-    } else if (m_block_tables.count > 0) {
-        dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
-                         std::true_type{});
+        with_bool(m_kadane_int32, [&](auto int_gate) {
+            launch(std::integral_constant<int, kKadaneThreads>{}, int_gate);
+        });
     } else {
-        dispatch_threads(kadane::KadaneSegF32{}, std::false_type{},
-                         std::false_type{});
+        with_block_threads(m_block_threads, [&](auto threads) {
+            launch(threads, std::false_type{});
+        });
     }
 }
 

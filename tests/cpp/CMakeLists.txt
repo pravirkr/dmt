@@ -33,7 +33,7 @@ include(Catch)
 
 # Test executables:
 # - dmt_tests: public API tests (compiles against include/ only, no lib/).
-# - dmt_internal_tests: internal/white-box unit tests (keeps lib/ on include path).
+# - dmt_internal_tests: internal/white-box unit tests (include "lib/..." headers).
 # - dmt_alloc_tests: replaces global operator new (include/ only, no lib/).
 set(TARGET_TESTS ${PROJECT_NAME}_tests)
 set(TARGET_INTERNAL_TESTS ${PROJECT_NAME}_internal_tests)
@@ -89,7 +89,7 @@ set(
 )
 
 # Any new test file added to tests/cpp/ defaults to the public-API target
-# (no lib/ include path), enforcing the public header boundary by default.
+# (cannot include "lib/..." headers), enforcing the public header boundary by default.
 file(GLOB PUBLIC_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
 list(REMOVE_ITEM PUBLIC_TEST_SOURCES ${ALLOC_TEST_SOURCE} ${INTERNAL_TEST_SOURCES_CPU})
 
@@ -104,11 +104,11 @@ if(DMT_GPU_BACKEND)
   list(APPEND INTERNAL_TEST_SOURCES ${INTERNAL_TEST_SOURCES_GPU})
 endif()
 
-# Common settings of a test executable; include_lib adds lib/ to its include path.
+# Common settings of a test executable; include_lib allows "lib/..." includes.
 function(dmt_configure_test_target target_name include_lib)
   if(include_lib)
     target_include_directories(
-      ${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
+      ${target_name} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}
                              ${CMAKE_CURRENT_SOURCE_DIR}
     )
   else()
@@ -130,7 +130,6 @@ function(dmt_configure_test_target target_name include_lib)
   if(DMT_GPU_BACKEND)
     target_link_libraries(${target_name} PRIVATE ${DMT_GPU_OPTIONS} ${DMT_GPU_LIBRARIES})
   endif()
-  dmt_enable_coverage(${target_name})
 endfunction()
 
 add_executable(${TARGET_TESTS} ${PUBLIC_TEST_SOURCES})
@@ -140,125 +139,50 @@ add_executable(${TARGET_INTERNAL_TESTS} ${INTERNAL_TEST_SOURCES})
 dmt_configure_test_target(${TARGET_INTERNAL_TESTS} TRUE)
 
 add_executable(${TARGET_ALLOC_TESTS} ${ALLOC_TEST_SOURCE})
-target_include_directories(
-  ${TARGET_ALLOC_TESTS} PRIVATE ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}
-)
-target_compile_definitions(${TARGET_ALLOC_TESTS} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-target_link_libraries(
-  ${TARGET_ALLOC_TESTS}
-  PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME}
-          ${DMT_COMPILE_OPTIONS}
-          Catch2::Catch2WithMain
-          OpenMP::OpenMP_CXX
-)
-dmt_enable_coverage(${TARGET_ALLOC_TESTS})
+dmt_configure_test_target(${TARGET_ALLOC_TESTS} FALSE)
 
 # Device tests are tagged [gpu] (or [parity]); they run on this build's GPU
 # backend (test names prefixed with it) and are labelled `gpu`, so
 # `ctest -LE gpu` runs the host tests only. Host tests that need a long run
 # to exercise their logic are tagged [slow] and labelled `slow` instead of
-# `cpu`; the CI test presets skip them. One label each:
+# `cpu`; the CI test presets skip them. Those tagged [long] take over 12 s
+# under gcov and add (almost) no line coverage: they are labelled `cpu-long`,
+# and only the coverage preset skips them. One label each:
 # catch_discover_tests does not pass a label list through. Every test runs
 # on one thread (OMP_NUM_THREADS=1): ctest runs tests in parallel, one per
-# core.
-function(dmt_register_catch_tests target_name)
-  if(DMT_GPU_BACKEND)
-    string(TOLOWER ${DMT_GPU_BACKEND} _dmt_gpu_name)
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "~[gpu]~[slow]"
-      TEST_PREFIX
-      "cpu:"
-      PROPERTIES
-      LABELS
-      "cpu"
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "[slow]~[gpu]"
-      TEST_PREFIX
-      "cpu:"
-      PROPERTIES
-      LABELS
-      "slow"
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "[gpu]~[oom]"
-      TEST_PREFIX
-      "${_dmt_gpu_name}:"
-      PROPERTIES
-      LABELS
-      "gpu"
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "[gpu][oom]"
-      TEST_PREFIX
-      "${_dmt_gpu_name}:"
-      PROPERTIES
-      LABELS
-      "gpu"
-      RUN_SERIAL
-      TRUE
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-  else()
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "~[gpu]~[slow]"
-      PROPERTIES
-      LABELS
-      "cpu"
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-    catch_discover_tests(
-      ${target_name}
-      TEST_SPEC
-      "[slow]~[gpu]"
-      PROPERTIES
-      LABELS
-      "slow"
-      ENVIRONMENT
-      "OMP_NUM_THREADS=1"
-    )
-  endif()
+# core. The exception is the few host tests tagged [threads]: they run on two
+# threads, and ctest counts them as two cores.
+function(dmt_discover target spec prefix label)
+  # catch_discover_tests drops an empty prefix, which leaves the names plain.
+  catch_discover_tests(
+    ${target}
+    TEST_SPEC "${spec}"
+    TEST_PREFIX "${prefix}"
+    PROPERTIES LABELS "${label}" ENVIRONMENT "OMP_NUM_THREADS=1" ${ARGN}
+  )
 endfunction()
 
-dmt_register_catch_tests(${TARGET_TESTS})
-dmt_register_catch_tests(${TARGET_INTERNAL_TESTS})
-
+set(_dmt_cpu_prefix "")
 if(DMT_GPU_BACKEND)
-  catch_discover_tests(
-    ${TARGET_ALLOC_TESTS}
-    TEST_PREFIX
-    "cpu:"
-    PROPERTIES
-    LABELS
-    "cpu"
-    ENVIRONMENT
-    "OMP_NUM_THREADS=1"
-  )
-else()
-  catch_discover_tests(
-    ${TARGET_ALLOC_TESTS}
-    PROPERTIES
-    LABELS
-    "cpu"
-    ENVIRONMENT
-    "OMP_NUM_THREADS=1"
-  )
+  set(_dmt_cpu_prefix "cpu:")
+  string(TOLOWER "${DMT_GPU_BACKEND}:" _dmt_gpu_prefix)
 endif()
+foreach(target IN ITEMS ${TARGET_TESTS} ${TARGET_INTERNAL_TESTS})
+  dmt_discover(${target} "~[gpu]~[slow]~[threads]~[long]" "${_dmt_cpu_prefix}" cpu)
+  dmt_discover(${target} "[long]~[gpu]~[threads]" "${_dmt_cpu_prefix}" cpu-long)
+  dmt_discover(${target} "[slow]~[gpu]" "${_dmt_cpu_prefix}" slow)
+  if(DMT_GPU_BACKEND)
+    dmt_discover(${target} "[gpu]~[oom]" "${_dmt_gpu_prefix}" gpu)
+    dmt_discover(${target} "[gpu][oom]" "${_dmt_gpu_prefix}" gpu RUN_SERIAL TRUE)
+  endif()
+endforeach()
+dmt_discover(${TARGET_ALLOC_TESTS} "~[gpu]" "${_dmt_cpu_prefix}" cpu)
+# The test presets set OMP_THREAD_LIMIT=1, which would keep these on one
+# thread. Before CMake 3.22 the override is ignored and they still pass there.
+set(_dmt_two_threads PROCESSORS 2 ENVIRONMENT_MODIFICATION "OMP_THREAD_LIMIT=set:2")
+dmt_discover(
+  ${TARGET_INTERNAL_TESTS} "[threads]~[long]" "${_dmt_cpu_prefix}" cpu ${_dmt_two_threads}
+)
+dmt_discover(
+  ${TARGET_INTERNAL_TESTS} "[threads][long]" "${_dmt_cpu_prefix}" cpu-long ${_dmt_two_threads}
+)

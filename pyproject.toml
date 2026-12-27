@@ -20,7 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Operating System :: MacOS :: MacOS X",
     "Operating System :: POSIX :: Linux",
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Astronomy",
 ]
@@ -79,12 +79,13 @@ regex = 'project\([^)]*VERSION\s+(?P<value>[0-9][^\s)]+)'
 [tool.cibuildwheel]
 test-extras = "tests"
 test-command = "python -m pytest {project}/tests/python -v"
-test-skip = "pp* *-musllinux* *-manylinux_i686"
+skip = "*-musllinux*"
 
 # Wheels are CPU-only and must run on machines other than the builder: no
 # -march=native, pinned CPM deps, and DMT_GPU=OFF (AUTO would link CUDA into
 # the wheel whenever the build image has nvcc). GPU users build from source.
 [tool.cibuildwheel.linux]
+before-all = "dnf install -y fftw-devel"
 environment = { DMT_ENABLE_NATIVE_ARCH = "OFF", DMT_USE_SYSTEM_DEPS = "OFF", DMT_GPU = "OFF" }
 
 # The SIMD kernels are chosen at compile time: x86-64-v3 keeps the AVX2 paths
@@ -159,11 +160,3 @@ exclude_lines = ['raise AssertionError', 'raise NotImplementedError']
 
 [tool.coverage.paths]
 source = ["src/dmtlib", "*/site-packages/dmtlib", "*/dmtlib"]
-
-[tool.gcovr]
-filter = ["lib/.*", "include/.*", "src/.*"]
-exclude = ["tests/.*", "build/_deps/.*", "bench/.*"]
-
-[tool.numpydoc_validation]
-checks = ["all", "GL01", "GL08", "EX01", "SA01", "ES01", "SS02", "SA04"]
-exclude = ['\.undocumented_method$', '\.__repr__$']

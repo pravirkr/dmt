@@ -5,19 +5,18 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include <omp.h>
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_decode.hpp"
-#include "dmt/baseband_filterbank_common.hpp"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/planned_vector.hpp"
+#include "lib/internal/baseband_decode.hpp"
+#include "lib/internal/baseband_filterbank_common.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/planned_vector.hpp"
 
 namespace dmt::algorithms {
 
@@ -38,58 +37,36 @@ public:
           m_im_sign(geom.config.format.lower_sideband ? -1.0F : 1.0F),
           m_stride(utils::fft_row_stride<ComplexType>(geom.n_v)),
           m_batch(choose_batch(m_stride, geom.tscrunch)),
-          // Cache-line-padded per-thread accumulator stride (multiple of 8
-          // doubles + 64-byte guard) to eliminate adjacent-line false sharing.
+          // Per-thread accumulators, padded to avoid false sharing.
           m_acc_stride((((geom.npol * geom.n_v) + 7U) & ~SizeType{7}) + 8U),
-          m_allocated(!cfg.defer_allocation) {
-        const bool direct_nv8 = (geom.n_v == 8 && geom.hop == 4);
-        if (geom.n_v > 1 && !direct_nv8) {
-            m_fft_full.emplace(utils::FFTKind::kC2CForward, geom.n_v,
-                               2 * m_batch, m_stride, m_stride);
-            // Build remainder plans eagerly for chunked tscrunch: cover
-            // tscrunch % m_batch when chunked by m_batch.
-            if (const SizeType rem = geom.tscrunch % m_batch; rem != 0) {
-                m_fft_rem.emplace(utils::FFTKind::kC2CForward, geom.n_v,
-                                  2 * rem, m_stride, m_stride);
-            }
-            if (m_nthreads > 1 &&
-                geom.config.nsub * geom.nout <
-                    static_cast<SizeType>(m_nthreads) &&
-                geom.tscrunch >= 2 * m_batch) {
-                m_frame_chunks =
-                    std::min<SizeType>(static_cast<SizeType>(m_nthreads),
-                                       (geom.tscrunch + m_batch - 1) / m_batch);
-                m_fft_one.emplace(utils::FFTKind::kC2CForward, geom.n_v, 2,
-                                  m_stride, m_stride);
-            }
-        }
+          m_uses_fft(geom.n_v > 1 && !(geom.n_v == 8 && geom.hop == 4)) {
         m_deferred.defer(cfg.defer_allocation);
-        const auto nt = static_cast<SizeType>(m_nthreads);
-        if (geom.n_v > 1 && !direct_nv8) {
+        if (m_uses_fft) {
+            const auto nt = static_cast<SizeType>(m_nthreads);
+            if (m_nthreads > 1 && geom.config.nsub * geom.nout < nt &&
+                geom.tscrunch >= 2 * m_batch) {
+                m_frame_chunks = std::min<SizeType>(
+                    nt, (geom.tscrunch + m_batch - 1) / m_batch);
+            }
             m_deferred.resize(m_scratch, nt * m_batch * 2 * m_stride);
             m_deferred.resize(m_acc, nt * m_acc_stride);
+        }
+        if (!cfg.defer_allocation) {
+            create_fft_plans();
         }
     }
 
     void allocate() override {
-        if (m_allocated) {
-            return;
-        }
-        const auto planned = memory_usage();
-        m_deferred.materialize();
-        m_allocated    = true;
-        const auto got = memory_usage();
-        if (got.workspace != planned.workspace) {
-            throw std::logic_error(
-                "BasebandFilterbank (cpu): allocated memory differs from the "
-                "plan");
-        }
+        create_fft_plans();
+        m_deferred.materialize_checked("BasebandFilterbank (cpu)", [this] {
+            return memory_usage().workspace;
+        });
     }
 
     void execute(std::span<const std::span<const uint8_t>> groups,
                  std::span<float> out) override {
-        detail::validate_filterbank_groups(m_geom, groups);
-        detail::validate_filterbank_output(m_geom, out.size());
+        detail::validate_groups(m_geom, groups);
+        detail::validate_output(m_geom, out.size());
 
         const auto nsub            = m_geom.config.nsub;
         const auto n_v             = m_geom.n_v;
@@ -100,7 +77,6 @@ public:
         const auto nout            = m_geom.nout;
         const auto nchans          = m_geom.nchans;
         const bool per_pol         = m_geom.config.per_pol;
-        const bool desc            = m_geom.config.format.descending;
         const double inv_tscrunch  = 1.0 / static_cast<double>(tscrunch);
         const SizeType plane       = nout * nchans;
         const SizeType total_tasks = nsub * nout;
@@ -112,15 +88,12 @@ public:
             for (SizeType task = 0; task < total_tasks; ++task) {
                 const SizeType isub = task / nout;
                 const SizeType t    = task % nout;
-                const SizeType m    = desc ? (nsub - 1 - isub) : isub;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType base = ((m - m_geom.group_offset[g]) * st.freq) +
-                                      (t * tscrunch * st.time);
+                const auto row      = utils::subband_row(m_geom, groups, isub);
                 double acc0         = 0.0;
                 double acc1         = 0.0;
-                accumulate_nv1(data, base, st, tscrunch, acc0, acc1);
+                accumulate_nv1(row.data,
+                               row.base + (t * tscrunch * row.st->time),
+                               *row.st, tscrunch, acc0, acc1);
                 const SizeType pos = (t * nchans) + isub;
                 if (per_pol) {
                     out_ptr[pos] = static_cast<float>(acc0 * inv_tscrunch);
@@ -134,23 +107,17 @@ public:
             return;
         }
 
-        // Direct n_v == 8 (hop == 4) path: register-only radix-4/2 8-point DFT
-        // + FP64 accumulation (zero scratch, zero FFTW call overhead).
+        // n_v == 8 (hop == 4): inline DFT, no scratch.
         if (n_v == 8 && hop == 4) {
 #pragma omp parallel for num_threads(m_nthreads) schedule(static)
             for (SizeType task = 0; task < total_tasks; ++task) {
                 const SizeType isub = task / nout;
                 const SizeType t    = task % nout;
-                const SizeType m    = desc ? (nsub - 1 - isub) : isub;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType sub_base =
-                    (m - m_geom.group_offset[g]) * st.freq;
-                double acc0[8] = {};
-                double acc1[8] = {};
-                accumulate_nv8(data, sub_base, st, t * tscrunch, tscrunch,
-                               per_pol, acc0, acc1);
+                const auto row      = utils::subband_row(m_geom, groups, isub);
+                double acc0[8]      = {};
+                double acc1[8]      = {};
+                accumulate_nv8(row.data, row.base, *row.st, t * tscrunch,
+                               tscrunch, per_pol, acc0, acc1);
                 const SizeType pos = (t * nchans) + (isub * 8);
                 float* dst0        = out_ptr + pos;
                 if (per_pol) {
@@ -246,13 +213,8 @@ public:
             for (SizeType task = 0; task < total_tasks; ++task) {
                 const SizeType isub = task / nout;
                 const SizeType t    = task % nout;
-                const SizeType m    = desc ? (nsub - 1 - isub) : isub;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType sub_base =
-                    (m - m_geom.group_offset[g]) * st.freq;
-                const SizeType f0 = t * tscrunch;
+                const auto row      = utils::subband_row(m_geom, groups, isub);
+                const SizeType f0   = t * tscrunch;
 
 #pragma omp parallel for num_threads(static_cast<int>(nc)) schedule(static)
                 for (SizeType c = 0; c < nc; ++c) {
@@ -261,8 +223,8 @@ public:
                     ComplexType* sc   = scratch_all + (c * scratch_per_thread);
                     double* a0        = acc_all + (c * acc_per_thread);
                     double* a1        = per_pol ? (a0 + n_v) : nullptr;
-                    run_frame_range(data, sub_base, st, f0 + k0, k1 - k0, sc,
-                                    a0, a1);
+                    run_frame_range(row.data, row.base, *row.st, f0 + k0,
+                                    k1 - k0, sc, a0, a1);
                 }
                 // Deterministic sequential reduction across chunks in FP64.
                 double* a0 = acc_all;
@@ -295,16 +257,11 @@ public:
             for (SizeType task = 0; task < total_tasks; ++task) {
                 const SizeType isub = task / nout;
                 const SizeType t    = task % nout;
-                const SizeType m    = desc ? (nsub - 1 - isub) : isub;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType sub_base =
-                    (m - m_geom.group_offset[g]) * st.freq;
-                const SizeType f0 = t * tscrunch;
+                const auto row      = utils::subband_row(m_geom, groups, isub);
+                const SizeType f0   = t * tscrunch;
 
-                run_frame_range(data, sub_base, st, f0, tscrunch, scratch, acc0,
-                                acc1);
+                run_frame_range(row.data, row.base, *row.st, f0, tscrunch,
+                                scratch, acc0, acc1);
 
                 write_row((t * nchans) + (isub * n_v), acc0, acc1);
             }
@@ -591,6 +548,26 @@ private:
         }
     }
 
+    template <bool IsSigned>
+    static void detect_nv1_8bit(const uint8_t* src,
+                                SizeType n,
+                                double& acc0,
+                                double& acc1) noexcept {
+        double s0 = 0.0;
+        double s1 = 0.0;
+#pragma omp simd reduction(+ : s0, s1)
+        for (SizeType i = 0; i < n; ++i) {
+            const float a0 = utils::decode8_cpu<IsSigned>(src[4 * i]);
+            const float b0 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 1]);
+            const float a1 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 2]);
+            const float b1 = utils::decode8_cpu<IsSigned>(src[(4 * i) + 3]);
+            s0 += static_cast<double>((a0 * a0) + (b0 * b0));
+            s1 += static_cast<double>((a1 * a1) + (b1 * b1));
+        }
+        acc0 = s0;
+        acc1 = s1;
+    }
+
     void accumulate_nv1(const uint8_t* data,
                         SizeType base,
                         const utils::BasebandStrides& st,
@@ -602,30 +579,10 @@ private:
         double s0              = 0.0;
         double s1              = 0.0;
         if (fmt.nbits == 8 && interleaved) {
-            const uint8_t* src = data + base;
             if (fmt.is_signed) {
-#pragma omp simd reduction(+ : s0, s1)
-                for (SizeType i = 0; i < n; ++i) {
-                    const float a0 = utils::decode8_cpu<true>(src[4 * i]);
-                    const float b0 = utils::decode8_cpu<true>(src[(4 * i) + 1]);
-                    const float a1 = utils::decode8_cpu<true>(src[(4 * i) + 2]);
-                    const float b1 = utils::decode8_cpu<true>(src[(4 * i) + 3]);
-                    s0 += static_cast<double>((a0 * a0) + (b0 * b0));
-                    s1 += static_cast<double>((a1 * a1) + (b1 * b1));
-                }
+                detect_nv1_8bit<true>(data + base, n, s0, s1);
             } else {
-#pragma omp simd reduction(+ : s0, s1)
-                for (SizeType i = 0; i < n; ++i) {
-                    const float a0 = utils::decode8_cpu<false>(src[4 * i]);
-                    const float b0 =
-                        utils::decode8_cpu<false>(src[(4 * i) + 1]);
-                    const float a1 =
-                        utils::decode8_cpu<false>(src[(4 * i) + 2]);
-                    const float b1 =
-                        utils::decode8_cpu<false>(src[(4 * i) + 3]);
-                    s0 += static_cast<double>((a0 * a0) + (b0 * b0));
-                    s1 += static_cast<double>((a1 * a1) + (b1 * b1));
-                }
+                detect_nv1_8bit<false>(data + base, n, s0, s1);
             }
         } else if (fmt.nbits == 2 && interleaved && (base & 3U) == 0U) {
             const uint8_t* src = data + (base >> 2U);
@@ -710,21 +667,6 @@ private:
         }
     }
 
-    template <bool RealWindow, bool IsSigned>
-    static void decode_windowed_8bit(const uint8_t* __restrict__ src,
-                                     const ComplexType* __restrict__ w,
-                                     float* __restrict__ d0,
-                                     float* __restrict__ d1,
-                                     SizeType n_v,
-                                     float im_sign) noexcept {
-        if constexpr (RealWindow) {
-            decode_windowed_8bit_real<IsSigned>(src, w, d0, d1, n_v, im_sign);
-        } else {
-            decode_windowed_8bit_complex<IsSigned>(src, w, d0, d1, n_v,
-                                                   im_sign);
-        }
-    }
-
     static void apply_real_window(const ComplexType* __restrict__ w,
                                   float* __restrict__ d0,
                                   float* __restrict__ d1,
@@ -773,23 +715,19 @@ private:
         // Single-pass fused decode + window multiply for interleaved 8-bit:
         // avoids the intermediate write/reload of pol0/pol1.
         if (fmt.nbits == 8 && interleaved) {
-            const uint8_t* __restrict__ src = data + base;
-            if (m_real_window) {
-                if (fmt.is_signed) {
-                    decode_windowed_8bit<true, true>(src, w, d0, d1, n_v,
-                                                     im_sign);
+            const auto run = [&]<bool IsSigned>() {
+                if (m_real_window) {
+                    decode_windowed_8bit_real<IsSigned>(data + base, w, d0, d1,
+                                                        n_v, im_sign);
                 } else {
-                    decode_windowed_8bit<true, false>(src, w, d0, d1, n_v,
-                                                      im_sign);
+                    decode_windowed_8bit_complex<IsSigned>(data + base, w, d0,
+                                                           d1, n_v, im_sign);
                 }
+            };
+            if (fmt.is_signed) {
+                run.template operator()<true>();
             } else {
-                if (fmt.is_signed) {
-                    decode_windowed_8bit<false, true>(src, w, d0, d1, n_v,
-                                                      im_sign);
-                } else {
-                    decode_windowed_8bit<false, false>(src, w, d0, d1, n_v,
-                                                       im_sign);
-                }
+                run.template operator()<false>();
             }
             return;
         }
@@ -803,6 +741,25 @@ private:
         }
     }
 
+    void create_fft_plans() {
+        if (!m_uses_fft || m_fft_full) {
+            return;
+        }
+        const auto rows = [&](std::optional<utils::FFTWRowPlan>& fft,
+                              SizeType n) {
+            fft.emplace(utils::FFTKind::kC2CForward, m_geom.n_v, n, m_stride,
+                        m_stride);
+        };
+        rows(m_fft_full, 2 * m_batch);
+        // The last, shorter batch of a tscrunch.
+        if (const SizeType rem = m_geom.tscrunch % m_batch; rem != 0) {
+            rows(m_fft_rem, 2 * rem);
+        }
+        if (m_frame_chunks > 1) {
+            rows(m_fft_one, 2);
+        }
+    }
+
     const detail::BasebandFilterbankGeometry& m_geom;
     int m_nthreads;
     utils::BasebandDecodeTable m_table;
@@ -812,6 +769,7 @@ private:
     SizeType m_stride;
     SizeType m_batch;
     SizeType m_acc_stride;
+    bool m_uses_fft;
     SizeType m_frame_chunks{1};
     std::optional<utils::FFTWRowPlan> m_fft_full;
     std::optional<utils::FFTWRowPlan> m_fft_rem;
@@ -819,7 +777,6 @@ private:
     utils::FFTVector<ComplexType> m_scratch;
     std::vector<double> m_acc;
     planned::HostPlan m_deferred;
-    bool m_allocated{false};
 };
 
 } // namespace

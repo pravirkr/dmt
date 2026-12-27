@@ -46,11 +46,6 @@ def _reference_filterbank(
     return out_f32[0].reshape(nout, nsub * n_v)
 
 
-def _backends() -> list[str]:
-    return list(dmtlib.available_backends())
-
-
-@pytest.mark.parametrize("backend", _backends())
 def test_geometry_and_memory_estimate(backend: str) -> None:
     cfg = dmtlib.BasebandFilterbankConfig(
         1400.0, 2.9296875, 4, 512, n_v=32, tscrunch=4, per_pol=False
@@ -95,7 +90,6 @@ def test_geometry_and_memory_estimate(backend: str) -> None:
     assert "BasebandFilterbank" in repr(fb)
 
 
-@pytest.mark.parametrize("backend", _backends())
 @pytest.mark.parametrize("per_pol", [False, True])
 @pytest.mark.parametrize("n_v", [1, 2, 3, 5, 8, 15, 32, 100])
 def test_matches_numpy_reference(backend: str, per_pol: bool, n_v: int) -> None:
@@ -124,7 +118,6 @@ def test_matches_numpy_reference(backend: str, per_pol: bool, n_v: int) -> None:
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-5 * np.abs(want).max())
 
 
-@pytest.mark.parametrize("backend", _backends())
 @pytest.mark.parametrize("descending", [False, True])
 @pytest.mark.parametrize("lower_sideband", [False, True])
 def test_tone_placement_and_power_conservation(
@@ -163,7 +156,6 @@ def test_tone_placement_and_power_conservation(
     assert float(got[1, 0].sum()) == pytest.approx(0.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("backend", _backends())
 def test_groups_formats_out_buffer_and_line_view(backend: str) -> None:
     nsub, nsamps = 6, 8192
     v = dmtlib.simulate_baseband(
@@ -224,7 +216,7 @@ def test_errors() -> None:
         fb.execute(np.zeros(fb.input_size() - 4, dtype=np.uint8))
     with pytest.raises(TypeError, match="stream"):
         fb.execute(np.zeros(fb.input_size(), dtype=np.uint8), stream=0)
-    with pytest.raises(ValueError, match="output_size"):
+    with pytest.raises(ValueError, match="elements"):
         fb.execute(
             np.zeros(fb.input_size(), dtype=np.uint8),
             out=np.empty(fb.output_size - 1, dtype=np.float32),

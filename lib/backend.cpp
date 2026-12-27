@@ -12,7 +12,7 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/engines.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt {
 
@@ -125,156 +125,10 @@ void check_device(const Device& view,
     }
 }
 
-// Device-memory defaults: host-only engines inherit these.
-void FDMTEngine::execute(DeviceSpan<const float> /*waterfall*/,
-                         DeviceSpan<float> /*dmt*/,
-                         Stream /*stream*/) {
-    throw_no_device_memory("FDMT::execute", backend());
-}
-void FDMTEngine::execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
-                         SizeType /*nbits*/,
-                         DeviceSpan<float> /*dmt*/,
-                         Stream /*stream*/) {
-    throw_no_device_memory("FDMT::execute", backend());
-}
-void FDMTEngine::reset(DeviceSpan<const float> /*waterfall*/,
-                       DeviceSpan<float> /*dmt*/,
-                       Stream /*stream*/) {
-    throw_no_device_memory("FDMT::reset", backend());
-}
-void FDMTEngine::reset(DeviceSpan<const uint8_t> /*waterfall_packed*/,
-                       SizeType /*nbits*/,
-                       DeviceSpan<float> /*dmt*/,
-                       Stream /*stream*/) {
-    throw_no_device_memory("FDMT::reset", backend());
-}
-DeviceSpan<const float> FDMTEngine::view_level_data_device() const {
-    throw_no_device_memory("FDMT::view_level_data_device", backend());
-}
-algorithms::FDMTSubbandDeviceView
-FDMTEngine::view_subband_device(SizeType /*subband_idx*/) const {
-    throw_no_device_memory("FDMT::view_subband_device", backend());
-}
-void FDMTEngine::save_history(DeviceSpan<float> /*out*/,
-                              Stream /*stream*/) const {
-    throw_no_device_memory("FDMT::save_history", backend());
-}
-void FDMTEngine::load_history(DeviceSpan<const float> /*in*/,
-                              Stream /*stream*/) {
-    throw_no_device_memory("FDMT::load_history", backend());
+void TreeEngine::no_device_memory(std::string_view call) const {
+    throw_no_device_memory(fmt::format("{}{}", name(), call), backend());
 }
 
-void DDMTEngine::execute(DeviceSpan<const float> /*waterfall*/,
-                         DeviceSpan<float> /*dmt*/,
-                         Stream /*stream*/) {
-    throw_no_device_memory("DDMT::execute", backend());
-}
-void DDMTEngine::execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
-                         SizeType /*nsamps*/,
-                         DeviceSpan<int32_t> /*dmt*/,
-                         Stream /*stream*/) {
-    throw_no_device_memory("DDMT::execute", backend());
-}
-void DDMTEngine::execute_time_major(
-    DeviceSpan<const uint8_t> /*filterbank_packed*/,
-    SizeType /*nsamps*/,
-    DeviceSpan<int32_t> /*dmt*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("DDMT::execute_time_major", backend());
-}
-void DDMTEngine::save_history(DeviceSpan<float> /*out*/,
-                              Stream /*stream*/) const {
-    throw_no_device_memory("DDMT::save_history", backend());
-}
-void DDMTEngine::save_history(DeviceSpan<uint8_t> /*out*/,
-                              Stream /*stream*/) const {
-    throw_no_device_memory("DDMT::save_history", backend());
-}
-void DDMTEngine::load_history(DeviceSpan<const float> /*in*/,
-                              Stream /*stream*/) {
-    throw_no_device_memory("DDMT::load_history", backend());
-}
-void DDMTEngine::load_history(DeviceSpan<const uint8_t> /*in*/,
-                              Stream /*stream*/) {
-    throw_no_device_memory("DDMT::load_history", backend());
-}
-
-void DDMTFFTEngine::execute(DeviceSpan<const float> /*waterfall*/,
-                            DeviceSpan<float> /*dmt*/,
-                            Stream /*stream*/) {
-    throw_no_device_memory("DDMTFFT::execute", backend());
-}
-void DDMTFFTEngine::execute(DeviceSpan<const uint8_t> /*waterfall_packed*/,
-                            SizeType /*nsamps*/,
-                            DeviceSpan<float> /*dmt*/,
-                            Stream /*stream*/) {
-    throw_no_device_memory("DDMTFFT::execute", backend());
-}
-void DDMTFFTEngine::execute_time_major(
-    DeviceSpan<const uint8_t> /*filterbank_packed*/,
-    SizeType /*nsamps*/,
-    DeviceSpan<float> /*dmt*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("DDMTFFT::execute_time_major", backend());
-}
-void DDMTFFTEngine::save_history(DeviceSpan<float> /*out*/,
-                                 Stream /*stream*/) const {
-    throw_no_device_memory("DDMTFFT::save_history", backend());
-}
-void DDMTFFTEngine::load_history(DeviceSpan<const float> /*in*/,
-                                 Stream /*stream*/) {
-    throw_no_device_memory("DDMTFFT::load_history", backend());
-}
-
-void FDMTFFTEngine::execute(DeviceSpan<const float> /*waterfall*/,
-                            DeviceSpan<float> /*dmt*/,
-                            Stream /*stream*/) {
-    throw_no_device_memory("FDMTFFT::execute", backend());
-}
-void FDMTFFTEngine::reset(DeviceSpan<const float> /*waterfall*/,
-                          DeviceSpan<float> /*dmt*/,
-                          Stream /*stream*/) {
-    throw_no_device_memory("FDMTFFT::reset", backend());
-}
-void FDMTFFTEngine::execute(DeviceSpan<const uint8_t> /*packed*/,
-                            SizeType /*nbits*/,
-                            bool time_major,
-                            DeviceSpan<float> /*dmt*/,
-                            Stream /*stream*/) {
-    throw_no_device_memory(time_major ? "FDMTFFT::execute_time_major"
-                                      : "FDMTFFT::execute",
-                           backend());
-}
-void FDMTFFTEngine::reset(DeviceSpan<const uint8_t> /*packed*/,
-                          SizeType /*nbits*/,
-                          DeviceSpan<float> /*dmt*/,
-                          Stream /*stream*/) {
-    throw_no_device_memory("FDMTFFT::reset", backend());
-}
-void FDMTFFTEngine::save_history(DeviceSpan<float> /*out*/,
-                                 Stream /*stream*/) const {
-    throw_no_device_memory("FDMTFFT::save_history", backend());
-}
-void FDMTFFTEngine::load_history(DeviceSpan<const float> /*in*/,
-                                 Stream /*stream*/) {
-    throw_no_device_memory("FDMTFFT::load_history", backend());
-}
-DeviceSpan<const float> FDMTFFTEngine::view_level_data_device() const {
-    throw_no_device_memory("FDMTFFT::view_level_data_device", backend());
-}
-algorithms::FDMTSubbandDeviceView
-FDMTFFTEngine::view_subband_device(SizeType /*subband_idx*/) const {
-    throw_no_device_memory("FDMTFFT::view_subband_device", backend());
-}
-
-void CohFDMTEngine::execute(
-    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
-    DeviceSpan<float> /*dmt*/,
-    const CohFDMTMask& /*mask*/,
-    std::span<const SizeType> /*valid*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("CohFDMT::execute", backend());
-}
 void CohFDMTEngine::prepare(
     std::span<const std::span<const uint8_t>> /*groups*/,
     const CohFDMTMask& /*mask*/,
@@ -288,34 +142,9 @@ std::span<const float> CohFDMTEngine::trial(SizeType /*k*/) {
         fmt::format("CohFDMT: step-by-step execution is not available on {}",
                     to_string(backend())));
 }
-void CohFDMTEngine::prepare(
-    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
-    const CohFDMTMask& /*mask*/,
-    std::span<const SizeType> /*valid*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("CohFDMT::prepare", backend());
-}
 void CohFDMTEngine::block_live(std::span<uint8_t> /*live*/, Stream /*stream*/) {
     throw std::invalid_argument(fmt::format(
         "CohFDMT: block_live() is not available on {}", to_string(backend())));
-}
-DeviceSpan<const float> CohFDMTEngine::trial_device(SizeType /*k*/,
-                                                    Stream /*stream*/) {
-    throw_no_device_memory("CohFDMT::trial_device", backend());
-}
-
-void BasebandFilterbankEngine::execute(
-    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
-    DeviceSpan<float> /*out*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("BasebandFilterbank::execute", backend());
-}
-
-void BasebandDechirpEngine::execute(
-    std::span<const DeviceSpan<const uint8_t>> /*groups*/,
-    DeviceSpan<ComplexType> /*out*/,
-    Stream /*stream*/) {
-    throw_no_device_memory("BasebandDechirp::execute", backend());
 }
 
 } // namespace dmt::algorithms::detail

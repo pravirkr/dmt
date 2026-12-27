@@ -5,11 +5,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
 
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 namespace dmt {
@@ -26,9 +26,7 @@ std::vector<float> download(const fourier_gpu::DevBuf<float>& b, SizeType n) {
 } // namespace
 
 TEST_CASE("DevBuf replays deferred calls as made at once", "[planned][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    (void)test::gpu_exec(); // skips without a device
     const std::vector<float> host{1.0F, 2.0F, 3.0F};
     SECTION("upload, then reserve_zeroed: the zeroed part is zero") {
         fourier_gpu::DevBuf<float> eager;
@@ -72,25 +70,20 @@ void CUDART_CB sleep_300ms_cb(void* /*user_data*/) {
 
 TEST_CASE("DevBuf reserve_zeroed orders with non-blocking streams",
           "[planned][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    (void)test::gpu_exec();                    // skips without a device
     constexpr SizeType kN = SizeType{1} << 20; // 4 MiB
     fourier_gpu::DevBuf<float> buf;
     buf.reserve(kN);
 
-    cudaStream_t nb_stream = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&nb_stream, cudaStreamNonBlocking) ==
-            cudaSuccess);
+    const test::NonBlockingStream nb_stream;
 
     REQUIRE(cudaLaunchHostFunc(nullptr, sleep_300ms_cb, nullptr) ==
             cudaSuccess);
     buf.reserve_zeroed(kN);
-    REQUIRE(cudaMemsetAsync(buf.data(), 0xFF, kN * sizeof(float), nb_stream) ==
-            cudaSuccess);
-    REQUIRE(cudaStreamSynchronize(nb_stream) == cudaSuccess);
+    REQUIRE(cudaMemsetAsync(buf.data(), 0xFF, kN * sizeof(float),
+                            nb_stream.s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(nb_stream.s) == cudaSuccess);
     REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
-    cudaStreamDestroy(nb_stream);
 
     std::vector<uint8_t> bytes(kN * sizeof(float), 0);
     REQUIRE(cudaMemcpy(bytes.data(), buf.data(), bytes.size(),

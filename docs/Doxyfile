@@ -1,11 +1,8 @@
 # Doxyfile for dmt (Dispersion Measure Transform)
-# Generates XML for Sphinx / Breathe integration.
-#
-# Paths are relative to docs/. Run Doxygen from that directory:
-#   cd docs && doxygen Doxyfile
+# Generates the XML that Breathe reads. conf.py runs it from docs/, which the
+# paths are relative to.
 
 PROJECT_NAME           = "dmt"
-PROJECT_NUMBER         = "0.9.5"
 PROJECT_BRIEF          = "Fast, Accurate Dispersion Measure Transform for Radio Astronomy"
 OUTPUT_DIRECTORY       = _build/doxygen
 CREATE_SUBDIRS         = NO

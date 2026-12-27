@@ -77,9 +77,8 @@ for s0 in range(0, nsamps_file - plan.block_nsamps + 1, plan.stride_nsamps):
   narrow (`width^2 <= max_boxcar`) and wide (`width^2 > max_boxcar`) detections
   share both the per-DM and per-block quotas with a soft-floor split so wide
   red noise cannot crowd out narrow bursts.
-- **Frontier & new stream.** `search.candidate_frontier` (and
-  `search.get_candidate_frontier()`) reports the stream samples whose
-  candidates are complete (equal to `search.searched_nsamps`).
+- **Frontier & new stream.** `search.candidate_frontier` reports the stream
+  samples whose candidates are complete (equal to `search.searched_nsamps`).
   `search.reset_history()` makes the next block block 0.
 - **Finite-block normalisation (`w / N`).** Because `CohFDMT` with
   `normalize=True` subtracts each channel's block mean over the `N` output
@@ -106,14 +105,11 @@ next `execute()` raises until `reset_history()`.
 ## Masks
 
 `execute(..., mask=..., notch=...)` takes a channel mask and notch ranges for
-one block, as `CohFDMT.execute` does. Set `CohFDMTConfig.remove_dc=True` to
-zero baseband DC bin 0 before power measurement, and
-`CohFDMTConfig.min_notch_bw_frac` (default `0.5`) to auto-kill fine channels
-whose surviving unnotched power fraction drops below the threshold so notch
-slivers cannot skew S/N. Thresholds and S/N use the noise of the block's live
-channels: kept by the constructor's `kill_mask` and the block's `mask`, not
-auto-killed by a notch, and not dead in the data
-(`search.block_stats()["live"]`).
+one block, as `CohFDMT.execute` does. Thresholds and S/N use the noise of the
+block's *live* channels: kept by the constructor's `kill_mask` and the block's
+`mask`, not auto-killed by a notch, and not dead in the data. They are in
+`search.block_stats()["live"]`; pass that mask to
+`plan.get_effective_variance_grid(w, mask)` to get the same noise.
 
 A block whose live channels differ from the constructor's gets its own noise
 tables. They are computed the first time that set of channels is seen, and
@@ -124,26 +120,17 @@ construction.
 
 ## Memory
 
-`CohFDMTBoxcar.estimate_plan(cfg, backend=...)` resolves the budget-fitted
-plan and memory estimate (`CohFDMTBoxcarPlanEstimate`, with `.plan` and
-`.memory`)
-without allocating device buffers; `CohFDMTBoxcar.estimate_memory(cfg, ...)`
-returns the memory breakdown alone, and `search.memory_usage` reports the same
-right after construction. `CohFDMTBoxcar.estimate_minimum_memory(cfg, ...)`
-gives the exact minimum budget that builds (`any max_memory_bytes >= budgeted`
-succeeds monotonically with no gaps). Both give a
-`CohFDMTBoxcarMemoryUsage`: the transform (`transform`, a
-`CohFDMTMemoryUsage`), the search (`search`), the per-block noise tables
-(`tables`) and the candidate store (`candidates`). On a GPU, `host` is the part
-in host memory, and a first host-memory (NumPy) call lazily allocates a device
-copy of the input block (`transform.host_staging`, outside `max_memory_bytes`);
-device-array callers never allocate it. A nonzero `cfg.cfdmt.max_memory_bytes`
-bounds `budgeted` (`0` means unlimited), which is all of it on the CPU and the
-device part on a GPU: an automatic block (`block_nsamps = 0`) is shortened to
-fit (subject to `min_useful_fraction`), and construction raises
-`MemoryBudgetError` (a `ValueError` subclass with `.required_bytes` and
-`.budget_bytes`) when no valid block fits or an explicit `block_nsamps` needs
-more.
+`cfg.cfdmt.max_memory_bytes` is the {ref}`memory budget <memory-budget>` of the
+whole search. With `block_nsamps = 0` the block is shortened until it fits, as
+long as `min_useful_fraction` of it is valid output. An explicit
+`block_nsamps` is never changed.
+
+- `CohFDMTBoxcar.estimate_plan(cfg, backend=...)` returns the plan that would
+  be built (`.plan`) and its memory (`.memory`) without allocating.
+  `estimate_memory()` returns the second alone.
+- The breakdown (`CohFDMTBoxcarMemoryUsage`) has `transform`, `search`,
+  `tables` (noise tables for per-block masks) and `candidates`. On a GPU
+  `host` is the part in host memory.
 
 ## GPU and device input
 
@@ -177,10 +164,8 @@ that passes directly into `CohFDMTBoxcar.execute` with no host round-trip. When
 sizing VRAM for two-stage runs, budget for `BasebandDechirp.memory_usage.total`
 (bounded scratch + chirp cache) plus the intermediate `complex64` buffer
 (`output_size * 8` bytes) plus Stage 2's `CohFDMTBoxcar.memory_usage.budgeted`.
-For coarse/moderate resolutions (`n_p >= 16`, or `n_p = 8` with narrow `delta_dm`),
-single-stage skewed `CohFDMTBoxcar` is faster. Two-stage is 1.4× faster at
-`n_p = 8` with `delta_dm = 20`, and at `n_p = 4` it is 4.0–4.6× faster and
-uses 3.5–10× less engine memory.
+Use two stages for `n_p <= 4`; see
+[Benchmarks](../benchmarks.md#coherent-hybrid-search-cohfdmt).
 
 ## Pre-search RFI inspection (`BasebandFilterbank`)
 

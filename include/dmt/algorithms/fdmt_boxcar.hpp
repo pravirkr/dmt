@@ -48,10 +48,6 @@ struct FDMTBoxcarMemoryEstimate {
     FDMTBoxcarMemoryUsage usage{};
     /// Its get_chunk_nsamps().
     SizeType chunk_nsamps{0};
-    /// The transform's path, as summary() shows it ("Transform: ..."; empty
-    /// for the tree path of FDMTBoxcar). Kept for compatibility; prefer
-    /// selected_path.
-    std::string search_path;
     /// Resolved transform path (never empty, same string as selected_path()).
     std::string selected_path;
     /// Its get_search_latency() (FDMTFFTBoxcar: get_output_latency()):
@@ -106,86 +102,51 @@ struct FDMTBoxcarMemoryEstimate {
  * GPU reset_history() is also ordered asynchronously on its supplied stream.
  * An instance is not safe for concurrent calls. CPU device calls throw.
  *
- * Memory: max_memory_bytes is the only memory setting (the block length
- * nsamps is the caller's I/O unit and does not change the FDMT's memory;
- * chunk_nsamps is an expert override, 0 = automatic, and a forced
- * chunk can throw where the automatic one fits). Plan with
- * estimate_memory() (usage, chunk, path and search latency of a budget)
- * and estimate_minimum_memory() (the smallest budget that builds); they
- * report what the instance owns, so add the caller's input blocks. A
- * larger budget can buy a faster configuration (a simple measured rule,
- * close to the fastest that fits, not faster at every budget); every budget
- * from the minimum up builds, with the same candidates to float precision. On a
- * GPU, construction also checks the chosen configuration against the device's
- * free memory and throws std::bad_alloc before allocating when it does not fit
- * (the choice never depends on free memory). max_memory_bytes (default
- * kFDMTDefaultMaxMemory, 10 GiB; 0 = unlimited) bounds what the instance
- * allocates where it runs (get_memory_usage().budgeted()): everything on the
- * CPU; device memory on a GPU, where the host plan copies, host result storage
- * and per-call mask noise model are reported (get_memory_usage().host) but not
- * budgeted. The boxcar carry, peaks and candidate buffers are fixed by the
- * plan and config; the FDMT takes a fast path within the rest (see FDMT).
- * Construction throws MemoryBudgetError (derived from std::invalid_argument)
- * when nothing fits a positive budget. On a GPU, host-memory input
- * is copied to the device one chunk at a time into a buffer reserved at
- * construction inside that budget (a few MiB to ~100 MiB, held whether
- * or not host input is used), so host calls allocate nothing. On the
- * skewed-window path (plans whose tree history exceeds the budget; on the
- * CPU also packed input when a skewed chunk >= 2048 and shorter than the
- * block is no shorter than the 4-byte-state tree's automatic chunk) the rows
- * of a subband search are searched with a fixed per-row latency of up to
- * the dispersion delay from the subband to the bottom of the band (that of
- * the full-band search, get_search_latency()); flush() adds no samples,
- * so at end of stream call drain(), which searches those samples too.
+ * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB; 0 =
+ * unlimited) bounds get_memory_usage().budgeted(): everything on the CPU,
+ * device memory on a GPU (host memory there is reported in `host`). The
+ * caller's blocks are not counted, and nsamps does not change it. Every budget
+ * from estimate_minimum_memory() up builds, with the same candidates to float
+ * precision; below it construction throws MemoryBudgetError (derived from
+ * std::invalid_argument). chunk_nsamps is an expert override (0 = automatic); a
+ * forced chunk can throw where the automatic one fits. The configuration
+ * depends on the arguments only; on a GPU, construction throws std::bad_alloc
+ * before allocating when it does not fit the free memory. GPU host input is
+ * staged one chunk at a time in a buffer reserved inside the budget, so host
+ * calls allocate nothing.
+ *
+ * Plans whose tree history exceeds the budget (and some packed CPU plans) run
+ * the skewed-window path, where subband rows are searched up to
+ * get_search_latency() samples late: end the stream with drain(), not flush().
  *
  * Kill mask: kill_mask is empty (keep every channel) or has nchans entries,
  * low frequency first; channels with kill_mask[c] == 0 read as zero (code
  * 0 for packed input) and are left out of every row's noise model and
  * packed mean, so S/N stays calibrated on the remaining channels (a pulse
  * scores the S/N of its signal in them). Zeroing channels upstream instead
- * leaves sigma too high by sqrt(N / (N - k)). On both CPU and GPU the
- * transform reads killed rows as zero from a one-byte-per-beam-and-channel
- * keep-flag table (no copy of the block).
+ * leaves sigma too high by sqrt(N / (N - k)).
  *
- * Per-call kill mask: execute(waterfall, kill_mask) also takes a mask for that
- * block (same format and convention; nonzero is active). Packed input (CPU and
- * GPU, every screen): channels it kills but the constructor mask keeps read the
- * code input_mean (which must be an integer), so the expected sums stay the
- * constructor plan's and only the cutoffs and S/N scales follow the rules
- * below; per-width peaks spanning a change of tables are ranked by S/N. It
- * applies to every beam and sample of the block and is ANDed with the
- * constructor mask; an empty mask, or the overloads without one, mean the
- * constructor mask alone. The mask is read before the call returns (device
- * calls stay asynchronous). Killed input never reaches the transform, and
- * samples keep the mask they were ingested with.
- * Endpoints whose input windows reach back before their block (the first S + W
- * - 1 of each row, S its FDMT support with every channel active, W the width)
- * are thresholded and scored with the variance of the history mask when
- * it differs from the block's: the block's channels and every channel
- * live within R = max(S) + max_boxcar - 1 samples before it (for blocks of
- * at least R samples, the OR of this and the previous block's masks). No
- * extra false alarms; S/N there slightly low (at most
- * sqrt(V_history / V_true)). Elsewhere S/N is exact for the block's mask.
- * Any block length works: the masks' memory does not grow with the number
- * of blocks a window or the search latency spans. When blocks are shorter
- * than the latency needs (more than the blocks of R samples would), the
- * oldest entry kept stands for the older blocks still searched with one
- * catch-all table: every channel live within R samples before the oldest
- * endpoint still searched, up to the newest block (conservative, as the
- * history mask). The first per-call mask requires the memory for the
- * noise tables within max_memory_bytes (on a GPU: their device copies),
- * else throws std::invalid_argument before any state changes.
- * With BoxcarConfig::per_call_masks the memory is checked at construction
- * instead (and by estimate_memory()), reserved before the transform's path
- * is chosen, and get_memory_usage() reports the reserved table sets (2 per
- * block kept, plus 3 cached, plus a catch-all when blocks are short) from
- * the start, so it stays at its estimate.
- * The noise tables of a new mask are computed on the host with
- * exec.nthreads threads (one thread on a GPU backend); the last three masks
- * are cached.
- * skip_cold_prefix keeps the constructor mask's warm-up. reset_history()
- * clears the mask state; drain() pads with the last block's mask.
- * get_search_plans() shows the constructor mask's tables only.
+ * Per-call kill mask: execute(waterfall, kill_mask) takes a mask for that
+ * block, for every beam, ANDed with the constructor's (empty: the constructor's
+ * alone) and read before the call returns. Packed channels only it kills read
+ * the code input_mean, which must then be an integer; per-width peaks spanning
+ * a change of tables are ranked by S/N. Samples keep the mask they were read
+ * with. The first S + W - 1 endpoints of each row (S its FDMT support with
+ * every channel active, W the width) use the variance of the history mask when
+ * it differs from the block's: the block's channels and every channel live
+ * within R = max(S) + max_boxcar - 1 samples before it. This adds no false
+ * alarms; S/N there is low by at most sqrt(V_history / V_true), and exact
+ * elsewhere.
+ *
+ * Table memory does not grow with the number of blocks: for short blocks one
+ * conservative catch-all table stands for the oldest. The first such mask
+ * allocates the noise tables, and throws std::invalid_argument before any state
+ * changes if they exceed max_memory_bytes; BoxcarConfig::per_call_masks
+ * reserves them at construction. New tables are computed on the host with
+ * exec.nthreads threads (one on a GPU backend); the last three masks are
+ * cached. skip_cold_prefix keeps the constructor mask's warm-up,
+ * reset_history() clears the mask state, drain() pads with the last block's
+ * mask, and get_search_plans() shows the constructor's tables only.
  */
 class FDMTBoxcar {
 public:
@@ -223,12 +184,9 @@ public:
     /**
      * @brief The smallest configuration of these arguments: estimate_memory()
      * at the smallest max_memory_bytes an instance can be built with (the
-     * result's max_memory_bytes; one byte less throws). A few estimates
-     * long. The minimum is set by the boxcar's buffers (rows x
-     * max_boxcar carry, peaks, candidates) and the FDMT's smallest path at
-     * its shortest chunk; any larger budget also builds. Throws as
-     * estimate_memory() for anything but the budget (a configuration that
-     * is invalid at its smallest path throws here too).
+     * result's max_memory_bytes; one byte less throws). Throws as
+     * estimate_memory() for anything but the budget (a configuration that is
+     * invalid at its smallest path throws here too).
      */
     [[nodiscard]] static FDMTBoxcarMemoryEstimate
     estimate_minimum_memory(const plans::FDMTPlan& plan,

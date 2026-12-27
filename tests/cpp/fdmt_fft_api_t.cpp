@@ -1,7 +1,5 @@
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -12,7 +10,7 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 
-#include "dmt/engines.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "summary_cases.hpp"
 #include "test_helpers.hpp"
@@ -28,6 +26,7 @@ using algorithms::DDMTFFT;
 using algorithms::DDMTFFTMethod;
 using algorithms::DDMTFFTOptions;
 using algorithms::FDMTFFT;
+using test::max_rel;
 
 namespace {
 
@@ -39,17 +38,6 @@ constexpr SizeType kNs  = 1024;
 
 std::vector<float> noise(SizeType n, unsigned seed) {
     return dmt::test_random::normal<float>(n, seed);
-}
-
-double max_rel(const std::vector<float>& a, const std::vector<float>& b) {
-    REQUIRE(a.size() == b.size());
-    double diff = 0.0;
-    double ref  = 0.0;
-    for (SizeType i = 0; i < a.size(); ++i) {
-        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
-        ref  = std::max(ref, static_cast<double>(std::abs(b[i])));
-    }
-    return ref > 0.0 ? diff / ref : diff;
 }
 
 } // namespace
@@ -64,15 +52,7 @@ TEST_CASE("FDMTFFT packed and time-major input match float input",
                 (nbits == 16) ? 65535U : ((1U << nbits) - 1U));
             const std::vector<float> wf(vals.begin(), vals.end());
             // Time-major values: (beam, t, chan).
-            std::vector<uint32_t> tm(vals.size());
-            for (SizeType b = 0; b < 2; ++b) {
-                for (SizeType c = 0; c < kNch; ++c) {
-                    for (SizeType t = 0; t < kNs; ++t) {
-                        tm[(((b * kNs) + t) * kNch) + c] =
-                            vals[(((b * kNch) + c) * kNs) + t];
-                    }
-                }
-            }
+            const auto tm        = test::to_time_major(vals, 2, kNch, kNs);
             const auto packed    = test::pack_rows(vals, 2 * kNch, kNs, nbits);
             const auto tm_packed = test::pack_rows(tm, 2 * kNs, kNch, nbits);
             const auto make      = [&] {
@@ -178,7 +158,7 @@ TEST_CASE("FDMTFFT history save and load resume a stream",
 
 TEST_CASE("Engine summaries name the plan, backend and memory",
           "[cpu][fdmt_fft_cpu]") {
-    test::summary::check_summaries(Exec::cpu(2));
+    test::summary::check_summaries(Exec::cpu());
 }
 
 TEST_CASE("FDMTFFT rejects bad packed input", "[cpu][fdmt_fft_cpu]") {

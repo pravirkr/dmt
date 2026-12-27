@@ -1,10 +1,3 @@
-/* Modern custom styling for dmt Sphinx documentation */
-
-:root {
-    --dmt-accent-cyan: #06b6d4;
-    --dmt-accent-purple: #7c3aed;
-}
-
 /* Primary colour matches the logo's sweep blue. The theme sets these on
    html[data-theme], so a bare :root override would lose. */
 html[data-theme="light"] {
@@ -57,47 +50,27 @@ html[data-theme="dark"] {
     }
 }
 
-/* Badge styling */
-.dmt-badge {
-    display: inline-block;
-    padding: 2px 10px;
-    font-size: 0.8rem;
-    font-weight: 600;
-    border-radius: 9999px;
-    margin-right: 6px;
-    margin-bottom: 6px;
-}
-
-.dmt-badge-blue {
-    background-color: #dbeafe;
-    color: #1e40af;
-}
-
-.dmt-badge-purple {
-    background-color: #ede9fe;
-    color: #5b21b6;
-}
-
-.dmt-badge-green {
-    background-color: #dcfce7;
-    color: #166534;
-}
-
 /* Code block tweaks */
 div.highlight {
     border-radius: 8px;
     overflow: hidden;
 }
 
+/* Long inline code and signatures wrap instead of widening a phone page. */
+.bd-article :not(pre) > code,
+.bd-article dt.sig {
+    overflow-wrap: break-word;
+}
+
 /* Table formatting */
-table.dataframe, table.table {
+table.table {
     border-collapse: collapse;
     width: 100%;
     margin: 1.5rem 0;
     font-size: 0.95rem;
 }
 
-table.dataframe th, table.table th {
+table.table th {
     background-color: rgba(37, 99, 235, 0.08);
     font-weight: 600;
     text-align: left;
@@ -105,18 +78,9 @@ table.dataframe th, table.table th {
     border-bottom: 2px solid rgba(37, 99, 235, 0.2);
 }
 
-table.dataframe td, table.table td {
+table.table td {
     padding: 10px 14px;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-}
-
-/* Doxygen breathe API styles */
-.breathe-class-header, .breathe-func-header {
-    background-color: rgba(37, 99, 235, 0.04);
-    border-left: 4px solid var(--pst-color-primary);
-    padding: 8px 12px;
-    margin-top: 1.5rem;
-    border-radius: 0 6px 6px 0;
+    border-bottom: 1px solid var(--pst-color-border);
 }
 
 /* Section rhythm: a hairline under each h2 so long guide pages scan easily. */

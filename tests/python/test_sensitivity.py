@@ -3,18 +3,19 @@ engines, the plan emulation of the FDMT and the detection statistics."""
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import dmtlib
+import dmtlib.simulate
 from dmtlib import sensitivity as sens
 
-try:
-    from ._dispersed_pulse import make_dispersed_pulse
-except ImportError:
-    from _dispersed_pulse import make_dispersed_pulse
+from ._dispersed_pulse import make_dispersed_pulse
 
 F_MIN, F_MAX, NCHANS, TSAMP, DM_MAX = 704.0, 1216.0, 64, 1e-3, 50.0
 CFG = sens.SearchConfig(F_MIN, F_MAX, NCHANS, TSAMP, dm_max=DM_MAX, name="test")
@@ -23,6 +24,13 @@ ALL = sens.ENGINES + sens.VARIANTS
 
 def waterfall(nsamps: int) -> np.ndarray:
     return np.zeros((NCHANS, nsamps), dtype=np.float64)
+
+
+@pytest.mark.parametrize("tol", [0.0, 1.0, math.nan])
+def test_levin_tol_must_exceed_one(tol: float) -> None:
+    cfg = sens.SearchConfig(F_MIN, F_MAX, NCHANS, TSAMP, dm_max=DM_MAX, levin_tol=tol)
+    with pytest.raises(ValueError, match="levin_tol"):
+        _ = cfg.dm_trials
 
 
 class TestInjector:
@@ -252,7 +260,7 @@ class TestTrialRunner:
         x = rng.standard_normal((NCHANS, nsamps)).astype(np.float32)
         band = (F_MIN, F_MAX, NCHANS)
         full_fdmt = dmtlib.FDMT(*band, nsamps, TSAMP, dm_grid=dms)
-        full_ddmt = dmtlib.DDMT(*band, TSAMP, dm_arr=dms)
+        full_ddmt = dmtlib.DDMT(*band, TSAMP, dm_grid=dms)
         f_out = np.asarray(full_fdmt.execute(x)).copy()
         d_out = np.asarray(full_ddmt.execute(x)).copy()
         f_dms = np.asarray(full_fdmt.dm_grid_final)
@@ -421,3 +429,27 @@ class TestRecovery:
         steps = dms / CFG.dm_per_dt
         np.testing.assert_allclose(steps, np.round(steps), atol=1e-6)
         assert dms[-1] <= DM_MAX * 1.01
+
+
+def test_tail_threshold_noise_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The threshold check normalises a width-1 boxcar to one output sample."""
+    # The script edits both lists at import.
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "bench"
+        / "scripts"
+        / "validate_tail_threshold.py"
+    )
+    spec = importlib.util.spec_from_file_location("dmt_test_tail_threshold", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    length = np.array([1.0, 2.0, 5.0])
+    weight = np.array([1.0, 0.7, 0.4])
+    sigma = module.fdmt_sigma(length, weight, np.array([1, 2]))
+    assert sigma[0] == pytest.approx(1.0, rel=1e-12)
+    # Width 2: each channel box convolved with the boxcar.
+    boxes = [np.convolve(np.ones(int(n)), np.ones(2)) for n in length]
+    want = sum(w**2 * np.sum(b**2) for w, b in zip(weight, boxes, strict=True))
+    assert sigma[1] ** 2 == pytest.approx(want / np.sum(weight**2 * length), rel=1e-12)

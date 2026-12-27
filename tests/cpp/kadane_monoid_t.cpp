@@ -1,4 +1,4 @@
-#include "dmt/kadane_monoid.hpp"
+#include "lib/internal/kadane_monoid.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,13 +13,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "dmt/algorithms/fdmt_boxcar.hpp"
-#include "dmt/common/plans.hpp"
+#include "dmt/common/boxcar_plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/kadane_cuda.cuh"
-#include "dmt/kadane_plan.hpp"
-#include "dmt/kadane_simd.hpp"
+#include "lib/internal/kadane_plan.hpp"
+#include "lib/internal/kadane_simd.hpp"
 
 #include "kadane_test_tables.hpp"
 
@@ -30,8 +28,6 @@ using kadane::clamp_kadane_i32;
 using kadane::compute_bucket_cut_hd_f32;
 using kadane::kadane_apply;
 using kadane::kadane_combine;
-using kadane::kadane_identity_f32;
-using kadane::kadane_identity_i64;
 using kadane::KadaneGatePlan;
 using kadane::KadaneSegF32;
 using kadane::KadaneSegI64;
@@ -43,135 +39,138 @@ using kadane::ScalarBackend;
 using kadane::trapezoid_edge_width;
 using kadane_test::make_synthetic_tables;
 
-constexpr int kItems = 4;
-constexpr int kWarp  = 32;
+constexpr SizeType kItems = 4;
+constexpr SizeType kWarp  = 32;
 
-std::mt19937 make_seeded_rng(uint32_t seed) { return std::mt19937(seed); }
-
-// Exact host emulation of the GPU block/warp two-level tropical reduction used
-// in `kernel_fdmt_boxcar_kadane` (`BlockThreads in {64, 128, 256}`, `kItems =
-// 4`, intra-warp `shfl_up` power-of-2 tree + warp-0 `warp_totals` reduction).
-template <int BlockThreads>
-KadaneSegF32 emulate_gpu_block_scan_f32(std::span<const float> tile,
-                                        float bias,
-                                        uint64_t start,
-                                        uint64_t warmup,
-                                        bool skip_cold) {
-    constexpr int kBlockWarps = BlockThreads / kWarp;
-    std::array<KadaneSegF32, BlockThreads> thread_segs{};
-    const auto n = tile.size();
-
-    for (int tid = 0; tid < BlockThreads; ++tid) {
-        KadaneSegF32 local_seg = kadane_identity_f32();
-        for (int j = 0; j < kItems; ++j) {
-            const auto local = static_cast<SizeType>((tid * kItems) + j);
-            const bool valid =
-                local < n && (!skip_cold || (start + local) >= warmup);
-            local_seg = kadane_combine(
-                local_seg,
-                make_kadane_seg_f32(valid ? tile[local] : 0.0F, bias, valid));
+/// Last element of the power-of-2 inclusive scan of N ordered segments.
+template <class Seg, SizeType N> Seg tree_scan(std::array<Seg, N> acc) {
+    for (SizeType offset = 1; offset < N; offset *= 2) {
+        std::array<Seg, N> next = acc;
+        for (SizeType lane = offset; lane < N; ++lane) {
+            next[lane] = kadane_combine(acc[lane - offset], acc[lane]);
         }
-        thread_segs[static_cast<SizeType>(tid)] = local_seg;
+        acc = next;
     }
-
-    std::array<KadaneSegF32, kBlockWarps> warp_totals{};
-    for (int w = 0; w < kBlockWarps; ++w) {
-        std::array<KadaneSegF32, kWarp> acc{};
-        for (int lane = 0; lane < kWarp; ++lane) {
-            acc[static_cast<SizeType>(lane)] =
-                thread_segs[static_cast<SizeType>((w * kWarp) + lane)];
-        }
-        for (int offset = 1; offset < kWarp; offset *= 2) {
-            std::array<KadaneSegF32, kWarp> next = acc;
-            for (int lane = offset; lane < kWarp; ++lane) {
-                next[static_cast<SizeType>(lane)] =
-                    kadane_combine(acc[static_cast<SizeType>(lane - offset)],
-                                   acc[static_cast<SizeType>(lane)]);
-            }
-            acc = next;
-        }
-        warp_totals[static_cast<SizeType>(w)] = acc[kWarp - 1];
-    }
-
-    std::array<KadaneSegF32, kBlockWarps> w_acc = warp_totals;
-    for (int offset = 1; offset < kBlockWarps; offset *= 2) {
-        std::array<KadaneSegF32, kBlockWarps> next = w_acc;
-        for (int lane = offset; lane < kBlockWarps; ++lane) {
-            next[static_cast<SizeType>(lane)] =
-                kadane_combine(w_acc[static_cast<SizeType>(lane - offset)],
-                               w_acc[static_cast<SizeType>(lane)]);
-        }
-        w_acc = next;
-    }
-    return w_acc[kBlockWarps - 1];
+    return acc[N - 1];
 }
 
-template <int BlockThreads>
-KadaneSegI64 emulate_gpu_block_scan_i64(std::span<const uint32_t> tile,
-                                        uint8_t int_shift,
-                                        int32_t ibias,
-                                        uint64_t start,
-                                        uint64_t warmup,
-                                        bool skip_cold) {
-    constexpr int kBlockWarps = BlockThreads / kWarp;
-    std::array<KadaneSegI64, BlockThreads> thread_segs{};
-    const auto n = tile.size();
-
-    for (int tid = 0; tid < BlockThreads; ++tid) {
-        KadaneSegI64 local_seg = kadane_identity_i64();
-        for (int j = 0; j < kItems; ++j) {
-            const auto local = static_cast<SizeType>((tid * kItems) + j);
-            const bool valid =
-                local < n && (!skip_cold || (start + local) >= warmup);
-            const uint64_t x = valid ? tile[local] : 0ULL;
-            local_seg        = kadane_combine(
-                local_seg, make_kadane_seg_i64(x, int_shift, ibias, valid));
-        }
-        thread_segs[static_cast<SizeType>(tid)] = local_seg;
-    }
-
-    std::array<KadaneSegI64, kBlockWarps> warp_totals{};
-    for (int w = 0; w < kBlockWarps; ++w) {
-        std::array<KadaneSegI64, kWarp> acc{};
-        for (int lane = 0; lane < kWarp; ++lane) {
-            acc[static_cast<SizeType>(lane)] =
-                thread_segs[static_cast<SizeType>((w * kWarp) + lane)];
-        }
-        for (int offset = 1; offset < kWarp; offset *= 2) {
-            std::array<KadaneSegI64, kWarp> next = acc;
-            for (int lane = offset; lane < kWarp; ++lane) {
-                next[static_cast<SizeType>(lane)] =
-                    kadane_combine(acc[static_cast<SizeType>(lane - offset)],
-                                   acc[static_cast<SizeType>(lane)]);
+/// Exact host emulation of the GPU block/warp two-level tropical reduction used
+/// in `kernel_fdmt_boxcar_kadane` (`BlockThreads in {64, 128, 256}`, `kItems =
+/// 4`, intra-warp `shfl_up` power-of-2 tree + warp-0 `warp_totals` reduction)
+/// over a tile of `n` samples, where `make_seg(i, valid)` is the segment of
+/// sample i.
+template <SizeType BlockThreads, class MakeSeg>
+auto emulate_gpu_block_scan(SizeType n,
+                            uint64_t start,
+                            uint64_t warmup,
+                            bool skip_cold,
+                            const MakeSeg& make_seg) {
+    using Seg = decltype(make_seg(SizeType{0}, false));
+    std::array<Seg, BlockThreads / kWarp> warp_totals{};
+    for (SizeType w = 0; w < warp_totals.size(); ++w) {
+        std::array<Seg, kWarp> lanes{};
+        for (SizeType lane = 0; lane < kWarp; ++lane) {
+            for (SizeType j = 0; j < kItems; ++j) {
+                const SizeType local = (((w * kWarp) + lane) * kItems) + j;
+                const bool valid =
+                    local < n && (!skip_cold || (start + local) >= warmup);
+                lanes[lane] =
+                    kadane_combine(lanes[lane], make_seg(local, valid));
             }
-            acc = next;
         }
-        warp_totals[static_cast<SizeType>(w)] = acc[kWarp - 1];
+        warp_totals[w] = tree_scan(lanes);
     }
+    return tree_scan(warp_totals);
+}
 
-    std::array<KadaneSegI64, kBlockWarps> w_acc = warp_totals;
-    for (int offset = 1; offset < kBlockWarps; offset *= 2) {
-        std::array<KadaneSegI64, kBlockWarps> next = w_acc;
-        for (int lane = offset; lane < kBlockWarps; ++lane) {
-            next[static_cast<SizeType>(lane)] =
-                kadane_combine(w_acc[static_cast<SizeType>(lane - offset)],
-                               w_acc[static_cast<SizeType>(lane)]);
-        }
-        w_acc = next;
+template <class Seg> void check_seg_equal(const Seg& a, const Seg& b) {
+    CHECK(a.sum == b.sum);
+    CHECK(a.pfx == b.pfx);
+    CHECK(a.sfx == b.sfx);
+    CHECK(a.best == b.best);
+}
+
+/// Checks that `cuts` are bit for bit those of compute_bucket_cut_hd_f32(), the
+/// formula the GPU kernel uses, for `thr` and the bias of `row`: a cut that is
+/// too low is lossless but triggers too often.
+void check_cut_parity(const KadaneGatePlan& plan,
+                      SizeType row,
+                      const std::vector<uint32_t>& widths,
+                      bool use_trap,
+                      const std::vector<float>& thr,
+                      const std::vector<float>& cuts) {
+    for (SizeType k = 0; k < plan.num_buckets; ++k) {
+        const float cut = compute_bucket_cut_hd_f32(
+            plan.buckets[k], widths.data(), widths.size(), use_trap,
+            plan.row_bias(k, row), [&](SizeType f) { return thr[f]; });
+        CHECK(std::bit_cast<uint32_t>(cuts[k]) == std::bit_cast<uint32_t>(cut));
     }
-    return w_acc[kBlockWarps - 1];
+}
+
+/// Checks KadaneGatePlan::recompute_row_cuts() on every row of `tbl`: the
+/// plan's own thresholds give the plan's cuts, thresholds scaled by random
+/// factors in [scale_lo, scale_hi) give lossless cuts, a severe drop clamps
+/// every cut to +0, and a dead row never triggers.
+void check_recomputed_cuts(const std::vector<uint32_t>& widths,
+                           bool use_trap,
+                           const kadane_test::SyntheticPlaneTables& tbl,
+                           const KadaneGatePlan& plan,
+                           std::mt19937& rng,
+                           float scale_lo,
+                           float scale_hi) {
+    const SizeType nf = widths.size();
+    std::uniform_real_distribution<float> scale_dist(scale_lo, scale_hi);
+    std::vector<float> cuts(plan.num_buckets);
+    const auto recompute = [&](SizeType r, std::span<const float> thr) {
+        std::ranges::fill(cuts, -1.0F);
+        plan.recompute_row_cuts(r, thr, cuts);
+    };
+    for (SizeType r = 0; r < tbl.n_rows; ++r) {
+        INFO("w_max " << widths.back() << " trapezoid " << use_trap << " row "
+                      << r);
+        const auto row_thr =
+            std::span<const float>(tbl.raw_thresh).subspan(r * nf, nf);
+        recompute(r, row_thr);
+        for (SizeType k = 0; k < plan.num_buckets; ++k) {
+            CHECK(std::bit_cast<uint32_t>(cuts[k]) ==
+                  std::bit_cast<uint32_t>(plan.row_cut(k, r)));
+        }
+        if (plan.disabled_row[r] != 0U) {
+            for (const float cut : cuts) {
+                CHECK(cut == std::numeric_limits<float>::max());
+            }
+            continue;
+        }
+
+        std::vector<float> thr(row_thr.begin(), row_thr.end());
+        for (float& v : thr) {
+            v *= scale_dist(rng);
+        }
+        recompute(r, thr);
+        kadane_test::check_cut_bounds(plan, r, widths, use_trap, thr, cuts,
+                                      true);
+        check_cut_parity(plan, r, widths, use_trap, thr, cuts);
+
+        for (SizeType f = 0; f < nf; ++f) {
+            thr[f] = row_thr[f] * 0.15F;
+        }
+        recompute(r, thr);
+        for (const float cut : cuts) {
+            CHECK(std::bit_cast<uint32_t>(cut) == 0U);
+        }
+    }
 }
 
 } // namespace
 
 TEST_CASE("KadaneSegF32 and KadaneSegI64 satisfy tropical monoid laws",
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
-    auto rng = make_seeded_rng(42U);
+    std::mt19937 rng(42U);
     std::normal_distribution<float> dist_f(0.0F, 4.0F);
     std::uniform_int_distribution<uint32_t> dist_u(0U, 4095U);
 
-    const auto id_f = kadane_identity_f32();
-    const auto id_i = kadane_identity_i64();
+    const KadaneSegF32 id_f{};
+    const KadaneSegI64 id_i{};
 
     for (int trial = 0; trial < 200; ++trial) {
         const float bias   = 1.25F;
@@ -202,14 +201,8 @@ TEST_CASE("KadaneSegF32 and KadaneSegI64 satisfy tropical monoid laws",
         // Exact identity laws
         const auto lid_f = kadane_combine(id_f, a_f);
         const auto rid_f = kadane_combine(a_f, id_f);
-        CHECK(lid_f.sum == a_f.sum);
-        CHECK(lid_f.pfx == a_f.pfx);
-        CHECK(lid_f.sfx == a_f.sfx);
-        CHECK(lid_f.best == a_f.best);
-        CHECK(rid_f.sum == a_f.sum);
-        CHECK(rid_f.pfx == a_f.pfx);
-        CHECK(rid_f.sfx == a_f.sfx);
-        CHECK(rid_f.best == a_f.best);
+        check_seg_equal(lid_f, a_f);
+        check_seg_equal(rid_f, a_f);
 
         // Floating-point associativity within IEEE-754 rounding tolerance
         const auto lhs_f = kadane_combine(kadane_combine(a_f, b_f), c_f);
@@ -235,21 +228,12 @@ TEST_CASE("KadaneSegF32 and KadaneSegI64 satisfy tropical monoid laws",
         const auto c_i   = rand_seg_i();
         const auto lid_i = kadane_combine(id_i, a_i);
         const auto rid_i = kadane_combine(a_i, id_i);
-        CHECK(lid_i.sum == a_i.sum);
-        CHECK(lid_i.pfx == a_i.pfx);
-        CHECK(lid_i.sfx == a_i.sfx);
-        CHECK(lid_i.best == a_i.best);
-        CHECK(rid_i.sum == a_i.sum);
-        CHECK(rid_i.pfx == a_i.pfx);
-        CHECK(rid_i.sfx == a_i.sfx);
-        CHECK(rid_i.best == a_i.best);
+        check_seg_equal(lid_i, a_i);
+        check_seg_equal(rid_i, a_i);
 
         const auto lhs_i = kadane_combine(kadane_combine(a_i, b_i), c_i);
         const auto rhs_i = kadane_combine(a_i, kadane_combine(b_i, c_i));
-        CHECK(lhs_i.sum == rhs_i.sum);
-        CHECK(lhs_i.pfx == rhs_i.pfx);
-        CHECK(lhs_i.sfx == rhs_i.sfx);
-        CHECK(lhs_i.best == rhs_i.best);
+        check_seg_equal(lhs_i, rhs_i);
 
         const auto c0_i     = static_cast<int32_t>(dist_u(rng));
         const auto ab_i     = kadane_combine(a_i, b_i);
@@ -262,7 +246,7 @@ TEST_CASE("KadaneSegF32 and KadaneSegI64 satisfy tropical monoid laws",
     }
 }
 
-TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
+TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches the sequential "
           "gate across 64/128/256 threads, cold-prefix, pulses, and LagWindow",
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
     const std::vector<uint32_t> widths = {1,   2,   4,   8,    16,   32,  64,
@@ -272,8 +256,8 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
     for (const bool use_trap : {false, true}) {
         const auto tbl =
             make_synthetic_tables(widths, use_trap, 5.5F, 1.0F, specs);
-        const auto plan = kadane::make_kadane_gate_plan(
-            widths, use_trap, specs.size(), tbl.raw_thresh);
+        const auto plan = kadane::KadaneGatePlan(widths, use_trap, specs.size(),
+                                                 tbl.raw_thresh);
         REQUIRE(plan.num_buckets >= 1);
 
         std::mt19937 rng(use_trap ? 1337U : 2026U);
@@ -289,9 +273,8 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
             stream[i] += 6.0F;
         }
 
-        auto run_emulated_stream = [&]<int BlockThreads>(uint64_t warmup) {
-            constexpr SizeType kBlockTile =
-                static_cast<SizeType>(BlockThreads * kItems);
+        auto run_emulated_stream = [&]<SizeType BlockThreads>(uint64_t warmup) {
+            constexpr SizeType kBlockTile = BlockThreads * kItems;
             for (SizeType r = 0; r < specs.size(); ++r) {
                 std::array<float, kadane::kMaxGateBuckets> gpu_c{};
                 std::array<float, kadane::kMaxGateBuckets> seq_c{};
@@ -322,7 +305,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                     std::array<float, kadane::kMaxGateBuckets> seq_m{};
                     bool any_lag = false;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             any_lag = true;
                             const uint64_t w_beg =
@@ -331,14 +314,14 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                         }
                     }
                     const uint32_t seq_hit_mask =
-                        kadane::scan_gate_tile_f32<ScalarBackend>(
+                        kadane_test::scan_plan_f32<ScalarBackend>(
                             plan, r, 1, n, &row_ptr, seq_c.data(), 1,
                             fv > 0 ? &fv : nullptr,
                             any_lag ? lag_in.data() : nullptr, 1, seq_m.data(),
                             1);
                     const bool seq_hit = (seq_hit_mask & 1U) != 0U;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        if (plan.max_edge_lag[k] > 0U) {
+                        if (plan.buckets[k].max_edge_lag > 0U) {
                             seq_lag[k].push(start + n, seq_m[k]);
                         }
                     }
@@ -348,15 +331,18 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
                         const float b   = plan.row_bias(k, r);
                         const float cut = plan.row_cut(k, r);
-                        const auto seg =
-                            emulate_gpu_block_scan_f32<BlockThreads>(
-                                tile, b, start, warmup, warmup > 0);
+                        const auto seg  = emulate_gpu_block_scan<BlockThreads>(
+                            n, start, warmup, warmup > 0,
+                            [&](SizeType i, bool valid) {
+                                return make_kadane_seg_f32(
+                                    valid ? tile[i] : 0.0F, b, valid);
+                            });
                         const float c_in =
                             (warmup > 0 && start < warmup) ? 0.0F : gpu_c[k];
                         const auto res      = kadane_apply(c_in, seg);
                         gpu_c[k]            = res.c_out;
                         float eff_m         = res.tile_max;
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             const uint64_t w_beg =
                                 start > mlag ? start - mlag : 0ULL;
@@ -370,7 +356,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
                         }
                         // Outgoing carry matches sequential reference within
                         // tight N-sample rounding bound; never under-reports
-                        // hits!
+                        // hits.
                         const float tol =
                             static_cast<float>(n) * 4.0e-5F + 1.0e-5F;
                         CHECK(std::abs(gpu_c[k] - seq_c[k]) <= tol);
@@ -393,7 +379,7 @@ TEST_CASE("GPU block/warp KadaneSegF32 tree scan matches Stage-2 sequential "
 }
 
 TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
-          "saturation-safe vs Stage-2 int32 gate",
+          "saturation-safe vs the int32 gate",
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
     const std::vector<uint32_t> widths = {1,  2,   4,   8,   16,  32,
                                           64, 128, 256, 512, 1024};
@@ -403,7 +389,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
         const auto tbl = make_synthetic_tables(widths, use_trap, 5.0F, 15.0F,
                                                specs, true, 128.0, 0);
         const uint64_t max_samp = 255ULL * 32ULL;
-        const auto plan         = kadane::make_kadane_gate_plan(
+        const auto plan         = kadane::KadaneGatePlan(
             widths, use_trap, specs.size(), tbl.raw_thresh, tbl.int_mean,
             tbl.int_thresh, true, max_samp);
         REQUIRE(plan.has_int32);
@@ -425,9 +411,8 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                 stream[i] = static_cast<uint32_t>(max_samp);
             }
 
-            auto check_threads = [&]<int BlockThreads>(uint64_t warmup) {
-                constexpr SizeType kBlockTile =
-                    static_cast<SizeType>(BlockThreads * kItems);
+            auto check_threads = [&]<SizeType BlockThreads>(uint64_t warmup) {
+                constexpr SizeType kBlockTile = BlockThreads * kItems;
                 std::array<int32_t, kadane::kMaxGateBuckets> gpu_c{};
                 std::array<int32_t, kadane::kMaxGateBuckets> seq_c{};
                 std::array<LagWindow<int32_t>, kadane::kMaxGateBuckets>
@@ -450,7 +435,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                     std::array<int32_t, kadane::kMaxGateBuckets> seq_m{};
                     bool any_lag = false;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        const uint32_t mlag = plan.max_edge_lag[k];
+                        const uint32_t mlag = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             any_lag = true;
                             const uint64_t w_beg =
@@ -460,14 +445,14 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                     }
 
                     const uint32_t seq_mask =
-                        kadane::scan_gate_tile_i32<ScalarBackend>(
+                        kadane_test::scan_plan_i32<ScalarBackend>(
                             plan, r, 1, n, &row_ptr, seq_c.data(), 1,
                             fv > 0 ? &fv : nullptr,
                             any_lag ? lag_in.data() : nullptr, 1, seq_m.data(),
                             1);
                     const bool seq_hit = (seq_mask & 1U) != 0U;
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        if (plan.max_edge_lag[k] > 0U) {
+                        if (plan.buckets[k].max_edge_lag > 0U) {
                             seq_lag[k].push(start + n, seq_m[k]);
                         }
                     }
@@ -476,10 +461,13 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                     for (SizeType k = 0; k < plan.num_buckets; ++k) {
                         const int32_t ib = plan.row_ibias(k, r);
                         const int32_t ic = plan.row_icut(k, r);
-                        const auto seg =
-                            emulate_gpu_block_scan_i64<BlockThreads>(
-                                tile, plan.int_shift, ib, start, warmup,
-                                warmup > 0);
+                        const auto seg   = emulate_gpu_block_scan<BlockThreads>(
+                            n, start, warmup, warmup > 0,
+                            [&](SizeType i, bool valid) {
+                                return make_kadane_seg_i64(valid ? tile[i] : 0U,
+                                                           plan.int_shift, ib,
+                                                           valid);
+                            });
                         const int32_t c_in   = (warmup > 0 && start < warmup)
                                                    ? int32_t{0}
                                                    : gpu_c[k];
@@ -487,7 +475,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                         gpu_c[k]             = clamp_kadane_i32(res.c_out);
                         const int32_t tile_m = clamp_kadane_i32(res.tile_max);
                         int32_t eff_m        = tile_m;
-                        const uint32_t mlag  = plan.max_edge_lag[k];
+                        const uint32_t mlag  = plan.buckets[k].max_edge_lag;
                         if (mlag > 0U) {
                             const uint64_t w_beg =
                                 start > mlag ? start - mlag : 0ULL;
@@ -500,7 +488,7 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
                             gpu_hit = true;
                         }
                         // Whenever no intra-tile kKadaneInt32Cap clamping
-                        // occurred, int64_t monoid is 100% bit-exact with seq!
+                        // occurred, int64_t monoid is bit-exact with seq.
                         if (res.tile_max < kKadaneInt32Cap) {
                             CHECK(gpu_c[k] == seq_c[k]);
                             CHECK(tile_m >= seq_m[k]);
@@ -523,8 +511,8 @@ TEST_CASE("GPU block/warp KadaneSegI64 tree scan is bit-exact and "
 TEST_CASE("KadaneSegI64 handles extreme kKadaneInt32Cap saturation without "
           "overflow across 1024 samples",
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
-    constexpr int kBlockThreads = 256;
-    constexpr SizeType kTileLen = 1024;
+    constexpr SizeType kBlockThreads = 256;
+    constexpr SizeType kTileLen      = 1024;
     // Construct extreme valid shifted samples near INT32_MAX / 2 that would
     // overflow signed 32-bit addition ~500x over a 1024-sample tile without
     // int64_t intra-tile segments.
@@ -533,8 +521,11 @@ TEST_CASE("KadaneSegI64 handles extreme kKadaneInt32Cap saturation without "
     const int32_t ibias     = 1000;
     const int32_t icut      = kKadaneInt32Cap / 2;
 
-    const auto seg = emulate_gpu_block_scan_i64<kBlockThreads>(
-        extreme, int_shift, ibias, 0, 0, false);
+    const auto seg = emulate_gpu_block_scan<kBlockThreads>(
+        kTileLen, 0, 0, false, [&](SizeType i, bool valid) {
+            return make_kadane_seg_i64(valid ? extreme[i] : 0U, int_shift,
+                                       ibias, valid);
+        });
     const auto applied  = kadane_apply(kKadaneInt32Cap, seg);
     const int32_t c_out = clamp_kadane_i32(applied.c_out);
     const int32_t m_out = clamp_kadane_i32(applied.tile_max);
@@ -550,7 +541,7 @@ TEST_CASE("Shared DMT_HD LagWindow is chunk-size-invariant across small and "
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
     constexpr SizeType kTotal  = 2048;
     constexpr uint32_t kMaxLag = 512;
-    auto rng                   = make_seeded_rng(5150U);
+    std::mt19937 rng(5150U);
     std::uniform_real_distribution<float> dist(0.0F, 100.0F);
     std::vector<float> sample_peaks(kTotal);
     for (float& v : sample_peaks) {
@@ -583,149 +574,68 @@ TEST_CASE("Shared DMT_HD LagWindow is chunk-size-invariant across small and "
     }
 }
 
-TEST_CASE("DMT_HD BlockNoise cut recomputation matches host plans bit-for-bit",
+TEST_CASE("KadaneGatePlan::recompute_row_cuts is lossless for changed "
+          "thresholds, dead rows and banks up to 2^20",
           "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
-    const std::vector<uint32_t> widths = {1,  2,  3,  5,   8,   13,  21,
-                                          34, 55, 89, 144, 233, 377, 610};
-    const std::vector<std::pair<SizeType, SizeType>> specs = {
-        {1, 32}, {4, 64}, {2, 0}};
-
     for (const bool use_trap : {false, true}) {
+        const std::vector<uint32_t> widths = {1,  2,  3,  5,   8,   13,  21,
+                                              34, 55, 89, 144, 233, 377, 610};
+        const std::vector<std::pair<SizeType, SizeType>> specs = {
+            {1, 32}, {4, 64}, {2, 0}};
         const auto tbl =
             make_synthetic_tables(widths, use_trap, 6.0F, 1.25F, specs);
-        const KadaneGatePlan gplan = kadane::make_kadane_gate_plan(
-            widths, use_trap, specs.size(), tbl.raw_thresh);
-
-        // Perturbed BlockNoise minimum thresholds (plus a dead masked row)
+        const KadaneGatePlan plan(widths, use_trap, specs.size(),
+                                  tbl.raw_thresh);
         std::mt19937 rng(use_trap ? 314U : 271U);
-        std::uniform_real_distribution<float> scale_dist(0.65F, 1.35F);
-        for (SizeType r = 0; r < specs.size(); ++r) {
-            std::vector<float> min_thr(widths.size());
-            for (SizeType f = 0; f < widths.size(); ++f) {
-                const float base = tbl.raw_thresh[(r * widths.size()) + f];
-                min_thr[f] = base >= 1.0e35F ? base : base * scale_dist(rng);
-            }
-            std::vector<float> host_cuts(gplan.num_buckets, 0.0F);
-            gplan.recompute_row_cuts(r, min_thr, host_cuts);
-
-            for (SizeType k = 0; k < gplan.num_buckets; ++k) {
-                const float hd_cut =
-                    gplan.disabled_row[r] != 0U
-                        ? std::numeric_limits<float>::max()
-                        : compute_bucket_cut_hd_f32(
-                              gplan.buckets[k], widths.data(), widths.size(),
-                              use_trap, gplan.row_bias(k, r),
-                              [&](SizeType f) { return min_thr[f]; });
-                CHECK(std::bit_cast<uint32_t>(hd_cut) ==
-                      std::bit_cast<uint32_t>(host_cuts[k]));
-            }
-        }
+        check_recomputed_cuts(widths, use_trap, tbl, plan, rng, 0.65F, 1.35F);
     }
-}
 
-TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
-          "LagWindow soundness beyond kCap",
-          "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
-    const std::vector<std::pair<SizeType, SizeType>> specs = {
-        {1, 1}, {8, 64}, {64, 256}, {4, 0}};
-
-    // 1. Wide-boxcar (max_boxcar = 16384 and 1048576) bit-identical parity
-    // between compute_bucket_cut_hd_f32 and KadaneGatePlan::recompute_row_cuts
-    // across normal, clamped-zero, near-overflow, and dead-row threshold
-    // profiles.
     for (const SizeType max_boxcar : {SizeType{16384}, SizeType{1048576}}) {
         for (const float wtsp : {2.0F, 1.5F}) {
             const auto widths =
                 plans::generate_box_width_trials(max_boxcar, wtsp);
             REQUIRE(widths.back() == max_boxcar);
-
+            const std::vector<std::pair<SizeType, SizeType>> specs = {
+                {1, 1}, {8, 64}, {64, 256}, {4, 0}};
             for (const bool use_trap : {false, true}) {
                 const auto tbl =
                     make_synthetic_tables(widths, use_trap, 6.0F, 1.0F, specs);
-                const KadaneGatePlan gplan = kadane::make_kadane_gate_plan(
-                    widths, use_trap, specs.size(), tbl.raw_thresh);
-                REQUIRE(gplan.num_buckets == 3);
-                CHECK(gplan.buckets[2].w_hi == max_boxcar);
-
+                const KadaneGatePlan plan(widths, use_trap, specs.size(),
+                                          tbl.raw_thresh);
+                REQUIRE(plan.num_buckets == 3);
+                CHECK(plan.buckets[2].w_hi == max_boxcar);
                 std::mt19937 rng(static_cast<uint32_t>(max_boxcar) ^
                                  (use_trap ? 0xA5A5U : 0x5A5AU));
-                std::uniform_real_distribution<float> scale_dist(0.55F, 1.45F);
-
-                for (SizeType r = 0; r < specs.size(); ++r) {
-                    // (a) Perturbed BlockNoise minimum thresholds
-                    std::vector<float> min_thr(widths.size());
-                    for (SizeType f = 0; f < widths.size(); ++f) {
-                        const float base =
-                            tbl.raw_thresh[(r * widths.size()) + f];
-                        min_thr[f] =
-                            base >= 1.0e35F ? base : base * scale_dist(rng);
-                    }
-                    std::vector<float> host_cuts(gplan.num_buckets, -1.0F);
-                    gplan.recompute_row_cuts(r, min_thr, host_cuts);
-                    for (SizeType k = 0; k < gplan.num_buckets; ++k) {
-                        const float hd_cut =
-                            gplan.disabled_row[r] != 0U
-                                ? std::numeric_limits<float>::max()
-                                : compute_bucket_cut_hd_f32(
-                                      gplan.buckets[k], widths.data(),
-                                      widths.size(), use_trap,
-                                      gplan.row_bias(k, r),
-                                      [&](SizeType f) { return min_thr[f]; });
-                        CHECK(std::bit_cast<uint32_t>(hd_cut) ==
-                              std::bit_cast<uint32_t>(host_cuts[k]));
-                    }
-
-                    // (b) Severe threshold drop clamping cut_d <= 0 to +0.0F
-                    if (gplan.disabled_row[r] == 0U) {
-                        std::vector<float> dropped_thr(widths.size());
-                        for (SizeType f = 0; f < widths.size(); ++f) {
-                            dropped_thr[f] =
-                                tbl.raw_thresh[(r * widths.size()) + f] * 0.15F;
-                        }
-                        gplan.recompute_row_cuts(r, dropped_thr, host_cuts);
-                        for (SizeType k = 0; k < gplan.num_buckets; ++k) {
-                            const float hd_cut = compute_bucket_cut_hd_f32(
-                                gplan.buckets[k], widths.data(), widths.size(),
-                                use_trap, gplan.row_bias(k, r),
-                                [&](SizeType f) { return dropped_thr[f]; });
-                            CHECK(std::bit_cast<uint32_t>(hd_cut) ==
-                                  std::bit_cast<uint32_t>(host_cuts[k]));
-                            CHECK(std::bit_cast<uint32_t>(hd_cut) == 0U);
-                        }
-                    }
-                }
+                check_recomputed_cuts(widths, use_trap, tbl, plan, rng, 0.55F,
+                                      1.45F);
             }
         }
     }
 
-    // Full 4096-filter wide bank ending at 2^20
-    {
-        std::vector<uint32_t> widths_4096(4096);
-        std::vector<float> thr_4096(4096);
-        std::vector<float> perturbed_4096(4096);
-        for (SizeType i = 0; i < 4095; ++i) {
-            widths_4096[i] = static_cast<uint32_t>(i + 1);
-        }
-        widths_4096[4095] = 1048576U;
-        for (SizeType i = 0; i < 4096; ++i) {
-            thr_4096[i] = 6.0F * std::sqrt(static_cast<float>(widths_4096[i]));
-            perturbed_4096[i] = thr_4096[i] * 0.91F;
-        }
-        const KadaneGatePlan plan_4k =
-            kadane::make_kadane_gate_plan(widths_4096, true, 1, thr_4096);
-        std::vector<float> host_cuts(plan_4k.num_buckets, -1.0F);
-        plan_4k.recompute_row_cuts(0, perturbed_4096, host_cuts);
-        for (SizeType k = 0; k < plan_4k.num_buckets; ++k) {
-            const float hd_cut = compute_bucket_cut_hd_f32(
-                plan_4k.buckets[k], widths_4096.data(), widths_4096.size(),
-                true, plan_4k.row_bias(k, 0),
-                [&](SizeType f) { return perturbed_4096[f]; });
-            CHECK(std::bit_cast<uint32_t>(hd_cut) ==
-                  std::bit_cast<uint32_t>(host_cuts[k]));
-        }
+    // The largest bank: 4096 widths ending at 2^20, thresholds down by 9%.
+    std::vector<uint32_t> widths(4096);
+    std::vector<float> thr(4096);
+    std::vector<float> lower_thr(4096);
+    for (SizeType i = 0; i < 4096; ++i) {
+        widths[i]    = i < 4095 ? static_cast<uint32_t>(i + 1) : 1048576U;
+        thr[i]       = 6.0F * std::sqrt(static_cast<float>(widths[i]));
+        lower_thr[i] = thr[i] * 0.91F;
     }
+    const KadaneGatePlan plan(widths, true, 1, thr);
+    std::vector<float> cuts(plan.num_buckets, -1.0F);
+    plan.recompute_row_cuts(0, thr, cuts);
+    for (SizeType k = 0; k < plan.num_buckets; ++k) {
+        CHECK(std::bit_cast<uint32_t>(cuts[k]) ==
+              std::bit_cast<uint32_t>(plan.row_cut(k, 0)));
+    }
+    plan.recompute_row_cuts(0, lower_thr, cuts);
+    kadane_test::check_cut_bounds(plan, 0, widths, true, lower_thr, cuts);
+    check_cut_parity(plan, 0, widths, true, lower_thr, cuts);
+}
 
-    // 2. LagWindow conservative upper-bound soundness when max_edge_lag spans
+TEST_CASE("LagWindow bounds an edge lag of more than kCap tiles",
+          "[kadane_monoid][kadane][monoid][boxcar][cpu]") {
+    // LagWindow conservative upper-bound soundness when max_edge_lag spans
     // >> kCap (16) tiles (64 tiles for max_boxcar = 16384 @ tile = 64, and
     // 1024 tiles for max_boxcar = 1048576 @ tile = 256).
     struct LagCase {
@@ -737,13 +647,38 @@ TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
         const SizeType win_tiles = max_lag / lc.tile_len;
         REQUIRE(win_tiles > LagWindow<float>::kCap);
 
+        LagWindow<float> win_f{};
+        LagWindow<int32_t> win_i{};
+        // Feed one tile maximum at a time: each window query bounds the exact
+        // maximum over the tiles that end inside the lag.
+        const auto check_history = [&](const std::vector<float>& hist_f,
+                                       const std::vector<int32_t>& hist_i) {
+            for (SizeType ti = 0; ti < hist_f.size(); ++ti) {
+                const uint64_t t0 = static_cast<uint64_t>(ti) * lc.tile_len;
+                const uint64_t w_beg =
+                    t0 > max_lag ? (t0 - max_lag) : uint64_t{0};
+                float exact_f   = 0.0F;
+                int32_t exact_i = 0;
+                const SizeType j_lo =
+                    ti > win_tiles ? (ti - win_tiles) : SizeType{0};
+                for (SizeType j = j_lo; j < ti; ++j) {
+                    if (static_cast<uint64_t>(j + 1) * lc.tile_len > w_beg) {
+                        exact_f = std::max(exact_f, hist_f[j]);
+                        exact_i = std::max(exact_i, hist_i[j]);
+                    }
+                }
+                CHECK(win_f.query_and_prune(w_beg) >= exact_f);
+                CHECK(win_i.query_and_prune(w_beg) >= exact_i);
+                win_f.push(t0 + lc.tile_len, hist_f[ti]);
+                win_i.push(t0 + lc.tile_len, hist_i[ti]);
+            }
+        };
+
         // (a) Strictly decreasing staircase over win_tiles + 48 tiles: forces
-        // count == kCap tail-timestamp coalescing on every tile after kCap!
+        // count == kCap tail-timestamp coalescing on every tile after kCap.
         const SizeType stair_tiles = win_tiles + 48;
         const SizeType quiet_tail  = win_tiles + 4;
         const SizeType total_stair = stair_tiles + quiet_tail;
-        LagWindow<float> win_f{};
-        LagWindow<int32_t> win_i{};
         std::vector<float> hist_f(total_stair, 0.0F);
         std::vector<int32_t> hist_i(total_stair, 0);
 
@@ -752,32 +687,7 @@ TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
             hist_i[ti] = static_cast<int32_t>((total_stair - ti) * 10);
         }
 
-        for (SizeType ti = 0; ti < total_stair; ++ti) {
-            const uint64_t t0    = static_cast<uint64_t>(ti) * lc.tile_len;
-            const uint64_t w_beg = t0 > max_lag ? (t0 - max_lag) : uint64_t{0};
-
-            float exact_f   = 0.0F;
-            int32_t exact_i = 0;
-            const SizeType j_lo =
-                ti > win_tiles ? (ti - win_tiles) : SizeType{0};
-            for (SizeType j = j_lo; j < ti; ++j) {
-                const uint64_t j_end =
-                    static_cast<uint64_t>(j + 1) * lc.tile_len;
-                if (j_end > w_beg) {
-                    exact_f = std::max(exact_f, hist_f[j]);
-                    exact_i = std::max(exact_i, hist_i[j]);
-                }
-            }
-
-            const float got_f   = win_f.query_and_prune(w_beg);
-            const int32_t got_i = win_i.query_and_prune(w_beg);
-            CHECK(got_f >= exact_f);
-            CHECK(got_i >= exact_i);
-
-            const uint64_t t_end = t0 + lc.tile_len;
-            win_f.push(t_end, hist_f[ti]);
-            win_i.push(t_end, hist_i[ti]);
-        }
+        check_history(hist_f, hist_i);
         // After > max_edge_lag quiet samples past the last positive tile,
         // even coalesced entries expire cleanly back to zero.
         const uint64_t final_t0 =
@@ -800,26 +710,7 @@ TEST_CASE("DMT_HD wide-boxcar BlockNoise cut bit-parity up to 2^20 and "
                 rhist_i[ti]   = static_cast<int32_t>(v * 100.0F) + 1;
             }
         }
-        for (SizeType ti = 0; ti < kRandTiles; ++ti) {
-            const uint64_t t0    = static_cast<uint64_t>(ti) * lc.tile_len;
-            const uint64_t w_beg = t0 > max_lag ? (t0 - max_lag) : uint64_t{0};
-            float exact_f        = 0.0F;
-            int32_t exact_i      = 0;
-            const SizeType j_lo =
-                ti > win_tiles ? (ti - win_tiles) : SizeType{0};
-            for (SizeType j = j_lo; j < ti; ++j) {
-                const uint64_t j_end =
-                    static_cast<uint64_t>(j + 1) * lc.tile_len;
-                if (j_end > w_beg) {
-                    exact_f = std::max(exact_f, rhist_f[j]);
-                    exact_i = std::max(exact_i, rhist_i[j]);
-                }
-            }
-            CHECK(win_f.query_and_prune(w_beg) >= exact_f);
-            CHECK(win_i.query_and_prune(w_beg) >= exact_i);
-            win_f.push(t0 + lc.tile_len, rhist_f[ti]);
-            win_i.push(t0 + lc.tile_len, rhist_i[ti]);
-        }
+        check_history(rhist_f, rhist_i);
     }
 }
 

@@ -16,16 +16,15 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_chunk.hpp"
-#include "dmt/fdmt_history.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/fdmt_skew.hpp"
-#include "dmt/modes.hpp"
-
-#include "fdmt_cpu_engine.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_cpu_engine.hpp"
+#include "lib/internal/fdmt_history.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/fdmt_skew.hpp"
+#include "lib/internal/modes.hpp"
 
 // CPU FDMT engine: construction, path and memory planning.
 
@@ -49,9 +48,6 @@ FDMTCpuEngine::FDMTCpuEngine(const plans::FDMTPlan& plan,
           m_plan, m_use_box_smearing, m_search_nbits)),
       m_skew_leaf(skew_leaf),
       m_max_memory(cfg.max_memory_bytes) {
-    if (m_nbeams == 0) {
-        throw std::invalid_argument("FDMT: nbeams must be at least 1");
-    }
     plan_working_memory(cfg.fuse_levels, cfg.max_fuse_levels, skew);
     if (m_mode == FDMTMode::kValid && !m_skew) {
         m_hist_hash = detail::fdmt_tree_history_hash(m_plan, m_nbeams,
@@ -98,10 +94,8 @@ void FDMTCpuEngine::allocate() {
 }
 
 std::string FDMTCpuEngine::summary() const {
-    const auto mem = get_memory_usage();
-    const auto mib = [](SizeType b) {
-        return static_cast<double>(b) / 1048576.0;
-    };
+    const auto mem     = get_memory_usage();
+    const auto mib     = bytes_to_mib;
     const auto summary = fmt::format(
         "*** FDMT (cpu) ***\n"
         "Mode: {}, {}, nbeams {}, chunk {} of {} samples, fuse_levels "
@@ -455,12 +449,19 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         SizeType leaf{0};
     };
     std::vector<Candidate> candidates;
-    const auto add_skew_explicit = [&](SizeType c) {
-        if (!skew_eligible || c >= nsamps) {
+    // The skewed candidates shorter than the block that pass `take`.
+    const auto add_skew = [&](const auto& take) {
+        if (!skew_eligible) {
             return;
         }
-        if (cfg.skew_leaf != 0) {
-            candidates.push_back({true, c, cfg.skew_leaf});
+        for (const auto& [c, leaf] : skew_list) {
+            if (c < nsamps && take(c)) {
+                candidates.push_back({true, c, leaf});
+            }
+        }
+    };
+    const auto add_skew_explicit = [&](SizeType c) {
+        if (!skew_eligible || c >= nsamps) {
             return;
         }
         for (const auto& [sc, leaf] : skew_list) {
@@ -476,12 +477,8 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
     } else if (detail::is_skewed_path(cfg.path)) {
         if (cfg.chunk_nsamps != 0) {
             add_skew_explicit(auto_chunk);
-        } else if (skew_eligible) {
-            for (const auto& [c, leaf] : skew_list) {
-                if (c < nsamps) {
-                    candidates.push_back({true, c, leaf});
-                }
-            }
+        } else {
+            add_skew([](SizeType) { return true; });
         }
     } else if (cfg.chunk_nsamps != 0) {
         // Explicit chunk under kAuto: tree first, then skewed at that chunk.
@@ -503,21 +500,10 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
         const auto first = [&](SizeType c) {
             return skew_first && c >= min_first;
         };
-        if (skew_eligible) {
-            for (const auto& [c, leaf] : skew_list) {
-                if (first(c) && c < nsamps) {
-                    candidates.push_back({true, c, leaf});
-                }
-            }
-        }
+        add_skew(first);
         candidates.push_back({false, auto_chunk, 0});
-        if (skew_eligible) {
-            for (const auto& [c, leaf] : skew_list) {
-                if (!first(c) && c < nsamps) {
-                    candidates.push_back({true, c, leaf});
-                }
-            }
-        } else if (cfg.mode == FDMTMode::kValid) {
+        add_skew([&](SizeType c) { return !first(c); });
+        if (!skew_eligible && cfg.mode == FDMTMode::kValid) {
             // Tree-only plans (too few levels or unfused):
             // halve the automatic chunk down to 256, matching the GPU path.
             for (SizeType c = auto_chunk / 2; c >= 256; c /= 2) {
@@ -563,13 +549,12 @@ detail::try_make_fdmt_cpu(const plans::FDMTPlan& plan,
             "FDMT (cpu): no streaming path fits max_memory_bytes ({:.2f} GiB): "
             "the tree path needs {:.2f} GiB and the skewed-window path more "
             "than the budget at every chunk length",
-            static_cast<double>(cfg.max_memory_bytes) / (1 << 30),
-            static_cast<double>(tree_bytes) / (1 << 30));
+            bytes_to_gib(cfg.max_memory_bytes), bytes_to_gib(tree_bytes));
     } else {
         msg = fmt::format("FDMT (cpu): this configuration needs {:.2f} GiB, "
                           "over max_memory_bytes ({:.2f} GiB){}",
-                          static_cast<double>(smallest) / (1 << 30),
-                          static_cast<double>(cfg.max_memory_bytes) / (1 << 30),
+                          bytes_to_gib(smallest),
+                          bytes_to_gib(cfg.max_memory_bytes),
                           tried_skew ? "; use a shorter chunk_nsamps" : "");
     }
     return {.engine = nullptr, .needed = smallest, .error = std::move(msg)};
@@ -583,8 +568,7 @@ detail::make_fdmt_cpu(const plans::FDMTPlan& plan,
         if (res.needed == std::numeric_limits<SizeType>::max()) {
             throw std::invalid_argument(res.error);
         }
-        detail::throw_memory_budget_error(res.error, res.needed,
-                                          cfg.max_memory_bytes);
+        throw MemoryBudgetError(res.error, res.needed, cfg.max_memory_bytes);
     }
     return std::move(res.engine);
 }

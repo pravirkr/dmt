@@ -19,7 +19,7 @@ CommentPragmas: '^ (IWYU pragma:|NOLINT)'
 #   2. system and third-party      <omp.h>, <fmt/format.h>, <cuda_runtime.h>
 #   3. dmt public headers          "dmt/algorithms/...", "dmt/common/...",
 #                                  "dmt/utils/...", "dmt/dmt.hpp" (include/)
-#   4. dmt private headers         "dmt/..." (lib/dmt/)
+#   4. dmt private headers         "lib/internal/...", "lib/cuda/..."
 #   5. other local headers         "bind.hpp", "test_helpers.hpp"
 IncludeBlocks: Regroup
 IncludeIsMainRegex: "(_cpu|_cuda|_t)?$"
@@ -31,7 +31,7 @@ IncludeCategories:
     Priority: 2
   - Regex: '^"dmt/((algorithms|common|utils)/.*|dmt\.hpp)"$'
     Priority: 3
-  - Regex: '^"dmt/'
+  - Regex: '^"lib/'
     Priority: 4
   - Regex: '^".*"'
     Priority: 5

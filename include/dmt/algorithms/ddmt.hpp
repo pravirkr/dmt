@@ -73,6 +73,9 @@ struct DDMTMemoryEstimate {
     SizeType beam_swap_slots_bytes{0};
     /// Selected compute path (same string as DDMT::selected_path()).
     std::string selected_path;
+    /// The budget estimated with (0 = unlimited); estimate_minimum_memory():
+    /// the smallest one that builds.
+    SizeType max_memory_bytes{0};
 };
 
 /**
@@ -127,7 +130,11 @@ public:
      * @param nbeams Number of independent beams batched through one instance
      * (default: 1).
      * @param f_ref Reference frequency of output times in MHz (default:
-     * f_min); see plans::DDMTPlan. The same for every constructor.
+     * f_min); see plans::DDMTPlan.
+     * @param max_memory_bytes Budget for the plan tables and the history (on a
+     * GPU: device memory; default 10 GiB, 0 = unlimited). Staging of
+     * host-memory and time-major calls on a GPU is outside it. Throws
+     * MemoryBudgetError (derived from std::invalid_argument) when exceeded.
      */
     DDMT(float f_min,
          float f_max,
@@ -146,17 +153,9 @@ public:
     /**
      * @brief Constructs a DDMT engine with an explicit DM trial array.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of frequency channels.
-     * @param tsamp Sampling interval in seconds.
      * @param dm_arr Explicit span of trial DMs in pc/cm^3.
-     * @param exec Backend and its resources (default: CPU, 1 thread).
-     * @param nbits Input precision (default: 32).
-     * @param kill_mask Optional per-channel mask.
-     * @param nbeams Number of batched beams (default: 1).
-     * @param f_ref Reference frequency of output times in MHz (default:
-     * f_min), as for the first constructor.
+     * @param f_min, f_max, nchans, tsamp, exec, nbits, kill_mask, nbeams,
+     * f_ref, max_memory_bytes See the first constructor.
      */
     DDMT(float f_min,
          float f_max,
@@ -173,18 +172,10 @@ public:
     /**
      * @brief Constructs a DDMT engine with an optimal Lina Levin DM grid.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of frequency channels.
-     * @param tsamp Sampling interval in seconds.
      * @param levin LevinConfig specifying dm_start, dm_end, pulse_width, and
      * tol.
-     * @param exec Backend and its resources (default: CPU, 1 thread).
-     * @param nbits Input bit precision.
-     * @param kill_mask Optional per-channel mask.
-     * @param nbeams Number of batched beams.
-     * @param f_ref Reference frequency of output times in MHz (default:
-     * f_min), as for the first constructor.
+     * @param f_min, f_max, nchans, tsamp, exec, nbits, kill_mask, nbeams,
+     * f_ref, max_memory_bytes See the first constructor.
      */
     DDMT(float f_min,
          float f_max,
@@ -202,8 +193,7 @@ public:
      * @brief Constructs a DDMT engine directly from a pre-configured
      * DDMTPlan.
      * @param plan Pre-initialized DDMT plan.
-     * @param exec Backend and its resources (default: CPU, 1 thread).
-     * @param nbeams Number of batched beams.
+     * @param exec, nbeams, max_memory_bytes See the first constructor.
      */
     explicit DDMT(const plans::DDMTPlan& plan,
                   Exec exec                 = {},
@@ -497,52 +487,6 @@ public:
                              DeviceSpan<int32_t> d_dmts,
                              std::span<BeamState* const> states,
                              Stream stream = {});
-
-    template <typename Alloc1 = std::allocator<float>,
-              typename Alloc2 = std::allocator<float>>
-    void execute(const std::vector<float, Alloc1>& waterfall,
-                 std::vector<float, Alloc2>& dmt) {
-        execute(std::span<const float>(waterfall), std::span<float>(dmt));
-    }
-
-    template <typename Alloc1 = std::allocator<uint8_t>,
-              typename Alloc2 = std::allocator<int32_t>>
-    void execute(const std::vector<uint8_t, Alloc1>& waterfall_packed,
-                 SizeType nsamps,
-                 std::vector<int32_t, Alloc2>& dmt) {
-        execute(std::span<const uint8_t>(waterfall_packed), nsamps,
-                std::span<int32_t>(dmt));
-    }
-
-    template <typename Alloc1 = std::allocator<uint8_t>,
-              typename Alloc2 = std::allocator<int32_t>>
-    void
-    execute_time_major(const std::vector<uint8_t, Alloc1>& filterbank_packed,
-                       SizeType nsamps,
-                       std::vector<int32_t, Alloc2>& dmt) {
-        execute_time_major(std::span<const uint8_t>(filterbank_packed), nsamps,
-                           std::span<int32_t>(dmt));
-    }
-
-    template <typename Alloc = std::allocator<float>>
-    void save_history(std::vector<float, Alloc>& out) const {
-        save_history(std::span<float>(out));
-    }
-
-    template <typename Alloc = std::allocator<uint8_t>>
-    void save_history(std::vector<uint8_t, Alloc>& out) const {
-        save_history(std::span<uint8_t>(out));
-    }
-
-    template <typename Alloc = std::allocator<float>>
-    void load_history(const std::vector<float, Alloc>& in) {
-        load_history(std::span<const float>(in));
-    }
-
-    template <typename Alloc = std::allocator<uint8_t>>
-    void load_history(const std::vector<uint8_t, Alloc>& in) {
-        load_history(std::span<const uint8_t>(in));
-    }
 
 protected:
     /// Engine an instance runs: DDMT always sums directly; SDMT (a thin

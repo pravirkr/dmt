@@ -2,7 +2,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -25,12 +24,13 @@ namespace dmt {
 
 using algorithms::FDMT;
 using algorithms::kFDMTAutoFuse;
+using test::kFMax;
+using test::kFMin;
+using test::kTsamp;
+using test::require_exact;
+using test::run_fdmt;
 
 namespace {
-
-constexpr float kFMin  = 1000.0F;
-constexpr float kFMax  = 1500.0F;
-constexpr float kTsamp = 0.001F;
 
 // fuse_levels / int_tree of the original unfused, all-float path.
 constexpr SizeType kUnfused = 0;
@@ -38,36 +38,6 @@ constexpr bool kFloatTree   = false;
 
 std::vector<float> random_waterfall(SizeType n, unsigned seed) {
     return dmt::test_random::uniform_real<float>(n, seed, -1.0F, 1.0F);
-}
-
-std::vector<float> run(FDMT& fdmt, const std::vector<float>& wf) {
-    std::vector<float> dmt(
-        fdmt.get_nbeams() * fdmt.get_plan().get_buffer_size(), -777.0F);
-    fdmt.execute(wf, dmt);
-    return dmt;
-}
-
-std::vector<float>
-run_packed(FDMT& fdmt, const std::vector<uint8_t>& wf, SizeType nbits) {
-    std::vector<float> dmt(
-        fdmt.get_nbeams() * fdmt.get_plan().get_buffer_size(), -777.0F);
-    fdmt.execute(std::span<const uint8_t>(wf), nbits, dmt);
-    return dmt;
-}
-
-// Compares the leading dmt_size values of every beam.
-void require_beams_exact(const std::vector<float>& actual,
-                         const std::vector<float>& expected,
-                         const FDMT& fdmt) {
-    const auto bufsz = fdmt.get_plan().get_dmt_size(); // beam stride
-    const auto n     = fdmt.get_plan().get_dmt_size();
-    for (SizeType b = 0; b < fdmt.get_nbeams(); ++b) {
-        const auto a = std::span(actual).subspan(b * bufsz, n);
-        const auto e = std::span(expected).subspan(b * bufsz, n);
-        REQUIRE_THAT(
-            std::vector<float>(a.begin(), a.end()),
-            Catch::Matchers::Equals(std::vector<float>(e.begin(), e.end())));
-    }
 }
 
 } // namespace
@@ -155,10 +125,10 @@ TEST_CASE("FDMT automatic fusion depth: more threads never fuse deeper",
 
 TEST_CASE("FDMT level-0 box rows match a float64 reference",
           "[fdmt_cpu][cpu]") {
-    // A large DC offset over a long block is where the former serial
-    // running sum (+= x[i]; -= x[i-w]) drifted; the direct box sum keeps each
-    // output within a few ulps of its own (<= w-term) sum. Rows hold the
-    // box sum times the box-mean weight round(2^b / L) * 2^-b.
+    // A serial running sum (+= x[i]; -= x[i-w]) drifts on a large DC offset
+    // over a long block; the direct box sum keeps each output within a few
+    // ulps of its own (<= w-term) sum. Rows hold the box sum times the
+    // box-mean weight round(2^b / L) * 2^-b.
     const SizeType nchans = 16;
     const SizeType nsamps = 1 << 16;
     for (const std::string mode : {"full", "roll", "valid"}) {
@@ -236,14 +206,14 @@ TEST_CASE("FDMT fused levels are bit-exact with the original path",
                     FDMT ref(kFMin, kFMax, c.nchans, c.nsamps, kTsamp, c.dt_max,
                              c.dt_min, 1, smearing, mode, Exec::cpu(1), 2,
                              kUnfused, kFloatTree);
-                    const auto expected = run(ref, wf);
+                    const auto expected = run_fdmt(ref, wf);
                     for (const SizeType fuse :
                          {SizeType{1}, SizeType{2}, SizeType{3}, SizeType{9},
                           kFDMTAutoFuse}) {
                         FDMT fdmt(kFMin, kFMax, c.nchans, c.nsamps, kTsamp,
                                   c.dt_max, c.dt_min, 1, smearing, mode,
                                   Exec::cpu(1), 2, fuse);
-                        require_beams_exact(run(fdmt, wf), expected, fdmt);
+                        require_exact(run_fdmt(fdmt, wf), expected);
                     }
                 }
             }
@@ -251,8 +221,7 @@ TEST_CASE("FDMT fused levels are bit-exact with the original path",
     }
 }
 
-TEST_CASE("FDMT fused levels: dt_grid, streaming, packed int tree",
-          "[fdmt_cpu][cpu]") {
+TEST_CASE("FDMT fused levels: dt_grid, streaming, stepper", "[fdmt_cpu][cpu]") {
     SECTION("explicit dt_grid") {
         const std::vector<IndexType> dt_grid = {0, 1, 3, 7, 12, 20, 31, 45};
         const auto wf                        = random_waterfall(64 * 200, 8);
@@ -260,7 +229,7 @@ TEST_CASE("FDMT fused levels: dt_grid, streaming, packed int tree",
                  Exec::cpu(1), 1, kUnfused, kFloatTree);
         FDMT fdmt(kFMin, kFMax, 64, 200, kTsamp, dt_grid, true, "valid",
                   Exec::cpu(1), 1, 3);
-        require_beams_exact(run(fdmt, wf), run(ref, wf), fdmt);
+        require_exact(run_fdmt(fdmt, wf), run_fdmt(ref, wf));
     }
     SECTION("valid-mode streaming, fused and unfused engines alternating") {
         // One stream handed between a fused and an unfused engine through
@@ -280,33 +249,13 @@ TEST_CASE("FDMT fused levels: dt_grid, streaming, packed int tree",
                 const auto wf = random_waterfall(nchans * block,
                                                  static_cast<unsigned>(60 + b));
                 engine.load_history(hist);
-                const auto got = run(engine, wf);
+                const auto got = run_fdmt(engine, wf);
                 engine.save_history(hist);
-                require_beams_exact(got, run(ref, wf), engine);
+                require_exact(got, run_fdmt(ref, wf));
             }
             std::vector<float> h_ref(ref.history_state_size());
             ref.save_history(h_ref);
             REQUIRE_THAT(hist, Catch::Matchers::Equals(h_ref));
-        }
-    }
-    SECTION("packed input with int tree") {
-        for (const SizeType nbits : {1, 4, 8}) {
-            for (const std::string mode : {"full", "roll", "valid"}) {
-                const auto wf =
-                    test::random_packed(256, 128, nbits, 30 + nbits);
-                // Packed reference: the unfused float tree (same rounded box
-                // means), bit-exact; float input within the rounding bound.
-                FDMT ref(kFMin, kFMax, 256, 128, kTsamp, 64, 0, 1, true, mode,
-                         Exec::cpu(1), 1, kUnfused, kFloatTree);
-                FDMT fdmt(kFMin, kFMax, 256, 128, kTsamp, 64, 0, 1, true, mode,
-                          Exec::cpu(1), 1, 3, true);
-                const auto got = run_packed(fdmt, wf.packed, nbits);
-                require_beams_exact(got, run_packed(ref, wf.packed, nbits),
-                                    fdmt);
-                ref.reset_history(); // a fresh stream for the float input
-                test::require_packed_near(got, run(ref, wf.values),
-                                          fdmt.get_plan(), fdmt.get_nbeams());
-            }
         }
     }
     SECTION("stepper stays unfused and inspectable") {
@@ -355,27 +304,26 @@ TEST_CASE("FDMT packed input matches float input", "[fdmt_cpu][cpu]") {
                         // (fdmt_box_weights.hpp): within the rounding bound
                         // of float input, and bit-identical across int_tree
                         // and fusion.
-                        const auto expected_f32 = run(ref, wf.values);
+                        const auto expected_f32 = run_fdmt(ref, wf.values);
                         ref.reset_history(); // a fresh stream
                         const auto expected_pk =
-                            run_packed(ref, wf.packed, nbits);
+                            run_fdmt(ref, wf.packed, nbits);
                         if (smearing) {
                             test::require_packed_near(expected_pk, expected_f32,
                                                       ref.get_plan(),
                                                       ref.get_nbeams());
                         } else {
-                            require_beams_exact(expected_pk, expected_f32, ref);
+                            require_exact(expected_pk, expected_f32);
                         }
                         for (const bool int_tree : {false, true}) {
                             for (const SizeType fuse :
-                                 {SizeType{0}, kFDMTAutoFuse}) {
+                                 {SizeType{0}, SizeType{3}, kFDMTAutoFuse}) {
                                 FDMT fdmt(kFMin, kFMax, c.nchans, c.nsamps,
                                           kTsamp, c.dt_max, c.dt_min, 1,
                                           smearing, mode, Exec::cpu(1), 1, fuse,
                                           int_tree);
-                                require_beams_exact(
-                                    run_packed(fdmt, wf.packed, nbits),
-                                    expected_pk, fdmt);
+                                require_exact(run_fdmt(fdmt, wf.packed, nbits),
+                                              expected_pk);
                             }
                         }
                     }
@@ -416,10 +364,10 @@ TEST_CASE("FDMT packed valid-mode streaming and multiple beams",
                         test::random_packed(nbeams * nchans, block, nbits,
                                             static_cast<unsigned>(100 + b));
                     REQUIRE(wf.packed.size() == nbeams * nchans * row_bytes);
-                    const auto expected = run_packed(ref, wf.packed, nbits);
-                    const auto got      = run_packed(fdmt, wf.packed, nbits);
-                    require_beams_exact(got, expected, fdmt);
-                    test::require_packed_near(got, run(ref_f32, wf.values),
+                    const auto expected = run_fdmt(ref, wf.packed, nbits);
+                    const auto got      = run_fdmt(fdmt, wf.packed, nbits);
+                    require_exact(got, expected);
+                    test::require_packed_near(got, run_fdmt(ref_f32, wf.values),
                                               fdmt.get_plan(),
                                               fdmt.get_nbeams());
                 }
@@ -492,8 +440,9 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
                 for (const SizeType beams : {1, 3}) {
                     INFO(mode << " fuse " << fuse << " beams " << beams);
                     const auto e = FDMT::estimate_memory(
-                        kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1, true, mode,
-                        cpu, beams, fuse);
+                        plans::FDMTPlan(kFMin, 1500.0F, 64, 512, kTsamp, 80, 0,
+                                        1, mode),
+                        true, cpu, beams, fuse);
                     const FDMT f(kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1,
                                  true, mode, cpu, beams, fuse);
                     check_estimate(e, f);
@@ -528,7 +477,7 @@ TEST_CASE("FDMT estimate_memory equals the constructed instance (cpu)",
         // would throw std::bad_alloc).
         const SizeType beams = SizeType{1} << 25;
         const auto tree      = FDMT::estimate_memory(
-            kFMin, 1500.0F, 64, 512, kTsamp, 80, 0, 1, true, "valid", cpu,
+            plans::FDMTPlan(kFMin, 1500.0F, 64, 512, kTsamp, 80), true, cpu,
             beams, kFDMTAutoFuse, true, 0, SIZE_MAX / 2);
         CHECK(tree.usage.total() > (SizeType{500} << 30));
         // (The skewed path runs with one beam only, so its buffers cannot

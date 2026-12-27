@@ -44,15 +44,14 @@ def gpu_backends() -> list[str]:
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    # `gpu_backend`: the GPU backend of this build (CUDA or HIP) when it has a
-    # device, or one skipped case otherwise.
-    if "gpu_backend" not in metafunc.fixturenames:
-        return
-    backends = gpu_backends()
-    if backends:
-        metafunc.parametrize("gpu_backend", backends)
+    """`gpu_backend`: the GPU backend of this build (CUDA or HIP) when it has a
+    device, or one skipped case otherwise. `backend`: the CPU, then the same."""
+    names = [n for n in ("backend", "gpu_backend") if n in metafunc.fixturenames]
+    if not names:
         return
     skip = pytest.mark.skip(
         reason="this dmtlib build has no GPU backend, or no GPU device is available"
     )
-    metafunc.parametrize("gpu_backend", [pytest.param(None, marks=skip)])
+    gpu = gpu_backends() or [pytest.param(None, marks=skip)]
+    for name in names:
+        metafunc.parametrize(name, gpu if name == "gpu_backend" else ["cpu", *gpu])

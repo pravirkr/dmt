@@ -6,7 +6,6 @@
  * reference DM (all-pass phase-only overlap-save, complex64 FTPRI output).
  */
 
-#include <complex>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -20,21 +19,7 @@
 
 namespace dmt {
 
-/**
- * @brief Parameters of a BasebandDechirp pre-dechirp stage.
- *
- * Unpacks raw dual-polarisation subband baseband blocks (in any
- * BasebandFormat), performs per-subband overlap-save coherent dedispersion at
- * `dm_ref` about each subband centre (phase only, no amplitude window), folds
- * each subband's fractional-sample alignment remainder into the phase ramp,
- * and writes contiguous ascending-frequency upper-sideband complex float32
- * voltages in FTPRI order (`get_output_format()`).
- *
- * Feeding the dechirped stream into `CohFDMT` or `CohFDMTBoxcar` configured
- * with `dm_min = 0, dm_max = delta_dm` and `format = get_output_format()`
- * searches `[dm_ref, dm_ref + delta_dm]` while keeping the channel FFT short
- * enough for the fused GPU kernel even at fine time resolutions (`n_p <= 4`).
- */
+/// Parameters of a BasebandDechirp (see the class for the processing steps).
 struct BasebandDechirpConfig {
     /// Centre frequency of the whole band (all subbands), MHz.
     float f_center{};
@@ -51,7 +36,8 @@ struct BasebandDechirpConfig {
     /// `block_nsamps - 2 * noverlap` valid complex samples per subband.
     SizeType block_nsamps{0};
     /// Overlap-save FFT length per subband (0: automatic power of two >=
-    /// max(1024, 4 * noverlap); otherwise must be > 2 * noverlap).
+    /// max(1024, 4 * noverlap), or the largest 7-smooth length <= block_nsamps
+    /// when a shorter block_nsamps is given; otherwise must be > 2 * noverlap).
     SizeType nbin{0};
     /// Input layout and encoding (same rules as CohFDMTConfig::format).
     BasebandFormat format{};
@@ -60,34 +46,8 @@ struct BasebandDechirpConfig {
     std::vector<SizeType> subband_groups;
 };
 
-/**
- * @brief Memory a BasebandDechirp instance allocates, in bytes (host memory on
- * the CPU backend, device memory on a GPU backend, `pinned` and `host_pinned`
- * apart).
- */
-struct BasebandDechirpMemoryUsage {
-    SizeType workspace{0}; ///< Scratch buffers, tables and FFT work areas (GPU:
-                           ///< also the device copies of host input and output
-                           ///< once allocated by the first host-memory call).
-    SizeType output{0};    ///< Caller-provided output bytes per execute() (not
-                           ///< owned by the engine).
-    SizeType pinned{0};    ///< GPU: pinned host buffers currently held for
-                           ///< host-memory calls (host memory, not in total()).
-    SizeType host_pinned{0};  ///< GPU: pinned host bytes a host-memory call
-                              ///< allocates when output reaches the staging
-                              ///< threshold (not in total(); 0 on CPU).
-    SizeType host_staging{0}; ///< GPU: device bytes the first host-memory call
-                              ///< allocates for input and output copies (not in
-                              ///< total(); 0 once allocated, and on CPU).
-
-    /// Total allocated where the instance runs (excludes `output`, `pinned`,
-    /// `host_pinned` and `host_staging`).
-    [[nodiscard]] constexpr SizeType total() const noexcept {
-        return workspace;
-    }
-
-    bool operator==(const BasebandDechirpMemoryUsage&) const = default;
-};
+/// @brief Memory a BasebandDechirp instance allocates.
+using BasebandDechirpMemoryUsage = BasebandMemoryUsage;
 
 } // namespace dmt
 
@@ -102,6 +62,11 @@ namespace dmt::algorithms {
  * written about the subband centre (plus the sub-sample alignment ramp matching
  * `get_subband_read_offsets()`), inverse-transformed, and trimmed of
  * `get_noverlap()` invalid edge samples on each side.
+ *
+ * Feeding the dechirped stream into `CohFDMT` or `CohFDMTBoxcar` configured
+ * with `dm_min = 0, dm_max = delta_dm` and `format = get_output_format()`
+ * searches `[dm_ref, dm_ref + delta_dm]` while keeping the channel FFT short
+ * enough for the fused GPU kernel even at fine time resolutions (`n_p <= 4`).
  *
  * **Subband alignment and tiling.** Each subband `s` (in input order) is read
  * starting at `p + get_subband_read_offsets()[s]` (raw samples, zero for the
@@ -220,12 +185,6 @@ public:
      */
     [[nodiscard]] static BasebandDechirpMemoryUsage
     estimate_memory(const BasebandDechirpConfig& config, Exec exec = {});
-
-    /// @brief Minimum working memory for these arguments (equal to
-    /// estimate_memory(), since BasebandDechirp uses fixed bounded scratch).
-    [[nodiscard]] static BasebandDechirpMemoryUsage
-    estimate_minimum_memory(const BasebandDechirpConfig& config,
-                            Exec exec = {});
 
     /**
      * @brief Dechirps one baseband block (single group, host memory).

@@ -1,4 +1,4 @@
-#include "dmt/kadane_plan.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,8 +11,8 @@
 
 #include <fmt/format.h>
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/kadane_monoid.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/kadane_monoid.hpp"
 
 namespace dmt::kadane {
 
@@ -317,11 +317,9 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
         buckets[k] = KadaneGateBucket{
             .f_lo         = f_lo,
             .f_hi         = f_hi,
-            .w_lo         = widths[f_lo],
             .w_hi         = widths[f_hi - 1],
             .max_edge_lag = lag,
         };
-        max_edge_lag[k] = lag;
     }
 
     // Per-row float32 biases and lossless cuts in SoA layout [k * row_stride +
@@ -437,7 +435,6 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
             static_cast<uint64_t>(kInt32Max / 4);
         const auto b_cap = static_cast<int64_t>(kQuarterInt32Max / w_max_u64);
 
-        bool found_shift = false;
         if (tables_valid && b_cap >= 1) {
             ibias.assign(num_buckets * row_stride, 0);
             icut.assign(num_buckets * row_stride,
@@ -534,18 +531,15 @@ KadaneGatePlan::KadaneGatePlan(std::span<const uint32_t> widths_in,
             }
 
             if (shift_ok) {
-                int_shift   = shift_u;
-                has_int32   = true;
-                found_shift = true;
+                int_shift = shift_u;
+                has_int32 = true;
                 break;
             }
         }
 
-        if (!found_shift) {
+        if (!has_int32) {
             ibias.clear();
             icut.clear();
-            int_shift = 0U;
-            has_int32 = false;
         }
     }
 }
@@ -587,21 +581,6 @@ void KadaneGatePlan::recompute_row_icuts(SizeType row,
                                 int_shift, row_ibias(k, row),
                                 [&](SizeType f) { return int_thr[f]; });
     }
-}
-
-KadaneGatePlan
-make_kadane_gate_plan(std::span<const uint32_t> widths,
-                      bool use_trapezoid,
-                      SizeType n_rows,
-                      std::span<const float> raw_thresh_lut,
-                      std::span<const double> integer_mean_lut,
-                      std::span<const uint64_t> integer_thresh_lut,
-                      bool enable_int32_gate,
-                      uint64_t max_int_sample,
-                      int nthreads) {
-    return KadaneGatePlan(widths, use_trapezoid, n_rows, raw_thresh_lut,
-                          integer_mean_lut, integer_thresh_lut,
-                          enable_int32_gate, max_int_sample, nthreads);
 }
 
 } // namespace dmt::kadane

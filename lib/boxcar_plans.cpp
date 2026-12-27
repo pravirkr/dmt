@@ -11,10 +11,11 @@
 
 #include <fmt/format.h>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 namespace dmt::plans {
 
@@ -30,8 +31,7 @@ std::vector<uint32_t> generate_box_width_trials(SizeType max_width,
             "Boxcar: max_width must be 1..1048576 and wtsp finite >= 1");
     }
     // Per-row tables grow with the number of widths and are built before
-    // the memory budget is checked: at most 4096 widths, as when max_width
-    // itself was capped at 4096 (wide boxes need wtsp > 1). Checked while
+    // the memory budget is checked: at most 4096 widths. Checked while
     // building, so a bad width fails before a long list is made.
     constexpr SizeType kMaxTrials = 4096;
     const auto too_many           = [&] {
@@ -357,6 +357,65 @@ make_boxcar_plans(const plans::FDMTPlan& plan,
         }
     }
     return planes;
+}
+
+kadane::KadaneGatePlan
+make_engine_gate_plan(const plans::FDMTPlan& plan,
+                      const BoxcarConfig& config,
+                      std::span<const plans::BoxcarPlanePlan> planes,
+                      std::span<const double> means,
+                      double integer_unit,
+                      bool use_box_smearing,
+                      bool carry32,
+                      int nthreads) {
+    const auto& widths = planes.front().widths;
+    std::vector<float> thresholds;
+    std::vector<uint64_t> cutoffs;
+    for (const auto& p : planes) {
+        thresholds.insert(thresholds.end(), p.raw_thresh_lut.begin(),
+                          p.raw_thresh_lut.end());
+        cutoffs.insert(cutoffs.end(), p.integer_thresh_lut.begin(),
+                       p.integer_thresh_lut.end());
+    }
+    const SizeType n_rows = thresholds.size() / widths.size();
+    if (config.input_nbits == 32) {
+        return {
+            widths,  config.use_trapezoid, n_rows, thresholds, {}, {}, false, 0,
+            nthreads};
+    }
+    for (SizeType i = 0; i < thresholds.size(); ++i) {
+        if (cutoffs[i] != UINT64_MAX) {
+            const double centered =
+                (static_cast<double>(cutoffs[i]) - means[i]) * integer_unit;
+            if (centered > 0.0) {
+                thresholds[i] =
+                    std::min(thresholds[i], static_cast<float>(centered));
+            }
+        }
+    }
+    return {widths,
+            config.use_trapezoid,
+            n_rows,
+            thresholds,
+            means,
+            cutoffs,
+            carry32,
+            max_int_search_sample(plan, use_box_smearing, config.input_nbits),
+            nthreads};
+}
+
+std::vector<double> kadane_row_m1(const BoxcarConfig& config,
+                                  std::span<const uint32_t> widths,
+                                  std::span<const double> means) {
+    const uint32_t w0  = widths[0];
+    const uint32_t we0 = config.use_trapezoid ? trapezoid_edge_width(w0) : 0U;
+    const double g0    = we0 == 0U ? static_cast<double>(w0)
+                                   : static_cast<double>(2U * (w0 - we0));
+    std::vector<double> row_m1(means.size() / widths.size());
+    for (SizeType r = 0; r < row_m1.size(); ++r) {
+        row_m1[r] = means[r * widths.size()] / g0;
+    }
+    return row_m1;
 }
 
 std::vector<BoxcarRow>

@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -15,8 +16,8 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_filterbank_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/baseband_filterbank_common.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 
@@ -169,16 +170,10 @@ BasebandFilterbank::estimate_memory(const BasebandFilterbankConfig& config,
     const Impl impl(config, exec, true);
     return impl.m_engine->memory_usage();
 }
-BasebandFilterbankMemoryUsage BasebandFilterbank::estimate_minimum_memory(
-    const BasebandFilterbankConfig& config, Exec exec) {
-    return estimate_memory(config, exec);
-}
 std::string BasebandFilterbank::summary() const {
     const auto& g  = m_impl->m_geom;
     const auto mem = get_memory_usage();
-    const auto mib = [](SizeType bytes) {
-        return static_cast<double>(bytes) / (1024.0 * 1024.0);
-    };
+    const auto mib = detail::bytes_to_mib;
     return fmt::format(
         "*** BasebandFilterbank ({}) ***\n"
         "{}, band {:.4f}-{:.4f} MHz ({} subbands x {:.6f} MHz, {} group(s))\n"
@@ -200,22 +195,14 @@ std::string BasebandFilterbank::summary() const {
 template <BasebandDataType DataType>
 void BasebandFilterbank::execute(std::span<const DataType> data_in,
                                  std::span<float> out) const {
-    const std::span<const uint8_t> group = utils::as_baseband_bytes(data_in);
-    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
-                                               "BasebandFilterbank");
-    const std::scoped_lock lock(m_impl->m_mutex);
-    m_impl->m_engine->execute(std::span(&group, 1), out);
+    execute<DataType>(std::span(&std::as_const(data_in), 1), out);
 }
 
 template <BasebandDataType DataType>
 void BasebandFilterbank::execute(
     std::span<const std::span<const DataType>> groups,
     std::span<float> out) const {
-    std::vector<std::span<const uint8_t>> bytes;
-    bytes.reserve(groups.size());
-    for (const auto& g : groups) {
-        bytes.push_back(utils::as_baseband_bytes(g));
-    }
+    const auto bytes = utils::as_baseband_byte_groups(groups);
     utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
                                                "BasebandFilterbank");
     const std::scoped_lock lock(m_impl->m_mutex);
@@ -226,16 +213,7 @@ template <BasebandDataType DataType>
 void BasebandFilterbank::execute(DeviceSpan<const DataType> d_data_in,
                                  DeviceSpan<float> d_out,
                                  Stream stream) const {
-    detail::check_device(d_data_in.device, backend(), m_impl->m_cfg.exec.device,
-                         "BasebandFilterbank::execute");
-    detail::check_device(d_out.device, backend(), m_impl->m_cfg.exec.device,
-                         "BasebandFilterbank::execute");
-    const DeviceSpan<const uint8_t> group =
-        utils::as_baseband_bytes(d_data_in, "BasebandFilterbank");
-    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
-                                               "BasebandFilterbank");
-    const std::scoped_lock lock(m_impl->m_mutex);
-    m_impl->m_engine->execute(std::span(&group, 1), d_out, stream);
+    execute<DataType>(std::span(&std::as_const(d_data_in), 1), d_out, stream);
 }
 
 template <BasebandDataType DataType>
@@ -243,14 +221,11 @@ void BasebandFilterbank::execute(
     std::span<const DeviceSpan<const DataType>> d_groups,
     DeviceSpan<float> d_out,
     Stream stream) const {
-    std::vector<DeviceSpan<const uint8_t>> bytes;
-    bytes.reserve(d_groups.size());
-    for (const auto& g : d_groups) {
-        detail::check_device(g.device, backend(), m_impl->m_cfg.exec.device,
-                             "BasebandFilterbank::execute");
-        bytes.push_back(utils::as_baseband_bytes(g, "BasebandFilterbank"));
-    }
-    detail::check_device(d_out.device, backend(), m_impl->m_cfg.exec.device,
+    const Exec& exec = m_impl->m_cfg.exec;
+    const auto bytes = detail::as_baseband_byte_groups(
+        d_groups, {.backend = exec.backend, .id = exec.device},
+        "BasebandFilterbank", "BasebandFilterbank::execute");
+    detail::check_device(d_out.device, exec.backend, exec.device,
                          "BasebandFilterbank::execute");
     utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
                                                "BasebandFilterbank");

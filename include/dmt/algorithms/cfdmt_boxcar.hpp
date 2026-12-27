@@ -62,8 +62,7 @@ struct CohFDMTBoxcarMemoryUsage {
         return transform.total() + search.total() + tables + candidates;
     }
     /// The part of total() that CohFDMTConfig::max_memory_bytes bounds at
-    /// construction: device memory on a GPU (excluding transform.host_staging
-    /// until a host-memory call runs), everything on the CPU.
+    /// construction: device memory on a GPU, everything on the CPU.
     [[nodiscard]] SizeType budgeted() const noexcept { return total() - host; }
 
     bool operator==(const CohFDMTBoxcarMemoryUsage&) const = default;
@@ -188,22 +187,18 @@ public:
      * @return The block's candidates, valid until the next call.
      * input_sample_begin and input_nsamps give the stream samples it
      * searched for (its core; block 0 also its lead-in).
+     * @param mask Per-call mask (see the class notes; default none). The
+     * device overloads take it before the stream, so they come with and
+     * without it.
      */
     template <BasebandDataType DataType>
-    [[nodiscard]] CandidateResultView
-    execute(std::span<const DataType> data_in);
-    /// @brief execute() with a per-call mask (see the class notes).
-    template <BasebandDataType DataType>
     [[nodiscard]] CandidateResultView execute(std::span<const DataType> data_in,
-                                              const CohFDMTMask& mask);
-    template <BasebandDataType DataType>
-    [[nodiscard]] CandidateResultView
-    execute(std::span<const std::span<const DataType>> groups);
-    /// @brief Groups with a per-call mask.
+                                              const CohFDMTMask& mask = {});
+    /// @brief execute() with one span per subband group.
     template <BasebandDataType DataType>
     [[nodiscard]] CandidateResultView
     execute(std::span<const std::span<const DataType>> groups,
-            const CohFDMTMask& mask);
+            const CohFDMTMask& mask = {});
 
     /**
      * @brief Device-memory execute() (GPU backends): the block is read and
@@ -245,24 +240,15 @@ public:
      */
     template <BasebandDataType DataType>
     [[nodiscard]] CandidateResultView
-    execute_tail(std::span<const DataType> data_in, SizeType n_valid);
-    /// @brief execute_tail() with a per-call mask.
-    template <BasebandDataType DataType>
-    [[nodiscard]] CandidateResultView
     execute_tail(std::span<const DataType> data_in,
                  SizeType n_valid,
-                 const CohFDMTMask& mask);
+                 const CohFDMTMask& mask = {});
     /// @brief execute_tail() with one span per subband group.
     template <BasebandDataType DataType>
     [[nodiscard]] CandidateResultView
     execute_tail(std::span<const std::span<const DataType>> groups,
-                 SizeType n_valid);
-    /// @brief Groups with a per-call mask.
-    template <BasebandDataType DataType>
-    [[nodiscard]] CandidateResultView
-    execute_tail(std::span<const std::span<const DataType>> groups,
                  SizeType n_valid,
-                 const CohFDMTMask& mask);
+                 const CohFDMTMask& mask = {});
     /// @brief Device-memory execute_tail() (GPU backends).
     template <BasebandDataType DataType>
     [[nodiscard]] CandidateResultView
@@ -325,12 +311,9 @@ public:
     [[nodiscard]] CohFDMTBoxcarMemoryUsage get_memory_usage() const noexcept;
 
     /**
-     * @brief Memory an instance built with these arguments would hold at
-     * construction, computed without allocating it: equal to its
-     * get_memory_usage() before any host-memory call on a GPU backend (where
-     * host-memory calls lazily allocate transform.host_staging outside
-     * max_memory_bytes). A GPU backend needs the device but allocates no
-     * device buffers.
+     * @brief What the constructor would allocate (get_memory_usage() before any
+     * host-memory call), without allocating it. A GPU backend needs the device
+     * but allocates no device buffers.
      * @throws std::invalid_argument or MemoryBudgetError as the constructor
      * would.
      */
@@ -340,13 +323,8 @@ public:
                     std::span<const uint8_t> kill_mask = {});
 
     /**
-     * @brief Plan and memory estimate a CohFDMTBoxcar built with these
-     * arguments would choose, computed without allocating any engine buffers.
-     *
-     * Lets callers inspect the budget-fitted block length, stride, read
-     * offsets and memory usage before sizing their own buffers or constructing
-     * the engine. A GPU backend needs the device but allocates no device
-     * buffers.
+     * @brief As estimate_memory(), with the resolved plan (block length,
+     * stride, read offsets).
      * @throws std::invalid_argument or MemoryBudgetError as the constructor
      * would.
      */

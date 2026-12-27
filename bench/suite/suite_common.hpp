@@ -1,19 +1,13 @@
 #pragma once
 
-// Published benchmark suite (dmt_bench_suite): one data configuration shared
-// by every algorithm and backend, so FDMT, FDMT-FFT (fractional merge
-// delays), DDMT, SDMT and DDMT-FFT (NUFFT) land on the same plots.
-// DMT_BENCH_CONFIG selects cryopaf_low (512 channels), cryopaf_lband (1152
-// channels), parkes_uwl (6656 channels), meerkat_lband (4096 channels), or
-// dsa_full (10752 channels). Only
-// block length, DM range and input bit width are swept. See bench/README.md.
-//
-// GPU: median of 3 after warm-up; CPU: one measurement. Each timing follows
-// the streaming history fill that defines steady state (suite_main.cpp makes
-// one iteration and one repetition the default). CPU points run 8 threads
-// (DMT_BENCH_THREADS); GPU points are device-resident.
+// Configuration, points, names and counters of the published suite
+// (dmt_bench_suite): one data configuration (DMT_BENCH_CONFIG) shared by FDMT,
+// FDMT-FFT (fractional merge delays), DDMT, SDMT and DDMT-FFT (NUFFT) on every
+// backend; only block length, DM range and input bit width are swept.
+// Method: bench/README.md.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -34,6 +28,7 @@
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
+#include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/boxcar_plans.hpp"
@@ -77,27 +72,11 @@ inline double grid_fingerprint(const std::vector<float>& grid) {
     return static_cast<double>(h);
 }
 
-// Configurations selected with DMT_BENCH_CONFIG (run_suite.py --config).
-// Every preset uses dmt's piecewise all-channel S/N-loss DM grid
-// (generate_dm_grid, piecewise=true, box_smearing=true, pulse_width=tsamp)
-// and the default 10 GiB memory budget:
-// - "cryopaf_low": 512 channels over 704-1216 MHz at 512 us, DM 0-3000 ref
-//   (swept 250-5000), max_snr_loss 0.05 (2803 trials), subband depth 3 (64
-//   MHz).
-// - "cryopaf_lband": 1152 channels over 1100-1714 MHz at 455.6 us, DM 0-3000
-//   ref (swept 250-5000), max_snr_loss 0.05 (4192 trials), subband depth 3
-//   (77 MHz).
-// - "meerkat_lband" (default): 4096 channels over 856-1712 MHz at 612.48 us,
-//   DM 0-3000 ref (swept 250-5000), max_snr_loss 0.05 (9158 trials), subband
-//   depth 3 (107 MHz).
-// - "dsa_full": DSA / Chronoscope full band, 10752 channels (21 * 512) over
-//   700-2000 MHz at 1 ms, DM 0-3000 ref (swept 250-5000), max_snr_loss 0.05
-//   (11852 trials), subband depth 4 (81 MHz).
-// - "parkes_uwl": 6656 channels over 704-4032 MHz at 64 us, DM 0-2000,
-//   max_snr_loss 0.10 (12002 trials), searched at subband depth 4 (208 MHz).
-//   The dispersion sweep spans multiple blocks.
-// The benchmark names do not carry the configuration; run_suite.py writes
-// each one to its own results tree.
+/// One preset, selected with DMT_BENCH_CONFIG (run_suite.py --config). Every
+/// preset uses dmt's piecewise all-channel S/N-loss DM grid (generate_dm_grid,
+/// piecewise, box smearing, pulse_width = tsamp) and the default 10 GiB memory
+/// budget. The benchmark names do not carry the configuration; run_suite.py
+/// writes each one to its own results tree. Numbers: bench/README.md.
 struct SuiteConfig {
     std::string_view name;
     float f_min;
@@ -105,86 +84,67 @@ struct SuiteConfig {
     float tsamp;
     SizeType nchans;
     float max_snr_loss;
-    // Reference point every sweep passes through.
-    SizeType nsamps_ref;
+    /// DM range of the reference point every sweep passes through.
     float dm_max_ref;
-    std::vector<SizeType> nsamps_sweep;
-    std::vector<float> dm_max_sweep;
+    std::span<const float> dm_max_sweep;
     /// Maximum FDMTBoxcar search depth (swept 0..subband_depth at wtsp=1.5);
     /// transform-only runs are unchanged.
-    SizeType subband_depth{0};
+    SizeType subband_depth;
 };
 
+inline constexpr std::array kDefaultDms{250.0F,  500.0F,  1000.0F,
+                                        2000.0F, 3000.0F, 5000.0F};
+inline constexpr std::array kUwlDms{125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F};
+
+// Fields: name, f_min, f_max (MHz), tsamp (s), nchans, max_snr_loss,
+// dm_max_ref, dm_max_sweep, subband_depth.
+inline constexpr std::array<SuiteConfig, 5> kPresets{{
+    {"cryopaf_low", 704.0F, 1216.0F, 5.12e-4F, 512, 0.05F, 3000.0F, kDefaultDms,
+     3},
+    {"cryopaf_lband", 1100.0F, 1714.0F, 455.6e-6F, 1152, 0.05F, 3000.0F,
+     kDefaultDms, 3},
+    {"parkes_uwl", 704.0F, 4032.0F, 64e-6F, 6656, 0.10F, 2000.0F, kUwlDms, 4},
+    {"meerkat_lband", 856.0F, 1712.0F, 612.48e-6F, 4096, 0.05F, 3000.0F,
+     kDefaultDms, 3},
+    {"dsa_full", 700.0F, 2000.0F, 1.0e-3F, 10752, 0.05F, 3000.0F, kDefaultDms,
+     4},
+}};
+
 inline const SuiteConfig& suite_config() {
-    static const SuiteConfig cfg = [] {
-        const std::vector<SizeType> kDefaultNsamps{8192, 16384, 32768, 65536};
-        const std::vector<float> kDefaultDms{250.0F,  500.0F,  1000.0F,
-                                             2000.0F, 3000.0F, 5000.0F};
-        // Reference blocks retain 32768 samples for all presets.
-        SuiteConfig cryopaf_low{
-            "cryopaf_low", 704.0F,  1216.0F,        5.12e-4F,    512, 0.05F,
-            32768,         3000.0F, kDefaultNsamps, kDefaultDms, 3};
-        SuiteConfig cryopaf_lband{
-            "cryopaf_lband", 1100.0F, 1714.0F,        455.6e-6F,   1152, 0.05F,
-            32768,           3000.0F, kDefaultNsamps, kDefaultDms, 3};
-        // The UWL search: FDMTBoxcar at subband depth 4 (16 subbands and
-        // their staggered neighbours down to the full band).
-        SuiteConfig parkes_uwl{"parkes_uwl",
-                               704.0F,
-                               4032.0F,
-                               64e-6F,
-                               6656,
-                               0.10F,
-                               32768,
-                               2000.0F,
-                               kDefaultNsamps,
-                               {125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F},
-                               4};
-        SuiteConfig meerkat_lband{
-            "meerkat_lband", 856.0F,  1712.0F,        612.48e-6F,  4096, 0.05F,
-            32768,           3000.0F, kDefaultNsamps, kDefaultDms, 3};
-        SuiteConfig dsa_full{"dsa_full",     700.0F,      2000.0F, 1.0e-3F,
-                             10752,          0.05F,       32768,   3000.0F,
-                             kDefaultNsamps, kDefaultDms, 4};
+    static const SuiteConfig& cfg = []() -> const SuiteConfig& {
         const char* env = std::getenv("DMT_BENCH_CONFIG"); // NOLINT
         const std::string_view sel =
             (env != nullptr && *env != '\0') ? env : "meerkat_lband";
-        if (sel == "cryopaf_low") {
-            return cryopaf_low;
+        const auto* it = std::ranges::find(kPresets, sel, &SuiteConfig::name);
+        if (it == kPresets.end()) {
+            std::string names;
+            for (const auto& preset : kPresets) {
+                names += fmt::format(" {}", preset.name);
+            }
+            throw std::invalid_argument(fmt::format(
+                "DMT_BENCH_CONFIG={}: expected one of{}", sel, names));
         }
-        if (sel == "parkes_uwl") {
-            return parkes_uwl;
-        }
-        if (sel == "cryopaf_lband") {
-            return cryopaf_lband;
-        }
-        if (sel == "meerkat_lband") {
-            return meerkat_lband;
-        }
-        if (sel == "dsa_full") {
-            return dsa_full;
-        }
-        throw std::invalid_argument(fmt::format(
-            "DMT_BENCH_CONFIG={}: expected cryopaf_low, cryopaf_lband, "
-            "parkes_uwl, meerkat_lband or dsa_full",
-            sel));
+        return *it;
     }();
     return cfg;
 }
 
 // Shorthands for the active configuration.
-inline const float kFMin                         = suite_config().f_min;
-inline const float kFMax                         = suite_config().f_max;
-inline const float kTsamp                        = suite_config().tsamp;
-inline const SizeType kNchans                    = suite_config().nchans;
-inline const float kMaxSnrLoss                   = suite_config().max_snr_loss;
-inline const SizeType kNsampsRef                 = suite_config().nsamps_ref;
-inline const float kDmMaxRef                     = suite_config().dm_max_ref;
-inline const std::vector<SizeType>& kNsampsSweep = suite_config().nsamps_sweep;
-inline const std::vector<float>& kDmMaxSweep     = suite_config().dm_max_sweep;
-inline const std::vector<SizeType> kNbitsSweep   = {1, 2, 4, 8, 16, 32};
+inline const float kFMin                        = suite_config().f_min;
+inline const float kFMax                        = suite_config().f_max;
+inline const float kTsamp                       = suite_config().tsamp;
+inline const SizeType kNchans                   = suite_config().nchans;
+inline const float kMaxSnrLoss                  = suite_config().max_snr_loss;
+inline const float kDmMaxRef                    = suite_config().dm_max_ref;
+inline const std::span<const float> kDmMaxSweep = suite_config().dm_max_sweep;
 
-/// kRef is the reference point (nsamps_ref, dm_max_ref, 32-bit input), shared
+// The same blocks and input widths on every preset.
+inline constexpr SizeType kNsampsRef = 32768;
+inline constexpr std::array<SizeType, 4> kNsampsSweep{8192, 16384, 32768,
+                                                      65536};
+inline constexpr std::array<SizeType, 6> kNbitsSweep{1, 2, 4, 8, 16, 32};
+
+/// kRef is the reference point (kNsampsRef, kDmMaxRef, 32-bit input), shared
 /// by the three sweeps: it is registered once and the plotters add it to each.
 enum class Sweep { kRef, kNsamps, kNdms, kNbits };
 enum class Algo {
@@ -307,12 +267,7 @@ inline std::vector<float> make_dm_grid(float tsamp, float dm_max) {
     cfg.box_smearing = true;
     const auto dms =
         plans::generate_dm_grid(cfg, 0.0, static_cast<double>(dm_max));
-    std::vector<float> out;
-    out.reserve(dms.size());
-    for (const double dm : dms) {
-        out.push_back(static_cast<float>(dm));
-    }
-    return out;
+    return {dms.begin(), dms.end()};
 }
 
 inline std::vector<float> dm_grid(const Point& p) {
@@ -342,6 +297,12 @@ inline double memory_budget_bytes() {
 /// memory_budget_bytes() as the engines' max_memory_bytes argument.
 inline SizeType engine_budget() {
     return static_cast<SizeType>(memory_budget_bytes());
+}
+
+/// DMT_BENCH_CHUNK overrides the automatic FDMT chunk length (tuning).
+inline SizeType bench_chunk() {
+    const char* env = std::getenv("DMT_BENCH_CHUNK"); // NOLINT
+    return env != nullptr ? static_cast<SizeType>(std::stoull(env)) : 0;
 }
 
 inline SizeType packed_bytes(SizeType nsamps, SizeType nbits) {
@@ -420,7 +381,29 @@ inline MemoryNeed estimate_bytes(Algo algo,
     return {0.0, 0.0};
 }
 
-/// The DM grids of a point: the requested Levin grid (every engine's input)
+/// Skips a point whose engine is estimated at `engine_bytes`, over the suite
+/// budget.
+inline bool skip_over_engine_budget(benchmark::State& state,
+                                    double engine_bytes) {
+    const double budget = memory_budget_bytes();
+    if (engine_bytes <= budget) {
+        return false;
+    }
+    if (engine_bytes >= std::numeric_limits<double>::max() * 0.5) {
+        state.SkipWithError(
+            fmt::format("skipped: no configuration fits the {:.1f} GiB budget "
+                        "(DMT_BENCH_MAX_GB)",
+                        budget / 1.0737e9));
+    } else {
+        state.SkipWithError(fmt::format(
+            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB "
+            "budget (DMT_BENCH_MAX_GB)",
+            engine_bytes / 1.0737e9, budget / 1.0737e9));
+    }
+    return true;
+}
+
+/// The DM grids of a point: the requested grid (every engine's input)
 /// and the FDMT's effective grid (rounded to integer band delays), as
 /// fingerprints, the trial range and the largest rounding shift in DM.
 inline void set_grid_counters(benchmark::State& state,
@@ -535,7 +518,7 @@ inline SizeType max_boxcar_100ms() {
 }
 
 /// parkes_uwl real-time sweep (BM_fdmt_boxcar_rt): FDMTBoxcar at subband
-/// depth 4 on the preset's band, DM 0-2000 (its Levin tolerance), at the
+/// depth 4 on the preset's band, DM 0-2000, at the
 /// native 64 us and downsampled to 256, 512 and 1024 us. Blocks span the
 /// same 2.097 s at every resolution; boxcars run to 100 ms, wtsp 1.5.
 struct RtPoint {
@@ -669,13 +652,32 @@ inline std::vector<T> split_csv_unique(std::string_view spec,
     return out;
 }
 
-/// Bit width for multibeam benchmarks (DMT_BENCH_MULTIBEAM_NBITS, default 4).
-inline SizeType multibeam_nbits() {
-    const char* env = std::getenv("DMT_BENCH_MULTIBEAM_NBITS"); // NOLINT
-    if (env != nullptr && *env != '\0') {
-        return static_cast<SizeType>(std::stoull(env));
+/// Bit width of the multibeam benchmarks.
+inline constexpr SizeType kMultibeamNbits = 4;
+
+/// The full band and the preset's maximum subband depth.
+inline std::vector<SizeType> band_depths() {
+    std::vector<SizeType> depths{0};
+    if (suite_config().subband_depth != 0) {
+        depths.push_back(suite_config().subband_depth);
     }
-    return SizeType{4};
+    return depths;
+}
+
+/// Subband depths of the FDMTBoxcar points at width spacing `wtsp`:
+/// 0..subband_depth at 1.5, full band (0) only at 1.0 so the suite stays
+/// fast; 0 and subband_depth on parkes_uwl.
+inline std::vector<SizeType> boxcar_depths(float wtsp) {
+    if (rt_sweep_enabled()) {
+        return band_depths();
+    }
+    std::vector<SizeType> depths{0};
+    if (wtsp == kRtWtsp) {
+        for (SizeType d = 1; d <= suite_config().subband_depth; ++d) {
+            depths.push_back(d);
+        }
+    }
+    return depths;
 }
 
 /// Shared boxcar suite configuration for CPU and GPU benchmarks.
@@ -708,6 +710,117 @@ make_suite_boxcar_config(float wtsp,
                         .use_trapezoid    = trapezoid,
                         .overflow_policy  = OverflowPolicy::kDropNew,
                         .screen_mode      = screen_mode};
+}
+
+/// The search of one real-time sweep point.
+inline BoxcarConfig make_rt_boxcar_config(const RtPoint& p,
+                                          bool packed,
+                                          SizeType max_cands_per_dm,
+                                          BoxcarScreenMode screen_mode,
+                                          bool trapezoid) {
+    auto config = make_suite_boxcar_config(
+        kRtWtsp, packed ? 8 : 32, max_cands_per_dm, screen_mode, trapezoid);
+    config.max_boxcar = rt_max_boxcar(p);
+    return config;
+}
+
+/// Counters of every FDMTBoxcar point: `config` as requested, `input_bytes`
+/// of one block.
+inline void set_search_counters(benchmark::State& state,
+                                const algorithms::FDMTBoxcar& search,
+                                const BoxcarConfig& config,
+                                SizeType input_bytes) {
+    const auto& plan  = search.get_plan();
+    const auto planes = search.get_search_plans();
+    const auto engine = search.get_memory_usage().total();
+    SizeType rows     = 0;
+    for (const auto& plane : planes) {
+        rows += plane.dm_grid.size();
+    }
+    state.counters["realtime_factor"] = benchmark::Counter(
+        static_cast<double>(plan.get_nsamps()) * plan.get_tsamp(),
+        benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["working_bytes"] = static_cast<double>(engine + input_bytes);
+    state.counters["engine_bytes"]  = static_cast<double>(engine);
+    state.counters["input_nbits"]   = static_cast<double>(config.input_nbits);
+    state.counters["max_boxcar"]    = static_cast<double>(config.max_boxcar);
+    state.counters["nwidths"] =
+        static_cast<double>(planes.front().widths.size());
+    state.counters["subband_depth"] =
+        static_cast<double>(plan.get_subband_depth());
+    state.counters["screen_mode"]   = static_cast<double>(config.screen_mode);
+    state.counters["use_trapezoid"] = config.use_trapezoid ? 1.0 : 0.0;
+    state.counters["chunk_nsamps"] =
+        static_cast<double>(search.get_chunk_nsamps());
+    state.counters["search_rows"] = static_cast<double>(rows);
+    state.SetItemsProcessed(
+        state.iterations() *
+        static_cast<int64_t>(plan.get_nchans() * plan.get_nsamps()));
+}
+
+/// Counters of a point on the suite's blocks; `result` is that of its last
+/// block.
+inline void set_stream_counters(benchmark::State& state,
+                                const algorithms::FDMTBoxcar& search,
+                                const BoxcarConfig& config,
+                                const Point& p,
+                                SizeType input_bytes,
+                                const CandidateResultView& result,
+                                int nthreads) {
+    set_counters(state, search.get_plan(), p, nthreads);
+    set_search_counters(state, search, config, input_bytes);
+    state.counters["fuse_levels"] =
+        static_cast<double>(search.get_fuse_levels());
+    state.counters["search_latency"] =
+        static_cast<double>(search.get_search_latency());
+    state.counters["detect_thresh"] = static_cast<double>(config.detect_thresh);
+    state.counters["candidates_per_block"] =
+        static_cast<double>(result.emitted_count);
+    state.counters["total_detected"] =
+        static_cast<double>(result.total_detected);
+}
+
+/// Counters of a real-time sweep point.
+inline void set_rt_counters(benchmark::State& state,
+                            const algorithms::FDMTBoxcar& search,
+                            const BoxcarConfig& config,
+                            SizeType input_bytes) {
+    const auto& plan = search.get_plan();
+    set_search_counters(state, search, config, input_bytes);
+    state.counters["tsamp"]  = plan.get_tsamp();
+    state.counters["nsamps"] = static_cast<double>(plan.get_nsamps());
+    state.counters["block_s"] =
+        static_cast<double>(plan.get_nsamps()) * plan.get_tsamp();
+    state.counters["ndms"]   = static_cast<double>(plan.get_dmt_ndms());
+    state.counters["dt_max"] = static_cast<double>(plan.get_dt_max());
+}
+
+/// Counters of a multibeam point; `state_bytes` is one beam state's size (0
+/// if the engine holds the beams itself).
+inline void set_multibeam_counters(benchmark::State& state,
+                                   const algorithms::FDMTBoxcar& search,
+                                   const Point& p,
+                                   SizeType nbeams,
+                                   SizeType state_bytes,
+                                   int nthreads) {
+    const auto& plan = search.get_plan();
+    set_counters(state, plan, p, nthreads);
+    state.counters["nbeams"] = static_cast<double>(nbeams);
+    state.counters["subband_depth"] =
+        static_cast<double>(plan.get_subband_depth());
+    state.counters["input_nbits"] = static_cast<double>(p.nbits);
+    state.counters["engine_bytes"] =
+        static_cast<double>(search.get_memory_usage().total());
+    state.counters["beam_state_bytes"] = static_cast<double>(state_bytes);
+    state.counters["total_state_bytes"] =
+        static_cast<double>(state_bytes * nbeams);
+    state.counters["chunk_nsamps"] =
+        static_cast<double>(search.get_chunk_nsamps());
+    state.counters["realtime_factor"] = benchmark::Counter(
+        static_cast<double>(p.nsamps) * kTsamp * static_cast<double>(nbeams),
+        benchmark::Counter::kIsIterationInvariantRate);
+    state.SetItemsProcessed(state.iterations() *
+                            static_cast<int64_t>(nbeams * kNchans * p.nsamps));
 }
 
 /// Fill `nbytes` of host packed 4-bit or 8-bit Gaussian noise (seed 42).
@@ -765,19 +878,18 @@ inline std::vector<BoxcarScreenMode> boxcar_screen_modes() {
     return modes;
 }
 
-/// Trapezoid filter toggle: DMT_BENCH_TRAPEZOID ("0", "1", or "both"/"0,1";
-/// default {false}).
+/// Trapezoid filter toggle: DMT_BENCH_TRAPEZOID ("0", "1" or "both"; default
+/// {false}).
 inline std::vector<bool> boxcar_trapezoid_modes() {
     const char* env = std::getenv("DMT_BENCH_TRAPEZOID"); // NOLINT
-    if (env == nullptr || *env == '\0' || std::string_view(env) == "0" ||
-        std::string_view(env) == "false") {
+    const std::string_view spec(env != nullptr ? env : "");
+    if (spec.empty() || spec == "0") {
         return {false};
     }
-    const std::string_view spec(env);
-    if (spec == "1" || spec == "true") {
+    if (spec == "1") {
         return {true};
     }
-    if (spec == "both" || spec == "0,1" || spec == "all") {
+    if (spec == "both") {
         return {false, true};
     }
     throw std::invalid_argument(

@@ -131,15 +131,10 @@
     { "name": "asan", "inherits": "cpu-quick", "configurePreset": "asan" },
     {
       "name": "coverage",
-      "description": "Leaves out one test that takes about 3 min when instrumented; the ci preset runs it",
+      "description": "Leaves out the cpu-long tests, which add almost no line coverage; the ci preset runs them",
       "inherits": "cpu-quick",
       "configurePreset": "coverage",
-      "filter": {
-        "exclude": {
-          "label": "^(gpu|slow)$",
-          "name": "^CohFDMT block search: per-call masks at either edge$"
-        }
-      }
+      "filter": { "exclude": { "label": "^(gpu|slow|cpu-long)$" } }
     },
     { "name": "ci", "inherits": "cpu-quick", "configurePreset": "ci" }
   ]

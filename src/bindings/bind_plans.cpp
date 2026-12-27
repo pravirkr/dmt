@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <pybind11/numpy.h>
+#include <pybind11/operators.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -168,8 +171,8 @@ void bind_plans(py::module_& mod) {
             trials nearest such a grid
             (``container.dt_grids[l][i].search_rows``). The full band is never
             pruned. The worst pulses can lose up to about 1.5 times this loss.
-        dt_grid, dt_arr, dm_grid, dm_arr : array_like, optional
-            Keyword-only custom trial grid. Provide exactly one of these.
+        dt_grid, dm_grid : array_like, optional
+            Keyword-only custom trial grid. Provide exactly one.
 
         Notes
         -----
@@ -186,28 +189,24 @@ void bind_plans(py::module_& mod) {
              "f_min"_a, "f_max"_a, "nchans"_a, "nsamps"_a, "tsamp"_a,
              "dt_max"_a, "dt_min"_a = 0, "dt_step"_a = 1, "mode"_a = "valid",
              "subband_depth"_a = 0, "chan_dm"_a = 0.0,
-             "subband_max_snr_loss"_a = 0.0F)
+             "subband_max_snr_loss"_a = 0.0F,
+             py::call_guard<py::gil_scoped_release>())
         .def(py::init([](float f_min, float f_max, SizeType nchans,
                          SizeType nsamps, float tsamp,
-                         const py::object& dt_grid, const py::object& dt_arr,
-                         const py::object& dm_grid, const py::object& dm_arr,
+                         const py::object& dt_grid, const py::object& dm_grid,
                          std::string_view mode, SizeType subband_depth,
                          double chan_dm, float subband_max_snr_loss) {
-                 const auto [type, obj] =
-                     resolve_custom_grid(dt_grid, dt_arr, dm_grid, dm_arr);
-                 if (type == CustomGridType::kDt) {
-                     return FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
-                                     extract_dt_grid(obj), mode, subband_depth,
-                                     chan_dm, subband_max_snr_loss);
-                 }
-                 return FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
-                                 extract_dm_grid(obj), mode, subband_depth,
-                                 chan_dm, subband_max_snr_loss);
+                 return with_custom_grid(
+                     dt_grid, dm_grid, [&](const auto& grid) {
+                         const py::gil_scoped_release release;
+                         return FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
+                                         grid, mode, subband_depth, chan_dm,
+                                         subband_max_snr_loss);
+                     });
              }),
              py::arg("f_min"), py::arg("f_max"), py::arg("nchans"),
              py::arg("nsamps"), py::arg("tsamp"), py::kw_only(),
-             py::arg("dt_grid") = py::none(), py::arg("dt_arr") = py::none(),
-             py::arg("dm_grid") = py::none(), py::arg("dm_arr") = py::none(),
+             py::arg("dt_grid") = py::none(), py::arg("dm_grid") = py::none(),
              py::arg("mode") = "valid", py::arg("subband_depth") = 0,
              py::arg("chan_dm") = 0.0, py::arg("subband_max_snr_loss") = 0.0F)
         .def_property_readonly("f_min", &FDMTPlan::get_f_min)
@@ -277,12 +276,6 @@ void bind_plans(py::module_& mod) {
             [](FDMTPlan& plan) { return as_pyarray(plan.get_dt_grid_final()); })
         .def_property_readonly(
             "dm_grid_final",
-            [](FDMTPlan& plan) { return as_pyarray(plan.get_dm_grid_final()); })
-        .def(
-            "get_dt_grid_final",
-            [](FDMTPlan& plan) { return as_pyarray(plan.get_dt_grid_final()); })
-        .def(
-            "get_dm_grid_final",
             [](FDMTPlan& plan) { return as_pyarray(plan.get_dm_grid_final()); })
         .def_property_readonly("smearing_grid_final",
                                [](FDMTPlan& plan) {
@@ -497,8 +490,9 @@ void bind_plans(py::module_& mod) {
             :attr:`box_weights`) is rounded half up to ``f(L)`` fractional
             bits, the smallest ``f`` with ``3 * 4**f >= 50 * L``, and stored in
             units of ``2**-F``, ``F = f(L_max)``. The rounding noise is at most
-            2% of the box-mean noise for input with ``sigma >= 0.5`` LSB (S/N
-            loss <= 0.5%), and the integer tree (``int_tree``) stays narrow.
+            2% of the box-mean variance for input with ``sigma >= 0.5`` LSB
+            (S/N loss about 1% at worst), and the integer tree (``int_tree``)
+            stays narrow.
             Packed results are bit-identical with ``int_tree`` on and off, and
             within ``2**-(f + 1)`` per channel of float input with the same
             values. Float input (and FDMT-FFT) uses the exact dyadic mean.
@@ -519,12 +513,17 @@ void bind_plans(py::module_& mod) {
         sample s0 is the arrival time at ``f_ref`` of ``s0 * tbin +
         output_time_offset + j * tsamp``.
 
+        When ``max_memory_bytes`` limits the automatic block, the engine may
+        choose another block than this plan: size buffers from
+        :meth:`CohFDMT.estimate_plan` or the engine's ``plan``.
+
         Parameters
         ----------
         config : CohFDMTConfig
             The search parameters.
         )doc")
-        .def(py::init<const CohFDMTConfig&>(), "config"_a)
+        .def(py::init<const CohFDMTConfig&>(), "config"_a,
+             py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("config", &CohFDMTPlan::get_config)
         .def_property_readonly("format", &CohFDMTPlan::get_format)
         .def_property_readonly("f_center", &CohFDMTPlan::get_f_center)
@@ -642,7 +641,6 @@ void bind_plans(py::module_& mod) {
         .def_property_readonly("dmt_ndms", &CohFDMTPlan::get_dmt_ndms)
         .def_property_readonly("dmt_nsamps", &CohFDMTPlan::get_dmt_nsamps)
         .def_property_readonly("dmt_size", &CohFDMTPlan::get_dmt_size)
-        .def_property_readonly("buffer_size", &CohFDMTPlan::get_buffer_size)
         .def_property_readonly("fdmt_plan", &CohFDMTPlan::get_fdmt_plan,
                                py::return_value_policy::reference_internal)
         .def(
@@ -720,11 +718,8 @@ void bind_plans(py::module_& mod) {
         .def_readonly("host_pinned", &plans::CohFDMTMemoryUsage::host_pinned)
         .def_readonly("host_staging", &plans::CohFDMTMemoryUsage::host_staging)
         .def_property_readonly("total", &plans::CohFDMTMemoryUsage::total)
-        .def(
-            "__eq__",
-            [](const plans::CohFDMTMemoryUsage& a,
-               const plans::CohFDMTMemoryUsage& b) { return a == b; },
-            py::is_operator())
+        // NOLINTNEXTLINE(misc-redundant-expression): pybind11 operator
+        .def(py::self == py::self)
         .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
             return fmt::format(
                 "CohFDMTMemoryUsage(spectrum={}, waterfall={}, fdmt={}, "
@@ -750,10 +745,10 @@ void bind_plans(py::module_& mod) {
             Pulse-broadening tolerance factor (> 1.0, typically 1.10 - 1.25).
         piecewise_uniform : bool, optional
             Use the DDplan-style piecewise-uniform grid
-            (:meth:`DDMTPlan.generate_levin_dm_grid_piecewise`): uniform
-            segments where the Levin step doubles, never coarser than Levin.
-            Lets :class:`DDMTFFT` run its NUFFT on every segment. Default
-            False.
+            (:func:`~dmtlib.grid.generate_levin_dm_grid` with
+            ``piecewise=True``): uniform segments where the Levin step
+            doubles, never coarser than Levin. Lets :class:`DDMTFFT` run its
+            NUFFT on every segment. Default False.
         )doc")
         .def(py::init([](float dm_start, float dm_end, float pulse_width,
                          float tol, bool piecewise_uniform) {
@@ -787,13 +782,18 @@ void bind_plans(py::module_& mod) {
         tsamp : float
             Sampling interval in seconds.
         dm_max, dm_step : float
-            Regular DM grid (pc cm^-3). Ignored when ``dm_arr`` or ``levin`` is given.
+            Regular DM grid (pc cm^-3).
         dm_min : float, optional
-            Lowest DM trial (default 0).
-        dm_arr : numpy.ndarray, optional
-            Explicit DM trial list.
+            Lowest DM trial (default 0). Keyword-only, as everything after
+            the grid.
+        dm_grid : numpy.ndarray, optional
+            Explicit DM trials, instead of ``dm_max, dm_step``.
         levin : LevinConfig, optional
-            Lina Levin optimal grid configuration.
+            Lina Levin optimal grid configuration, instead of ``dm_max,
+            dm_step``.
+        nbits : int, optional
+            Keyword-only. Input bits per sample: 32 (float32, the default) or
+            1, 2, 4, 8, 16 (packed).
         f_ref : float, optional
             Keyword-only. Reference frequency of the output times in MHz
             (default ``None``: ``f_min``); see :class:`DDMT`.
@@ -806,68 +806,40 @@ void bind_plans(py::module_& mod) {
                          SizeType nbits, std::optional<float> f_ref,
                          const py::object& kill_mask) {
                  const auto mask = extract_kill_mask(kill_mask);
+                 const py::gil_scoped_release release;
                  return DDMTPlan(f_min, f_max, nchans, tsamp, dm_max, dm_step,
                                  dm_min, nbits, mask, f_ref);
              }),
              "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_max"_a,
-             "dm_step"_a, "dm_min"_a = 0.0F, "nbits"_a = 32, py::kw_only(),
+             "dm_step"_a, py::kw_only(), "dm_min"_a = 0.0F, "nbits"_a = 32,
              "f_ref"_a = py::none(), "kill_mask"_a = py::none())
         .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
-                         const py::array_t<float>& dm_arr, SizeType nbits,
+                         const py::array_t<float>& dm_grid, SizeType nbits,
                          std::optional<float> f_ref,
                          const py::object& kill_mask) {
-                 const auto dms  = copy_native_1d<float>(dm_arr, "dm_arr");
+                 const auto dms  = extract_grid<float>(dm_grid, "dm_grid");
                  const auto mask = extract_kill_mask(kill_mask);
+                 const py::gil_scoped_release release;
                  return DDMTPlan(f_min, f_max, nchans, tsamp, dms, nbits, mask,
                                  f_ref);
              }),
-             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_arr"_a,
-             "nbits"_a = 32, py::kw_only(), "f_ref"_a = py::none(),
+             "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_grid"_a,
+             py::kw_only(), "nbits"_a = 32, "f_ref"_a = py::none(),
              "kill_mask"_a = py::none())
         .def(py::init([](float f_min, float f_max, SizeType nchans, float tsamp,
                          const LevinConfig& levin, SizeType nbits,
                          std::optional<float> f_ref,
                          const py::object& kill_mask) {
                  const auto mask = extract_kill_mask(kill_mask);
+                 const py::gil_scoped_release release;
                  return DDMTPlan(f_min, f_max, nchans, tsamp, levin, nbits,
                                  mask, f_ref);
              }),
              "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "levin"_a,
-             "nbits"_a = 32, py::kw_only(), "f_ref"_a = py::none(),
+             py::kw_only(), "nbits"_a = 32, "f_ref"_a = py::none(),
              "kill_mask"_a = py::none())
         .def("summary", &DDMTPlan::summary,
              "Human-readable summary of the DDMT plan.")
-        .def_static(
-            "generate_levin_dm_grid",
-            [](float dm_start, float dm_end, float tsamp, float pulse_width,
-               float f_min, float f_max, SizeType nchans, float tol) {
-                return as_pyarray(DDMTPlan::generate_levin_dm_grid(
-                    dm_start, dm_end, tsamp, pulse_width, f_min, f_max, nchans,
-                    tol));
-            },
-            "dm_start"_a, "dm_end"_a, "tsamp"_a, "pulse_width"_a, "f_min"_a,
-            "f_max"_a, "nchans"_a, "tol"_a = 1.25F)
-        .def_static(
-            "generate_levin_dm_grid_piecewise",
-            [](float dm_start, float dm_end, float tsamp, float pulse_width,
-               float f_min, float f_max, SizeType nchans, float tol,
-               SizeType min_run) {
-                return as_pyarray(DDMTPlan::generate_levin_dm_grid_piecewise(
-                    dm_start, dm_end, tsamp, pulse_width, f_min, f_max, nchans,
-                    tol, min_run));
-            },
-            "dm_start"_a, "dm_end"_a, "tsamp"_a, "pulse_width"_a, "f_min"_a,
-            "f_max"_a, "nchans"_a, "tol"_a = 1.25F, "min_run"_a = 32,
-            R"doc(
-            DDplan-style piecewise-uniform Levin grid.
-
-            The DM range is split where the Levin step doubles; each segment
-            is uniformly spaced at the smallest Levin step inside it (never
-            coarser than :meth:`generate_levin_dm_grid`, typically 1.2-1.4x
-            its trials) and holds at least ``min_run`` trials.
-            :class:`DDMTFFT` detects the segments and runs one NUFFT per
-            segment instead of the brute-force sum.
-            )doc")
         .def_property_readonly("f_min", &DDMTPlan::get_f_min)
         .def_property_readonly("f_max", &DDMTPlan::get_f_max)
         .def_property_readonly(
@@ -909,11 +881,8 @@ void bind_plans(py::module_& mod) {
             "On-demand 2-D uint64 delay table of shape ``(ndm, nchans)``. "
             "Computed on access; engines do not store this table on host.")
         .def_property_readonly(
-            "dm_arr",
-            [](const DDMTPlan& plan) { return as_pyarray(plan.get_dm_arr()); })
-        .def_property_readonly(
             "dm_grid",
-            [](const DDMTPlan& plan) { return as_pyarray(plan.get_dm_grid()); })
+            [](const DDMTPlan& plan) { return as_pyarray(plan.get_dm_arr()); })
         .def_property_readonly(
             "fractional_delay_table",
             [](const DDMTPlan& plan) {
@@ -978,7 +947,11 @@ void bind_plans(py::module_& mod) {
             c.piecewise    = piecewise;
             c.min_run      = min_run;
             c.box_smearing = box_smearing;
-            return as_pyarray(plans::generate_dm_grid(c, dm_min, dm_max));
+            auto dms       = [&] {
+                const py::gil_scoped_release release;
+                return plans::generate_dm_grid(c, dm_min, dm_max);
+            }();
+            return as_pyarray(std::move(dms));
         },
         "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_min"_a, "dm_max"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "max_snr_loss"_a = 0.05,
@@ -1043,7 +1016,11 @@ void bind_plans(py::module_& mod) {
             c.tol       = tol;
             c.piecewise = piecewise;
             c.min_run   = min_run;
-            return as_pyarray(plans::generate_levin_dm_grid(c, dm_min, dm_max));
+            auto dms    = [&] {
+                const py::gil_scoped_release release;
+                return plans::generate_levin_dm_grid(c, dm_min, dm_max);
+            }();
+            return as_pyarray(std::move(dms));
         },
         "f_min"_a, "f_max"_a, "nchans"_a, "tsamp"_a, "dm_min"_a, "dm_max"_a,
         py::kw_only(), "pulse_width"_a = 0.0, "tol"_a = 1.25,
@@ -1054,11 +1031,9 @@ void bind_plans(py::module_& mod) {
 
         Smearing and sweep from the band centre (a straight-line sweep, so
         too sparse on very wide bands), broadening bounded by ``tol``
-        (default 1.25). Computed in float like
-        :meth:`DDMTPlan.generate_levin_dm_grid` (``piecewise``:
-        :meth:`DDMTPlan.generate_levin_dm_grid_piecewise`, at least
-        ``min_run`` trials per segment), and ends at the first trial at or
-        past ``dm_max``. Units as :func:`~dmtlib.grid.generate_dm_grid`.
+        (default 1.25). Computed in float, the grid of a
+        :class:`LevinConfig`; ends at the first trial at or past ``dm_max``.
+        Units as :func:`~dmtlib.grid.generate_dm_grid`.
 
         Parameters
         ----------
@@ -1076,7 +1051,11 @@ void bind_plans(py::module_& mod) {
         tol : float, optional
             Broadening tolerance (> 1, default 1.25).
         piecewise : bool, optional
-            Piecewise-uniform segments for :class:`DDMTFFT`.
+            DDplan-style piecewise-uniform grid for :class:`DDMTFFT`, which
+            runs one NUFFT per segment. The range is split where the Levin
+            step doubles; each segment is uniform at the smallest Levin step
+            inside it (never coarser than the plain grid, typically 1.2-1.4x
+            its trials).
         min_run : int, optional
             Shortest uniform segment when ``piecewise`` (default 32).
 
@@ -1105,9 +1084,14 @@ void bind_plans(py::module_& mod) {
                     "calculate_snr_loss: trial_dms must be a 1-D array and "
                     "dm_test a number or array of numbers");
             }
-            const auto loss = plans::calculate_snr_loss(
-                c, {trials.data(), static_cast<SizeType>(trials.size())},
-                {tests.data(), static_cast<SizeType>(tests.size())});
+            const std::span<const double> trial_span(
+                trials.data(), static_cast<SizeType>(trials.size()));
+            const std::span<const double> test_span(
+                tests.data(), static_cast<SizeType>(tests.size()));
+            const auto loss = [&] {
+                const py::gil_scoped_release release;
+                return plans::calculate_snr_loss(c, trial_span, test_span);
+            }();
             if (tests.ndim() == 0) {
                 return py::float_(loss.front());
             }

@@ -21,12 +21,13 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/logging.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_tree.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::plans {
 
@@ -225,22 +226,12 @@ double disp_delay(double dm, double f_lo, double f_hi) {
     return kDispConst * dm * ((1.0 / (f_lo * f_lo)) - (1.0 / (f_hi * f_hi)));
 }
 
-// a + b, rejecting a sum SizeType cannot hold.
 SizeType checked_add(SizeType a, SizeType b, std::string_view what) {
-    if (b > std::numeric_limits<SizeType>::max() - a) {
-        throw std::invalid_argument(fmt::format(
-            "CohFDMT: {} ({} + {}) overflows the index type", what, a, b));
-    }
-    return a + b;
+    return utils::checked_add("CohFDMT", a, b, what);
 }
 
-// a * b, rejecting a product SizeType cannot hold.
 SizeType checked_mul(SizeType a, SizeType b, std::string_view what) {
-    if (a != 0 && b > std::numeric_limits<SizeType>::max() / a) {
-        throw std::invalid_argument(fmt::format(
-            "CohFDMT: {} ({} x {}) overflows the index type", what, a, b));
-    }
-    return a * b;
+    return utils::checked_mul("CohFDMT", a, b, what);
 }
 
 SizeType ceil_to(SizeType v, SizeType m) {
@@ -284,18 +275,6 @@ public:
     Impl& operator=(Impl&&)      = delete;
     ~Impl()                      = default;
 
-    // --- getters ---
-    const CohFDMTConfig& config() const noexcept { return m_cfg; }
-    /// The budget config() reports; the plan itself is unchanged.
-    void set_max_memory_bytes(SizeType bytes) noexcept {
-        m_cfg.max_memory_bytes = bytes;
-    }
-    float f_min() const noexcept { return m_f_min; }
-    float f_max() const noexcept { return m_f_max; }
-    double tbin() const noexcept { return m_tbin; }
-    SizeType n_p() const noexcept { return m_n_p; }
-    SizeType nchans() const noexcept { return m_nchans; }
-    float bw_chan() const noexcept { return m_bw_chan; }
     std::vector<double> channel_frequencies() const {
         const double bw =
             static_cast<double>(m_cfg.bw_sub) * static_cast<double>(m_cfg.nsub);
@@ -308,18 +287,9 @@ public:
         }
         return freqs;
     }
-    double tsamp() const noexcept { return m_tsamp; }
-    float f_ref() const noexcept { return m_f_min; }
-    SizeType nbin() const noexcept { return m_nbin; }
-    SizeType mbin() const noexcept { return m_mbin; }
-    SizeType noverlap() const noexcept { return m_noverlap; }
-    SizeType nfft() const noexcept { return m_nfft; }
-    SizeType block_nsamps() const noexcept { return m_block_nsamps; }
     SizeType stride_nsamps() const noexcept { return m_nout * m_n_p; }
-    SizeType msamp() const noexcept { return m_msamp; }
     // Output samples per block: the core (the stride) and the lead-in.
     SizeType nout() const noexcept { return m_nout + m_lead; }
-    SizeType lead_nsamps() const noexcept { return m_lead; }
     // Share of the block that is stride, leaving out the FFT blocks an
     // automatic block adds for the lead-in (min_useful_fraction and the
     // mbin preference decide as without a lead-in).
@@ -328,19 +298,11 @@ public:
         return static_cast<double>(stride_nsamps()) /
                static_cast<double>(m_block_nsamps - (m_nfft_lead * l));
     }
-    SizeType base_nfft() const noexcept { return m_nfft - m_nfft_lead; }
-    SizeType min_base_nfft() const noexcept { return m_nfft_min; }
-    SizeType floor_base_nfft() const noexcept { return m_nfft_floor; }
-    bool used_mbin_preference() const noexcept { return m_used_mbin_pref; }
     double output_time_offset() const noexcept {
         return static_cast<double>(m_noverlap +
                                    ((m_max_delay + m_skew_top) * m_n_p)) *
                m_tbin;
     }
-    const std::vector<SizeType>& read_offsets() const noexcept {
-        return m_read_offsets;
-    }
-    const std::vector<SizeType>& groups() const noexcept { return m_groups; }
     SizeType input_size(SizeType igroup) const {
         if (igroup >= m_groups.size()) {
             throw std::out_of_range(
@@ -350,16 +312,7 @@ public:
         return utils::baseband_block_bytes(m_cfg.format, m_block_nsamps,
                                            m_groups[igroup]);
     }
-    const std::vector<float>& dm_grid_coh() const noexcept {
-        return m_dm_grid_coh;
-    }
-    float dm_step_coh() const noexcept { return m_dm_step_coh; }
     SizeType ndm_fine() const noexcept { return fdmt_plan().get_dmt_ndms(); }
-    SizeType fine_dt_max() const noexcept { return m_fine_dt_max; }
-    const std::vector<float>& dm_grid_final() const noexcept {
-        return m_dm_grid_final;
-    }
-    SizeType max_delay() const noexcept { return m_max_delay; }
     SizeType fdmt_nsamps() const noexcept {
         return nout() + (2 * m_fine_dt_max) + m_fdmt_margin;
     }
@@ -384,15 +337,9 @@ public:
         }
         return {m_shifts.data() + (idm * m_nchans), m_nchans};
     }
-    const std::vector<SizeType>& row_offsets() const noexcept {
-        return m_row_offsets;
-    }
-    const std::vector<uint8_t>& row_owned() const noexcept { return m_owned; }
-    float intra_channel_smear() const noexcept { return m_intra_smear; }
     SizeType dmt_size() const noexcept {
         return m_dm_grid_final.size() * nout();
     }
-    const std::vector<float>& taper() const noexcept { return m_taper; }
     const FDMTPlan& fdmt_plan() const noexcept {
         // Set by configure(), in the constructor.
         return *m_fdmt_plan; // NOLINT(bugprone-unchecked-optional-access)
@@ -457,6 +404,23 @@ public:
         return level == cache.root ? cache.root_bins : cache.below[level & 1U];
     }
 
+    /// Merges the length bins of an edge's one or two parents into `out`
+    /// (null: only counts them); returns their number.
+    static SizeType merge_parents(std::span<const VarianceCache::LengthBin> in,
+                                  std::span<const SizeType> in_off,
+                                  const TreeEdge& edge,
+                                  VarianceCache::LengthBin* out) noexcept {
+        const auto bins = [&](uint32_t k) {
+            return in.subspan(in_off[k], in_off[k + 1] - in_off[k]);
+        };
+        return algorithms::detail::merge_length_bins(
+            bins(edge.tail),
+            edge.head != TreeEdge::kNoHead
+                ? bins(edge.head)
+                : std::span<const VarianceCache::LengthBin>{},
+            out);
+    }
+
     void ensure_tree_layout(VarianceCache& cache) const {
         if (cache.tree_ready) {
             return;
@@ -481,12 +445,11 @@ public:
                 for (SizeType i = 0; i < coords.size(); ++i) {
                     off[i]        = i;
                     const auto& c = coords[i];
-                    const auto dt = pc.grids[0][c.i_sub].dt_grid[c.i_dt];
-                    const auto s =
-                        pc.level0_boxes.empty()
-                            ? static_cast<IndexType>(std::abs(dt)) + 1
-                            : static_cast<IndexType>(pc.level0_boxes[i].s) + 1;
-                    s_max              = std::max(s_max, s);
+                    const auto s  = static_cast<IndexType>(
+                                        algorithms::detail::level0_box_span(
+                                            pc, pc.grids[0][c.i_sub], c.i_dt)) +
+                                    1;
+                    s_max         = std::max(s_max, s);
                     const auto len     = static_cast<uint32_t>(s);
                     cache.leaf_len[i]  = len;
                     cache.leaf_chan[i] = static_cast<uint32_t>(c.i_sub);
@@ -508,30 +471,16 @@ public:
                         c.i_coord_head != SIZE_MAX
                             ? static_cast<uint32_t>(c.head_buf_offset / prev)
                             : TreeEdge::kNoHead;
-                    edges[i] = {a, b};
-                    const std::span<const VarianceCache::LengthBin> sa{
-                        in.data() + in_off[a], in.data() + in_off[a + 1]};
-                    std::span<const VarianceCache::LengthBin> sb;
-                    if (b != TreeEdge::kNoHead) {
-                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                    }
-                    off[i + 1] =
-                        algorithms::detail::merge_length_bins(sa, sb, nullptr);
+                    edges[i]   = {a, b};
+                    off[i + 1] = merge_parents(in, in_off, edges[i], nullptr);
                 }
                 for (SizeType i = 0; i < coords.size(); ++i) {
                     off[i + 1] += off[i];
                 }
                 out.resize(off.back());
                 for (SizeType i = 0; i < coords.size(); ++i) {
-                    const auto [a, b] = edges[i];
-                    const std::span<const VarianceCache::LengthBin> sa{
-                        in.data() + in_off[a], in.data() + in_off[a + 1]};
-                    std::span<const VarianceCache::LengthBin> sb;
-                    if (b != TreeEdge::kNoHead) {
-                        sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                    }
-                    static_cast<void>(algorithms::detail::merge_length_bins(
-                        sa, sb, out.data() + off[i]));
+                    static_cast<void>(merge_parents(in, in_off, edges[i],
+                                                    out.data() + off[i]));
                 }
             }
             if (l < root) {
@@ -582,15 +531,8 @@ public:
             out.resize(off.back());
             const SizeType n = edges.size();
             for (SizeType i = 0; i < n; ++i) {
-                const auto [a, b] = edges[i];
-                const std::span<const VarianceCache::LengthBin> sa{
-                    in.data() + in_off[a], in.data() + in_off[a + 1]};
-                std::span<const VarianceCache::LengthBin> sb;
-                if (b != TreeEdge::kNoHead) {
-                    sb = {in.data() + in_off[b], in.data() + in_off[b + 1]};
-                }
-                static_cast<void>(algorithms::detail::merge_length_bins(
-                    sa, sb, out.data() + off[i]));
+                static_cast<void>(
+                    merge_parents(in, in_off, edges[i], out.data() + off[i]));
             }
         }
         cache.hist_mask.assign(key.begin(), key.end());
@@ -748,9 +690,7 @@ public:
     }
 
     std::string summary() const {
-        const auto mib = [](SizeType bytes) {
-            return static_cast<double>(bytes) / (1024.0 * 1024.0);
-        };
+        const auto mib  = algorithms::detail::bytes_to_mib;
         const auto mem  = memory_estimate();
         std::string out = "*** CohFDMT Plan Summary ***\n";
         out += fmt::format(
@@ -817,7 +757,7 @@ public:
         return out;
     }
 
-private:
+    // Data members: CohFDMTPlan's getters read them directly.
     CohFDMTConfig m_cfg;
     std::vector<SizeType> m_groups;
     float m_f_min{};
@@ -874,30 +814,10 @@ private:
     void validate() {
         const auto& c     = m_cfg;
         const auto finite = [](double v) { return utils::is_finite_bits(v); };
-        if (c.nsub == 0) {
-            throw std::invalid_argument("CohFDMT: nsub must be > 0");
-        }
-        if (!finite(c.bw_sub) || c.bw_sub <= 0.0F) {
-            throw std::invalid_argument("CohFDMT: bw_sub must be positive");
-        }
-        const double bw =
-            static_cast<double>(c.bw_sub) * static_cast<double>(c.nsub);
-        const double f_min = static_cast<double>(c.f_center) - (bw / 2.0);
-        const double f_max = static_cast<double>(c.f_center) + (bw / 2.0);
-        if (!finite(c.f_center) ||
-            f_min < static_cast<double>(std::numeric_limits<float>::min())) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT: f_center={} MHz leaves the band below 0 MHz "
-                "(total bandwidth {} MHz)",
-                c.f_center, bw));
-        }
-        if (!finite(f_max) ||
-            f_max > static_cast<double>(std::numeric_limits<float>::max()) ||
-            !utils::is_finite_bits(static_cast<float>(f_max))) {
-            throw std::invalid_argument(fmt::format(
-                "CohFDMT: upper band edge ({} MHz) exceeds float range",
-                f_max));
-        }
+        const auto [f_min, f_max] =
+            utils::checked_band("CohFDMT", c.f_center, c.bw_sub, c.nsub);
+        m_f_min = static_cast<float>(f_min);
+        m_f_max = static_cast<float>(f_max);
         if (!finite(c.t_p) || c.t_p <= 0.0F) {
             throw std::invalid_argument("CohFDMT: t_p must be positive");
         }
@@ -929,20 +849,8 @@ private:
                 "CohFDMT: min_notch_bw_frac must be in [0, 1]");
         }
         utils::validate_baseband_format(c.format);
-        m_groups     = c.subband_groups.empty() ? std::vector<SizeType>{c.nsub}
-                                                : c.subband_groups;
-        SizeType sum = 0;
-        for (const SizeType g : m_groups) {
-            if (g == 0 || g > c.nsub - sum) {
-                throw std::invalid_argument(
-                    "CohFDMT: subband_groups must be positive and sum to nsub");
-            }
-            sum += g;
-        }
-        if (sum != c.nsub) {
-            throw std::invalid_argument(
-                "CohFDMT: subband_groups must be positive and sum to nsub");
-        }
+        m_groups =
+            utils::resolve_subband_groups("CohFDMT", c.subband_groups, c.nsub);
     }
 
     void configure() {
@@ -1035,8 +943,8 @@ private:
         }
 
         // Inter-channel shifts at every coarse trial: each channel centre's
-        // lag behind the bottom band edge f_min (f_ref()), the reference the
-        // fine FDMT stage uses too.
+        // lag behind the bottom band edge f_min (get_f_ref()), the reference
+        // the fine FDMT stage uses too.
         const double f_ref = f_min;
         const double max_shift =
             std::nearbyint(disp_delay(m_dm_coh_d.back(), f_ref, f_max) / tsamp);
@@ -1203,7 +1111,8 @@ private:
                         "CohFDMT: the shortest valid block (block_nsamps={}) "
                         "needs {:.3f} GiB, over max_memory_bytes ({:.3f} GiB); "
                         "raise the budget or narrow the DM range",
-                        m_block_nsamps, gib(est), gib(budget)),
+                        m_block_nsamps, algorithms::detail::bytes_to_gib(est),
+                        algorithms::detail::bytes_to_gib(budget)),
                     est, budget);
             }
             // limit caps the block without the lead-in's FFT blocks.
@@ -1228,8 +1137,10 @@ private:
                     "({:.3f} GiB), which allows {:.1f}% valid output "
                     "(block_nsamps={}); raise the budget, lower "
                     "min_useful_fraction or narrow the DM range",
-                    c.min_useful_fraction, m_block_nsamps, gib(floor_bytes),
-                    gib(spectrum_bytes(m_nfft)), gib(budget), 100.0 * have,
+                    c.min_useful_fraction, m_block_nsamps,
+                    algorithms::detail::bytes_to_gib(floor_bytes),
+                    algorithms::detail::bytes_to_gib(spectrum_bytes(m_nfft)),
+                    algorithms::detail::bytes_to_gib(budget), 100.0 * have,
                     have_block),
                 floor_bytes, budget);
         }
@@ -1493,10 +1404,6 @@ private:
         return static_cast<SizeType>(ahead) + 2;
     }
 
-    static double gib(SizeType bytes) {
-        return static_cast<double>(bytes) / static_cast<double>(1ULL << 30U);
-    }
-
     // Under half of the block is valid output.
     [[nodiscard]] bool low_useful_fraction() const noexcept {
         return 2 * stride_nsamps() < m_block_nsamps;
@@ -1535,64 +1442,56 @@ CohFDMTPlan& CohFDMTPlan::operator=(const CohFDMTPlan& other) {
 }
 
 const CohFDMTConfig& CohFDMTPlan::get_config() const noexcept {
-    return m_impl->config();
+    return m_impl->m_cfg;
 }
 const BasebandFormat& CohFDMTPlan::get_format() const noexcept {
-    return m_impl->config().format;
+    return m_impl->m_cfg.format;
 }
 float CohFDMTPlan::get_f_center() const noexcept {
-    return m_impl->config().f_center;
+    return m_impl->m_cfg.f_center;
 }
-float CohFDMTPlan::get_bw_sub() const noexcept {
-    return m_impl->config().bw_sub;
-}
-SizeType CohFDMTPlan::get_nsub() const noexcept {
-    return m_impl->config().nsub;
-}
+float CohFDMTPlan::get_bw_sub() const noexcept { return m_impl->m_cfg.bw_sub; }
+SizeType CohFDMTPlan::get_nsub() const noexcept { return m_impl->m_cfg.nsub; }
 const std::vector<SizeType>& CohFDMTPlan::get_subband_groups() const noexcept {
-    return m_impl->groups();
+    return m_impl->m_groups;
 }
 float CohFDMTPlan::get_bw() const noexcept {
-    return m_impl->f_max() - m_impl->f_min();
+    return m_impl->m_f_max - m_impl->m_f_min;
 }
-float CohFDMTPlan::get_f_min() const noexcept { return m_impl->f_min(); }
-float CohFDMTPlan::get_f_max() const noexcept { return m_impl->f_max(); }
-double CohFDMTPlan::get_tbin() const noexcept { return m_impl->tbin(); }
-float CohFDMTPlan::get_dm_min() const noexcept {
-    return m_impl->config().dm_min;
-}
-float CohFDMTPlan::get_dm_max() const noexcept {
-    return m_impl->config().dm_max;
-}
-SizeType CohFDMTPlan::get_n_p() const noexcept { return m_impl->n_p(); }
-SizeType CohFDMTPlan::get_nchans() const noexcept { return m_impl->nchans(); }
-float CohFDMTPlan::get_bw_chan() const noexcept { return m_impl->bw_chan(); }
+float CohFDMTPlan::get_f_min() const noexcept { return m_impl->m_f_min; }
+float CohFDMTPlan::get_f_max() const noexcept { return m_impl->m_f_max; }
+double CohFDMTPlan::get_tbin() const noexcept { return m_impl->m_tbin; }
+float CohFDMTPlan::get_dm_min() const noexcept { return m_impl->m_cfg.dm_min; }
+float CohFDMTPlan::get_dm_max() const noexcept { return m_impl->m_cfg.dm_max; }
+SizeType CohFDMTPlan::get_n_p() const noexcept { return m_impl->m_n_p; }
+SizeType CohFDMTPlan::get_nchans() const noexcept { return m_impl->m_nchans; }
+float CohFDMTPlan::get_bw_chan() const noexcept { return m_impl->m_bw_chan; }
 std::vector<double> CohFDMTPlan::get_channel_frequencies() const {
     return m_impl->channel_frequencies();
 }
-double CohFDMTPlan::get_tsamp() const noexcept { return m_impl->tsamp(); }
-float CohFDMTPlan::get_f_ref() const noexcept { return m_impl->f_ref(); }
-SizeType CohFDMTPlan::get_nbin() const noexcept { return m_impl->nbin(); }
-SizeType CohFDMTPlan::get_mbin() const noexcept { return m_impl->mbin(); }
+double CohFDMTPlan::get_tsamp() const noexcept { return m_impl->m_tsamp; }
+float CohFDMTPlan::get_f_ref() const noexcept { return m_impl->m_f_min; }
+SizeType CohFDMTPlan::get_nbin() const noexcept { return m_impl->m_nbin; }
+SizeType CohFDMTPlan::get_mbin() const noexcept { return m_impl->m_mbin; }
 SizeType CohFDMTPlan::get_noverlap() const noexcept {
-    return m_impl->noverlap();
+    return m_impl->m_noverlap;
 }
-SizeType CohFDMTPlan::get_nfft() const noexcept { return m_impl->nfft(); }
+SizeType CohFDMTPlan::get_nfft() const noexcept { return m_impl->m_nfft; }
 SizeType CohFDMTPlan::get_block_nsamps() const noexcept {
-    return m_impl->block_nsamps();
+    return m_impl->m_block_nsamps;
 }
 SizeType CohFDMTPlan::get_stride_nsamps() const noexcept {
     return m_impl->stride_nsamps();
 }
 SizeType CohFDMTPlan::get_overlap_nsamps() const noexcept {
-    return m_impl->block_nsamps() - m_impl->stride_nsamps();
+    return m_impl->m_block_nsamps - m_impl->stride_nsamps();
 }
-SizeType CohFDMTPlan::get_msamp() const noexcept { return m_impl->msamp(); }
+SizeType CohFDMTPlan::get_msamp() const noexcept { return m_impl->m_msamp; }
 SizeType CohFDMTPlan::get_output_nsamps() const noexcept {
     return m_impl->nout();
 }
 SizeType CohFDMTPlan::get_lead_in_nsamps() const noexcept {
-    return m_impl->lead_nsamps();
+    return m_impl->m_lead;
 }
 double CohFDMTPlan::get_useful_fraction() const noexcept {
     return m_impl->useful_fraction();
@@ -1602,37 +1501,37 @@ double CohFDMTPlan::get_output_time_offset() const noexcept {
 }
 const std::vector<SizeType>&
 CohFDMTPlan::get_subband_read_offsets() const noexcept {
-    return m_impl->read_offsets();
+    return m_impl->m_read_offsets;
 }
 SizeType CohFDMTPlan::get_input_size(SizeType igroup) const {
     return m_impl->input_size(igroup);
 }
 const std::vector<float>& CohFDMTPlan::get_dm_grid_coh() const noexcept {
-    return m_impl->dm_grid_coh();
+    return m_impl->m_dm_grid_coh;
 }
 float CohFDMTPlan::get_dm_step_coh() const noexcept {
-    return m_impl->dm_step_coh();
+    return m_impl->m_dm_step_coh;
 }
 SizeType CohFDMTPlan::get_ndm_coh() const noexcept {
-    return m_impl->dm_grid_coh().size();
+    return m_impl->m_dm_grid_coh.size();
 }
 SizeType CohFDMTPlan::get_ndm_fine() const noexcept {
     return m_impl->ndm_fine();
 }
 SizeType CohFDMTPlan::get_fine_dt_max() const noexcept {
-    return m_impl->fine_dt_max();
+    return m_impl->m_fine_dt_max;
 }
 const std::vector<float>& CohFDMTPlan::get_dm_grid_final() const noexcept {
-    return m_impl->dm_grid_final();
+    return m_impl->m_dm_grid_final;
 }
 double CohFDMTPlan::get_dm(SizeType idm_coh, SizeType idm_fine) const {
     return m_impl->dm(idm_coh, idm_fine);
 }
 SizeType CohFDMTPlan::get_ndm() const noexcept {
-    return m_impl->dm_grid_final().size();
+    return m_impl->m_dm_grid_final.size();
 }
 SizeType CohFDMTPlan::get_max_delay() const noexcept {
-    return m_impl->max_delay();
+    return m_impl->m_max_delay;
 }
 SizeType CohFDMTPlan::get_fdmt_nsamps() const noexcept {
     return m_impl->fdmt_nsamps();
@@ -1645,26 +1544,23 @@ CohFDMTPlan::get_channel_shifts(SizeType idm_coh) const {
     return m_impl->channel_shifts(idm_coh);
 }
 const std::vector<SizeType>& CohFDMTPlan::get_row_offsets() const noexcept {
-    return m_impl->row_offsets();
+    return m_impl->m_row_offsets;
 }
 const std::vector<uint8_t>& CohFDMTPlan::get_row_owned() const noexcept {
-    return m_impl->row_owned();
+    return m_impl->m_owned;
 }
 float CohFDMTPlan::get_intra_channel_smear() const noexcept {
-    return m_impl->intra_channel_smear();
+    return m_impl->m_intra_smear;
 }
 SizeType CohFDMTPlan::get_dmt_ndms() const noexcept {
-    return m_impl->dm_grid_final().size();
+    return m_impl->m_dm_grid_final.size();
 }
 SizeType CohFDMTPlan::get_dmt_nsamps() const noexcept { return m_impl->nout(); }
 SizeType CohFDMTPlan::get_dmt_size() const noexcept {
     return m_impl->dmt_size();
 }
-SizeType CohFDMTPlan::get_buffer_size() const noexcept {
-    return m_impl->dmt_size();
-}
 const std::vector<float>& CohFDMTPlan::get_channel_taper() const noexcept {
-    return m_impl->taper();
+    return m_impl->m_taper;
 }
 std::vector<double> CohFDMTPlan::get_lag_correlation(SizeType max_lag) const {
     return m_impl->lag_correlation(max_lag);
@@ -1708,28 +1604,24 @@ detail::CohFDMTPlanAccess::make_unchecked(const CohFDMTConfig& config,
     CohFDMTConfig unbounded    = config;
     unbounded.max_memory_bytes = 0;
     auto plan = make(unbounded, lead_nsamps, max_base_nfft, allow_prefer_short);
-    plan.m_impl->set_max_memory_bytes(config.max_memory_bytes);
+    plan.m_impl->m_cfg.max_memory_bytes = config.max_memory_bytes;
     return plan;
 }
 SizeType
-detail::CohFDMTPlanAccess::lead_nsamps(const CohFDMTPlan& plan) noexcept {
-    return plan.m_impl->lead_nsamps();
-}
-SizeType
 detail::CohFDMTPlanAccess::base_nfft(const CohFDMTPlan& plan) noexcept {
-    return plan.m_impl->base_nfft();
+    return plan.m_impl->m_nfft - plan.m_impl->m_nfft_lead;
 }
 SizeType
 detail::CohFDMTPlanAccess::min_base_nfft(const CohFDMTPlan& plan) noexcept {
-    return plan.m_impl->min_base_nfft();
+    return plan.m_impl->m_nfft_min;
 }
 SizeType
 detail::CohFDMTPlanAccess::floor_base_nfft(const CohFDMTPlan& plan) noexcept {
-    return plan.m_impl->floor_base_nfft();
+    return plan.m_impl->m_nfft_floor;
 }
 bool detail::CohFDMTPlanAccess::used_mbin_preference(
     const CohFDMTPlan& plan) noexcept {
-    return plan.m_impl->used_mbin_preference();
+    return plan.m_impl->m_used_mbin_pref;
 }
 void detail::CohFDMTPlanAccess::fine_variance_matrix(
     const CohFDMTPlan& plan,

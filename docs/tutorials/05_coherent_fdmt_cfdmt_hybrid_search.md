@@ -59,8 +59,8 @@ the single-band $N_p^2$ rule applied with the subband sampling time:
 ```{code-cell} ipython3
 wide = dmtlib.CohFDMTPlan(dmtlib.CohFDMTConfig(1406.25, 1500 / 512, 64, 10e-6, 0.0, 500.0))
 delay = K_DISP * 500 * (wide.f_min**-2 - wide.f_max**-2)
-old = int(np.ceil(delay * wide.tbin / (2 * 1e-5**2)))
-print(f"GUPPI node, DM 0-500: {wide.ndm_coh} coarse trials (single-band rule: {old}), "
+single_band = int(np.ceil(delay * wide.tbin / (2 * 1e-5**2)))
+print(f"GUPPI node, DM 0-500: {wide.ndm_coh} coarse trials (single-band rule: {single_band}), "
       f"residual intra-channel smear {wide.intra_channel_smear:.2f} samples")
 ```
 
@@ -115,7 +115,7 @@ The statistics are per block: a pulse as bright as this one slightly raises
 its block's channel means, which can push the noise mean a little below zero.
 ```
 
-## 3. Processing a file: stateless blocks
+## Processing a file: stateless blocks
 
 The engine keeps no state between calls. Read blocks of `plan.block_nsamps`
 samples and advance by `plan.stride_nsamps`; the valid outputs of consecutive
@@ -148,7 +148,7 @@ DM-time "bowtie"); a candidate sifter keeps the brightest detection.
 
 +++
 
-## 4. Input formats
+## Input formats
 
 `BasebandFormat` describes the bytes: any order of the axes `P`, `RI`, `T`, `F`
 (`"FTPRI"` GUPPI, `"PRITF"` LOFAR, `"TFPRI"` PSRDADA), 8/4/2-bit samples,

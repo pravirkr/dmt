@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <span>
@@ -16,18 +17,17 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/ddmt_fft_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/fourier_history.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
-#include "dmt/logging.hpp"
-#include "dmt/nufft.hpp"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/cuda/host_staging.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fourier_history.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/nufft.hpp"
 
 // DDMT-FFT on CUDA/HIP. Same streaming model, delay model, segmentation and
 // NUFFT parameters as the CPU engine (ddmt_fft_common.hpp, nufft.hpp),
@@ -35,7 +35,8 @@
 // uniform run, brute force for the other trials. Per segment and beam:
 //
 //   1. kernel_fill_rows: combined (history ++ block) samples of every active
-//      channel for the segment; cuFFT R2C          -> spec [nact][n_bins]
+//      channel for the segment; in-place cuFFT C2C of length N / 2, then the
+//      real-FFT unpack fused with a transpose     -> spec [n_bins][nact]
 //   2a. brute force (trials outside the NUFFT runs), register blocked: a
 //       thread holds kBJ bins (stride 32) x kBD trials, the spectra of a
 //       channel chunk are staged in shared memory, and each (trial, channel)
@@ -46,9 +47,13 @@
 //       grid in shared memory (fixed-point positions, the CPU's kernel
 //       polynomials, channels interleaved across the band so a warp's
 //       atomics rarely collide), a batched cuFFT C2C, then a tiled
-//       (coalesced) deconvolution into the run's DM rows
-//   3. cuFFT C2R of the DM rows (Hermitian edges zeroed), trimmed into the
-//      output
+//       (coalesced) deconvolution into the run's DM rows, fused with the C2R
+//       preprocess
+//   3. inverse of the DM rows, trimmed into the output: C2C of length N / 2
+//      for NUFFT rows, C2R (Hermitian edges zeroed) for brute-force rows
+//
+// Transform lengths N are even. A tight memory budget splits step 1 into
+// channel slabs, whose outputs add up.
 //
 // A uniform run whose fine grid would not fit shared memory is transformed
 // as a few equal sub-runs (still NUFFT; method_used() reports the grid's
@@ -70,6 +75,10 @@ using fourier_gpu::kBlock;
 using fourier_gpu::phase_fixed;
 using fourier_gpu::phasor;
 using fourier_gpu::phasor_fast;
+using fourier_gpu::read_sample;
+using fourier_gpu::reserve_synced;
+
+using ddmt_fft::check_size;
 
 // Brute force: bins per thread (stride 32), trials per thread, warps per
 // block, channels per shared-memory chunk.
@@ -97,25 +106,7 @@ constexpr int kTileRows       = 8;
 // The CPU engine's channel-spectra cap (ddmt_fft_cpu.cpp): same segments.
 constexpr SizeType kMaxSpectraBytes = SizeType{1} << 29;
 
-cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
-}
-
-template <int NB>
-__device__ __forceinline__ float read_ddmt_sample(const void* __restrict__ src,
-                                                  int64_t row,
-                                                  int64_t row_len,
-                                                  int64_t s) {
-    if constexpr (NB == 32) {
-        return static_cast<const float*>(src)[(row * row_len) + s];
-    } else {
-        const auto* r = static_cast<const uint8_t*>(src) + (row * row_len);
-        return static_cast<float>(bit_pack_utils::read_packed_sample<NB>(
-            r, static_cast<SizeType>(s)));
-    }
-}
-
-// Strip of active channels [a0, a0 + nact_strip) for beam `beam`: combined
+// Strip of active channels [a0, a0 + nact_strip) of one beam: combined
 // positions [p0, p0 + n_fft) where combined = circular hist[0, hist_len) ++
 // block[0, n_new). Supports float32 (NB=32) and packed 1/2/4/8/16-bit directly.
 template <int NB, typename HistT>
@@ -124,8 +115,6 @@ __global__ void kernel_fill_rows(const HistT* __restrict__ hist,
                                  int64_t row_len,
                                  const unsigned* __restrict__ active,
                                  float* __restrict__ rows,
-                                 int64_t beam,
-                                 int64_t nchans,
                                  int64_t a0,
                                  int64_t nact_strip,
                                  int64_t ctx,
@@ -140,7 +129,7 @@ __global__ void kernel_fill_rows(const HistT* __restrict__ hist,
         return;
     }
     for (int64_t a = blockIdx.y; a < nact_strip; a += gridDim.y) {
-        const auto c = (beam * nchans) + active[a0 + a];
+        const auto c = static_cast<int64_t>(active[a0 + a]);
         const auto p = p0 + t;
         float v      = 0.0F;
         if (p < hist_len) {
@@ -150,7 +139,7 @@ __global__ void kernel_fill_rows(const HistT* __restrict__ hist,
             }
             v = static_cast<float>(hist[(c * ctx) + hi]);
         } else if (p - hist_len < n_new) {
-            v = read_ddmt_sample<NB>(block, c, row_len, p - hist_len);
+            v = read_sample<NB>(block, c, row_len, p - hist_len);
         }
         rows[(a * n_fft) + t] = v;
     }
@@ -446,12 +435,11 @@ __global__ void kernel_trim_indexed(const float* __restrict__ time,
     }
 }
 
-// 1-pass coalesced zero-FP64/zero-F2I64 NUFFT spreading over bin slab
-// [k_base, k_base + kb): block kl handles global bin k = k_base + kl.
-// Loads 2048-channel slabs with 100% coalescing into SMEM, then reads back
-// with a bank-conflict-free 64-channel-strided bijection across lanes so
-// adjacent threads spread across ~2048 channels (eliminating intra-warp atomic
-// collisions).
+// NUFFT spreading of the bin pairs [k_base, k_base + pair_np): block kl
+// handles bin k = k_base + kl, and from kl = pair_np on the mirror bins
+// half_m - k. Channels are staged in shared memory kStageChans at a time and
+// read back in a bank-conflict-free order with a stride of 64 channels
+// between lanes, so the lanes of a warp rarely add to the same cell.
 template <int W, bool UseU64>
 __global__ void __launch_bounds__(kSpreadThr, 1)
     kernel_nufft_spread(const float2* __restrict__ spec_t,
@@ -473,12 +461,11 @@ __global__ void __launch_bounds__(kSpreadThr, 1)
     constexpr float kInvLo = 1.0F / 16384.0F;
     extern __shared__ unsigned long long s_dyn[];
     __shared__ float s_coef[W * kNp];
-    const auto kl   = static_cast<int64_t>(blockIdx.x);
-    const int64_t k = (pair_np > 0 && kl >= pair_np)
-                          ? (half_m - (k_base + kl - pair_np))
-                          : (k_base + kl);
-    const int tid   = static_cast<int>(threadIdx.x);
-    const int nthr  = static_cast<int>(blockDim.x);
+    const auto kl = static_cast<int64_t>(blockIdx.x);
+    const int64_t k =
+        kl >= pair_np ? (half_m - (k_base + kl - pair_np)) : (k_base + kl);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int nthr = static_cast<int>(blockDim.x);
     for (int j = tid; j < W * kNp; j += nthr) {
         s_coef[j] = coef[j];
     }
@@ -701,8 +688,8 @@ __global__ void __launch_bounds__(kSpreadThr, 1)
 }
 
 // Fused NUFFT deconvolution + mirror-pair (k, M-k) transpose + unnormalized
-// factor-2 C2R preprocess directly into out_z[count][half_m], enabling
-// in-place C2CBackward(N/2) without cuFFT preprocess_kernel or hermitian_edges.
+// factor-2 C2R preprocess into out_z[count][half_m], the input of the
+// in-place C2CBackward(N/2).
 __global__ void kernel_nufft_deconv_c2r(const float2* __restrict__ grids,
                                         const float* __restrict__ inv_psi,
                                         float2* __restrict__ out_z,
@@ -769,38 +756,7 @@ __global__ void kernel_nufft_deconv_c2r(const float2* __restrict__ grids,
     }
 }
 
-// In-place circular-ring history update: writes `count = min(n_new, ctx)`
-// newest samples from `block[src_off .. src_off + count)` into circular slots
-// `(write_start + i) % ctx` of `hist`. Supports float32 (NB=32) and packed
-// 1/2/4/8/16-bit directly. Killed channels write zero.
-template <int NB, typename HistT>
-__global__ void kernel_update_history_ring(const void* __restrict__ block,
-                                           int64_t row_len,
-                                           const uint8_t* __restrict__ kill,
-                                           HistT* __restrict__ hist,
-                                           int64_t rows,
-                                           int64_t nchans,
-                                           int64_t ctx,
-                                           int64_t write_start,
-                                           int64_t src_off,
-                                           int64_t count) {
-    const auto i =
-        (static_cast<int64_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    if (i >= count) {
-        return;
-    }
-    int64_t dst = write_start + i;
-    if (dst >= ctx) {
-        dst -= ctx;
-    }
-    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
-        const bool killed = kill != nullptr && kill[r % nchans] == 0;
-        hist[(r * ctx) + dst] =
-            killed ? HistT{0}
-                   : static_cast<HistT>(
-                         read_ddmt_sample<NB>(block, r, row_len, src_off + i));
-    }
-}
+using SpreadKernel = decltype(&kernel_nufft_spread<8, false>);
 
 // One NUFFT (sub-)run on the device.
 struct GpuRun {
@@ -813,14 +769,13 @@ struct GpuRun {
 // Per transform length: strip-mined FFT plans (sharing one engine-wide cuFFT
 // work area) and the length-dependent phase tables.
 struct GpuGeometry {
-    bool initialized{false};
     SizeType n_fft{};
     SizeType n_bins{};
     SizeType ch_slab{};
     SizeType strip_elems{utils::kTargetFFTStripElems};
-    utils::BatchedCUFFT half;     // even N: in-place C2CForward(N/2)
-    utils::BatchedCUFFT half_inv; // even N NUFFT: in-place C2CBackward(N/2)
-    utils::BatchedCUFFT c2r;      // padded-strip C2R (brute / tiny b_nu)
+    utils::BatchedCUFFT half;     // in-place C2CForward(N/2)
+    utils::BatchedCUFFT half_inv; // NUFFT rows: in-place C2CBackward(N/2)
+    utils::BatchedCUFFT c2r;      // brute-force rows: padded-strip C2R
     unsigned long long s1{};      // phase_fixed(1, N)
     // One strip-mined batched C2C over the n_bins fine grids per distinct nf.
     std::map<SizeType, utils::BatchedCUFFT> nu;
@@ -867,21 +822,29 @@ public:
         m_hist_hash = detail::ddmt_fft_history_hash(
             m_plan, m_nbeams, m_model.guard, m_model.offset, m_model.max_delay,
             m_ctx);
-        // Estimate-only: every buffer is sized, none allocated.
-        const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
-                                                               : nullptr);
-        setup_methods();
-        m_seg_n                   = segment_cap(cfg.max_segment);
-        const SizeType hist_elems = m_nbeams * m_nchans * m_ctx;
-        const SizeType hist_elem_sz =
-            m_plan.get_nbits() <= 8
-                ? sizeof(uint8_t)
-                : (m_plan.get_nbits() == 16 ? sizeof(uint16_t) : sizeof(float));
-        const SizeType base_bytes =
-            (hist_elems * hist_elem_sz) +
-            (m_model.active.size() * sizeof(unsigned)) +
-            (m_plan.get_container().kill_mask.empty() ? 0 : m_nchans) +
-            memory_usage().plan;
+        m_seg_n          = segment_cap(cfg.max_segment);
+        m_hist_len       = m_model.guard;
+        const auto& kill = m_plan.get_container().kill_mask;
+        {
+            // Every buffer is sized here and allocated only after the checks
+            // below (estimate-only engines: never).
+            const gpu_utils::DeferScope defer(&m_deferred);
+            setup_methods();
+            const SizeType hist_elems = m_nbeams * m_nchans * m_ctx;
+            if (m_plan.get_nbits() <= 8) {
+                m_hist_u8.reserve_zeroed(hist_elems);
+            } else if (m_plan.get_nbits() == 16) {
+                m_hist_u16.reserve_zeroed(hist_elems);
+            } else {
+                m_hist.reserve_zeroed(hist_elems);
+            }
+            m_active_d.upload(m_model.active);
+            if (!kill.empty()) {
+                m_kill_d.upload(
+                    std::span<const uint8_t>(kill.data(), m_nchans));
+            }
+        }
+        const SizeType base_bytes = memory_usage().total();
         if (m_opts.max_memory_bytes > 0 &&
             base_bytes > m_opts.max_memory_bytes) {
             throw MemoryBudgetError(
@@ -894,25 +857,10 @@ public:
                 base_bytes, m_opts.max_memory_bytes);
         }
         if (!cfg.defer_allocation) {
-            const auto before = gpu_utils::device_memory_info();
-            gpu_utils::check_free_memory("DDMTFFT (" DMT_GPU_NAME ")",
-                                         base_bytes, before,
-                                         gpu_utils::kAdviceBudget);
-        }
-        if (m_plan.get_nbits() <= 8) {
-            m_hist_u8.reserve_zeroed(hist_elems);
-        } else if (m_plan.get_nbits() == 16) {
-            m_hist_u16.reserve_zeroed(hist_elems);
-        } else {
-            m_hist.reserve_zeroed(hist_elems);
-        }
-        m_hist_head = 0;
-        m_hist_len  = m_model.guard;
-        std::vector<unsigned> act(m_model.active.begin(), m_model.active.end());
-        m_active_d.upload(act);
-        if (!m_plan.get_container().kill_mask.empty()) {
-            m_kill_d.upload(std::span<const uint8_t>(
-                m_plan.get_container().kill_mask.data(), m_nchans));
+            gpu_utils::check_free_memory(
+                "DDMTFFT (" DMT_GPU_NAME ")", base_bytes,
+                gpu_utils::device_memory_info(), gpu_utils::kAdviceBudget);
+            m_deferred.materialize();
         }
         logging::debug("DDMTFFT gpu: {} ({} NUFFT run(s) on the device, {} "
                        "brute trials) ndm={} active chans={} max_tau={:.2f} "
@@ -981,38 +929,21 @@ public:
         for (const auto& [n, g] : m_geos) {
             transform += g.table_bytes();
         }
-        return {.plan = plan,
-                .history =
-                    m_hist.bytes() + m_hist_u8.bytes() + m_hist_u16.bytes(),
-                .transform = transform,
-                .workspace = 0,
-                .staging   = m_in_d.bytes() + m_packed_d.bytes() +
-                             m_unpacked_d.bytes() + m_out_d.bytes(),
-                .pinned    = m_host.pinned_bytes()};
+        return {
+            .plan    = plan,
+            .history = m_hist.bytes() + m_hist_u8.bytes() + m_hist_u16.bytes(),
+            .transform = transform,
+            .workspace = 0,
+            .staging = m_in_d.bytes() + m_unpacked_d.bytes() + m_out_d.bytes(),
+            .pinned  = m_host.pinned_bytes()};
     }
 
     [[nodiscard]] DDMTFFTMemoryEstimate estimate(SizeType nsamps) override {
         const gpu_utils::ScopedDevice dev(m_device_id);
         const gpu_utils::DeferScope defer(&m_deferred);
-        // A cold stream (reset_history()) of calls of nsamps samples, until
-        // and including its first warm call: later calls repeat that one.
-        // Its calls are at history lengths guard + i * nsamps (capped at
-        // the context); those that output nothing prepare the same
-        // transforms, so one stands for all: at most three distinct calls.
-        const SizeType guard = m_model.guard;
-        if (nsamps == 0) {
-            prepare_call(guard, 0);
-        } else {
-            const SizeType silent = (m_ctx - guard) / nsamps;
-            if (silent > 0) {
-                prepare_call(guard, nsamps); // the calls with no output
-            }
-            const SizeType first = guard + (silent * nsamps); // first output
-            prepare_call(first, nsamps);
-            if (first < m_ctx) {
-                prepare_call(m_ctx, nsamps); // the first warm call
-            }
-        }
+        ddmt_fft::replay_cold_stream(
+            nsamps, m_model.guard, m_ctx,
+            [&](SizeType len, SizeType n_new) { prepare_call(len, n_new); });
         // Staging of the warm calls (one beam at a time).
         const auto rows = m_nchans;
         const auto out  = m_ndm * nsamps * sizeof(float);
@@ -1098,16 +1029,8 @@ public:
             return;
         }
         const auto loaded_len =
-            static_cast<SizeType>(detail::check_fourier_history_header(
-                in.first(detail::kFourierHistHeaderFloats),
-                detail::kDDMTFFTHistMagic, m_hist_hash, m_ctx, true,
-                "DDMTFFT"));
-        if (loaded_len < m_model.guard) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_history: history length {} is less than guard "
-                "{}",
-                loaded_len, m_model.guard));
-        }
+            ddmt_fft::check_history(in.first(detail::kFourierHistHeaderFloats),
+                                    m_hist_hash, m_model.guard, m_ctx);
         const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
         const gpu_utils::ScopedDevice dev(m_device_id);
         m_device_work.wait();
@@ -1151,32 +1074,26 @@ public:
                                                   cudaMemcpyHostToDevice, st),
                                   "DDMTFFT::save_history (device header)");
         const SizeType payload = out.size() - detail::kFourierHistHeaderFloats;
-        if (payload > 0) {
-            if (m_hist_zero) {
-                gpu_utils::check_gpu_call(
-                    cudaMemsetAsync(out.data() +
-                                        detail::kFourierHistHeaderFloats,
-                                    0, payload * sizeof(float), st),
-                    "DDMTFFT::save_history (device zero)");
-            } else {
-                const auto nrows = static_cast<int64_t>(m_nbeams * m_nchans);
-                const dim3 grid(blocks_for(static_cast<int64_t>(m_ctx)),
-                                grid_y(nrows));
-                const uint8_t* kp =
-                    m_kill_d.capacity() > 0 ? m_kill_d.data() : nullptr;
-                float* dst_p = out.data() + detail::kFourierHistHeaderFloats;
-                with_hist([&](const auto* hptr) {
-                    using T = std::remove_const_t<
-                        std::remove_pointer_t<decltype(hptr)>>;
-                    fourier_gpu::kernel_unwrap_history<T>
-                        <<<grid, kBlock, 0, st>>>(
-                            hptr, kp, dst_p, nrows,
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_ctx),
-                            static_cast<int64_t>(m_hist_head),
-                            static_cast<int64_t>(m_hist_len));
-                });
-            }
+        float* dst_p           = out.data() + detail::kFourierHistHeaderFloats;
+        if (m_hist_zero) {
+            gpu_utils::check_gpu_call(
+                cudaMemsetAsync(dst_p, 0, payload * sizeof(float), st),
+                "DDMTFFT::save_history (device zero)");
+        } else {
+            const auto nrows = static_cast<int64_t>(m_nbeams * m_nchans);
+            const dim3 grid(blocks_for(static_cast<int64_t>(m_ctx)),
+                            grid_y(nrows));
+            const uint8_t* kp =
+                m_kill_d.capacity() > 0 ? m_kill_d.data() : nullptr;
+            with_hist([&](const auto* hptr) {
+                using T =
+                    std::remove_const_t<std::remove_pointer_t<decltype(hptr)>>;
+                fourier_gpu::kernel_unwrap_history<T><<<grid, kBlock, 0, st>>>(
+                    hptr, kp, dst_p, nrows, static_cast<int64_t>(m_nchans),
+                    static_cast<int64_t>(m_ctx),
+                    static_cast<int64_t>(m_hist_head),
+                    static_cast<int64_t>(m_hist_len));
+            });
         }
         work.mark();
     }
@@ -1201,33 +1118,22 @@ public:
         gpu_utils::check_gpu_call(cudaStreamSynchronize(st),
                                   "DDMTFFT::load_history sync");
         const auto loaded_len =
-            static_cast<SizeType>(detail::check_fourier_history_header(
-                hdr, detail::kDDMTFFTHistMagic, m_hist_hash, m_ctx, true,
-                "DDMTFFT"));
-        if (loaded_len < m_model.guard) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_history: history length {} is less than guard "
-                "{}",
-                loaded_len, m_model.guard));
-        }
+            ddmt_fft::check_history(hdr, m_hist_hash, m_model.guard, m_ctx);
         const SizeType payload = in.size() - detail::kFourierHistHeaderFloats;
-        if (payload > 0) {
-            const float* src_p = in.data() + detail::kFourierHistHeaderFloats;
-            with_hist([&](auto* hptr) {
-                using T = std::remove_pointer_t<decltype(hptr)>;
-                if constexpr (std::is_same_v<T, float>) {
-                    gpu_utils::check_gpu_call(
-                        cudaMemcpyAsync(hptr, src_p, payload * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, st),
-                        "DDMTFFT::load_history (device)");
-                } else {
-                    const dim3 pgrid(blocks_for(static_cast<int64_t>(payload)));
-                    fourier_gpu::kernel_pack_history<T>
-                        <<<pgrid, kBlock, 0, st>>>(
-                            src_p, hptr, static_cast<int64_t>(payload));
-                }
-            });
-        }
+        const float* src_p     = in.data() + detail::kFourierHistHeaderFloats;
+        with_hist([&](auto* hptr) {
+            using T = std::remove_pointer_t<decltype(hptr)>;
+            if constexpr (std::is_same_v<T, float>) {
+                gpu_utils::check_gpu_call(
+                    cudaMemcpyAsync(hptr, src_p, payload * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, st),
+                    "DDMTFFT::load_history (device)");
+            } else {
+                const dim3 pgrid(blocks_for(static_cast<int64_t>(payload)));
+                fourier_gpu::kernel_pack_history<T><<<pgrid, kBlock, 0, st>>>(
+                    src_p, hptr, static_cast<int64_t>(payload));
+            }
+        });
         work.mark();
         m_hist_head = 0;
         m_hist_len  = loaded_len;
@@ -1318,8 +1224,8 @@ public:
                    "execute_time_major (input)");
         check_size(dmt.size(), out_size(nsamps), "execute_time_major (output)");
         const gpu_utils::ScopedDevice dev(m_device_id);
-        reserve_synced(m_unpacked_d, m_nchans * nsamps,
-                       "time-major unpack staging");
+        reserve_synced(m_unpacked_d, m_nchans * nsamps, m_device_work,
+                       "DDMTFFT (" DMT_GPU_NAME "): time-major unpack staging");
         const auto st = to_cuda(stream);
         gpu_utils::ScopedDeviceWork work(m_device_work, st);
         const auto call         = begin_core(nsamps, st);
@@ -1334,17 +1240,14 @@ public:
             core_beam(call, b, m_unpacked_d.data(), nsamps, 32, nsamps,
                       dmt.data() + (b * beam_out), st);
         }
-        advance_history_meta(nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, nsamps);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
         work.mark();
     }
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
-        const SizeType nbits = m_plan.get_nbits();
-        const SizeType elem  = nbits <= 8    ? sizeof(uint8_t)
-                               : nbits == 16 ? sizeof(uint16_t)
-                                             : sizeof(float);
-        return m_nchans * m_ctx * elem;
+        return m_nchans * m_ctx *
+               ddmt_fft::history_elem_bytes(m_plan.get_nbits());
     }
     [[nodiscard]] detail::BeamScalars
     default_beam_scalars() const noexcept override {
@@ -1360,16 +1263,8 @@ public:
         return Stream{m_host.stream()};
     }
     void validate_beam_scalars(const detail::BeamScalars& sc) const override {
-        const uint64_t head_bound =
-            static_cast<uint64_t>(std::max<SizeType>(m_ctx, 1));
-        if (sc.words[0] >= head_bound ||
-            sc.words[1] < static_cast<uint64_t>(m_model.guard) ||
-            sc.words[1] > static_cast<uint64_t>(m_ctx)) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
-                "len={}, guard={}, ctx={})",
-                sc.words[0], sc.words[1], m_model.guard, m_ctx));
-        }
+        ddmt_fft::check_beam_ring(sc.words[0], sc.words[1], m_model.guard,
+                                  m_ctx);
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
@@ -1430,8 +1325,9 @@ private:
     mutable gpu_utils::DeviceWorkFence m_device_work;
     gpu_host::ChunkedStager m_host;
 
-    // Estimate-only engines: the buffers sized, not allocated (declared
-    // before every device buffer, which deregisters from it).
+    // The buffers sized but not (yet) allocated: during construction, and
+    // for good in estimate-only engines. Declared before every device buffer,
+    // which deregisters from it.
     gpu_utils::PendingList m_deferred;
     bool m_spread_smem_set{false};
     // Methods: NUFFT sub-runs (plans per distinct length) and the trials
@@ -1444,7 +1340,10 @@ private:
     SizeType m_out_rows{0}; // max DM rows materialized in m_out_spec_d at once
     SizeType m_brute_batch{0};
     SizeType m_last_ch_slab{0};
-    int m_width{0};
+    // The spread kernel of this tolerance, and the fine-grid cells of one of
+    // its shared-memory tiles.
+    SpreadKernel m_spread_kernel{nullptr};
+    SizeType m_spread_cells{0};
     DevBuf<unsigned> m_brute_rows_d;
 
     DevBuf<float> m_hist;
@@ -1463,13 +1362,10 @@ private:
     DevBuf<double2> m_stat_dc_d;  // [n_a_tiles] fused DC partials
     DevBuf<uint8_t> m_cufft_work; // shared cuFFT work area across all geos
     DevBuf<float> m_unpacked_d;
-    DevBuf<uint8_t> m_packed_d;
-    DevBuf<float> m_in_d;
+    DevBuf<uint8_t> m_in_d; // host input: one beam, float or packed
     DevBuf<float> m_out_d;
     std::map<SizeType, GpuGeometry> m_geos;
     std::vector<SizeType> m_geo_lru;
-
-    [[nodiscard]] float* hist() const noexcept { return m_hist.data(); }
 
     template <typename F> void with_hist(F&& f) const {
         if (m_hist_u8.bytes() > 0) {
@@ -1477,7 +1373,7 @@ private:
         } else if (m_hist_u16.bytes() > 0) {
             f(m_hist_u16.data());
         } else {
-            f(hist());
+            f(m_hist.data());
         }
     }
 
@@ -1485,15 +1381,10 @@ private:
         std::vector<bool> by_nufft(m_ndm, false);
         SizeType subrun_cap = kMaxSubRun;
         if (m_opts.max_memory_bytes > 0 && m_ctx > 0) {
-            const SizeType hist_elem_sz =
-                m_plan.get_nbits() <= 8
-                    ? sizeof(uint8_t)
-                    : (m_plan.get_nbits() == 16 ? sizeof(uint16_t)
-                                                : sizeof(float));
-            const SizeType hist_b = m_nbeams * m_nchans * m_ctx * hist_elem_sz;
-            const SizeType avail  = m_opts.max_memory_bytes > hist_b
-                                        ? (m_opts.max_memory_bytes - hist_b)
-                                        : SizeType{0};
+            const SizeType hist_b   = m_nbeams * beam_state_bytes();
+            const SizeType avail    = m_opts.max_memory_bytes > hist_b
+                                          ? (m_opts.max_memory_bytes - hist_b)
+                                          : SizeType{0};
             const SizeType est_bins = std::max<SizeType>(
                 (utils::next_fft_size(m_ctx + 1) / 2) + 1, 1);
             const auto run_mem = [&](SizeType cap) -> SizeType {
@@ -1534,7 +1425,8 @@ private:
         if (m_opts.method == DDMTFFTMethod::kNUFFT && m_nact > 0) {
             // Split runs so each sub-run's 16-byte fixed-point fine grid fits
             // in one shared-memory tile (no run-time nf tiling).
-            const SizeType cells = spread_tile_cells();
+            set_up_spread();
+            const SizeType cells = m_spread_cells;
             for (const auto& r : m_model.runs) {
                 if (!m_model.nufft_run(r, /*explicit_nufft=*/true)) {
                     continue;
@@ -1587,14 +1479,6 @@ private:
             p = std::make_unique<nufft::Type1Plan>(r.count, m_opts.tolerance,
                                                    /*with_cpu_fft=*/false);
         }
-        const auto limit = spread_smem_limit();
-        if (limit < static_cast<SizeType>(kSpreadThr) * 16U) {
-            throw std::runtime_error(fmt::format(
-                "DDMTFFT (" DMT_GPU_NAME
-                "): dynamic shared memory limit {} B is too small for NUFFT "
-                "spreading",
-                limit));
-        }
         auto run  = std::make_unique<GpuRun>();
         run->run  = r;
         run->plan = p.get();
@@ -1602,7 +1486,6 @@ private:
         run->coef.upload(p->kernel_monomials());
         m_runs.push_back(std::move(run));
         m_nf_max = std::max(m_nf_max, p->fine_grid());
-        m_width  = p->width();
     }
 
     [[nodiscard]] bool use_u64_spread() const noexcept {
@@ -1613,26 +1496,50 @@ private:
 #endif
     }
 
-    // Dynamic shared memory the spread kernel of this tolerance's width can
-    // take: the device's per-block limit less its static arrays.
-    // A read-only query (estimates included).
-    [[nodiscard]] SizeType spread_smem_limit() const {
-        SizeType limit    = 0;
-        const bool is_u64 = use_u64_spread();
-        dispatch_width(
-            nufft::Type1Plan::width_for(m_opts.tolerance), [&](auto w) {
-                constexpr int kW = decltype(w)::value;
-                if (is_u64) {
-                    limit = gpu_utils::dynamic_smem_limit(
-                        kernel_nufft_spread<kW, true>, m_device_id,
-                        "DDMTFFT (" DMT_GPU_NAME "): shared memory limit");
-                } else {
-                    limit = gpu_utils::dynamic_smem_limit(
-                        kernel_nufft_spread<kW, false>, m_device_id,
-                        "DDMTFFT (" DMT_GPU_NAME "): shared memory limit");
-                }
-            });
-        return limit;
+    template <int W> [[nodiscard]] SpreadKernel spread_kernel() const noexcept {
+        return use_u64_spread() ? kernel_nufft_spread<W, true>
+                                : kernel_nufft_spread<W, false>;
+    }
+    [[nodiscard]] SpreadKernel spread_kernel(int width) const {
+        switch (width) {
+        case 3:
+            return spread_kernel<3>();
+        case 4:
+            return spread_kernel<4>();
+        case 5:
+            return spread_kernel<5>();
+        case 6:
+            return spread_kernel<6>();
+        case 7:
+            return spread_kernel<7>();
+        case 8:
+            return spread_kernel<8>();
+        default:
+            throw std::logic_error(fmt::format("DDMTFFT (" DMT_GPU_NAME
+                                               "): NUFFT width {} unsupported",
+                                               width));
+        }
+    }
+
+    // Chooses the spread kernel and its tile from the dynamic shared memory it
+    // can take: the device's per-block limit less its static arrays. A
+    // read-only query (estimates included).
+    void set_up_spread() {
+        m_spread_kernel =
+            spread_kernel(nufft::Type1Plan::width_for(m_opts.tolerance));
+        const SizeType limit = gpu_utils::dynamic_smem_limit(
+            m_spread_kernel, m_device_id,
+            "DDMTFFT (" DMT_GPU_NAME "): shared memory limit");
+        if (limit < static_cast<SizeType>(kSpreadThr) * 16U) {
+            throw std::runtime_error(fmt::format(
+                "DDMTFFT (" DMT_GPU_NAME
+                "): dynamic shared memory limit {} B is too small for NUFFT "
+                "spreading",
+                limit));
+        }
+        const SizeType stage = spread_stage_bytes();
+        const SizeType avail = limit > stage ? (limit - stage) : 0U;
+        m_spread_cells       = std::max<SizeType>(256, avail / 16U);
     }
 
     [[nodiscard]] SizeType spread_stage_bytes() const noexcept {
@@ -1641,16 +1548,8 @@ private:
                    : static_cast<SizeType>(kStageChans) * sizeof(float2);
     }
 
-    [[nodiscard]] SizeType spread_tile_cells() const {
-        const SizeType limit = spread_smem_limit();
-        const SizeType stage = spread_stage_bytes();
-        const SizeType avail = limit > stage ? (limit - stage) : 0U;
-        return std::max<SizeType>(256, avail / 16U);
-    }
-
-    [[nodiscard]] SizeType spread_smem_bytes(SizeType nf) const {
-        const SizeType tile = std::min(nf, spread_tile_cells());
-        return (tile * 16U) + spread_stage_bytes();
+    [[nodiscard]] SizeType spread_smem_bytes(SizeType nf) const noexcept {
+        return (std::min(nf, m_spread_cells) * 16U) + spread_stage_bytes();
     }
 
     // The spread kernel's shared-memory opt-in, once, at the first call
@@ -1659,47 +1558,10 @@ private:
         if (m_spread_smem_set || m_runs.empty()) {
             return;
         }
-        const SizeType bytes = spread_smem_bytes(m_nf_max);
-        const bool is_u64    = use_u64_spread();
-        dispatch_width(m_width, [&](auto w) {
-            constexpr int kW = decltype(w)::value;
-            if (is_u64) {
-                gpu_utils::raise_dynamic_smem(
-                    kernel_nufft_spread<kW, true>, bytes,
-                    "DDMTFFT (" DMT_GPU_NAME "): NUFFT shared memory");
-            } else {
-                gpu_utils::raise_dynamic_smem(
-                    kernel_nufft_spread<kW, false>, bytes,
-                    "DDMTFFT (" DMT_GPU_NAME "): NUFFT shared memory");
-            }
-        });
+        gpu_utils::raise_dynamic_smem(
+            m_spread_kernel, spread_smem_bytes(m_nf_max),
+            "DDMTFFT (" DMT_GPU_NAME "): NUFFT shared memory");
         m_spread_smem_set = true;
-    }
-
-    template <typename F> static void dispatch_width(int w, const F& f) {
-        switch (w) {
-        case 3:
-            f(std::integral_constant<int, 3>{});
-            break;
-        case 4:
-            f(std::integral_constant<int, 4>{});
-            break;
-        case 5:
-            f(std::integral_constant<int, 5>{});
-            break;
-        case 6:
-            f(std::integral_constant<int, 6>{});
-            break;
-        case 7:
-            f(std::integral_constant<int, 7>{});
-            break;
-        case 8:
-            f(std::integral_constant<int, 8>{});
-            break;
-        default:
-            throw std::logic_error(fmt::format(
-                "DDMTFFT (" DMT_GPU_NAME "): NUFFT width {} unsupported", w));
-        }
     }
 
     // Longest transform: the CPU engine's (same segments), capped by
@@ -1719,10 +1581,6 @@ private:
     void check_packed(std::string_view what) const {
         ddmt_fft::check_packed(m_plan.get_nbits(), what);
     }
-    static void
-    check_size(SizeType got, SizeType expected, std::string_view what) {
-        ddmt_fft::check_size(got, expected, what);
-    }
     [[nodiscard]] SizeType rows_nsamps(SizeType size) const {
         const auto rows = m_nbeams * m_nchans;
         if (size % rows != 0) {
@@ -1736,22 +1594,6 @@ private:
     // Output float count of a call of `nsamps` input samples.
     [[nodiscard]] SizeType out_size(SizeType nsamps) const noexcept {
         return m_nbeams * m_ndm * get_output_nsamps(nsamps);
-    }
-
-    template <typename T>
-    void reserve_synced(DevBuf<T>& buf, SizeType n, std::string_view what) {
-        if (n <= buf.capacity()) {
-            return;
-        }
-        if (planned::active_pending() == nullptr) {
-            m_device_work.wait();
-            const SizeType extra = (n - buf.capacity()) * sizeof(T);
-            const auto before    = gpu_utils::device_memory_info();
-            gpu_utils::check_free_memory(
-                fmt::format("DDMTFFT (" DMT_GPU_NAME "): {}", what), extra,
-                before, gpu_utils::kAdviceBudget);
-        }
-        buf.reserve(n);
     }
 
     static SizeType
@@ -1777,8 +1619,6 @@ private:
         SizeType nb{};
         SizeType rbat{};
         SizeType c2r_b{};
-        bool any_half_inv{};
-        bool need_c2r{};
         SizeType rows{};
         SizeType spec{};
         SizeType out{};
@@ -1796,13 +1636,12 @@ private:
         sz.rbat  = fwd_batch_rows(slab, n, strip_elems);
         sz.c2r_b = std::min(
             m_out_rows, utils::strip_batch_rows(m_out_rows, n, strip_elems));
-        sz.any_half_inv = !m_runs.empty();
-        sz.need_c2r     = !m_brute_rows.empty();
-        sz.rows = (sz.need_c2r ? std::max(sz.rbat, sz.c2r_b) : sz.rbat) * n;
-        sz.spec = slab * sz.nb;
+        const bool brute = !m_brute_rows.empty();
+        sz.rows          = (brute ? std::max(sz.rbat, sz.c2r_b) : sz.rbat) * n;
+        sz.spec          = slab * sz.nb;
         const SizeType out_pad =
             ((m_out_rows + sz.c2r_b - 1) / sz.c2r_b) * sz.c2r_b;
-        sz.out              = out_pad * (sz.need_c2r ? sz.nb : (n / 2));
+        sz.out              = out_pad * (brute ? sz.nb : (n / 2));
         sz.bexp             = m_runs.empty() ? 0 : sz.nb;
         sz.dc               = m_runs.empty() ? 0 : 1;
         const SizeType n_at = (slab + static_cast<SizeType>(kTile) - 1) /
@@ -1821,12 +1660,12 @@ private:
     query_work(SizeType n, SizeType strip_elems, const BufferSizes& sz) const {
         SizeType work = utils::query_batched_workspace_bytes(
             utils::FFTKind::kC2CForward, n / 2, sz.rbat, sz.rbat, m_device_id);
-        if (sz.any_half_inv) {
+        if (!m_runs.empty()) {
             work = std::max(work, utils::query_batched_workspace_bytes(
                                       utils::FFTKind::kC2CBackward, n / 2,
                                       sz.c2r_b, sz.c2r_b, m_device_id));
         }
-        if (sz.need_c2r) {
+        if (!m_brute_rows.empty()) {
             work = std::max(work, utils::query_batched_workspace_bytes(
                                       utils::FFTKind::kC2R, n, sz.c2r_b,
                                       sz.c2r_b, m_device_id));
@@ -1845,171 +1684,155 @@ private:
         return work;
     }
 
+    // Bytes the shared transform buffers grow by to hold `sz` and a cuFFT work
+    // area of `work` bytes.
+    [[nodiscard]] SizeType growth_bytes(const BufferSizes& sz,
+                                        SizeType work) const noexcept {
+        const auto grow = []<typename T>(const DevBuf<T>& buf, SizeType n) {
+            return n > buf.capacity() ? (n - buf.capacity()) * sizeof(T) : 0;
+        };
+        return grow(m_rows_d, sz.rows) + grow(m_spec_d, sz.spec) +
+               grow(m_out_spec_d, sz.out) + grow(m_grids_d, sz.grid) +
+               grow(m_bin_exp_d, sz.bexp) + grow(m_dc_sum_d, sz.dc) +
+               grow(m_stat_l1_d, sz.sl1) + grow(m_stat_dc_d, sz.sdc) +
+               grow(m_cufft_work, work);
+    }
+
     GpuGeometry& geometry(SizeType n, SizeType ch_slab, SizeType strip_elems) {
         constexpr SizeType kMaxGeometries = 4;
-        const SizeType want_slab          = std::min(ch_slab, m_nact);
-        const bool is_new                 = !m_geos.contains(n);
-        if (!is_new) {
+        if (const auto it = m_geos.find(n); it != m_geos.end()) {
             if (const auto lru =
                     std::find(m_geo_lru.begin(), m_geo_lru.end(), n);
                 lru != m_geo_lru.end()) {
                 std::rotate(lru, lru + 1, m_geo_lru.end());
             }
-        } else {
-            if (planned::active_pending() == nullptr) {
-                m_device_work.wait();
-            }
-            if (m_geos.size() >= kMaxGeometries && !m_geo_lru.empty()) {
-                m_geos.erase(m_geo_lru.front());
-                m_geo_lru.erase(m_geo_lru.begin());
-            }
-            m_geo_lru.push_back(n);
+            m_last_ch_slab = it->second.ch_slab;
+            return it->second;
         }
+        const bool defer = planned::active_pending() != nullptr;
+        if (!defer) {
+            m_device_work.wait();
+        }
+        if (m_geos.size() >= kMaxGeometries && !m_geo_lru.empty()) {
+            m_geos.erase(m_geo_lru.front());
+            m_geo_lru.erase(m_geo_lru.begin());
+        }
+        m_geo_lru.push_back(n);
         auto& g = m_geos[n];
-        if (!g.initialized) {
-            try {
-                const bool defer   = planned::active_pending() != nullptr;
-                const auto sz      = sizes_for(n, want_slab, strip_elems);
-                g.n_fft            = n;
-                g.n_bins           = sz.nb;
-                g.ch_slab          = want_slab;
-                g.strip_elems      = strip_elems;
-                SizeType need_grid = sz.grid;
-                if (defer) {
-                    g.max_fft_work = query_work(n, strip_elems, sz);
-                    for (const auto& run : m_runs) {
-                        (void)run;
-                        g.xr.emplace_back().reserve(m_nact);
-                        g.sr.emplace_back().reserve(m_nact);
-                    }
-                    if (!m_brute_rows.empty()) {
-                        g.brute.reserve(m_brute_rows.size() * m_nact);
-                    }
-                } else {
-                    need_grid = 0;
-                    g.half    = utils::BatchedCUFFT(utils::FFTKind::kC2CForward,
-                                                    n / 2, sz.rbat, sz.rbat,
-                                                    m_device_id, 0, n / 2);
-                    g.s1      = phase_fixed(1.0, n);
-                    g.max_fft_work = g.half.max_workspace_bytes();
-                    if (sz.any_half_inv) {
-                        g.half_inv = utils::BatchedCUFFT(
-                            utils::FFTKind::kC2CBackward, n / 2, sz.c2r_b,
-                            sz.c2r_b, m_device_id, 0, n / 2);
-                        g.max_fft_work = std::max(
-                            g.max_fft_work, g.half_inv.max_workspace_bytes());
-                    }
-                    if (sz.need_c2r) {
-                        g.c2r = utils::BatchedCUFFT(utils::FFTKind::kC2R, n,
-                                                    sz.c2r_b, sz.c2r_b,
-                                                    m_device_id);
-                        g.max_fft_work = std::max(g.max_fft_work,
-                                                  g.c2r.max_workspace_bytes());
-                    }
-                    std::vector<unsigned long long> xr(m_nact);
-                    std::vector<unsigned long long> sr(m_nact);
-                    for (const auto& run : m_runs) {
-                        const auto nf = run->plan->fine_grid();
-                        if (!g.nu.contains(nf)) {
-                            const SizeType b_nu =
-                                nu_batch_rows(g.n_bins, nf, strip_elems);
-                            g.nu.emplace(nf,
-                                         utils::BatchedCUFFT(
+        try {
+            const SizeType slab = std::min(ch_slab, m_nact);
+            const auto sz       = sizes_for(n, slab, strip_elems);
+            g.n_fft             = n;
+            g.n_bins            = sz.nb;
+            g.ch_slab           = slab;
+            g.strip_elems       = strip_elems;
+            if (defer) {
+                g.max_fft_work = query_work(n, strip_elems, sz);
+                for (SizeType q = 0; q < m_runs.size(); ++q) {
+                    g.xr.emplace_back().reserve(m_nact);
+                    g.sr.emplace_back().reserve(m_nact);
+                }
+                if (!m_brute_rows.empty()) {
+                    g.brute.reserve(m_brute_rows.size() * m_nact);
+                }
+            } else {
+                g.half = utils::BatchedCUFFT(utils::FFTKind::kC2CForward, n / 2,
+                                             sz.rbat, sz.rbat, m_device_id, 0,
+                                             n / 2);
+                g.s1   = phase_fixed(1.0, n);
+                g.max_fft_work = g.half.max_workspace_bytes();
+                if (!m_runs.empty()) {
+                    g.half_inv = utils::BatchedCUFFT(
+                        utils::FFTKind::kC2CBackward, n / 2, sz.c2r_b, sz.c2r_b,
+                        m_device_id, 0, n / 2);
+                    g.max_fft_work = std::max(g.max_fft_work,
+                                              g.half_inv.max_workspace_bytes());
+                }
+                if (!m_brute_rows.empty()) {
+                    g.c2r =
+                        utils::BatchedCUFFT(utils::FFTKind::kC2R, n, sz.c2r_b,
+                                            sz.c2r_b, m_device_id);
+                    g.max_fft_work =
+                        std::max(g.max_fft_work, g.c2r.max_workspace_bytes());
+                }
+                std::vector<unsigned long long> xr(m_nact);
+                std::vector<unsigned long long> sr(m_nact);
+                for (const auto& run : m_runs) {
+                    const auto nf = run->plan->fine_grid();
+                    if (!g.nu.contains(nf)) {
+                        const SizeType b_nu =
+                            nu_batch_rows(g.n_bins, nf, strip_elems);
+                        g.nu.emplace(nf, utils::BatchedCUFFT(
                                              utils::FFTKind::kC2CBackward, nf,
                                              g.n_bins, b_nu, m_device_id));
-                            g.max_fft_work =
-                                std::max(g.max_fft_work,
-                                         g.nu.at(nf).max_workspace_bytes());
-                        }
-                        need_grid =
-                            std::max(need_grid, g.nu.at(nf).batch_rows * nf);
-                        const double shift =
-                            run->run.dm0 +
-                            (static_cast<double>(run->plan->half()) *
-                             run->run.ddm);
+                        g.max_fft_work = std::max(
+                            g.max_fft_work, g.nu.at(nf).max_workspace_bytes());
+                    }
+                    const double shift =
+                        run->run.dm0 +
+                        (static_cast<double>(run->plan->half()) * run->run.ddm);
+                    for (SizeType a = 0; a < m_nact; ++a) {
+                        const double r = m_model.rate[m_model.active[a]];
+                        xr[a]          = phase_fixed(-(run->run.ddm * r), n);
+                        sr[a]          = phase_fixed(-(shift * r), n);
+                    }
+                    g.xr.emplace_back().upload(xr);
+                    g.sr.emplace_back().upload(sr);
+                }
+                if (!m_brute_rows.empty()) {
+                    const auto nb = m_brute_rows.size();
+                    std::vector<unsigned long long> s(nb * m_nact);
+                    for (SizeType i = 0; i < nb; ++i) {
                         for (SizeType a = 0; a < m_nact; ++a) {
-                            const double r = m_model.rate[m_model.active[a]];
-                            xr[a] = phase_fixed(-(run->run.ddm * r), n);
-                            sr[a] = phase_fixed(-(shift * r), n);
+                            s[(i * m_nact) + a] =
+                                phase_fixed(-m_model.tau(m_brute_rows[i],
+                                                         m_model.active[a]),
+                                            n);
                         }
-                        g.xr.emplace_back().upload(xr);
-                        g.sr.emplace_back().upload(sr);
                     }
-                    if (!m_brute_rows.empty()) {
-                        const auto nb = m_brute_rows.size();
-                        std::vector<unsigned long long> s(nb * m_nact);
-                        for (SizeType i = 0; i < nb; ++i) {
-                            for (SizeType a = 0; a < m_nact; ++a) {
-                                s[(i * m_nact) + a] =
-                                    phase_fixed(-m_model.tau(m_brute_rows[i],
-                                                             m_model.active[a]),
-                                                n);
-                            }
-                        }
-                        g.brute.upload(s);
-                    }
+                    g.brute.upload(s);
                 }
-                // Check free memory for shared transform buffers BEFORE
-                // growing any of them so an OOM rolls back cleanly.
-                const SizeType need_work =
-                    std::max(m_cufft_work.bytes(), g.max_fft_work);
-                const auto delta = [](SizeType req, SizeType cap,
-                                      SizeType elem) -> SizeType {
-                    return req > cap ? (req - cap) * elem : 0;
-                };
-                const SizeType extra_bytes =
-                    delta(sz.rows, m_rows_d.capacity(), sizeof(float)) +
-                    delta(sz.spec, m_spec_d.capacity(), sizeof(float2)) +
-                    delta(sz.out, m_out_spec_d.capacity(), sizeof(float2)) +
-                    delta(need_grid, m_grids_d.capacity(), sizeof(float2)) +
-                    delta(sz.bexp, m_bin_exp_d.capacity(), sizeof(int)) +
-                    delta(sz.dc, m_dc_sum_d.capacity(), sizeof(double2)) +
-                    delta(sz.sl1, m_stat_l1_d.capacity(), sizeof(double)) +
-                    delta(sz.sdc, m_stat_dc_d.capacity(), sizeof(double2)) +
-                    delta(need_work, m_cufft_work.capacity(), 1);
-                if (!defer && extra_bytes > 0) {
-                    const auto before = gpu_utils::device_memory_info();
-                    gpu_utils::check_free_memory(
-                        "DDMTFFT (" DMT_GPU_NAME "): transform buffers",
-                        extra_bytes, before, gpu_utils::kAdviceBudget);
-                }
-                m_rows_d.reserve_zeroed(sz.rows);
-                m_spec_d.reserve(sz.spec);
-                m_out_spec_d.reserve_zeroed(sz.out);
-                if (need_grid > 0) {
-                    m_grids_d.reserve(need_grid);
-                }
-                if (sz.bexp > 0) {
-                    m_bin_exp_d.reserve(sz.bexp);
-                    m_dc_sum_d.reserve(sz.dc);
-                }
-                if (sz.sl1 > 0) {
-                    m_stat_l1_d.reserve(sz.sl1);
-                    m_stat_dc_d.reserve(sz.sdc);
-                }
-                const bool work_grew = need_work > m_cufft_work.capacity();
-                if (work_grew) {
-                    m_cufft_work.reserve(need_work);
-                }
-                if (!defer && m_cufft_work.bytes() > 0) {
-                    if (work_grew) {
-                        for (const auto& [gn, geo] : m_geos) {
-                            geo.bind_work(m_cufft_work.data(),
-                                          m_cufft_work.bytes());
-                        }
-                    } else {
-                        g.bind_work(m_cufft_work.data(), m_cufft_work.bytes());
-                    }
-                }
-                g.initialized = true;
-            } catch (...) {
-                // Growing shared buffers may have freed earlier allocations
-                // before throwing; invalidate all cached geometries so the
-                // next call rebuilds plans and re-reserves cleanly.
-                m_geos.clear();
-                m_geo_lru.clear();
-                throw;
             }
+            // Check free memory for shared transform buffers BEFORE
+            // growing any of them so an OOM rolls back cleanly.
+            const SizeType need_work =
+                std::max(m_cufft_work.bytes(), g.max_fft_work);
+            const SizeType extra_bytes = growth_bytes(sz, need_work);
+            if (!defer && extra_bytes > 0) {
+                const auto before = gpu_utils::device_memory_info();
+                gpu_utils::check_free_memory(
+                    "DDMTFFT (" DMT_GPU_NAME "): transform buffers",
+                    extra_bytes, before, gpu_utils::kAdviceBudget);
+            }
+            m_rows_d.reserve_zeroed(sz.rows);
+            m_spec_d.reserve(sz.spec);
+            m_out_spec_d.reserve_zeroed(sz.out);
+            m_grids_d.reserve(sz.grid);
+            m_bin_exp_d.reserve(sz.bexp);
+            m_dc_sum_d.reserve(sz.dc);
+            m_stat_l1_d.reserve(sz.sl1);
+            m_stat_dc_d.reserve(sz.sdc);
+            const bool work_grew = need_work > m_cufft_work.capacity();
+            if (work_grew) {
+                m_cufft_work.reserve(need_work);
+            }
+            if (!defer && m_cufft_work.bytes() > 0) {
+                if (work_grew) {
+                    for (const auto& [gn, geo] : m_geos) {
+                        geo.bind_work(m_cufft_work.data(),
+                                      m_cufft_work.bytes());
+                    }
+                } else {
+                    g.bind_work(m_cufft_work.data(), m_cufft_work.bytes());
+                }
+            }
+        } catch (...) {
+            // Growing shared buffers may have freed earlier allocations
+            // before throwing; invalidate all cached geometries so the
+            // next call rebuilds plans and re-reserves cleanly.
+            m_geos.clear();
+            m_geo_lru.clear();
+            throw;
         }
         m_last_ch_slab = g.ch_slab;
         return g;
@@ -2037,28 +1860,15 @@ private:
             const SizeType se = cached ? m_geos.at(n).strip_elems : strip_elems;
             const auto sz     = sizes_for(n, slab, se);
             const auto u      = memory_usage();
-            SizeType prev_tables = 0;
-            for (const auto& [k, g] : m_geos) {
-                prev_tables += g.table_bytes();
-            }
             SizeType new_tables = 0;
-            SizeType new_work   = m_cufft_work.bytes();
+            SizeType new_work   = 0;
             if (!cached) {
-                new_work   = std::max(new_work, query_work(n, se, sz));
+                new_work   = query_work(n, se, sz);
                 new_tables = ((2 * m_runs.size()) + m_brute_rows.size()) *
                              m_nact * sizeof(unsigned long long);
             }
-            const SizeType max_bufs =
-                std::max(m_rows_d.bytes(), sz.rows * sizeof(float)) +
-                std::max(m_spec_d.bytes(), sz.spec * sizeof(float2)) +
-                std::max(m_out_spec_d.bytes(), sz.out * sizeof(float2)) +
-                std::max(m_grids_d.bytes(), sz.grid * sizeof(float2)) +
-                std::max(m_bin_exp_d.bytes(), sz.bexp * sizeof(int)) +
-                std::max(m_dc_sum_d.bytes(), sz.dc * sizeof(double2)) +
-                std::max(m_stat_l1_d.bytes(), sz.sl1 * sizeof(double)) +
-                std::max(m_stat_dc_d.bytes(), sz.sdc * sizeof(double2)) +
-                new_work;
-            return u.plan + u.history + max_bufs + prev_tables + new_tables;
+            return u.plan + u.history + u.transform + new_tables +
+                   growth_bytes(sz, new_work);
         };
         // Lexicographic fit at fixed n_fft: full strip -> narrower strip ->
         // channel slabs (2x, 4x, ... down to 256 ch).
@@ -2185,38 +1995,36 @@ private:
         const gpu_utils::ScopedDevice dev(m_device_id);
         const auto n_out        = get_output_nsamps(nsamps);
         const SizeType beam_out = m_ndm * n_out;
-        const bool is_float     = nbits == 32;
-        if (is_float) {
-            reserve_synced(m_in_d, m_nchans * nsamps, "host input staging");
-        } else {
-            reserve_synced(m_packed_d, beam_bytes, "packed input staging");
-            if (time_major) {
-                reserve_synced(m_unpacked_d, m_nchans * nsamps,
-                               "time-major unpack staging");
-            }
+        reserve_synced(
+            m_in_d, beam_bytes, m_device_work,
+            nbits == 32 ? "DDMTFFT (" DMT_GPU_NAME "): host input staging"
+                        : "DDMTFFT (" DMT_GPU_NAME "): packed input staging");
+        if (time_major) {
+            reserve_synced(m_unpacked_d, m_nchans * nsamps, m_device_work,
+                           "DDMTFFT (" DMT_GPU_NAME
+                           "): time-major unpack staging");
         }
-        reserve_synced(m_out_d, beam_out, "host output staging");
+        reserve_synced(m_out_d, beam_out, m_device_work,
+                       "DDMTFFT (" DMT_GPU_NAME "): host output staging");
         const auto st   = host_begin();
         const auto call = begin_core(nsamps, st);
-        void* stage_dst = is_float ? static_cast<void*>(m_in_d.data())
-                                   : static_cast<void*>(m_packed_d.data());
         for (SizeType b = 0; b < m_nbeams; ++b) {
             if (beam_bytes > 0) {
-                m_host.to_device(stage_dst,
+                m_host.to_device(m_in_d.data(),
                                  static_cast<const uint8_t*>(src) +
                                      (b * beam_bytes),
                                  beam_bytes);
             }
             if (time_major) {
                 if (nsamps > 0) {
-                    fourier_gpu::unpack_time_major(m_packed_d.data(),
+                    fourier_gpu::unpack_time_major(m_in_d.data(),
                                                    m_unpacked_d.data(), nbits,
                                                    1, m_nchans, nsamps, st);
                 }
                 core_beam(call, b, m_unpacked_d.data(), nsamps, 32, nsamps,
                           m_out_d.data(), st);
             } else {
-                core_beam(call, b, stage_dst, row_len, nbits, nsamps,
+                core_beam(call, b, m_in_d.data(), row_len, nbits, nsamps,
                           m_out_d.data(), st);
             }
             if (beam_out > 0) {
@@ -2231,7 +2039,7 @@ private:
             gpu_utils::check_gpu_call(cudaStreamSynchronize(st),
                                       "DDMTFFT: host call sync failed");
         }
-        advance_history_meta(nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, nsamps);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
@@ -2298,7 +2106,7 @@ private:
             core_beam(call, b, data_b, row_len, nbits, n_new,
                       out + (b * beam_out), st);
         }
-        advance_history_meta(n_new);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, n_new);
         gpu_utils::check_last_gpu_error("DDMTFFT (" DMT_GPU_NAME ") kernels");
     }
 
@@ -2401,8 +2209,7 @@ private:
                                 <<<fill_grid, kBlock, 0, st>>>(
                                     m_ctx > 0 ? hptr + h_off : nullptr, data,
                                     static_cast<int64_t>(row_len),
-                                    m_active_d.data(), m_rows_d.data(), 0,
-                                    static_cast<int64_t>(m_nchans),
+                                    m_active_d.data(), m_rows_d.data(),
                                     static_cast<int64_t>(c0 + a0),
                                     static_cast<int64_t>(cnt_a),
                                     static_cast<int64_t>(m_ctx),
@@ -2441,45 +2248,14 @@ private:
             }
             // 3. Per-run bin-chunked NUFFT -> deconv -> immediate C2R + trim.
             for (SizeType q = 0; q < m_runs.size(); ++q) {
-                const auto& run       = *m_runs[q];
-                const auto& p         = *run.plan;
-                const auto nf         = p.fine_grid();
-                const auto& nu_plan   = g.nu.at(nf);
-                const SizeType b_nu   = nu_plan.batch_rows;
-                const auto tile_cells = std::min(nf, spread_tile_cells());
-                const auto smem_bytes = spread_smem_bytes(nf);
-                const bool is_u64     = use_u64_spread();
-                const auto launch_sp  = [&](dim3 sgrid, int64_t k_base,
-                                            int64_t np_arg, int64_t hm_arg) {
-                    gpu_utils::check_kernel_launch_params(sgrid,
-                                                          dim3(kSpreadThr));
-                    dispatch_width(p.width(), [&](auto w) {
-                        constexpr int kW = decltype(w)::value;
-                        if (is_u64) {
-                            kernel_nufft_spread<kW, true>
-                                <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                    m_spec_d.data(), m_bin_exp_d.data(),
-                                    m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                    g.sr[q].data() + c0, run.coef.data(),
-                                    m_grids_d.data(),
-                                    static_cast<int>(slab_nact), k_base,
-                                    static_cast<int>(nf),
-                                    static_cast<int>(tile_cells), np_arg,
-                                    hm_arg);
-                        } else {
-                            kernel_nufft_spread<kW, false>
-                                <<<sgrid, kSpreadThr, smem_bytes, st>>>(
-                                    m_spec_d.data(), m_bin_exp_d.data(),
-                                    m_dc_sum_d.data(), g.xr[q].data() + c0,
-                                    g.sr[q].data() + c0, run.coef.data(),
-                                    m_grids_d.data(),
-                                    static_cast<int>(slab_nact), k_base,
-                                    static_cast<int>(nf),
-                                    static_cast<int>(tile_cells), np_arg,
-                                    hm_arg);
-                        }
-                    });
-                };
+                const auto& run        = *m_runs[q];
+                const auto& p          = *run.plan;
+                const auto nf          = p.fine_grid();
+                const auto& nu_plan    = g.nu.at(nf);
+                const SizeType b_nu    = nu_plan.batch_rows;
+                const auto tile_cells  = std::min(nf, m_spread_cells);
+                const auto smem_bytes  = spread_smem_bytes(nf);
+                const auto spread      = m_spread_kernel;
                 const SizeType p_batch = (b_nu >= g.n_bins)
                                              ? static_cast<SizeType>(n_pairs)
                                              : (b_nu / 2);
@@ -2491,9 +2267,16 @@ private:
                         (kp0 + np == static_cast<SizeType>(n_pairs)) &&
                         (half_m % 2 == 0);
                     const SizeType kb = has_mid ? (2 * np - 1) : (2 * np);
-                    launch_sp(dim3(static_cast<unsigned>(kb)),
-                              static_cast<int64_t>(kp0),
-                              static_cast<int64_t>(np), half_m);
+                    const dim3 sgrid(static_cast<unsigned>(kb));
+                    gpu_utils::check_kernel_launch_params(sgrid,
+                                                          dim3(kSpreadThr));
+                    spread<<<sgrid, kSpreadThr, smem_bytes, st>>>(
+                        m_spec_d.data(), m_bin_exp_d.data(), m_dc_sum_d.data(),
+                        g.xr[q].data() + c0, g.sr[q].data() + c0,
+                        run.coef.data(), m_grids_d.data(),
+                        static_cast<int>(slab_nact), static_cast<int64_t>(kp0),
+                        static_cast<int>(nf), static_cast<int>(tile_cells),
+                        static_cast<int64_t>(np), half_m);
                     nu_plan.execute_strip(
                         cuda::std::span<ComplexTypeGPU>(
                             reinterpret_cast<ComplexTypeGPU*>(m_grids_d.data()),
@@ -2547,21 +2330,6 @@ private:
         }
     }
 
-    void advance_history_meta(SizeType n_new) noexcept {
-        if (m_ctx == 0 || n_new == 0) {
-            return;
-        }
-        if (n_new >= m_ctx) {
-            m_hist_head = 0;
-            m_hist_len  = m_ctx;
-        } else if (m_hist_len + n_new <= m_ctx) {
-            m_hist_len += n_new;
-        } else {
-            m_hist_head = (m_hist_head + m_hist_len + n_new - m_ctx) % m_ctx;
-            m_hist_len  = m_ctx;
-        }
-    }
-
     void update_history_beam(SizeType beam,
                              const void* data_b,
                              SizeType row_len,
@@ -2585,15 +2353,16 @@ private:
                     m_kill_d.capacity() > 0 ? m_kill_d.data() : nullptr;
                 with_hist([&](auto* hptr) {
                     using HistT = std::remove_pointer_t<decltype(hptr)>;
-                    kernel_update_history_ring<static_cast<int>(NB), HistT>
-                        <<<grid, kBlock, 0, st>>>(
-                            data_b, static_cast<int64_t>(row_len), kp,
-                            hptr + h_off, static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_nchans),
-                            static_cast<int64_t>(m_ctx),
-                            static_cast<int64_t>(wstart),
-                            static_cast<int64_t>(src_off),
-                            static_cast<int64_t>(count));
+                    fourier_gpu::kernel_update_history_ring<
+                        static_cast<int>(NB), HistT><<<grid, kBlock, 0, st>>>(
+                        data_b, static_cast<int64_t>(row_len), kp, hptr + h_off,
+                        static_cast<int64_t>(m_nchans),
+                        static_cast<int64_t>(m_ctx),
+                        static_cast<int64_t>(wstart),
+                        static_cast<int64_t>(src_off),
+                        static_cast<int64_t>(count),
+                        /*n_valid=*/std::numeric_limits<int64_t>::max(),
+                        /*bias=*/0.0F);
                 });
             },
             "DDMTFFT (" DMT_GPU_NAME ")");

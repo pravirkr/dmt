@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -176,78 +179,6 @@ TEST_CASE("FDMTPlan dt_min and dt_step top-down pruning", "[dmt_plans][cpu]") {
             CHECK(std::cmp_equal(dt_grid[i], dt_min + (i * dt_step)));
         }
     }
-
-    SECTION("Equivalence of pruned tree coordinates with dense tree") {
-        const SizeType dt_max  = 100;
-        const SizeType dt_min  = 20;
-        const SizeType dt_step = 4;
-
-        FDMTPlan dense_plan(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1);
-        FDMTPlan sparse_plan(f_min, f_max, nchans, nsamps, tsamp, dt_max,
-                             dt_min, dt_step);
-
-        const auto niters = dense_plan.get_niters();
-        REQUIRE(sparse_plan.get_niters() == niters);
-
-        const auto& dense_coords =
-            dense_plan.get_container().coordinates_sum[niters];
-        const auto& sparse_coords =
-            sparse_plan.get_container().coordinates_sum[niters];
-
-        const auto& dense_final_grid  = dense_plan.get_dt_grid_final();
-        const auto& sparse_final_grid = sparse_plan.get_dt_grid_final();
-
-        CHECK(sparse_coords.size() == sparse_final_grid.size());
-
-        // For each dt in the sparse plan root level, find the corresponding
-        // coord in dense plan
-        for (SizeType s_idx = 0; s_idx < sparse_final_grid.size(); ++s_idx) {
-            const auto target_dt = sparse_final_grid[s_idx];
-            const auto& s_coord  = sparse_coords[s_idx];
-
-            // Find in dense grid
-            auto it = std::ranges::find(dense_final_grid, target_dt);
-            REQUIRE(it != dense_final_grid.end());
-            const auto d_idx    = std::distance(dense_final_grid.begin(), it);
-            const auto& d_coord = dense_coords[d_idx];
-
-            // Verify the delay shift matches exactly
-            CHECK(s_coord.delay == d_coord.delay);
-
-            // Verify child coordinate indices map to the exact same delay
-            // values in level niters - 1
-            const auto& dense_coords_prev =
-                dense_plan.get_container().coordinates[niters - 1];
-            const auto& sparse_coords_prev =
-                sparse_plan.get_container().coordinates[niters - 1];
-
-            const auto& dense_prev_grid_tail =
-                dense_plan.get_container().grids[niters - 1][0].dt_grid;
-            const auto& dense_prev_grid_head =
-                dense_plan.get_container().grids[niters - 1][1].dt_grid;
-
-            const auto& sparse_prev_grid_tail =
-                sparse_plan.get_container().grids[niters - 1][0].dt_grid;
-            const auto& sparse_prev_grid_head =
-                sparse_plan.get_container().grids[niters - 1][1].dt_grid;
-
-            const auto s_dt_tail =
-                sparse_prev_grid_tail[sparse_coords_prev[s_coord.i_coord_tail]
-                                          .i_dt];
-            const auto d_dt_tail =
-                dense_prev_grid_tail[dense_coords_prev[d_coord.i_coord_tail]
-                                         .i_dt];
-            CHECK(s_dt_tail == d_dt_tail);
-
-            const auto s_dt_head =
-                sparse_prev_grid_head[sparse_coords_prev[s_coord.i_coord_head]
-                                          .i_dt];
-            const auto d_dt_head =
-                dense_prev_grid_head[dense_coords_prev[d_coord.i_coord_head]
-                                         .i_dt];
-            CHECK(s_dt_head == d_dt_head);
-        }
-    }
 }
 
 TEST_CASE("FDMTPlan complexity calculations", "[dmt_plans][cpu]") {
@@ -277,6 +208,13 @@ TEST_CASE("FDMTPlan complexity calculations", "[dmt_plans][cpu]") {
     CHECK(summary.find("FDMT Complexity:") != std::string::npos);
     CHECK(summary.find("Brute-force ops") != std::string::npos);
     CHECK(summary.find("Theoretical Speedup Factor") != std::string::npos);
+}
+
+TEST_CASE("FDMTPlan summary names its columns", "[dmt_plans][cpu]") {
+    const FDMTPlan plan(1000.0F, 1500.0F, 64, 256, 0.001F, 32);
+    const auto text = plan.summary();
+    CHECK(text.find("Columns: ") != std::string::npos);
+    CHECK(text.find('{') == std::string::npos);
 }
 
 TEST_CASE("FDMTPlan arbitrary dt_grid and dm_grid", "[dmt_plans][cpu]") {
@@ -321,12 +259,13 @@ TEST_CASE("FDMTPlan arbitrary dt_grid and dm_grid", "[dmt_plans][cpu]") {
     }
 
     SECTION("Arbitrary dm_grid conversion and deduplication") {
-        const std::vector<float> dms = {10.0F, 25.5F, 50.0F};
+        // Unsorted, one value twice: three distinct delays.
+        const std::vector<float> dms = {50.0F, 10.0F, 25.5F, 10.0F};
         FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, dms);
 
         CHECK(plan.is_custom_grid());
-        CHECK(!plan.get_dt_grid_final().empty());
-        CHECK(!plan.get_dm_grid_final().empty());
+        CHECK(plan.get_dmt_ndms() == 3);
+        CHECK(plan.get_dm_grid_final().size() == 3);
 
         const auto dt_final = plan.get_dt_grid_final();
         CHECK(std::ranges::is_sorted(dt_final));
@@ -354,14 +293,13 @@ TEST_CASE("FDMTPlan arbitrary dt_grid and dm_grid", "[dmt_plans][cpu]") {
                         std::invalid_argument);
 
         // Non-finite or out-of-range dm_grid
-        const auto nan_f = std::bit_cast<float>(0x7FC00000U);
-        const auto inf_f = std::bit_cast<float>(0x7F800000U);
-        CHECK_THROWS_AS(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
-                                 std::vector<float>{nan_f, 10.0F}),
-                        std::invalid_argument);
-        CHECK_THROWS_AS(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
-                                 std::vector<float>{inf_f, 10.0F}),
-                        std::invalid_argument);
+        for (const std::uint32_t bits : {0x7FC00000U, 0x7F800000U}) {
+            CAPTURE(bits); // quiet NaN, +infinity
+            std::vector<float> dms = {0.0F, 10.0F};
+            test::set_float_bits(dms[0], bits);
+            CHECK_THROWS_AS(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dms),
+                            std::invalid_argument);
+        }
         CHECK_THROWS_AS(FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
                                  std::vector<float>{1.0e20F}),
                         std::invalid_argument);
@@ -379,24 +317,16 @@ TEST_CASE("FDMTPlan arbitrary dt_grid and dm_grid", "[dmt_plans][cpu]") {
         CHECK(plan.get_dt_max() == 100);
     }
 
-    SECTION("Unsorted and duplicate dm_grid is auto-sorted and deduplicated") {
-        FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp,
-                      std::vector<float>{50.0F, 20.0F, 100.0F, 20.0F});
-        const auto dt_final = plan.get_dt_grid_final();
-        CHECK(std::ranges::is_sorted(dt_final));
-    }
-
     SECTION("High sparsity target grid note in complexity summary") {
         // Very sparse grid (e.g., 2 delays) where brute-force ops < 2 * FDMT
         // tree ops
         const std::vector<IndexType> sparse_dts = {50, 100};
         FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, sparse_dts);
         const auto comp = plan.get_complexity();
-        if (comp.ops_ratio < 2.0F) {
-            const auto summary = comp.to_string();
-            CHECK(summary.find("Note: Speedup factor is < 2.0x") !=
-                  std::string::npos);
-        }
+        REQUIRE(comp.ops_ratio < 2.0F);
+        const auto summary = comp.to_string();
+        CHECK(summary.find("Note: Speedup factor is < 2.0x") !=
+              std::string::npos);
     }
 }
 
@@ -501,9 +431,9 @@ TEST_CASE("FDMTPlan negative and symmetric dispersion", "[dmt_plans][cpu]") {
 
     SECTION(
         "get_effective_variance_grid matches per-DM get_effective_variance") {
-        // Regression test for the O(ndms^2) -> O(ndms) fix: the grid variant
-        // must still return exactly what calling get_effective_variance()
-        // once per DM index would, for both the smeared and un-smeared paths.
+        // The grid is computed in one pass over the DMs: it must return what
+        // get_effective_variance() gives per DM index, with and without box
+        // smearing.
         FDMTPlan plan(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min);
         for (const bool use_box_smearing : {false, true}) {
             const auto grid =

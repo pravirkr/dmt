@@ -173,8 +173,9 @@ struct FDMTComplexity {
  * N_{\text{subband}} \to \frac{N_{\text{subband}}}{2} \to \dots \to 1
  * @f]
  * reducing computational complexity from brute-force @f$ O(N_{\text{chans}}
- * \cdot N_{\text{samps}} \cdot N_{\text{DM}}) @f$ to @f$ O(N_{\text{chans}}
- * \cdot N_{\text{samps}} \log_2 N_{\text{chans}}) @f$.
+ * \cdot N_{\text{samps}} \cdot N_{\text{DM}}) @f$ to @f$ O(2 N_{\text{samps}}
+ * N_{\text{chans}} + N_{\text{samps}} N_{\Delta t} \log_2 N_{\text{chans}})
+ * @f$, where @f$ N_{\Delta t} @f$ is the maximum delay in samples.
  */
 class FDMTPlan {
 public:
@@ -239,18 +240,10 @@ public:
      * guarantee only the requested final delay trials are materialized at the
      * tree root.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of channels (any count >= 2).
-     * @param nsamps Number of time samples per block.
-     * @param tsamp Sampling interval in seconds.
      * @param dt_grid Explicit list of delay trials in samples (the DM-grid
-     * constructor takes generate_dm_grid() trials).
-     * @param mode Transform mode: "valid", "full", or "roll".
-     * @param subband_depth Subband search depth (see the first constructor).
-     * @param chan_dm Coherent dedispersion DM (see the first constructor).
-     * @param subband_max_snr_loss Subband grid loss (see the first
-     * constructor).
+     * constructor takes generate_dm_grid() trials, converted to float).
+     * @param f_min, f_max, nchans, nsamps, tsamp, mode, subband_depth, chan_dm,
+     * subband_max_snr_loss See the first constructor.
      */
     FDMTPlan(float f_min,
              float f_max,
@@ -271,18 +264,10 @@ public:
      * @f$ \Delta t = k_{\text{DM}} \cdot \text{DM} \cdot (f_{\text{min}}^{-2} -
      * f_{\text{max}}^{-2}) / t_{\text{samp}} @f$.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of channels (any count >= 2).
-     * @param nsamps Number of time samples per block.
-     * @param tsamp Sampling interval in seconds.
      * @param dm_grid Explicit list of DM trials in pc/cm^3 (supports
      * non-uniform spacing and negative DMs).
-     * @param mode Transform mode: "valid", "full", or "roll".
-     * @param subband_depth Subband search depth (see the first constructor).
-     * @param chan_dm Coherent dedispersion DM (see the first constructor).
-     * @param subband_max_snr_loss Subband grid loss (see the first
-     * constructor).
+     * @param f_min, f_max, nchans, nsamps, tsamp, mode, subband_depth, chan_dm,
+     * subband_max_snr_loss See the first constructor.
      */
     FDMTPlan(float f_min,
              float f_max,
@@ -441,7 +426,6 @@ public:
      * streaming stays bit-exact), so discard or mask them. Later blocks have
      * complete support. This is the maximum over all trials, at least as
      * large as the per-trial need, and usually max(|dt_min|, |dt_max|).
-     * Computed on demand in O(ndms * nchans).
      */
     [[nodiscard]] SizeType get_startup_samples() const;
 
@@ -466,51 +450,36 @@ public:
      */
     [[nodiscard]] float
     get_effective_variance(SizeType dm_idx,
-                           SizeType boxcar_width,
+                           SizeType boxcar_width              = 1,
                            bool use_box_smearing              = true,
                            std::span<const uint8_t> kill_mask = {}) const;
 
     /**
-     * @brief Computes theoretical noise standard deviation for a DM trial and
-     * boxcar width.
-     * @param dm_idx DM trial index.
-     * @param boxcar_width Boxcar filter width in samples.
-     * @param use_box_smearing Whether boxcar smearing was enabled.
-     * @param kill_mask Optional channel mask (see get_effective_variance()).
-     * @return Theoretical noise standard deviation (sqrt of effective
-     * variance).
+     * @brief Theoretical noise standard deviation for a DM trial and boxcar
+     * width: the square root of get_effective_variance(), with its parameters.
      */
     [[nodiscard]] float
     get_effective_sigma(SizeType dm_idx,
-                        SizeType boxcar_width,
+                        SizeType boxcar_width              = 1,
                         bool use_box_smearing              = true,
                         std::span<const uint8_t> kill_mask = {}) const;
 
     /**
-     * @brief Evaluates theoretical noise variance across all DM trials.
-     * @param boxcar_width Boxcar filter width in samples.
-     * @param use_box_smearing Whether boxcar smearing was enabled.
-     * @param kill_mask Optional channel mask (see get_effective_variance()).
-     * @return Vector of length ndm containing noise variance profile.
+     * @brief get_effective_variance() of every DM trial (length ndm).
      */
     [[nodiscard]] std::vector<float>
-    get_effective_variance_grid(SizeType boxcar_width,
+    get_effective_variance_grid(SizeType boxcar_width              = 1,
                                 bool use_box_smearing              = true,
                                 std::span<const uint8_t> kill_mask = {}) const;
 
     /**
-     * @brief Evaluates theoretical noise sigma profile across all DM trials.
+     * @brief get_effective_sigma() of every DM trial (length ndm).
      *
      * Dividing the raw output DMT matrix by this profile yields exact
      * matched-filter S/N.
-     *
-     * @param boxcar_width Boxcar filter width in samples.
-     * @param use_box_smearing Whether boxcar smearing was enabled.
-     * @param kill_mask Optional channel mask (see get_effective_variance()).
-     * @return Vector of length ndm containing noise standard deviations.
      */
     [[nodiscard]] std::vector<float>
-    get_effective_sigma_grid(SizeType boxcar_width,
+    get_effective_sigma_grid(SizeType boxcar_width              = 1,
                              bool use_box_smearing              = true,
                              std::span<const uint8_t> kill_mask = {}) const;
 
@@ -580,13 +549,8 @@ public:
     [[nodiscard]] SizeType get_fft_support() const noexcept;
     /// @brief Number of complex bins in R2C Fourier domain (fft_size / 2 + 1)
     [[nodiscard]] SizeType get_fft_n_bins() const noexcept;
-    /// @brief Buffer size in complex elements for FDMT-FFT ping-pong buffers
-    [[nodiscard]] SizeType get_fft_buffer_size() const noexcept;
     /// @brief Maximum shift in samples across all tree coordinates
     [[nodiscard]] SizeType get_max_shift() const noexcept;
-    /// @brief Precomputed complex phasor rotation table of shape (max_shift +
-    /// 1, n_bins)
-    [[nodiscard]] std::vector<ComplexType> get_fft_phasor_table() const;
 
     /**
      * @brief Computes complexity metrics comparing FDMT to direct brute-force
@@ -667,6 +631,10 @@ struct CohFDMTMemoryUsage {
     bool operator==(const CohFDMTMemoryUsage&) const = default;
 };
 
+namespace detail {
+struct CohFDMTPlanAccess; // internal: plans with a search lead-in
+} // namespace detail
+
 /**
  * @brief Geometry of a CohFDMT (hybrid coherent + FDMT) search.
  *
@@ -682,9 +650,7 @@ struct CohFDMTMemoryUsage {
  *
  * The coarse step is the largest for which the residual smearing inside the
  * bottom channel at a window edge stays below smear_tol * tsamp, using the
- * total channel count nsub * n_p (not the single-band N_p^2 rule with the
- * subband sampling time, which over-partitions multi-subband data by about
- * nsub / 2).
+ * total channel count nsub * n_p.
  *
  * **Blocks (stateless skipback).** execute() processes one self-contained
  * block of get_block_nsamps() raw samples per subband and keeps no state
@@ -705,15 +671,15 @@ struct CohFDMTMemoryUsage {
  * and the time formula above are unchanged. Any subband_groups work: the
  * caller fills each subband of a group's span from its own offset.
  */
-class CohFDMTPlan;
-namespace detail {
-struct CohFDMTPlanAccess; // internal: plans with a search lead-in
-} // namespace detail
-
 class CohFDMTPlan {
 public:
     /**
      * @brief Builds the plan.
+     *
+     * When max_memory_bytes limits the automatic block, this plan uses an
+     * estimate of the memory and an engine its exact need, so the engine may
+     * choose another block: size buffers from CohFDMT::estimate_plan() or the
+     * engine's get_plan().
      * @throws std::invalid_argument for an invalid or inconsistent config.
      */
     explicit CohFDMTPlan(const CohFDMTConfig& config);
@@ -765,8 +731,7 @@ public:
     /// @brief Output (detected) sampling interval in seconds (n_p * tbin)
     [[nodiscard]] double get_tsamp() const noexcept;
     /// @brief Reference frequency of output times in MHz: f_min, the bottom
-    /// band edge, as for every dmt engine. Channels are shifted from their
-    /// centres.
+    /// band edge. Channels are shifted from their centres.
     [[nodiscard]] float get_f_ref() const noexcept;
 
     // --- FFT geometry ---
@@ -877,8 +842,6 @@ public:
     [[nodiscard]] SizeType get_dmt_nsamps() const noexcept;
     /// @brief Floats of the (ndm, output_nsamps) result
     [[nodiscard]] SizeType get_dmt_size() const noexcept;
-    /// @brief Floats execute() needs in its output (== get_dmt_size())
-    [[nodiscard]] SizeType get_buffer_size() const noexcept;
 
     // --- Noise statistics ---
     /// @brief Channel response |H(f)| sampled on the mbin bins of a channel
@@ -1004,15 +967,9 @@ public:
     /**
      * @brief Constructs a DDMT plan with an explicit list of DM trials.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of frequency channels.
-     * @param tsamp Sampling interval in seconds.
      * @param dm_arr Explicit span of DM trials in pc/cm^3.
-     * @param nbits Precision per sample (default: 32).
-     * @param kill_mask Optional per-channel mask.
-     * @param f_ref Reference frequency of output times in MHz (default:
-     * f_min), as for the first constructor.
+     * @param f_min, f_max, nchans, tsamp, nbits, kill_mask, f_ref See the first
+     * constructor.
      */
     DDMTPlan(float f_min,
              float f_max,
@@ -1026,16 +983,10 @@ public:
     /**
      * @brief Constructs a DDMT plan with an optimal Lina Levin DM grid.
      *
-     * @param f_min Bottom edge frequency in MHz.
-     * @param f_max Top edge frequency in MHz.
-     * @param nchans Number of channels.
-     * @param tsamp Sampling interval in seconds.
      * @param levin LevinConfig specifying dm_start, dm_end, pulse_width, and
      * tol.
-     * @param nbits Precision per sample (default: 32).
-     * @param kill_mask Optional per-channel mask.
-     * @param f_ref Reference frequency of output times in MHz (default:
-     * f_min), as for the first constructor.
+     * @param f_min, f_max, nchans, tsamp, nbits, kill_mask, f_ref See the first
+     * constructor.
      */
     DDMTPlan(float f_min,
              float f_max,
@@ -1101,8 +1052,6 @@ public:
     [[nodiscard]] std::vector<float> get_dm_arr() const;
     /// @brief Read-only reference to precomputed delay tables and masks
     [[nodiscard]] const DDMTPlanContainer& get_container() const noexcept;
-    /// @brief DM grid in pc/cm^3
-    [[nodiscard]] std::vector<float> get_dm_grid() const;
     /// @brief Per-channel delay rate d(delay)/d(DM) (size nchans) in bins /
     /// (pc cm^-3): K (f_c^-2 - f_ref^-2) / tsamp, negative for channels
     /// above f_ref.

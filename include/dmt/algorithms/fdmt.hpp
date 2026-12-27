@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "dmt/common/backend.hpp"
@@ -57,25 +58,17 @@ struct FDMTSubbandDeviceView {
  */
 inline constexpr SizeType kFDMTAutoFuse = static_cast<SizeType>(-1);
 
-/**
- * Default memory budget of FDMT and FDMTBoxcar (10 GiB): everything the
- * instance allocates (FDMTMemoryUsage::total(); for FDMTBoxcar
- * FDMTBoxcarMemoryUsage::budgeted(), device memory only on a GPU), not the
- * caller's input and output buffers. Within the budget
- * a fast streaming path is taken (a measured rule, close to the fastest); a
- * plan whose tree history does not fit (e.g. 6656 channels at 64 us to DM 2000)
- * takes the skewed-window path with the longest automatic chunk that fits.
- * Construction throws std::invalid_argument when no path fits.
- */
+/// Default max_memory_bytes of the FDMT engines (10 GiB).
 inline constexpr SizeType kFDMTDefaultMaxMemory = SizeType{10} << 30;
 
 /**
  * @brief Memory an FDMT engine allocates, in bytes (host memory on the CPU
- * backend, device memory on a GPU backend, `pinned` apart). Apart from the GPU
- * staging of host-memory calls (device buffers in `workspace` and page-locked
- * host buffers in `pinned` once the first host call allocates them),
- * everything is allocated at construction; the caller provides the input
- * and the `output` bytes of output buffer per call.
+ * backend, device memory on a GPU backend, `pinned` apart).
+ *
+ * Everything is allocated at construction except the GPU staging of host-memory
+ * calls, which the first such call allocates: device copies of the input block
+ * and output plane (in `workspace`) and, when the output reaches 16 MiB, two 8
+ * MiB page-locked host buffers (in `pinned`).
  */
 struct FDMTMemoryUsage {
     SizeType plan{0};      ///< Plan tables (coordinate DAG, sub-band grids)
@@ -143,13 +136,9 @@ struct FDMTMemoryEstimate {
  * @brief Fast Dispersion Measure Transform (FDMT).
  *
  * Runs on the backend chosen by the `Exec` constructor argument:
- * CPU cores with OpenMP, or a GPU. Supports both single-shot transformation
- * and stepped execution for intermediate sub-band inspection. Packed paths
- * (on the GPU direct levels while their integer sums stay below 2^24 units),
- * integer-valued input, explicit fusion depths and the CPU tree are
- * bit-identical for the same plan. Automatic GPU direct levels above that
- * bound or on general float input agree with that tree within float rounding
- * (see fuse_levels) and are not bit-identical across chunks.
+ * CPU cores with OpenMP, or a GPU. Supports both single-shot transformation and
+ * stepped execution for intermediate sub-band inspection. See the `fuse_levels`
+ * constructor parameter for when outputs are bit-identical.
  *
  * In short:
  * - Input: float32 (nbeams, nchans, nsamps), or packed unsigned 1/2/4/8/16-bit
@@ -161,16 +150,10 @@ struct FDMTMemoryEstimate {
  *   and device-memory execute() allocates nothing. In mode "valid", call
  *   execute() on contiguous, non-overlapping blocks to get a contiguous
  *   output stream.
- * - Host memory (`std::span`) works on every backend; a GPU backend stages
- *   it through device buffers for the whole input block and output plane,
- *   allocated on the first host call outside max_memory_bytes (reported in
- *   get_memory_usage().workspace once allocated), and blocks until the
- *   result is on the host. When the output plane reaches the pinned-staging
- *   threshold (16 MiB), device-to-host copies pipeline through two 8 MiB
- *   pinned host buffers on the calling thread (reported in
- *   get_memory_usage().pinned and
- *   estimate_memory().host_pinned). Device memory (`DeviceSpan`) works on
- *   GPU backends only (the CPU backend throws std::invalid_argument) and is
+ * - Host memory (`std::span`) works on every backend; a GPU backend stages it
+ *   on the device (outside max_memory_bytes, see FDMTMemoryUsage) and blocks
+ *   until the result is on the host. Device memory (`DeviceSpan`) works on GPU
+ *   backends only (the CPU backend throws std::invalid_argument) and is
  *   asynchronous on the given Stream.
  */
 class FDMT {
@@ -203,10 +186,11 @@ public:
      * merge node that needs one keeps a small cross-block history slot (see
      *   FDMTCoord::hist_offset), so repeated calls to execute() (or the
      *   reset()/advance()/finalize() stepper) on consecutive, non-overlapping
-     *   blocks reproduce monolithic full-mode execution bit-exactly for
-     *   every trial, not just dt=0 -- an overlap-save scheme applied inside
-     *   the tree rather than to the raw input. Call reset_history() to
-     *   restart streaming from a cold state (e.g. for a new observation).
+     *   blocks reproduce monolithic full-mode execution for every trial (bit
+     *   for bit, except where fuse_levels says within float rounding) -- an
+     *   overlap-save scheme applied inside the tree rather than to the raw
+     *   input. Call reset_history() to restart streaming from a cold state
+     *   (e.g. for a new observation).
      * - "roll": Roll FDMT transform using rotation of the input waterfall.
      * (default: "valid").
      * @param exec Backend and its resources (default: CPU, 1 thread), e.g.
@@ -215,89 +199,39 @@ public:
      * one thread.
      * @throws std::invalid_argument if `exec.backend` is not in this build
      * (see available_backends()).
-     * @param nbeams Number of independent beams to process together
-     * (default: 1). The plan/coordinate DAG is shared across all beams
-     * (dedispersion delays don't depend on beam), so this only scales the
-     * state/history buffers and adds an outer beam loop around the existing
-     * per-coordinate execution -- at nbeams=1 this is the same code path and
-     * layout as before this parameter existed. `waterfall`/`dmt` become
-     * beam-major: shape (nbeams, nchans, nsamps) / (nbeams, ndms, nsamps)
-     * flattened, beam b at offset b*nchans*nsamps / b*get_dmt_size().
-     * @param fuse_levels Performance parameter (most users keep the
-     * default): execute() fuses level-0 initialisation with the first
-     * `fuse_levels` tree merges, so the intermediate levels of a group of
-     * 2^fuse_levels channels stay in fast memory.
-     * 0 = the level-by-level path; values above the plan's merge levels are
-     * clamped. The stepper (reset()/advance()) always runs level by level.
-     * Output is bit-identical, except for the automatic GPU direct levels
-     * described below.
-     * kFDMTAutoFuse (default) picks a depth from the plan alone, with no
-     * hardware detection (see get_fuse_levels()):
-     * - CPU, mode "valid": each thread walks one group through the chunk in
-     *   time tiles of 512 samples, with the group's levels in two
-     *   per-thread scratch buffers of a tile and its fused merges' tree
-     *   history in cache; the deepest depth whose mean per-group working
-     *   set over 256 samples is at most 1.75 MiB, with at least two groups
-     *   per thread. summary() reports the tile.
-     * - CPU, modes "full" and "roll": each group runs the whole block level
-     *   by level in two per-thread scratch buffers; the deepest depth whose
-     *   two buffers fit in max(36 MiB / nthreads, 8 MiB) per thread.
-     * - GPU: one thread block per (channel group, time tile) with the
-     *   intermediate levels in shared memory; the deepest depth whose tile of
-     *   >= 128 samples fits a fixed 24 KiB per-block shared-memory budget
-     *   (lowered only if the kernel's device limit is smaller) with a level-0
-     *   halo of at most half a tile. An explicit depth is also
-     *   clamped to 8 and reduced until a tile fits the device's opt-in shared
-     *   memory.
-     * - GPU, mode "valid", float or packed input, when that tile depth
-     *   stays below 3 (many delays per channel): levels 0..3 are computed
-     *   directly from per-channel running sums, and the trials are summed
-     *   directly from level 4 when nothing reads the levels in between (see
-     *   docs/pipeline_guide/performance.md). Output then equals the tree
-     *   within float rounding (exactly for integer-valued input, and for
-     *   packed input while its integer sums stay below 2^24 units); the
-     *   explicit depths and every other path stay bit-identical.
+     * @param nbeams Number of independent beams processed together (default:
+     * 1). Input and output become beam-major: beam b starts at b*nchans*nsamps
+     * and at b*get_dmt_size().
+     * @param fuse_levels Performance parameter: number of lowest tree merges
+     * execute() fuses with level-0 initialisation, so their levels stay in
+     * cache (CPU) or shared memory (GPU). kFDMTAutoFuse (default) picks a depth
+     * from the plan and exec.nthreads, without hardware detection; 0 runs level
+     * by level; larger values are clamped (see get_fuse_levels()). Output is
+     * bit-identical for every depth, with one exception: with the automatic
+     * depth a GPU may compute the lowest levels directly from per-channel
+     * running sums (direct_levels() > 0; mode "valid", many delays per
+     * channel). That output equals the tree's within float rounding, and
+     * exactly for integer-valued input and for packed input whose sums stay
+     * below 2^24 units. The stepper never fuses.
      * @param int_tree Performance parameter: for packed low-bit input, store
      * tree levels whose exact value bound fits as uint8/uint16 instead of
      * float (exact; default true). Integer levels cannot be inspected through
      * the stepper's view_* methods; pass false to inspect every level of a
      * packed stepper run. Ignored for float input.
-     * @param chunk_nsamps Memory parameter (mode "valid" only): execute()
-     * runs each block in chunks of this many samples, so the tree state is
-     * two levels of rows x chunk instead of rows x nsamps -- at high DM tens
-     * of GB for a block whose input and output are a few hundred MB.
-     * Packed paths (on the GPU direct levels while their integer sums stay
-     * below 2^24 units), integer-valued input, explicit fusion depths and
-     * the CPU tree are bit-identical for any chunk (valid mode is
-     * overlap-save inside the tree). Automatic GPU direct levels (valid mode,
-     * many delays per channel) on other input agree within float rounding
-     * across chunks and are not bit-identical. Fractional-delay FDMTFFT has
-     * a separate segmentation and guard error. Candidate lists are
-     * threshold-aware: a small numerical difference can split or join an
-     * excursion, and parallel overflow does
-     * not promise the same survivor order. Each chunk costs a little
-     * cross-block history traffic (a few per cent at a few thousand samples).
-     * 0 (default) = automatic: the
-     * longest power of two >= 2048 whose state fits 2 GiB, capped at nsamps
-     * (GPU: the longest power of two >= 512 whose state fits a fixed 96 MiB
-     * cache target when one does; see get_chunk_nsamps());
-     * other values are rounded up to a multiple of 64. The stepper
-     * (reset()/advance()) needs chunk >= nsamps.
+     * @param chunk_nsamps Expert memory parameter (mode "valid"): execute()
+     * runs each block in chunks of this many samples, so the tree state is rows
+     * x chunk instead of rows x nsamps. 0 (default) = automatic (see
+     * get_chunk_nsamps()); other values are rounded up to a multiple of 64.
+     * Output does not depend on it, except within float rounding on the GPU
+     * direct levels above. The stepper needs chunk >= nsamps.
      * @param max_memory_bytes Budget for everything the instance allocates
-     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB;
-     * 0 = unlimited). A fast streaming path that fits is taken (close to the
-     * fastest). A valid-mode plan whose tree history does not fit (e.g. 6656
-     * channels at 64 us to DM 2000) runs the skewed-window path instead, with
-     * the longest automatic chunk that fits (on parkes_uwl faster than the
-     * tree path on both backends). Throws MemoryBudgetError (derived from
-     * std::invalid_argument) when no path fits a positive budget.
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB; 0 =
+     * unlimited). Plans whose tree history does not fit run the skewed-window
+     * path. Throws MemoryBudgetError (derived from std::invalid_argument) when
+     * no path fits a positive budget.
      *
-     * All working memory is allocated here (see get_memory_usage()). Later
-     * lazy allocations outside this initial allocation are the GPU staging of
-     * host-memory calls (the input block and output plane, on the first host
-     * execute() or reset(), outside the budget), stepper_state (on the first
-     * multi-beam reset() for an unchunked, unskewed plan), and GPU BeamState
-     * swap slots (on the first host/pinned BeamState batch).
+     * All working memory is allocated here, except the lazily allocated parts
+     * listed in FDMTMemoryEstimate.
      */
     FDMT(float f_min,
          float f_max,
@@ -320,7 +254,7 @@ public:
      * @brief Constructs an FDMT instance with a custom delay trial grid.
      *
      * @param dt_grid Explicit list of delay trials in samples (or pass DMs,
-     * e.g. from plans::generate_dm_grid(), to the plan).
+     * e.g. plans::generate_dm_grid() trials converted to float, to the plan).
      * @param f_min, f_max, nchans, nsamps, tsamp, use_box_smearing, mode,
      * exec, nbeams, fuse_levels, int_tree, chunk_nsamps, max_memory_bytes See
      * the first constructor.
@@ -392,55 +326,9 @@ public:
      * A GPU backend needs the device (it reads its shared memory size) but
      * allocates no device memory; the CUDA context, created on
      * first use, is not counted (nor in get_memory_usage()).
-     * One overload per constructor, with the same arguments.
+     * For band arguments pass plans::FDMTPlan(...), which has the same
+     * constructors.
      */
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    IndexType dt_max,
-                    IndexType dt_min          = 0,
-                    SizeType dt_step          = 1,
-                    bool use_box_smearing     = true,
-                    std::string_view mode     = "valid",
-                    Exec exec                 = {},
-                    SizeType nbeams           = 1,
-                    SizeType fuse_levels      = kFDMTAutoFuse,
-                    bool int_tree             = true,
-                    SizeType chunk_nsamps     = 0,
-                    SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    const std::vector<IndexType>& dt_grid,
-                    bool use_box_smearing     = true,
-                    std::string_view mode     = "valid",
-                    Exec exec                 = {},
-                    SizeType nbeams           = 1,
-                    SizeType fuse_levels      = kFDMTAutoFuse,
-                    bool int_tree             = true,
-                    SizeType chunk_nsamps     = 0,
-                    SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    const std::vector<float>& dm_grid,
-                    bool use_box_smearing     = true,
-                    std::string_view mode     = "valid",
-                    Exec exec                 = {},
-                    SizeType nbeams           = 1,
-                    SizeType fuse_levels      = kFDMTAutoFuse,
-                    bool int_tree             = true,
-                    SizeType chunk_nsamps     = 0,
-                    SizeType max_memory_bytes = kFDMTDefaultMaxMemory);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(const plans::FDMTPlan& plan,
                     bool use_box_smearing     = true,
@@ -456,50 +344,6 @@ public:
      * (returned in max_memory_bytes; one byte less throws MemoryBudgetError),
      * together with that configuration's exact memory estimate.
      */
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            IndexType dt_max,
-                            IndexType dt_min      = 0,
-                            SizeType dt_step      = 1,
-                            bool use_box_smearing = true,
-                            std::string_view mode = "valid",
-                            Exec exec             = {},
-                            SizeType nbeams       = 1,
-                            SizeType fuse_levels  = kFDMTAutoFuse,
-                            bool int_tree         = true,
-                            SizeType chunk_nsamps = 0);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            const std::vector<IndexType>& dt_grid,
-                            bool use_box_smearing = true,
-                            std::string_view mode = "valid",
-                            Exec exec             = {},
-                            SizeType nbeams       = 1,
-                            SizeType fuse_levels  = kFDMTAutoFuse,
-                            bool int_tree         = true,
-                            SizeType chunk_nsamps = 0);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            const std::vector<float>& dm_grid,
-                            bool use_box_smearing = true,
-                            std::string_view mode = "valid",
-                            Exec exec             = {},
-                            SizeType nbeams       = 1,
-                            SizeType fuse_levels  = kFDMTAutoFuse,
-                            bool int_tree         = true,
-                            SizeType chunk_nsamps = 0);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_minimum_memory(const plans::FDMTPlan& plan,
                             bool use_box_smearing = true,
@@ -637,26 +481,12 @@ public:
                       DeviceSpan<float> d_dmt,
                       Stream stream = {});
 
-    template <typename Alloc1 = std::allocator<float>,
-              typename Alloc2 = std::allocator<float>>
-    void execute(const std::vector<float, Alloc1>& waterfall,
-                 std::vector<float, Alloc2>& dmt) {
-        execute(std::span<const float>(waterfall), std::span<float>(dmt));
-    }
-
-    template <typename Alloc1 = std::allocator<uint8_t>,
-              typename Alloc2 = std::allocator<float>>
-    void execute(const std::vector<uint8_t, Alloc1>& waterfall_packed,
-                 SizeType nbits,
-                 std::vector<float, Alloc2>& dmt) {
-        execute(std::span<const uint8_t>(waterfall_packed), nbits,
-                std::span<float>(dmt));
-    }
-
     /**
      * @brief Fusion depth execute() uses: the `fuse_levels` constructor
-     * argument clamped as described there, or the depth chosen for
-     * kFDMTAutoFuse (0 = original level-by-level path).
+     * argument or the automatic choice (0 = level by level).
+     *
+     * An explicit depth is clamped to the plan's merge levels; on a GPU also to
+     * 8, and reduced until a tile fits the device's shared memory.
      */
     [[nodiscard]] SizeType get_fuse_levels() const noexcept;
 
@@ -665,8 +495,12 @@ public:
 
     /**
      * @brief Chunk length execute() runs each block in: the `chunk_nsamps`
-     * constructor argument (rounded up to a multiple of 64), or the
-     * automatic choice, capped at nsamps (= nsamps: not chunked).
+     * constructor argument (rounded up to a multiple of 64) or the automatic
+     * choice, capped at nsamps (= nsamps: not chunked).
+     *
+     * The automatic chunk is the longest power of two >= 2048 whose state fits
+     * 2 GiB; on a GPU, the longest one >= 512 within a fixed 96 MiB target when
+     * there is one.
      */
     [[nodiscard]] SizeType get_chunk_nsamps() const noexcept;
 
@@ -709,11 +543,8 @@ public:
      *            Receives the root level, i.e. the final transform, at
      *            finalize().
      *
-     * @note When nbeams() > 1, the stepper inspection methods
-     * (view_level_data/view_subband_data/view_subband) only expose beam 0's
-     * slice -- advance()/advance_until_remaining()/finalize() still process
-     * every beam correctly, but per-beam intermediate-level inspection isn't
-     * exposed by this API yet.
+     * @note With nbeams > 1 the view_* methods show beam 0 only; every beam is
+     * processed.
      * @note Each reset() (like each execute()) consumes one input block. In
      * mode "valid" a block must be advanced to the root (finalize()) before
      * the next reset()/execute(): stopping early would skip the upper
@@ -933,10 +764,8 @@ public:
 
     /**
      * @brief Copies this instance's current "valid"-mode streaming history
-     * out to caller-owned host storage, so it can be swapped out and later
-     * restored with load_history() -- e.g. to let one shared FDMT instance
-     * multiplex several independent streams (each with its own history)
-     * rather than requiring one instance per stream.
+     * out to caller-owned host storage, to restore later with load_history().
+     * For many streams on one instance use BeamState.
      *
      * @param out Destination span, size must equal history_state_size().
      * A "full"/"roll" mode instance has history_state_size() == 0, so this
@@ -1069,24 +898,11 @@ private:
 };
 
 /**
- * @brief High-level convenience function to execute FDMT on a waterfall block
- * with a linear delay grid.
+ * @brief Runs one FDMT on a waterfall block with a linear delay grid.
  *
+ * Parameters as the first FDMT constructor.
  * @param waterfall Input waterfall data, beam-major flat
  * (nbeams*nchans*nsamps).
- * @param f_min Bottom edge frequency in MHz.
- * @param f_max Top edge frequency in MHz.
- * @param nchans Number of frequency channels.
- * @param nsamps Number of time samples per block.
- * @param tsamp Sampling interval in seconds.
- * @param dt_max Maximum delay trial in samples.
- * @param dt_min Minimum delay trial in samples (default: 0).
- * @param dt_step Stride between delay trials (default: 1).
- * @param use_box_smearing Whether to account for intra-channel smearing
- * (default: true).
- * @param mode Mode: "valid", "full", or "roll" (default: "valid").
- * @param exec Backend and its resources (default: CPU, 1 thread).
- * @param nbeams Number of batched beams (default: 1).
  * @return Tuple of (transformed DMT buffer as std::vector<float>, FDMTPlan
  * object).
  */
@@ -1105,6 +921,7 @@ compute_fdmt(std::span<const float> waterfall,
              Exec exec             = {},
              SizeType nbeams       = 1);
 
+/// @brief compute_fdmt() with an explicit list of delay trials in samples.
 [[nodiscard]] std::tuple<std::vector<float>, plans::FDMTPlan>
 compute_fdmt(std::span<const float> waterfall,
              float f_min,
@@ -1118,6 +935,7 @@ compute_fdmt(std::span<const float> waterfall,
              Exec exec             = {},
              SizeType nbeams       = 1);
 
+/// @brief compute_fdmt() with an explicit list of DM trials in pc/cm^3.
 [[nodiscard]] std::tuple<std::vector<float>, plans::FDMTPlan>
 compute_fdmt(std::span<const float> waterfall,
              float f_min,

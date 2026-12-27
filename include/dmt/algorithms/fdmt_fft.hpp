@@ -50,38 +50,19 @@ namespace dmt::algorithms {
  * buffers, and transforms long valid/full blocks in overlap-save segments (the
  * same linear convolution; the stepper always uses the single transform).
  *
- * Fractional delays are the nature of the Fourier-domain tree and the
- * default (`fractional_delays = true`): every merge shifts its head by a
- * real-valued delay instead of the tree's rounded integer one (in the Fourier
- * domain a fractional shift costs the same): the shift that aligns the mean
- * timing of the head's channels with the tail's at the node's DM, given the
- * integer delay grids of the children (a least-squares alignment the
- * integer tree approximates by rounding). The shift is band-limited
- * interpolation, which needs a guard of 64 samples of context on both sides:
- * the overlap-save history grows by the exact support plus the guard, and in
- * valid mode the output lags the input by the guard (get_output_latency()), so
- * that the newest samples of a block serve as look-ahead and streaming equals
- * one long call. Level 0 (the per-channel delay grid) keeps whole-sample
- * boxcars. Output shapes are unchanged.
- *
- * `fractional_delays = false` rounds every merge shift as the time-domain
- * FDMT does. That mode exists only for equivalence tests against FDMT
- * (identical output through the Fourier domain); rounding the shifts gives
- * up what the Fourier domain is for, so do not use it for searching.
+ * With `fractional_delays = true` (default) every merge shifts its head by a
+ * real-valued least-squares delay, not the tree's rounded integer one. The
+ * shift is band-limited interpolation with a guard of 64 samples on both sides,
+ * so in valid mode the output lags the input by get_output_latency(). Level 0
+ * keeps whole-sample boxcars; output shapes are unchanged. `false` rounds every
+ * shift as FDMT does and exists only for equivalence tests.
  *
  * Runs on the backend chosen by the `Exec` constructor argument. The output
  * is compact: nbeams * plan.get_dmt_size() floats. Host memory works on every
- * backend (a GPU backend stages input/output device buffers and, when the
- * output plane reaches 16 MiB, pipelines device-to-host copies through two
- * 8 MiB pinned host buffers on the calling thread, reported in
- * get_memory_usage().pinned
- * and estimate_memory().host_pinned, and blocks); device memory (`DeviceSpan`)
- * works on GPU backends only, asynchronous on the given Stream.
- *
- * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB) bounds what
- * the constructor allocates, as on FDMT; over it the overlap-save segments are
- * shortened (see the first constructor). A stream's short last block goes
- * through execute_tail().
+ * backend (a GPU backend stages it on the device, see FDMTMemoryUsage, and
+ * blocks); device memory (`DeviceSpan`) works on GPU backends only,
+ * asynchronous on the given Stream. A stream's short last block goes through
+ * execute_tail().
  */
 class FDMTFFT {
 public:
@@ -102,30 +83,22 @@ public:
      * @param exec Backend and its resources (default: CPU, 1 thread). GPU
      * backends ignore `exec.nthreads` (host-side work runs on one thread).
      * @param nbeams Number of batched beams (default: 1).
-     * @param fractional_delays True by default, and by the nature of the
-     * Fourier-domain tree: every merge shifts its head by a real-valued,
-     * least-squares delay (a phase ramp, i.e. band-limited interpolation)
-     * instead of the rounded integer delay of the time-domain FDMT tree.
-     * Valid mode then lags the input by 64 samples (get_output_latency()).
-     * `false` rounds the shifts like FDMT and exists
-     * only for equivalence tests against FDMT. See the class notes.
+     * @param fractional_delays Real-valued merge delays (default) or, for
+     * equivalence tests, FDMT's rounded ones; see the class comment.
      * @param kill_mask Optional per-channel mask (size nchans, 1 = keep,
      * 0 = kill; empty keeps every channel). Killed channels read as zero.
      * @param max_memory_bytes Budget for what the constructor allocates
-     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB;
-     * 0 = unlimited). Over a positive budget, execute()'s overlap-save segments
-     * are shortened (each try halves the transform length;
-     * estimate_memory().chunk_nsamps reports the segment) until the instance
-     * fits; throws MemoryBudgetError (derived from std::invalid_argument),
-     * naming the budget and the memory at the shortest segment, when nothing
-     * fits (mode "roll" transforms the whole block at once and cannot be
-     * shortened). Under the budget the segments are those chosen for speed,
-     * so the output does not depend on it. Shorter segments change the
-     * output as FDMTFFTBoxcar's do: by float rounding with integer delays,
-     * and with fractional delays by the interpolation kernel's tail beyond
-     * the guard. Not budgeted (allocated on first use, as before): the
-     * stepper's level-by-level state (reset()), the time-major unpack
-     * buffer, and on a GPU the staging of host-memory calls.
+     * (get_memory_usage().total(); default kFDMTDefaultMaxMemory, 10 GiB; 0 =
+     * unlimited). Over a positive budget the overlap-save segments are
+     * shortened until the instance fits (estimate_memory().chunk_nsamps reports
+     * the segment), which changes the output by float rounding (integer delays)
+     * or the interpolation tail beyond the guard (fractional delays). Under it
+     * the segments are chosen for speed, so the output does not depend on the
+     * budget. Throws MemoryBudgetError (derived from std::invalid_argument)
+     * when nothing fits; mode "roll" transforms the whole block at once and
+     * cannot be shortened. Not budgeted (allocated on first use): the stepper's
+     * level-by-level state (reset()), the time-major unpack buffer, and on a
+     * GPU the staging of host-memory calls.
      */
     FDMTFFT(float f_min,
             float f_max,
@@ -200,54 +173,10 @@ public:
      * output samples per overlap-save segment of execute(). A GPU backend
      * makes its cuFFT plans (for their exact work-area sizes) but allocates
      * neither the work areas nor any buffer; the CUDA context is not
-     * counted (nor in get_memory_usage()). One overload per constructor,
-     * with the same arguments; throws as the constructor would when nothing
-     * fits max_memory_bytes.
+     * counted (nor in get_memory_usage()). For band arguments pass
+     * plans::FDMTPlan(...), which has the same constructors. Throws as the
+     * constructor would when nothing fits max_memory_bytes.
      */
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    IndexType dt_max,
-                    IndexType dt_min                   = 0,
-                    SizeType dt_step                   = 1,
-                    bool use_box_smearing              = true,
-                    std::string_view mode              = "valid",
-                    Exec exec                          = {},
-                    SizeType nbeams                    = 1,
-                    bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {},
-                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    const std::vector<IndexType>& dt_grid,
-                    bool use_box_smearing              = true,
-                    std::string_view mode              = "valid",
-                    Exec exec                          = {},
-                    SizeType nbeams                    = 1,
-                    bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {},
-                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_memory(float f_min,
-                    float f_max,
-                    SizeType nchans,
-                    SizeType nsamps,
-                    float tsamp,
-                    const std::vector<float>& dm_grid,
-                    bool use_box_smearing              = true,
-                    std::string_view mode              = "valid",
-                    Exec exec                          = {},
-                    SizeType nbeams                    = 1,
-                    bool fractional_delays             = true,
-                    std::span<const uint8_t> kill_mask = {},
-                    SizeType max_memory_bytes          = kFDMTDefaultMaxMemory);
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_memory(const plans::FDMTPlan& plan,
                     bool use_box_smearing              = true,
@@ -262,47 +191,6 @@ public:
      * the smallest max_memory_bytes an instance can be built with (the
      * result's max_memory_bytes; one byte less throws MemoryBudgetError).
      */
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            IndexType dt_max,
-                            IndexType dt_min                   = 0,
-                            SizeType dt_step                   = 1,
-                            bool use_box_smearing              = true,
-                            std::string_view mode              = "valid",
-                            Exec exec                          = {},
-                            SizeType nbeams                    = 1,
-                            bool fractional_delays             = true,
-                            std::span<const uint8_t> kill_mask = {});
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            const std::vector<IndexType>& dt_grid,
-                            bool use_box_smearing              = true,
-                            std::string_view mode              = "valid",
-                            Exec exec                          = {},
-                            SizeType nbeams                    = 1,
-                            bool fractional_delays             = true,
-                            std::span<const uint8_t> kill_mask = {});
-    [[nodiscard]] static FDMTMemoryEstimate
-    estimate_minimum_memory(float f_min,
-                            float f_max,
-                            SizeType nchans,
-                            SizeType nsamps,
-                            float tsamp,
-                            const std::vector<float>& dm_grid,
-                            bool use_box_smearing              = true,
-                            std::string_view mode              = "valid",
-                            Exec exec                          = {},
-                            SizeType nbeams                    = 1,
-                            bool fractional_delays             = true,
-                            std::span<const uint8_t> kill_mask = {});
     [[nodiscard]] static FDMTMemoryEstimate
     estimate_minimum_memory(const plans::FDMTPlan& plan,
                             bool use_box_smearing              = true,
@@ -478,20 +366,6 @@ public:
                SizeType nbits,
                DeviceSpan<float> d_dmt,
                Stream stream = {});
-
-    template <typename Alloc1 = std::allocator<float>,
-              typename Alloc2 = std::allocator<float>>
-    void execute(const std::vector<float, Alloc1>& waterfall,
-                 std::vector<float, Alloc2>& dmt) {
-        execute(std::span<const float>(waterfall), std::span<float>(dmt));
-    }
-
-    template <typename Alloc1 = std::allocator<float>,
-              typename Alloc2 = std::allocator<float>>
-    void reset(const std::vector<float, Alloc1>& waterfall,
-               std::vector<float, Alloc2>& dmt) {
-        reset(std::span<const float>(waterfall), std::span<float>(dmt));
-    }
 
     /// @brief Advances stepper forward by given number of levels (`stream`:
     /// GPU queue, default the one given to reset(); empty on the CPU)

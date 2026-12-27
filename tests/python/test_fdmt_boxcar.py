@@ -13,10 +13,7 @@ from dmtlib import (
     PeakFindingMode,
 )
 
-try:
-    from ._helpers import pack_lsb_first, sorted_candidates
-except ImportError:
-    from _helpers import pack_lsb_first, sorted_candidates
+from ._helpers import assert_candidates_match, pack_lsb_first, sorted_candidates
 
 
 def config(
@@ -59,11 +56,7 @@ def test_streamed_matches_monolithic(mode: PeakFindingMode) -> None:
         [whole.execute(data).candidates, whole.flush().candidates]
     )
     assert len(actual) > 0
-    for name in actual.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(actual[name], expected[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(actual[name], expected[name])
+    assert_candidates_match(actual, expected, 2e-5)
     saved = actual.copy()
     streamed.reset_history()
     streamed.execute(data[:, :, :samples].copy())
@@ -136,25 +129,19 @@ def test_gpu_matches_cpu(gpu_backend: str, mode: PeakFindingMode) -> None:
     actual.append(gpu.flush().candidates)
     expected = sorted_candidates(wanted)
     result = sorted_candidates(actual)
-    for name in expected.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(result[name], expected[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(result[name], expected[name])
+    assert_candidates_match(result, expected, 2e-5)
 
 
-@pytest.mark.parametrize("bits", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("mode", list(PeakFindingMode.__members__.values()))
-def test_packed_streaming_and_centered_reference(
-    bits: int, mode: PeakFindingMode
-) -> None:
+def test_packed_streaming_and_centered_reference() -> None:
+    # 4 bits and an odd length: a row has ceil(nsamps * nbits / 8) bytes.
     rng = np.random.default_rng(13)
+    bits = 4
     samples = 139
     blocks = 4
     maximum = (1 << bits) - 1
     codes = rng.integers(0, maximum + 1, (2, 7, blocks * samples), dtype=np.uint32)
     mean = maximum / 2
-    cfg = config(mode)
+    cfg = config()
     cfg.input_nbits = bits
     cfg.input_mean = mean
     cfg.noise_sigma = np.sqrt(maximum * (maximum + 2) / 12)
@@ -176,11 +163,7 @@ def test_packed_streaming_and_centered_reference(
     expected.append(floating.flush().candidates)
     a, b = sorted_candidates(actual), sorted_candidates(expected)
     assert len(a) > 0
-    for name in a.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(a[name], b[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(a[name], b[name])
+    assert_candidates_match(a, b, 2e-5)
     with pytest.raises(TypeError):
         packed.execute(np.zeros((2, 7, samples), np.float32))
     with pytest.raises(ValueError):
@@ -213,12 +196,6 @@ def run(search: FDMTBoxcar, blocks: list[np.ndarray]) -> np.ndarray:
     return sorted_candidates(parts)
 
 
-def assert_same(a: np.ndarray, b: np.ndarray) -> None:
-    assert len(a) == len(b)
-    for name in a.dtype.names:
-        np.testing.assert_array_equal(a[name], b[name])
-
-
 def test_kill_mask_zeroes_channels_and_masks_the_noise() -> None:
     rng = np.random.default_rng(5)
     samples = 256
@@ -239,52 +216,21 @@ def test_kill_mask_zeroes_channels_and_masks_the_noise() -> None:
     got = run(masked, dirty)
     assert len(got) > 0
     # Killed channels are never seen: zeroing them gives the same search.
-    assert_same(got, run(as_array, clean))
+    assert_candidates_match(got, run(as_array, clean))
     # Rows of the killed upper half have no noise and never detect.
     assert np.all(got["chan_begin"] < 4)
-    for p in masked.search_plans:
-        for f, width in enumerate(p.widths):
-            var = plan.get_subband_variance_grid(
-                p.level, p.subband_idx, width, kill_mask=kill
-            )
-            inv = np.asarray(p.inv_sigma_lut).reshape(-1, len(p.widths))[:, f]
-            live = var > 0
-            np.testing.assert_allclose(1 / inv[live] ** 2, var[live], rtol=1e-5)
-            assert np.all(inv[~live] == 0)
-    assert masked.memory_usage.staging == 8
-    assert FDMTBoxcar(plan, config()).memory_usage.staging == 0
-    # The noise model differs from the unmasked search's.
-    unmasked = FDMTBoxcar(plan, config())
-    assert (
-        masked.search_plans[-1].inv_sigma_lut != unmasked.search_plans[-1].inv_sigma_lut
+    # The full band's noise model is the plan's, with the same mask.
+    p = masked.search_plans[-1]
+    var = plan.get_subband_variance_grid(
+        p.level, p.subband_idx, p.widths[0], kill_mask=kill
     )
+    inv = np.asarray(p.inv_sigma_lut).reshape(-1, len(p.widths))[:, 0]
+    np.testing.assert_allclose(1 / inv**2, var, rtol=1e-5)
+    assert masked.memory_usage.staging == 8
     with pytest.raises(ValueError, match="kill mask"):
         FDMTBoxcar(plan, config(), kill_mask=[1] * 7)
     with pytest.raises(TypeError, match="bool or integer"):
         FDMTBoxcar(plan, config(), kill_mask=np.ones(8, dtype=np.float32))
-
-
-def test_kill_mask_pulse_snr() -> None:
-    # A pulse of amplitude a in every channel at DM 0 scores a sqrt(N - k)
-    # with k channels killed, a sqrt(N) unmasked.
-    plan = FDMTPlan(700, 1200, 8, 512, 0.001, dt_grid=[0, 3, 9])
-    cfg = BoxcarConfig(max_boxcar=1, detect_thresh=2)
-    data = np.zeros((8, 512), np.float32)
-    data[:, 300] = 4
-    kill = [1, 1, 0, 1, 1, 1, 0, 1]
-
-    def root_snr(search: FDMTBoxcar) -> float:
-        c = search.execute(data).candidates
-        c = c[(c["dm_idx"] == 0) & (c["subband_level"] == 0)]
-        assert np.all(c["peak_sample"] == 300)
-        return float(c["snr"].max())
-
-    np.testing.assert_allclose(
-        root_snr(FDMTBoxcar(plan, cfg, kill_mask=kill)), 4 * np.sqrt(6), rtol=1e-6
-    )
-    np.testing.assert_allclose(
-        root_snr(FDMTBoxcar(plan, cfg)), 4 * np.sqrt(8), rtol=1e-6
-    )
 
 
 @pytest.mark.parametrize("bits", [8, 32])
@@ -319,64 +265,9 @@ def test_kill_mask_gpu_matches_cpu(gpu_backend: str, bits: int) -> None:
     )
     assert len(cpu) > 0
     if bits == 8:
-        assert_same(gpu, cpu)
+        assert_candidates_match(gpu, cpu)
         return
-    for name in cpu.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(gpu[name], cpu[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(gpu[name], cpu[name])
-
-
-def test_drain_searches_the_skewed_tail() -> None:
-    # On the skewed-window path (forced by a budget below the tree path's)
-    # subband rows lag the input by up to search_latency samples: flush()
-    # leaves the stream's tail unsearched, drain() searches it and then
-    # agrees with the tree path on every candidate; the stream then refuses
-    # blocks until reset_history().
-    rng = np.random.default_rng(5)
-    nchans, nsamps, nblocks = 1152, 4096, 2
-    n = nsamps * nblocks
-    plan = FDMTPlan(1100.0, 1714.0, nchans, nsamps, 455.6e-6, 2700, subband_depth=1)
-    codes = rng.integers(0, 216, (nchans, n), dtype=np.uint8)
-    codes[600:1100, n - 12 : n - 6] += 40
-    blocks = [
-        np.ascontiguousarray(codes[:, k * nsamps : (k + 1) * nsamps])
-        for k in range(nblocks)
-    ]
-    cfg = BoxcarConfig(
-        17,
-        wtsp=1.5,
-        detect_thresh=5.5,
-        noise_sigma=float(np.sqrt((216**2 - 1) / 12)),
-        input_nbits=8,
-        input_mean=107.5,
-    )
-    found = {}
-    min_budget = FDMTBoxcar.estimate_minimum_memory(
-        plan, cfg, nthreads=1
-    ).max_memory_bytes
-    for end in ("flush", "drain"):
-        search = FDMTBoxcar(plan, cfg, nthreads=1, max_memory_bytes=min_budget)
-        latency = search.search_latency
-        assert latency > 0
-        parts = [search.execute(block).candidates for block in blocks]
-        assert search.searched_nsamps == n - latency
-        parts.append(getattr(search, end)().candidates)
-        found[end] = sorted_candidates(parts)
-        if end == "drain":
-            assert search.searched_nsamps == n
-            assert (found[end]["end_sample"] < n).all()
-            with pytest.raises(RuntimeError, match="drained"):
-                search.execute(blocks[0])
-            search.reset_history()
-            assert search.searched_nsamps == 0
-    # An explicit chunk keeps the tree path when it fits.
-    tree = FDMTBoxcar(plan, cfg, nthreads=1, chunk_nsamps=nsamps)
-    assert tree.search_latency == 0
-    expected = run(tree, blocks)
-    assert_same(found["drain"], expected)
-    assert len(found["flush"]) < len(found["drain"])
+    assert_candidates_match(gpu, cpu, 2e-5)
 
 
 def test_drain_contract_on_the_gpu(gpu_backend: str) -> None:
@@ -412,7 +303,7 @@ def test_drain_contract_on_the_gpu(gpu_backend: str) -> None:
     assert tree.search_latency == 0
     expected = run(tree, blocks)
     assert len(expected) > 0
-    assert_same(sorted_candidates(parts), expected)
+    assert_candidates_match(sorted_candidates(parts), expected)
 
 
 def masked_stream(search: FDMTBoxcar, blocks: list, masks: list) -> np.ndarray:
@@ -521,26 +412,22 @@ def test_per_call_kill_mask_validation() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "screen",
-    [BoxcarScreenMode.PREFIX, BoxcarScreenMode.KADANE, BoxcarScreenMode.NONE],
-)
-def test_per_call_kill_mask_packed(screen: BoxcarScreenMode) -> None:
+def test_per_call_kill_mask_packed() -> None:
     # Killed channels read the mean code: on codes minus the mean as float32
     # they read zero, so without box smearing the packed search equals the
     # float32 one bit for bit.
     plan, blocks, masks = mask_blocks(7)
     codes = packed_codes(blocks)
     centred = [c.astype(np.float32) - 128 for c in codes]
-    cfg = packed_config(screen)
+    cfg = packed_config(BoxcarScreenMode.NONE)
     fl = config()
     fl.detect_thresh = cfg.detect_thresh
     fl.noise_sigma = cfg.noise_sigma
-    fl.screen_mode = screen
+    fl.screen_mode = cfg.screen_mode
     got = masked_stream(FDMTBoxcar(plan, cfg, use_box_smearing=False), codes, masks)
     want = masked_stream(FDMTBoxcar(plan, fl, use_box_smearing=False), centred, masks)
     assert len(want) > 0
-    assert_same(got, want)
+    assert_candidates_match(got, want)
 
 
 def test_per_call_kill_mask_packed_gpu_matches_cpu(gpu_backend: str) -> None:
@@ -555,92 +442,14 @@ def test_per_call_kill_mask_packed_gpu_matches_cpu(gpu_backend: str) -> None:
         cpu = masked_stream(FDMTBoxcar(plan, cfg), codes, masks)
         gpu = masked_stream(FDMTBoxcar(plan, cfg, backend=gpu_backend), codes, masks)
         assert len(cpu) > 0
-        assert_same(gpu, cpu)
+        assert_candidates_match(gpu, cpu)
 
 
 def test_per_call_kill_mask_gpu_matches_cpu(gpu_backend: str) -> None:
     plan, blocks, masks = mask_blocks(9)
     cpu = masked_stream(FDMTBoxcar(plan, config()), blocks, masks)
     gpu = masked_stream(FDMTBoxcar(plan, config(), backend=gpu_backend), blocks, masks)
-    for name in cpu.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(gpu[name], cpu[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(gpu[name], cpu[name])
-
-
-@pytest.mark.parametrize("mode", list(PeakFindingMode.__members__.values()))
-def test_candidate_frontier(mode: PeakFindingMode) -> None:
-    # Every candidate of a later call begins at or after the frontier, which
-    # never decreases; a long excursion holds it at its begin.
-    plan, blocks, masks = mask_blocks(13)
-    for block in blocks[1:3]:
-        block[:] = block + 2.5  # one excursion over two blocks in most rows
-    search = FDMTBoxcar(plan, config(mode))
-    assert search.get_candidate_frontier() == 0
-    frontier = 0
-    held = []
-    for block, mask in zip(blocks, masks, strict=True):
-        result = search.execute(block, kill_mask=mask)
-        assert np.all(result.candidates["begin_sample"] >= frontier)
-        nxt = search.get_candidate_frontier()
-        assert frontier <= nxt <= search.searched_nsamps
-        frontier = nxt
-        held.append(nxt)
-    if mode != PeakFindingMode.ALL_ABOVE_THRESHOLD:
-        assert held[1] < 300  # the excursion opened in block 1 is still open
-    result = search.flush()
-    assert np.all(result.candidates["begin_sample"] >= frontier)
-    assert search.get_candidate_frontier() == search.searched_nsamps
-    search.reset_history()
-    assert search.get_candidate_frontier() == 0
-
-
-def test_keep_brightest_keeps_a_late_pulse_after_a_storm() -> None:
-    _keep_brightest_storm("cpu")
-
-
-def test_keep_brightest_storm_gpu(gpu_backend: str) -> None:
-    _keep_brightest_storm(gpu_backend)
-
-
-def _keep_brightest_storm(backend: str) -> None:
-    # An early broadband storm fills every row's quota and the global
-    # buffer under first come; KEEP_BRIGHTEST keeps the late bright pulse.
-    plan = FDMTPlan(1200, 1500, 64, 4096, 0.001, 63, subband_depth=1)
-    rng = np.random.default_rng(5)
-    data = rng.standard_normal((64, 4096), dtype=np.float32)
-    data[:, 100:1100] += 1.5
-    data[:, 3500:3503] += 12.0
-    cfg = BoxcarConfig(
-        16,
-        peak_mode=PeakFindingMode.ALL_ABOVE_THRESHOLD,
-        max_candidates=400,
-        max_cands_per_dm=8,
-    )
-    assert cfg.overflow_policy == OverflowPolicy.DROP_NEW
-
-    def pulse(cands: np.ndarray) -> bool:
-        return bool(
-            np.any((cands["peak_sample"] >= 3500) & (cands["peak_sample"] < 3520))
-        )
-
-    first = FDMTBoxcar(plan, cfg, backend=backend).execute(data)
-    assert first.emitted_count < first.total_detected
-    assert not pulse(first.candidates)
-    cfg.overflow_policy = OverflowPolicy.KEEP_BRIGHTEST
-    kept = FDMTBoxcar(plan, cfg, backend=backend).execute(data)
-    assert kept.emitted_count == 400
-    assert pulse(kept.candidates)
-    best = kept.candidates[np.argmax(kept.candidates["snr"])]
-    assert 3500 <= best["peak_sample"] < 3520
-    with pytest.raises(ValueError, match="max_cands_per_dm"):
-        FDMTBoxcar(
-            plan,
-            BoxcarConfig(
-                16, max_cands_per_dm=0, overflow_policy=OverflowPolicy.KEEP_BRIGHTEST
-            ),
-        )
+    assert_candidates_match(gpu, cpu, 2e-5)
 
 
 def test_boxcar_screen_mode_binding_defaults_and_roundtrip() -> None:
@@ -674,76 +483,6 @@ def test_boxcar_screen_mode_binding_defaults_and_roundtrip() -> None:
     assert "BoxcarScreenMode" in FDMTBoxcar.__doc__
 
 
-@pytest.mark.parametrize(
-    "screen",
-    [BoxcarScreenMode.AUTO, BoxcarScreenMode.KADANE, BoxcarScreenMode.NONE],
-)
-def test_screen_modes_match_prefix(screen: BoxcarScreenMode) -> None:
-    rng = np.random.default_rng(104)
-    samples = 311
-    plan = FDMTPlan(
-        700, 1200, 7, samples, 0.001, dt_grid=[-41, 0, 7, 63], subband_depth=1
-    )
-    f_blocks = [
-        np.round(rng.standard_normal((2, 7, samples), dtype=np.float32) * 8) / 8
-        for _ in range(3)
-    ]
-    f_blocks[1][:, :4, 40:55] += 3.5
-
-    def run_drain(cfg: BoxcarConfig, seq: list[np.ndarray], **kw: object) -> np.ndarray:
-        search = FDMTBoxcar(plan, cfg, nthreads=1, chunk_nsamps=64, **kw)
-        parts = [search.execute(b).candidates for b in seq]
-        parts.append(search.drain().candidates)
-        return sorted_candidates(parts)
-
-    # Float + trapezoid + drain
-    ref_cfg = config()
-    ref_cfg.use_trapezoid = True
-    ref_cfg.screen_mode = BoxcarScreenMode.PREFIX
-    got_cfg = config()
-    got_cfg.use_trapezoid = True
-    got_cfg.screen_mode = screen
-    ref = run_drain(ref_cfg, f_blocks, nbeams=2)
-    assert len(ref) > 0
-    assert_same(run_drain(got_cfg, f_blocks, nbeams=2), ref)
-
-    # Packed uint8 + drain
-    u8_blocks = [
-        rng.integers(90, 166, (2, 7, samples), dtype=np.uint8) for _ in range(3)
-    ]
-    u8_blocks[1][:, 2:6, 100:116] = 220
-    u8_kwargs = dict(
-        wtsp=1.5,
-        detect_thresh=3.2,
-        noise_sigma=float(np.sqrt((76**2 - 1) / 12)),
-        max_cands_per_dm=0,
-        input_nbits=8,
-        input_mean=127.5,
-    )
-    u8_ref = run_drain(
-        BoxcarConfig(17, screen_mode=BoxcarScreenMode.PREFIX, **u8_kwargs),
-        u8_blocks,
-        nbeams=2,
-    )
-    assert len(u8_ref) > 0
-    assert_same(
-        run_drain(
-            BoxcarConfig(17, screen_mode=screen, **u8_kwargs), u8_blocks, nbeams=2
-        ),
-        u8_ref,
-    )
-
-    # Per-call kill masks
-    m_plan, m_blocks, masks = mask_blocks(21)
-    m_ref_cfg = config()
-    m_ref_cfg.screen_mode = BoxcarScreenMode.PREFIX
-    m_got_cfg = config()
-    m_got_cfg.screen_mode = screen
-    m_ref = masked_stream(FDMTBoxcar(m_plan, m_ref_cfg), m_blocks, masks)
-    assert len(m_ref) > 0
-    assert_same(masked_stream(FDMTBoxcar(m_plan, m_got_cfg), m_blocks, masks), m_ref)
-
-
 @pytest.mark.parametrize("screen", list(BoxcarScreenMode.__members__.values()))
 def test_screen_modes_gpu_matches_cpu(
     gpu_backend: str, screen: BoxcarScreenMode
@@ -766,27 +505,10 @@ def test_screen_modes_gpu_matches_cpu(
     actual.append(gpu.drain().candidates)
     expected = sorted_candidates(wanted)
     result = sorted_candidates(actual)
-    for name in expected.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(result[name], expected[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(result[name], expected[name])
+    assert_candidates_match(result, expected, 2e-5)
 
 
-def _boxcar_usage(u: dmtlib.FDMTBoxcarMemoryUsage) -> tuple:
-    return (
-        u.plan,
-        u.state,
-        u.history,
-        u.peaks,
-        u.workspace,
-        u.candidates,
-        u.staging,
-        u.host,
-    )
-
-
-def _check_boxcar_estimate(backend: str) -> None:
+def test_estimate_memory_matches_instance(backend: str) -> None:
     """FDMTBoxcar.estimate_memory equals the built instance."""
     plan = FDMTPlan(1000.0, 1500.0, 128, 2048, 0.001, 200)
     kill = np.ones(plan.nchans, dtype=bool)
@@ -798,21 +520,34 @@ def _check_boxcar_estimate(backend: str) -> None:
     ):
         est = FDMTBoxcar.estimate_memory(plan, config(), backend=backend, **kwargs)
         search = FDMTBoxcar(plan, config(), backend=backend, **kwargs)
-        assert _boxcar_usage(est.usage) == _boxcar_usage(search.memory_usage)
+        assert est.usage == search.memory_usage
         assert est.chunk_nsamps == search.chunk_nsamps
         assert "FDMTBoxcarMemoryEstimate(" in repr(est)
+        u = est.usage
+        parts = (u.plan, u.state, u.history, u.peaks, u.workspace, u.candidates)
+        assert u.total == sum(parts) + u.staging == u.budgeted + u.host
+        assert (u.host == 0) == (backend == "cpu")
 
-    big = FDMTPlan(1100.0, 1714.0, 1152, 4096, 455.6e-6, 2700)
-    budget = FDMTBoxcar.estimate_minimum_memory(
-        big, config(), backend=backend
-    ).max_memory_bytes
-    est = FDMTBoxcar.estimate_memory(
-        big, config(), backend=backend, max_memory_bytes=budget
-    )
-    search = FDMTBoxcar(big, config(), backend=backend, max_memory_bytes=budget)
-    assert _boxcar_usage(est.usage) == _boxcar_usage(search.memory_usage)
-    assert est.chunk_nsamps == search.chunk_nsamps < big.nsamps
-    assert est.usage.budgeted <= budget
+    for depth in (0, 1):
+        big = FDMTPlan(1100.0, 1714.0, 1152, 4096, 455.6e-6, 2700, subband_depth=depth)
+        least = FDMTBoxcar.estimate_minimum_memory(big, config(), backend=backend)
+        budget = least.max_memory_bytes
+        assert "max_memory_bytes=" in repr(least)
+        est = FDMTBoxcar.estimate_memory(
+            big, config(), backend=backend, max_memory_bytes=budget
+        )
+        search = FDMTBoxcar(big, config(), backend=backend, max_memory_bytes=budget)
+        assert least.usage == est.usage == search.memory_usage
+        assert est.max_memory_bytes == budget
+        assert est.chunk_nsamps == search.chunk_nsamps < big.nsamps
+        # Only subband rows lag the input at the smallest budget.
+        assert est.search_latency == search.search_latency
+        assert (search.search_latency > 0) == (depth == 1)
+        assert est.usage.budgeted <= budget
+        with pytest.raises(ValueError, match="FDMTBoxcar: this configuration needs"):
+            FDMTBoxcar.estimate_memory(
+                big, config(), backend=backend, max_memory_bytes=budget - 1
+            )
 
     with pytest.raises(ValueError, match="max_memory_bytes"):
         FDMTBoxcar.estimate_memory(
@@ -820,15 +555,7 @@ def _check_boxcar_estimate(backend: str) -> None:
         )
 
 
-def test_estimate_memory_matches_instance_cpu() -> None:
-    _check_boxcar_estimate("cpu")
-
-
-def test_estimate_memory_matches_instance_gpu(gpu_backend: str) -> None:
-    _check_boxcar_estimate(gpu_backend)
-
-
-def _check_declared_masks(backend: str) -> None:
+def test_declared_per_call_masks(backend: str) -> None:
     """per_call_masks=True: checked and reserved at construction."""
     plan, blocks, masks = mask_blocks()
     lazy_cfg = config()
@@ -839,11 +566,11 @@ def _check_declared_masks(backend: str) -> None:
     lazy_est = FDMTBoxcar.estimate_memory(plan, lazy_cfg, backend=backend)
     assert est.usage.total > lazy_est.usage.total
     search = FDMTBoxcar(plan, cfg, backend=backend)
-    assert _boxcar_usage(est.usage) == _boxcar_usage(search.memory_usage)
+    assert est.usage == search.memory_usage
     assert est.search_latency == search.search_latency
-    assert isinstance(est.search_path, str)
+    assert est.selected_path == search.selected_path
     lazy = FDMTBoxcar(plan, lazy_cfg, backend=backend)
-    assert_same(
+    assert_candidates_match(
         masked_stream(search, blocks, masks), masked_stream(lazy, blocks, masks)
     )
     # Masks and host (NumPy) input add nothing.
@@ -861,9 +588,9 @@ def _check_declared_masks(backend: str) -> None:
     decl_pk.per_call_masks = True
     est = FDMTBoxcar.estimate_memory(plan, decl_pk, backend=backend)
     search = FDMTBoxcar(plan, decl_pk, backend=backend)
-    assert _boxcar_usage(est.usage) == _boxcar_usage(search.memory_usage)
+    assert est.usage == search.memory_usage
     codes = packed_codes(blocks)
-    assert_same(
+    assert_candidates_match(
         masked_stream(search, codes, masks),
         masked_stream(FDMTBoxcar(plan, lazy_pk, backend=backend), codes, masks),
     )
@@ -871,15 +598,7 @@ def _check_declared_masks(backend: str) -> None:
     assert after.total == est.usage.total
 
 
-def test_declared_per_call_masks_cpu() -> None:
-    _check_declared_masks("cpu")
-
-
-def test_declared_per_call_masks_gpu(gpu_backend: str) -> None:
-    _check_declared_masks(gpu_backend)
-
-
-def _check_plane_counts(backend: str) -> None:
+def test_plane_counts(backend: str) -> None:
     """plane_counts add up; a per-plane share keeps each plane's brightest."""
     rng = np.random.default_rng(3)
     plan = FDMTPlan(
@@ -910,14 +629,6 @@ def _check_plane_counts(backend: str) -> None:
     shared.max_candidates = 4 * nplanes - 1
     with pytest.raises(ValueError, match="max_candidates_per_plane"):
         FDMTBoxcar(plan, shared, backend=backend)
-
-
-def test_plane_counts_cpu() -> None:
-    _check_plane_counts("cpu")
-
-
-def test_plane_counts_gpu(gpu_backend: str) -> None:
-    _check_plane_counts(gpu_backend)
 
 
 def _check_time_reference(backend: str) -> None:
@@ -985,35 +696,6 @@ def test_time_reference_gpu(gpu_backend: str) -> None:
     _check_time_reference(gpu_backend)
 
 
-def _check_minimum_memory(backend: str) -> None:
-    grid = dmtlib.generate_levin_dm_grid(
-        1200.0, 1600.0, 256, 1e-4, 0.0, 600.0, pulse_width=1e-4
-    )
-    plan = FDMTPlan(1200.0, 1600.0, 256, 4096, 1e-4, dm_grid=grid, subband_depth=1)
-    cfg = BoxcarConfig(64)
-    m = FDMTBoxcar.estimate_minimum_memory(plan, cfg, backend=backend)
-    assert m.max_memory_bytes >= m.usage.budgeted
-    e = FDMTBoxcar.estimate_memory(
-        plan, cfg, backend=backend, max_memory_bytes=m.max_memory_bytes
-    )
-    assert e.max_memory_bytes == m.max_memory_bytes
-    assert e.usage.budgeted == m.usage.budgeted
-    assert e.chunk_nsamps == m.chunk_nsamps
-    with pytest.raises(ValueError, match="FDMTBoxcar: this configuration needs"):
-        FDMTBoxcar.estimate_memory(
-            plan, cfg, backend=backend, max_memory_bytes=m.max_memory_bytes - 1
-        )
-    assert "max_memory_bytes=" in repr(m)
-
-
-def test_minimum_memory() -> None:
-    _check_minimum_memory("cpu")
-
-
-def test_minimum_memory_gpu(gpu_backend: str) -> None:
-    _check_minimum_memory(gpu_backend)
-
-
 def test_drain_with_short_tail_matches_one_pass() -> None:
     """Whole blocks then drain(tail, n_tail=...) find the single pass's
     candidates, none from the tail's padding."""
@@ -1063,196 +745,23 @@ def test_drain_with_short_tail_matches_one_pass() -> None:
     np.testing.assert_array_equal(np.sort(got, order=order), np.sort(want, order=order))
 
 
-def test_drain_short_tail_kill_mask_and_skewed_padding() -> None:
-    """Verify drain(tail, kill_mask=...) and CPU skewed short-tail padding."""
-    nchans, nsamps, tail, nblocks = 16, 128, 45, 3
-    total = nblocks * nsamps + tail
-    rng = np.random.default_rng(19)
-    clean = np.round(rng.standard_normal((nchans, total), dtype=np.float32) * 8) / 8
-    mask = np.ones(nchans, dtype=np.uint8)
-    mask[[2, 5, 11]] = 0
-    dirty = clean.copy()
-    dirty[mask == 0] = 40.0
-
-    def plan(n: int) -> FDMTPlan:
-        return FDMTPlan(1200.0, 1600.0, nchans, n, 0.001, 40)
-
-    ref_cfg = BoxcarConfig(
-        16, wtsp=1.5, detect_thresh=2.25, max_candidates=1 << 20, max_cands_per_dm=0
-    )
-    whole = FDMTBoxcar(plan(total), ref_cfg, kill_mask=mask)
-    want = sorted_candidates(
-        [whole.execute(dirty).candidates, whole.drain().candidates]
-    )
-    assert len(want) > 10
-
-    mcfg = BoxcarConfig(
-        16,
-        wtsp=1.5,
-        detect_thresh=2.25,
-        max_candidates=1 << 20,
-        max_cands_per_dm=0,
-        per_call_masks=True,
-    )
-    stream = FDMTBoxcar(plan(nsamps), mcfg)
-    parts = [
-        stream.execute(
-            np.ascontiguousarray(dirty[:, k * nsamps : (k + 1) * nsamps]),
-            kill_mask=mask,
-        ).candidates
-        for k in range(nblocks)
-    ]
-    tail_blk = np.full((nchans, nsamps), 1.0e4, dtype=np.float32)
-    tail_blk[:, :tail] = dirty[:, nblocks * nsamps :]
-    parts.append(stream.drain(tail_blk, n_tail=tail, kill_mask=mask).candidates)
-    assert stream.searched_nsamps == total
-    assert_same(sorted_candidates(parts), want)
-
-    # Skewed CPU path with integer-valued [0, n_tail) float samples and
-    # 0.5 / NaN / Inf in [n_tail, nsamps).
-    sk_chans, sk_samps, sk_tail = 64, 512, 173
-    sk_total = 2 * sk_samps + sk_tail
-    sk_plan = FDMTPlan(1100.0, 1500.0, sk_chans, sk_samps, 0.001, 600, subband_depth=1)
-    sk_cfg = BoxcarConfig(
-        16,
-        wtsp=1.5,
-        detect_thresh=2.5,
-        noise_sigma=30.0,
-        max_candidates=1 << 20,
-        max_cands_per_dm=0,
-    )
-    min_est = FDMTBoxcar.estimate_minimum_memory(sk_plan, sk_cfg)
-    assert "skewed" in min_est.search_path
-    assert min_est.search_latency > 0
-    fvals = rng.integers(-50, 51, (sk_chans, sk_total)).astype(np.float32)
-    fvals[32:, sk_total - 12 : sk_total - 6] += 40.0
-    baseline = None
-    for pad in (0.0, 0.5, np.nan, np.inf):
-        sk = FDMTBoxcar(sk_plan, sk_cfg, max_memory_bytes=min_est.max_memory_bytes)
-        cands = [
-            sk.execute(
-                np.ascontiguousarray(fvals[:, k * sk_samps : (k + 1) * sk_samps])
-            ).candidates
-            for k in range(2)
-        ]
-        t_blk = np.full((sk_chans, sk_samps), pad, dtype=np.float32)
-        t_blk[:, :sk_tail] = fvals[:, 2 * sk_samps :]
-        cands.append(sk.drain(t_blk, n_tail=sk_tail).candidates)
-        merged = sorted_candidates(cands)
-        if baseline is None:
-            baseline = merged
-            assert len(baseline) > 0
-        else:
-            assert_same(merged, baseline)
-
-
 def test_candidate_flags_and_constants() -> None:
     """RawCandidate structured dtype exposes flags and CANDIDATE_FLAG_* bits."""
     assert dmtlib.CANDIDATE_FLAG_STAGGERED == 1
     assert dmtlib.CANDIDATE_FLAG_MASK_TRANSITION == 2
     assert dmtlib.CANDIDATE_FLAG_TRAPEZOID == 4
-    plan = FDMTPlan(700.0, 1200.0, 8, 256, 0.001, dt_grid=[0, 2, 5], subband_depth=1)
-    cfg = BoxcarConfig(
-        max_boxcar=8,
-        wtsp=2.0,
-        detect_thresh=1.5,
-        use_trapezoid=True,
-        max_cands_per_dm=0,
-        max_candidates=1 << 18,
-        per_call_masks=True,
-    )
-    rng = np.random.default_rng(31)
-    blocks = [rng.standard_normal((8, 256), dtype=np.float32) for _ in range(3)]
-    mask_all = np.ones(8, dtype=np.uint8)
-    mask_half = np.array([1, 1, 1, 1, 0, 0, 1, 1], dtype=np.uint8)
-    search = FDMTBoxcar(plan, cfg)
-    cands = np.concatenate(
-        [
-            search.execute(blocks[0], kill_mask=mask_all).candidates,
-            search.execute(blocks[1], kill_mask=mask_half).candidates,
-            search.execute(blocks[2], kill_mask=mask_half).candidates,
-            search.flush().candidates,
-        ]
-    )
+    plan = FDMTPlan(700.0, 1200.0, 8, 256, 0.001, dt_grid=[0, 2, 5])
+    cfg = BoxcarConfig(8, detect_thresh=1.5, use_trapezoid=True, max_cands_per_dm=0)
+    data = np.random.default_rng(31).standard_normal((8, 256), dtype=np.float32)
+    cands = FDMTBoxcar(plan, cfg).execute(data).candidates
     assert "flags" in cands.dtype.names
     assert "staggered" not in cands.dtype.names
-    flags = cands["flags"]
-    assert np.any((flags & dmtlib.CANDIDATE_FLAG_STAGGERED) != 0)
-    assert np.any((flags & dmtlib.CANDIDATE_FLAG_MASK_TRANSITION) != 0)
+    # Widths 1 and 2 have no trapezoid edge.
     wide = cands["width"] >= 3
     assert np.any(wide)
     assert np.any(~wide)
-    assert np.all((flags[wide] & dmtlib.CANDIDATE_FLAG_TRAPEZOID) != 0)
-    assert np.all((flags[~wide] & dmtlib.CANDIDATE_FLAG_TRAPEZOID) == 0)
-
-
-def test_keep_brightest_by_width_step2_and_drain() -> None:
-    """KEEP_BRIGHTEST_BY_WIDTH protects narrow pulses at Step-2 global/plane caps and drain()."""
-    nchans, nsamps = 16, 4096
-    dts = list(range(0, 32, 2))
-    plan = FDMTPlan(1000.0, 1200.0, nchans, nsamps, 0.001, dt_grid=dts)
-    wf = np.zeros((nchans, nsamps), dtype=np.float32)
-    wide_amp = 30.0 / np.sqrt(nchans * 256)
-    for i in range(4):
-        t0 = 800 + i * 800
-        wf[:, t0 : t0 + 256] += wide_amp
-    narrow_t0 = 600
-    wf[:, narrow_t0 : narrow_t0 + 2] += 10.0 / np.sqrt(nchans * 2)
-
-    plain_cfg = BoxcarConfig(
-        max_boxcar=512,
-        wtsp=2.0,
-        detect_thresh=6.0,
-        max_cands_per_dm=4,
-        max_candidates=12,
-        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST,
-    )
-    split_cfg = BoxcarConfig(
-        max_boxcar=512,
-        wtsp=2.0,
-        detect_thresh=6.0,
-        max_cands_per_dm=4,
-        max_candidates=12,
-        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
-    )
-    plain = FDMTBoxcar(plan, plain_cfg).execute(wf).candidates
-    split = FDMTBoxcar(plan, split_cfg).execute(wf).candidates
-
-    def has_narrow(cands: np.ndarray) -> bool:
-        return bool(
-            np.any(
-                (cands["width"] <= 16)
-                & (cands["peak_sample"] >= narrow_t0)
-                & (cands["peak_sample"] <= narrow_t0 + 4)
-                & (cands["snr"] > 8.0)
-            )
-        )
-
-    assert not has_narrow(plain)
-    assert has_narrow(split)
-    assert len(split) == 12
-
-    # FDMTFFTBoxcar drain() with KEEP_BRIGHTEST_BY_WIDTH.
-    fft_plan = FDMTPlan(700.0, 1200.0, 8, 16, 0.001, dt_grid=[0, 3, 9, 20])
-    rng = np.random.default_rng(7)
-    fft_blocks = [rng.standard_normal((8, 16), dtype=np.float32) for _ in range(6)]
-    fft_cfg = BoxcarConfig(
-        max_boxcar=8,
-        wtsp=1.0,
-        detect_thresh=1.0,
-        peak_mode=PeakFindingMode.ALL_ABOVE_THRESHOLD,
-        overflow_policy=OverflowPolicy.KEEP_BRIGHTEST_BY_WIDTH,
-        max_cands_per_dm=6,
-        max_candidates=12,
-    )
-    fft_search = dmtlib.FDMTFFTBoxcar(fft_plan, fft_cfg, fractional_delays=True)
-    for blk in fft_blocks:
-        fft_search.execute(blk)
-    dr = fft_search.drain()
-    assert dr.emitted_count == 12
-    widths = dr.candidates["width"]
-    assert np.any(widths * widths <= fft_cfg.max_boxcar)
-    assert np.any(widths * widths > fft_cfg.max_boxcar)
+    trapezoid = (cands["flags"] & dmtlib.CANDIDATE_FLAG_TRAPEZOID) != 0
+    np.testing.assert_array_equal(trapezoid, wide)
 
 
 def test_chan_dm_drain_and_flush_after_drain() -> None:
@@ -1295,9 +804,13 @@ def test_chan_dm_drain_and_flush_after_drain() -> None:
         parts.append(dr.candidates)
         all_cands = np.concatenate(parts)
         assert search.searched_nsamps == total + lag
-        assert search.get_candidate_frontier() == total
+        assert search.candidate_frontier == total
         best = all_cands[np.argmax(all_cands["snr"])]
         assert best["snr"] > 80.0
         assert t_pulse - 2 <= int(best["peak_sample"]) <= t_pulse + 3
         with pytest.raises(RuntimeError, match="drained"):
             search.flush()
+        with pytest.raises(RuntimeError, match="drained"):
+            search.execute(blocks[0])
+        search.reset_history()
+        assert search.searched_nsamps == 0

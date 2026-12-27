@@ -30,15 +30,3 @@ Everything else comes from `--exports`: high-res PNGs, mono variants,
 rounded-tile icons (GitHub avatar, conda-forge), `favicon.ico`,
 `apple-touch-icon.png`, and `social-preview.png` (1280×640, for GitHub
 Settings → Social preview).
-
-## Parameters
-
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `REACH` | 32 | Sideways swing of each sweep (mark is 100 units tall) |
-| `STROKE` | 13.5 | Stroke width |
-| `NU_LO` | 0.25 | Lowest/highest frequency ratio; sets how sharply the sweep kicks |
-| `ACCENT` / `ACCENT_D` | `#2456E8` / `#7196FF` | Sweep colour on light / dark |
-| `INK` / `INK_D` | `#12151B` / `#EDF0F4` | Centre stroke and text on light / dark |
-
-Reach above ~38 closes the tip-to-centre gap below 1.5 px at 16 px favicon size.

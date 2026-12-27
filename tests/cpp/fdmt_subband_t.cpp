@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <random>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -145,74 +144,23 @@ TEST_CASE("FDMT subband depth leaves the root transform unchanged",
 
 TEST_CASE("FDMT stepper computes every tree and staggered subband exactly",
           "[fdmt][subband][cpu]") {
-    for (const SizeType nchans : {SizeType{7}, SizeType{24}, SizeType{37}}) {
-        const SizeType nsamps = 200;
-        const FDMTPlan probe(800.0F, 1400.0F, nchans, nsamps, 0.001F, 60, -20);
+    // Two streamed blocks. Valid-mode history carries every node, staggered
+    // ones included: both blocks' views equal the traced sums over the
+    // continuous stream.
+    struct Case {
+        SizeType nchans;
+        SizeType nsamps;
+        IndexType dt_max;
+        IndexType dt_min;
+    };
+    for (const auto& [nchans, nsamps, dt_max, dt_min] :
+         {Case{7, 200, 60, -20}, Case{24, 200, 60, -20}, Case{37, 200, 60, -20},
+          Case{12, 160, 50, -15}, Case{37, 160, 50, -15}}) {
+        const FDMTPlan probe(800.0F, 1400.0F, nchans, nsamps, 0.001F, dt_max,
+                             dt_min);
         const SizeType depth = probe.get_niters() - 1;
-        const FDMTPlan plan(800.0F, 1400.0F, nchans, nsamps, 0.001F, 60, -20, 1,
-                            "valid", depth);
-        const auto& pc = plan.get_container();
-        const auto input =
-            dmt::test_random::uniform_int<float>(nchans * nsamps, 11, 0, 15);
-        DYNAMIC_SECTION("nchans=" << nchans << " depth=" << depth) {
-            FDMT fdmt(plan, false, Exec::cpu(), 1, 0, false, nsamps);
-            std::vector<float> output(plan.get_dmt_size());
-            fdmt.reset(input, output);
-            for (SizeType l = 0;; ++l) {
-                REQUIRE(fdmt.current_level() == l);
-                REQUIRE(fdmt.num_subbands() == pc.grids[l].size());
-                for (SizeType s = 0; s < fdmt.num_subbands(); ++s) {
-                    const auto view = fdmt.view_subband(s);
-                    const auto& g   = pc.grids[l][s];
-                    CHECK(view.staggered == g.staggered);
-                    CHECK(view.chan_begin == g.chan_begin);
-                    CHECK(view.chan_end == g.chan_end);
-                    for (SizeType d = 0; d < view.ndt; ++d) {
-                        // Each subband sums exactly its own channels.
-                        std::vector<int64_t> shift(nchans, -1);
-                        leaf_shifts(pc, l, g.coord_offset + d, 0, shift);
-                        for (SizeType c = 0; c < nchans; ++c) {
-                            const bool inside =
-                                c >= g.chan_begin && c < g.chan_end;
-                            CHECK((shift[c] >= 0) == inside);
-                        }
-                        for (SizeType t = 0; t < nsamps; ++t) {
-                            float expected = 0;
-                            for (SizeType c = g.chan_begin; c < g.chan_end;
-                                 ++c) {
-                                const auto at =
-                                    static_cast<int64_t>(t) - shift[c];
-                                if (at >= 0) {
-                                    expected +=
-                                        input[(c * nsamps) +
-                                              static_cast<SizeType>(at)];
-                                }
-                            }
-                            REQUIRE(view.data[(d * view.nsamps) + t] ==
-                                    expected);
-                        }
-                    }
-                }
-                if (fdmt.is_finished()) {
-                    break;
-                }
-                fdmt.advance();
-            }
-        }
-    }
-}
-
-TEST_CASE("FDMT stepper subbands stay exact across streamed blocks",
-          "[fdmt][subband][cpu]") {
-    // Valid-mode history carries every node, staggered ones included: the
-    // second block's views equal the traced sums over the continuous
-    // stream.
-    for (const SizeType nchans : {SizeType{12}, SizeType{37}}) {
-        const SizeType nsamps = 160;
-        const FDMTPlan probe(800.0F, 1400.0F, nchans, nsamps, 0.001F, 50, -15);
-        const SizeType depth = probe.get_niters() - 1;
-        const FDMTPlan plan(800.0F, 1400.0F, nchans, nsamps, 0.001F, 50, -15, 1,
-                            "valid", depth);
+        const FDMTPlan plan(800.0F, 1400.0F, nchans, nsamps, 0.001F, dt_max,
+                            dt_min, 1, "valid", depth);
         const auto& pc = plan.get_container();
         const auto stream =
             dmt::test_random::uniform_int<float>(nchans * 2 * nsamps, 5, 0, 15);
@@ -228,25 +176,36 @@ TEST_CASE("FDMT stepper subbands stay exact across streamed blocks",
                                 static_cast<std::ptrdiff_t>(c * nsamps));
             }
         }
-        DYNAMIC_SECTION("nchans=" << nchans << " depth=" << depth) {
+        DYNAMIC_SECTION("nchans=" << nchans << " nsamps=" << nsamps
+                                  << " depth=" << depth) {
             FDMT fdmt(plan, false, Exec::cpu(), 1, 0, false, nsamps);
             std::vector<float> output(plan.get_dmt_size());
             for (SizeType b = 0; b < 2; ++b) {
                 fdmt.reset(blocks[b], output);
                 for (SizeType l = 0;; ++l) {
-                    for (SizeType sb = 0; b == 1 && sb < fdmt.num_subbands();
-                         ++sb) {
+                    REQUIRE(fdmt.current_level() == l);
+                    REQUIRE(fdmt.num_subbands() == pc.grids[l].size());
+                    for (SizeType sb = 0; sb < fdmt.num_subbands(); ++sb) {
                         const auto view = fdmt.view_subband(sb);
                         const auto& g   = pc.grids[l][sb];
+                        CHECK(view.staggered == g.staggered);
+                        CHECK(view.chan_begin == g.chan_begin);
+                        CHECK(view.chan_end == g.chan_end);
                         for (SizeType d = 0; d < view.ndt; ++d) {
+                            // Each subband sums exactly its own channels.
                             std::vector<int64_t> shift(nchans, -1);
                             leaf_shifts(pc, l, g.coord_offset + d, 0, shift);
+                            for (SizeType c = 0; c < nchans; ++c) {
+                                const bool inside =
+                                    c >= g.chan_begin && c < g.chan_end;
+                                CHECK((shift[c] >= 0) == inside);
+                            }
                             for (SizeType t = 0; t < nsamps; ++t) {
                                 float expected = 0;
                                 for (SizeType c = g.chan_begin; c < g.chan_end;
                                      ++c) {
                                     const auto at =
-                                        static_cast<int64_t>(nsamps + t) -
+                                        static_cast<int64_t>((b * nsamps) + t) -
                                         shift[c];
                                     if (at >= 0) {
                                         expected +=
@@ -254,9 +213,10 @@ TEST_CASE("FDMT stepper subbands stay exact across streamed blocks",
                                                    static_cast<SizeType>(at)];
                                     }
                                 }
-                                INFO("level " << l << " subband " << sb
-                                              << " staggered " << g.staggered
-                                              << " row " << d << " t " << t);
+                                INFO("block "
+                                     << b << " level " << l << " subband " << sb
+                                     << " staggered " << g.staggered << " row "
+                                     << d << " t " << t);
                                 REQUIRE(view.data[(d * view.nsamps) + t] ==
                                         expected);
                             }

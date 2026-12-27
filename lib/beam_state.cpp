@@ -16,12 +16,11 @@
 
 #include <fmt/format.h>
 
-#include "dmt/beam_state_internal.hpp"
+#include "lib/internal/beam_state_internal.hpp"
 
 namespace dmt {
 
 using algorithms::detail::beam_state_checksum;
-using algorithms::detail::BeamEngineKind;
 using algorithms::detail::BeamStateAccess;
 using algorithms::detail::BeamStateHeader;
 using algorithms::detail::BeamStateImpl;
@@ -191,10 +190,8 @@ void BeamStateImpl::zero_payload() {
     }
     if (storage == BeamStorage::kDevice) {
         beam_zero_device(device_ptr, payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memset(pinned_ptr, 0, payload_bytes);
     } else {
-        std::fill(host_data.begin(), host_data.end(), std::byte{0});
+        std::memset(data_ptr(), 0, payload_bytes);
     }
 }
 
@@ -207,10 +204,8 @@ void BeamStateImpl::copy_payload_from_host(std::span<const std::byte> src) {
     }
     if (storage == BeamStorage::kDevice) {
         beam_copy_h2d_sync(device_ptr, src.data(), payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memcpy(pinned_ptr, src.data(), payload_bytes);
     } else {
-        std::memcpy(host_data.data(), src.data(), payload_bytes);
+        std::memcpy(data_ptr(), src.data(), payload_bytes);
     }
 }
 
@@ -223,10 +218,8 @@ void BeamStateImpl::copy_payload_to_host(std::span<std::byte> dst) const {
     }
     if (storage == BeamStorage::kDevice) {
         beam_copy_d2h_sync(dst.data(), device_ptr, payload_bytes, device_id);
-    } else if (storage == BeamStorage::kPinnedHost) {
-        std::memcpy(dst.data(), pinned_ptr, payload_bytes);
     } else {
-        std::memcpy(dst.data(), host_data.data(), payload_bytes);
+        std::memcpy(dst.data(), data_ptr(), payload_bytes);
     }
 }
 
@@ -247,110 +240,127 @@ void BeamStateImpl::clear_result() noexcept {
     has_result = false;
 }
 
-BeamStorage resolve_beam_storage(std::optional<BeamStorage> requested,
-                                 Backend backend,
-                                 std::string_view engine_name) {
-    const bool is_gpu = (backend != Backend::kCPU);
-    if (!requested.has_value()) {
-        return is_gpu ? BeamStorage::kDevice : BeamStorage::kHost;
+void BeamFacade::attach(
+    BeamStateEngine& engine,
+    bool allocated,
+    const std::function<void(BeamLayoutHasher&)>& mix_config) {
+    m_engine = &engine;
+    if (allocated && m_is_gpu) {
+        m_swapper = std::make_unique<GpuBeamSwapper>(m_device,
+                                                     engine.beam_state_bytes());
     }
-    if (!is_gpu && *requested == BeamStorage::kDevice) {
+    BeamLayoutHasher h;
+    h.mix_u64(static_cast<std::uint64_t>(m_kind));
+    h.mix_u64(engine.beam_state_layout_hash());
+    h.mix_u64(engine.beam_state_bytes());
+    if (mix_config) {
+        mix_config(h);
+    }
+    m_layout_id = h.h;
+}
+
+void BeamFacade::require_single_beam(std::string_view where) const {
+    if (m_nbeams != 1) {
+        throw std::invalid_argument(
+            fmt::format("{}::{}: BeamState API requires nbeams == 1 (got {})",
+                        m_name, where, m_nbeams));
+    }
+}
+
+BeamStorage
+BeamFacade::resolve_storage(std::optional<BeamStorage> requested) const {
+    if (!requested.has_value()) {
+        return m_is_gpu ? BeamStorage::kDevice : BeamStorage::kHost;
+    }
+    if (!m_is_gpu && *requested == BeamStorage::kDevice) {
         throw std::invalid_argument(fmt::format(
             "{}: BeamStorage::kDevice is not supported on CPU backend",
-            engine_name));
+            m_name));
     }
     return *requested;
 }
 
-BeamState create_beam_state_impl(BeamEngineKind kind,
-                                 std::uint64_t layout_id,
-                                 SizeType payload_bytes,
-                                 const BeamScalars& init_scalars,
-                                 std::span<const std::byte> init_aux,
-                                 BeamStorage storage,
-                                 int device_id) {
+/// A cold state without its payload.
+std::unique_ptr<BeamStateImpl>
+BeamFacade::new_state(BeamStorage storage) const {
     auto impl           = std::make_unique<BeamStateImpl>();
-    impl->engine_kind   = kind;
-    impl->layout_id     = layout_id;
+    impl->engine_kind   = m_kind;
+    impl->layout_id     = m_layout_id;
     impl->storage       = storage;
-    impl->device_id     = (storage == BeamStorage::kDevice) ? device_id : -1;
-    impl->payload_bytes = payload_bytes;
-    impl->scalars       = init_scalars;
-    impl->aux_data.assign(init_aux.begin(), init_aux.end());
-    impl->allocate_payload(device_id);
+    impl->device_id     = storage == BeamStorage::kDevice ? m_device : -1;
+    impl->payload_bytes = m_engine->beam_state_bytes();
+    impl->scalars       = m_engine->default_beam_scalars();
+    return impl;
+}
+
+BeamState BeamFacade::create(std::optional<BeamStorage> storage) const {
+    require_single_beam("create_beam_state");
+    auto impl = new_state(resolve_storage(storage));
+    impl->allocate_payload(m_device);
     return BeamStateAccess::make(std::move(impl));
 }
 
 std::vector<BeamState>
-create_beam_states_impl(SizeType n,
-                        BeamEngineKind kind,
-                        std::uint64_t layout_id,
-                        SizeType payload_bytes,
-                        const BeamScalars& init_scalars,
-                        std::span<const std::byte> init_aux,
-                        BeamStorage storage,
-                        int device_id) {
+BeamFacade::create_n(SizeType n, std::optional<BeamStorage> storage) const {
+    require_single_beam("create_beam_states");
+    const auto resolved = resolve_storage(storage);
     std::vector<BeamState> out;
     out.reserve(n);
     for (SizeType i = 0; i < n; ++i) {
-        out.push_back(create_beam_state_impl(kind, layout_id, payload_bytes,
-                                             init_scalars, init_aux, storage,
-                                             device_id));
+        out.push_back(create(resolved));
     }
     return out;
 }
 
-BeamState load_beam_state_impl(std::span<const std::byte> serialized,
-                               BeamEngineKind expected_kind,
-                               std::uint64_t expected_layout_id,
-                               SizeType expected_payload_bytes,
-                               BeamStorage storage,
-                               int device_id,
-                               std::string_view engine_name) {
+BeamState BeamFacade::load(
+    std::span<const std::byte> serialized,
+    std::optional<BeamStorage> storage,
+    const std::function<void(std::span<const std::byte>)>& check_aux) const {
+    require_single_beam("load_beam_state");
+    auto impl              = new_state(resolve_storage(storage));
+    const SizeType payload = impl->payload_bytes;
     const SizeType min_bytes =
         kBeamStateHeaderBytes + sizeof(BeamScalars) + kBeamStateChecksumBytes;
     if (serialized.size() < min_bytes) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: truncated checkpoint ({} bytes, need at "
             "least {})",
-            engine_name, serialized.size(), min_bytes));
+            m_name, serialized.size(), min_bytes));
     }
     BeamStateHeader hdr{};
     std::memcpy(&hdr, serialized.data(), sizeof(hdr));
     if (hdr.magic != kBeamStateMagic) {
         throw std::invalid_argument(fmt::format(
-            "{}::load_beam_state: invalid checkpoint magic", engine_name));
+            "{}::load_beam_state: invalid checkpoint magic", m_name));
     }
     if (hdr.version != kBeamStateVersion) {
         throw std::invalid_argument(fmt::format(
-            "{}::load_beam_state: unsupported checkpoint version {}",
-            engine_name, hdr.version));
+            "{}::load_beam_state: unsupported checkpoint version {}", m_name,
+            hdr.version));
     }
-    if (hdr.engine_kind != static_cast<std::uint32_t>(expected_kind) ||
-        hdr.layout_id != expected_layout_id) {
+    if (hdr.engine_kind != static_cast<std::uint32_t>(m_kind) ||
+        hdr.layout_id != m_layout_id) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: checkpoint layout mismatch (saved by a "
             "different engine, plan, or configuration)",
-            engine_name));
+            m_name));
     }
-    if (hdr.payload_bytes != expected_payload_bytes) {
+    if (hdr.payload_bytes != payload) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: payload size mismatch (expected {}, got {})",
-            engine_name, expected_payload_bytes, hdr.payload_bytes));
+            m_name, payload, hdr.payload_bytes));
     }
     if ((hdr.flags & ~kBeamFlagEnded) != 0ULL) {
         throw std::invalid_argument(
             fmt::format("{}::load_beam_state: unknown checkpoint flags 0x{:x}",
-                        engine_name, hdr.flags));
+                        m_name, hdr.flags));
     }
-    if (serialized.size() - min_bytes < expected_payload_bytes ||
-        hdr.aux_bytes !=
-            (serialized.size() - min_bytes - expected_payload_bytes)) {
+    if (serialized.size() - min_bytes < payload ||
+        hdr.aux_bytes != (serialized.size() - min_bytes - payload)) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: checkpoint size mismatch (got {} bytes, "
             "header expects {} payload + {} aux)",
-            engine_name, serialized.size(), expected_payload_bytes,
-            hdr.aux_bytes));
+            m_name, serialized.size(), payload, hdr.aux_bytes));
     }
     const auto body =
         serialized.first(serialized.size() - kBeamStateChecksumBytes);
@@ -359,55 +369,64 @@ BeamState load_beam_state_impl(std::span<const std::byte> serialized,
     if (sum != beam_state_checksum(body)) {
         throw std::invalid_argument(fmt::format(
             "{}::load_beam_state: checkpoint checksum mismatch (damaged data)",
-            engine_name));
+            m_name));
     }
-    auto impl             = std::make_unique<BeamStateImpl>();
-    impl->engine_kind     = expected_kind;
-    impl->layout_id       = expected_layout_id;
-    impl->storage         = storage;
-    impl->device_id       = (storage == BeamStorage::kDevice) ? device_id : -1;
-    impl->payload_bytes   = expected_payload_bytes;
-    impl->stream_position = hdr.stream_position;
-    impl->ended           = (hdr.flags & kBeamFlagEnded) != 0ULL;
+    impl->stream_position    = hdr.stream_position;
+    impl->ended              = (hdr.flags & kBeamFlagEnded) != 0ULL;
     impl->candidate_frontier = hdr.candidate_frontier;
-
-    SizeType off = sizeof(hdr);
+    SizeType off             = sizeof(hdr);
     std::memcpy(&impl->scalars, serialized.data() + off, sizeof(impl->scalars));
     off += sizeof(impl->scalars);
-    impl->allocate_payload(device_id);
-    if (expected_payload_bytes > 0) {
-        impl->copy_payload_from_host(
-            serialized.subspan(off, expected_payload_bytes));
-        off += expected_payload_bytes;
+    const auto aux = body.subspan(off + payload);
+    impl->aux_data.assign(aux.begin(), aux.end());
+
+    m_engine->validate_beam_scalars(impl->scalars);
+    if (check_aux) {
+        check_aux(impl->aux_data);
     }
-    if (hdr.aux_bytes > 0) {
-        const auto aux = body.subspan(off);
-        impl->aux_data.assign(aux.begin(), aux.end());
-    }
+    impl->allocate_payload(m_device);
+    impl->copy_payload_from_host(serialized.subspan(off, payload));
     return BeamStateAccess::make(std::move(impl));
 }
 
-void reset_beam_state_impl(BeamState& state,
-                           std::uint64_t expected_layout_id,
-                           const BeamScalars& init_scalars,
-                           std::span<const std::byte> init_aux,
-                           int engine_device,
-                           bool is_gpu,
-                           std::string_view engine_name) {
+void BeamFacade::reset(BeamState& state) const {
+    require_single_beam("reset_history");
     BeamState* ptr = &state;
-    BeamBatchGuard guard(std::span<BeamState* const>(&ptr, 1),
-                         expected_layout_id, engine_device, is_gpu,
-                         fmt::format("{}::reset_history", engine_name));
+    const BeamBatchGuard guard(std::span<BeamState* const>(&ptr, 1),
+                               m_layout_id, m_device, m_is_gpu,
+                               fmt::format("{}::reset_history", m_name));
     auto* impl = BeamStateAccess::get(state);
     impl->zero_payload();
-    impl->scalars            = init_scalars;
+    impl->scalars            = m_engine->default_beam_scalars();
     impl->stream_position    = 0;
     impl->ended              = false;
     impl->candidate_frontier = 0ULL;
-    impl->aux_data.assign(init_aux.begin(), init_aux.end());
+    impl->aux_data.clear();
     impl->aux_owner.reset();
     impl->aux_tables.clear();
     impl->clear_result();
+}
+
+const BeamScalars& BeamFacade::scalars(const BeamState& state,
+                                       std::string_view where) const {
+    require_single_beam(where);
+    if (!state || state.layout_id() != m_layout_id) {
+        throw std::invalid_argument(fmt::format(
+            "{}::{}: invalid or mismatched BeamState", m_name, where));
+    }
+    return BeamStateAccess::get(state)->scalars;
+}
+
+void BeamFacade::check_not_ended(std::span<BeamState* const> states,
+                                 std::string_view tag,
+                                 std::string_view ended) {
+    for (SizeType i = 0; i < states.size(); ++i) {
+        if (states[i]->ended()) {
+            throw std::logic_error(fmt::format(
+                "{}: BeamState {} {}; call reset_history(state) first", tag, i,
+                ended));
+        }
+    }
 }
 
 BeamBatchGuard::BeamBatchGuard(std::span<BeamState* const> states,
@@ -508,22 +527,16 @@ void beam_copy_d2h_sync(void* /*dst*/,
 }
 
 struct GpuBeamSwapper::Impl {};
-GpuBeamSwapper::GpuBeamSwapper(int /*device_id*/,
-                               SizeType /*payload_bytes*/) noexcept {}
+GpuBeamSwapper::GpuBeamSwapper(int /*device_id*/, SizeType /*payload_bytes*/) {}
 GpuBeamSwapper::~GpuBeamSwapper() noexcept = default;
 // The GPU build's version uses m_impl, so this one cannot be static.
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-void GpuBeamSwapper::run_batch(std::span<BeamState* const> states,
-                               Stream compute_stream,
-                               const ImportFn& import_fn,
-                               const ExecFn& exec_fn,
-                               const ExportFn& export_fn) {
-    for (SizeType i = 0; i < states.size(); ++i) {
-        auto* impl = BeamStateAccess::get(*states[i]);
-        import_fn(impl->data_ptr(), *impl, compute_stream);
-        exec_fn(i, compute_stream);
-        export_fn(impl->data_ptr(), *impl, compute_stream);
-    }
+void GpuBeamSwapper::run_batch(std::span<BeamState* const> /*states*/,
+                               Stream /*compute_stream*/,
+                               const ImportFn& /*import_fn*/,
+                               const ExecFn& /*exec_fn*/,
+                               const ExportFn& /*export_fn*/) {
+    throw std::invalid_argument("BeamState: swapping requires a GPU build");
 }
 #endif
 

@@ -1,4 +1,4 @@
-#include "dmt/fft.hpp"
+#include "lib/internal/fft.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -19,7 +19,7 @@
 
 #include "dmt/common/fft_config.hpp"
 
-#include "dmt/logging.hpp"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::utils {
 
@@ -103,63 +103,54 @@ void export_env_wisdom_locked(unsigned flags) noexcept {
     }
 }
 
-// Scratch arrays the planner may overwrite when it times candidates
-// (anything but FFTW_ESTIMATE); null arrays are only valid for ESTIMATE.
-struct PlanScratch {
-    float* in{nullptr};
-    float* out{nullptr};
-    PlanScratch(SizeType in_floats, SizeType out_floats, unsigned flags) {
-        if ((flags & FFTW_ESTIMATE) == 0U) {
-            in  = fftwf_alloc_real(std::max<SizeType>(in_floats, 1));
-            out = fftwf_alloc_real(std::max<SizeType>(out_floats, 1));
-            if (in == nullptr || out == nullptr) {
-                release();
-                throw std::bad_alloc();
-            }
-        }
-    }
-    ~PlanScratch() { release(); }
-    PlanScratch(const PlanScratch&)            = delete;
-    PlanScratch& operator=(const PlanScratch&) = delete;
-    PlanScratch(PlanScratch&&)                 = delete;
-    PlanScratch& operator=(PlanScratch&&)      = delete;
-    void release() noexcept {
-        fftwf_free(in);
-        fftwf_free(out);
-        in  = nullptr;
-        out = nullptr;
+struct PlanDeleter {
+    void operator()(fftwf_plan plan) const noexcept {
+        const std::scoped_lock lock(fftw_planner_mutex());
+        fftwf_destroy_plan(plan);
     }
 };
+using FFTWPlan = std::unique_ptr<fftwf_plan_s, PlanDeleter>;
 
-void destroy_fftw_plan(fftwf_plan plan) noexcept {
-    if (plan == nullptr) {
-        return;
+using FFTWBuffer = std::unique_ptr<float, decltype(&fftwf_free)>;
+
+/// Scratch for the planner, which may overwrite it.
+FFTWBuffer plan_scratch(SizeType floats) {
+    FFTWBuffer buf(fftwf_alloc_real(std::max<SizeType>(floats, 1)),
+                   &fftwf_free);
+    if (!buf) {
+        throw std::bad_alloc();
     }
-    const std::scoped_lock lock(fftw_planner_mutex());
-    fftwf_destroy_plan(plan);
+    return buf;
 }
 
-class FFTWPlan {
-public:
-    explicit FFTWPlan(fftwf_plan plan) noexcept : m_plan(plan) {}
-    ~FFTWPlan() { destroy_fftw_plan(m_plan); }
-    FFTWPlan(const FFTWPlan&)            = delete;
-    FFTWPlan& operator=(const FFTWPlan&) = delete;
-    FFTWPlan(FFTWPlan&& other) noexcept
-        : m_plan(std::exchange(other.m_plan, nullptr)) {}
-    FFTWPlan& operator=(FFTWPlan&& other) noexcept {
-        if (this != &other) {
-            destroy_fftw_plan(m_plan);
-            m_plan = std::exchange(other.m_plan, nullptr);
-        }
-        return *this;
+bool is_c2c(FFTKind kind) noexcept {
+    return kind == FFTKind::kC2CForward || kind == FFTKind::kC2CBackward;
+}
+
+/// `howmany` transforms of length n, rows idist and odist elements (real or
+/// complex) apart; null on failure. C2C is in place, on `in`.
+fftwf_plan plan_many(FFTKind kind,
+                     int n,
+                     int howmany,
+                     float* in,
+                     int idist,
+                     float* out,
+                     int odist,
+                     unsigned flags) {
+    auto* cin = reinterpret_cast<fftwf_complex*>(in);
+    if (kind == FFTKind::kR2C) {
+        return fftwf_plan_many_dft_r2c(1, &n, howmany, in, nullptr, 1, idist,
+                                       reinterpret_cast<fftwf_complex*>(out),
+                                       nullptr, 1, odist, flags);
     }
-
-    [[nodiscard]] fftwf_plan get() const noexcept { return m_plan; }
-
-private:
-    fftwf_plan m_plan{nullptr};
-};
+    if (kind == FFTKind::kC2R) {
+        return fftwf_plan_many_dft_c2r(1, &n, howmany, cin, nullptr, 1, idist,
+                                       out, nullptr, 1, odist, flags);
+    }
+    return fftwf_plan_many_dft(
+        1, &n, howmany, cin, nullptr, 1, idist, cin, nullptr, 1, odist,
+        kind == FFTKind::kC2CForward ? FFTW_FORWARD : FFTW_BACKWARD, flags);
+}
 
 int to_fftw_int(SizeType value, std::string_view what) {
     if (value > static_cast<SizeType>(std::numeric_limits<int>::max())) {
@@ -176,82 +167,6 @@ void check_extent(SizeType count, SizeType stride, std::string_view what) {
         throw std::invalid_argument(
             fmt::format("FFTWManager: {} * batch overflows SizeType", what));
     }
-}
-
-// FFTWManager executes on caller slices and OpenMP worker sub-batches of any
-// alignment, so every plan (including ESTIMATE) must be alignment-agnostic.
-unsigned manager_flags() { return fftw_planner_flags() | FFTW_UNALIGNED; }
-
-FFTWPlan make_c2c_plan(SizeType length, SizeType howmany, int sign) {
-    const int n         = to_fftw_int(length, "length");
-    const int howmany_i = to_fftw_int(howmany, "howmany");
-    fftwf_plan raw      = nullptr;
-    {
-        const std::scoped_lock lock(fftw_planner_mutex());
-        const unsigned flags = manager_flags();
-        import_env_wisdom_locked();
-        const PlanScratch scratch(2 * length * howmany, 0, flags);
-        auto* buf = reinterpret_cast<fftwf_complex*>(scratch.in);
-        raw = fftwf_plan_many_dft(1, &n, howmany_i, buf, nullptr, 1, n, buf,
-                                  nullptr, 1, n, sign, flags);
-        export_env_wisdom_locked(flags);
-    }
-    if (raw == nullptr) {
-        throw std::runtime_error(fmt::format(
-            "FFTWManager: failed to create C2C plan (n={}, howmany={})", length,
-            howmany));
-    }
-    return FFTWPlan{raw};
-}
-
-FFTWPlan make_r2c_plan(SizeType length, SizeType n_complex, SizeType howmany) {
-    const int n_real_i    = to_fftw_int(length, "length");
-    const int n_complex_i = to_fftw_int(n_complex, "n_complex");
-    const int howmany_i   = to_fftw_int(howmany, "howmany");
-    fftwf_plan raw        = nullptr;
-    {
-        const std::scoped_lock lock(fftw_planner_mutex());
-        const unsigned flags = manager_flags();
-        import_env_wisdom_locked();
-        const PlanScratch scratch(length * howmany, 2 * n_complex * howmany,
-                                  flags);
-        raw = fftwf_plan_many_dft_r2c(
-            1, &n_real_i, howmany_i, scratch.in, nullptr, 1, n_real_i,
-            reinterpret_cast<fftwf_complex*>(scratch.out), nullptr, 1,
-            n_complex_i, flags);
-        export_env_wisdom_locked(flags);
-    }
-    if (raw == nullptr) {
-        throw std::runtime_error(fmt::format(
-            "FFTWManager: failed to create R2C plan (n={}, howmany={})", length,
-            howmany));
-    }
-    return FFTWPlan{raw};
-}
-
-FFTWPlan make_c2r_plan(SizeType length, SizeType n_complex, SizeType howmany) {
-    const int n_real_i    = to_fftw_int(length, "length");
-    const int n_complex_i = to_fftw_int(n_complex, "n_complex");
-    const int howmany_i   = to_fftw_int(howmany, "howmany");
-    fftwf_plan raw        = nullptr;
-    {
-        const std::scoped_lock lock(fftw_planner_mutex());
-        const unsigned flags = manager_flags();
-        import_env_wisdom_locked();
-        const PlanScratch scratch(2 * n_complex * howmany, length * howmany,
-                                  flags);
-        raw = fftwf_plan_many_dft_c2r(
-            1, &n_real_i, howmany_i,
-            reinterpret_cast<fftwf_complex*>(scratch.in), nullptr, 1,
-            n_complex_i, scratch.out, nullptr, 1, n_real_i, flags);
-        export_env_wisdom_locked(flags);
-    }
-    if (raw == nullptr) {
-        throw std::runtime_error(fmt::format(
-            "FFTWManager: failed to create C2R plan (n={}, howmany={})", length,
-            howmany));
-    }
-    return FFTWPlan{raw};
 }
 
 struct Slice {
@@ -284,7 +199,7 @@ public:
         : m_kind(kind),
           m_length(length),
           m_howmany(howmany),
-          m_n_complex(is_real(kind) ? (length / 2) + 1 : length) {
+          m_n_complex(is_c2c(kind) ? length : (length / 2) + 1) {
         if (length == 0 || howmany == 0) {
             throw std::invalid_argument(
                 fmt::format("FFTWManager: length and howmany must be positive: "
@@ -292,7 +207,7 @@ public:
                             length, howmany));
         }
         check_extent(howmany, length, "length");
-        if (is_real(kind)) {
+        if (!is_c2c(kind)) {
             check_extent(howmany, m_n_complex, "n_complex");
         }
 
@@ -302,13 +217,10 @@ public:
         m_base    = howmany / static_cast<SizeType>(m_n_workers);
         m_n_extra = howmany % static_cast<SizeType>(m_n_workers);
 
-        const SizeType extra_howmany = m_base + 1;
-        if (m_n_extra == 0) {
-            m_plan_base = make_plan(m_base);
-        } else {
-            m_plan_extra = make_plan(extra_howmany);
-            m_plan_base  = make_plan(m_base);
+        if (m_n_extra > 0) {
+            m_plan_extra = make_plan(m_base + 1);
         }
+        m_plan_base = make_plan(m_base);
         logging::debug("FFTWManager: kind={} length={} howmany={} workers={} "
                        "base={} extra_workers={}",
                        static_cast<int>(kind), length, howmany, m_n_workers,
@@ -316,7 +228,7 @@ public:
     }
 
     void execute(std::span<ComplexType> data) const {
-        if (m_kind != FFTKind::kC2CForward && m_kind != FFTKind::kC2CBackward) {
+        if (!is_c2c(m_kind)) {
             throw std::logic_error(
                 "FFTWManager: execute(complex) requires a C2C plan");
         }
@@ -344,7 +256,7 @@ public:
     }
 
     void execute(std::span<float> real, std::span<ComplexType> freq) const {
-        if (m_kind != FFTKind::kR2C && m_kind != FFTKind::kC2R) {
+        if (is_c2c(m_kind)) {
             throw std::logic_error("FFTWManager: execute(real, freq) requires "
                                    "an R2C or C2R plan");
         }
@@ -382,22 +294,34 @@ public:
     }
 
 private:
-    static bool is_real(FFTKind kind) {
-        return kind == FFTKind::kR2C || kind == FFTKind::kC2R;
-    }
-
     [[nodiscard]] FFTWPlan make_plan(SizeType howmany) const {
-        switch (m_kind) {
-        case FFTKind::kC2CForward:
-            return make_c2c_plan(m_length, howmany, FFTW_FORWARD);
-        case FFTKind::kC2CBackward:
-            return make_c2c_plan(m_length, howmany, FFTW_BACKWARD);
-        case FFTKind::kR2C:
-            return make_r2c_plan(m_length, m_n_complex, howmany);
-        case FFTKind::kC2R:
-            return make_c2r_plan(m_length, m_n_complex, howmany);
+        const bool real_in   = m_kind == FFTKind::kR2C;
+        const bool real_out  = m_kind == FFTKind::kC2R;
+        const SizeType idist = real_in ? m_length : m_n_complex;
+        const SizeType odist = real_out ? m_length : m_n_complex;
+        const int n          = to_fftw_int(m_length, "length");
+        const int hm         = to_fftw_int(howmany, "howmany");
+        const auto in  = plan_scratch((real_in ? 1 : 2) * idist * howmany);
+        const auto out = plan_scratch(
+            is_c2c(m_kind) ? 0 : (real_out ? 1 : 2) * odist * howmany);
+        FFTWPlan plan;
+        {
+            const std::scoped_lock lock(fftw_planner_mutex());
+            // Caller slices and worker sub-batches have any alignment.
+            const unsigned flags = fftw_planner_flags() | FFTW_UNALIGNED;
+            import_env_wisdom_locked();
+            plan.reset(plan_many(m_kind, n, hm, in.get(),
+                                 static_cast<int>(idist), out.get(),
+                                 static_cast<int>(odist), flags));
+            export_env_wisdom_locked(flags);
         }
-        throw std::invalid_argument("FFTWManager: unknown kind");
+        if (!plan) {
+            throw std::runtime_error(fmt::format(
+                "FFTWManager: failed to create plan (kind={}, n={}, "
+                "howmany={})",
+                static_cast<int>(m_kind), m_length, howmany));
+        }
+        return plan;
     }
 
     FFTKind m_kind;
@@ -407,8 +331,8 @@ private:
     int m_n_workers{1};
     SizeType m_base{0};
     SizeType m_n_extra{0};
-    FFTWPlan m_plan_base{nullptr};
-    FFTWPlan m_plan_extra{nullptr};
+    FFTWPlan m_plan_base;
+    FFTWPlan m_plan_extra;
 };
 
 FFTWManager::FFTWManager(FFTKind kind,
@@ -503,9 +427,7 @@ public:
             throw std::invalid_argument(
                 "FFTWRowPlan: length and howmany must be positive");
         }
-        const SizeType n_complex =
-            (kind == FFTKind::kR2C || kind == FFTKind::kC2R) ? (length / 2) + 1
-                                                             : length;
+        const SizeType n_complex = is_c2c(kind) ? length : (length / 2) + 1;
         // Natural distances: real rows `length`, complex rows `n_complex`.
         const bool real_in  = kind == FFTKind::kR2C;
         const bool real_out = kind == FFTKind::kC2R;
@@ -513,53 +435,28 @@ public:
             in_dist != 0 ? in_dist : (real_in ? length : n_complex);
         const SizeType odist =
             out_dist != 0 ? out_dist : (real_out ? length : n_complex);
-        const bool is_c2c =
-            kind == FFTKind::kC2CForward || kind == FFTKind::kC2CBackward;
-        if (is_c2c && idist != odist) {
+        if (is_c2c(kind) && idist != odist) {
             throw std::invalid_argument(
                 "FFTWRowPlan: C2C plans are in-place (in_dist == out_dist)");
         }
         check_extent(howmany, idist, "in_dist");
         check_extent(howmany, odist, "out_dist");
-        const int n     = to_fftw_int(length, "length");
-        const int hm    = to_fftw_int(howmany, "howmany");
-        const int id    = to_fftw_int(idist, "in_dist");
-        const int od    = to_fftw_int(odist, "out_dist");
-        const int in_n  = to_fftw_int(real_in ? length : n_complex, "n");
-        const int out_n = to_fftw_int(real_out ? length : n_complex, "n");
+        const int n  = to_fftw_int(length, "length");
+        const int hm = to_fftw_int(howmany, "howmany");
+        const int id = to_fftw_int(idist, "in_dist");
+        const int od = to_fftw_int(odist, "out_dist");
 
         // Plan on kFFTAlignment-aligned scratch so the plan's alignment
         // assumptions hold for every aligned array given to execute.
         const SizeType in_floats  = (real_in ? 1 : 2) * idist * howmany;
         const SizeType out_floats = (real_out ? 1 : 2) * odist * howmany;
         FFTVector<float> in_buf(in_floats);
-        FFTVector<float> out_buf(is_c2c ? 0 : out_floats);
+        FFTVector<float> out_buf(is_c2c(kind) ? 0 : out_floats);
         const std::scoped_lock lock(fftw_planner_mutex());
         const unsigned flags = fftw_planner_flags();
         import_env_wisdom_locked();
-        fftwf_plan raw = nullptr;
-        switch (kind) {
-        case FFTKind::kR2C:
-            raw = fftwf_plan_many_dft_r2c(
-                1, &n, hm, in_buf.data(), &in_n, 1, id,
-                reinterpret_cast<fftwf_complex*>(out_buf.data()), &out_n, 1, od,
-                flags);
-            break;
-        case FFTKind::kC2R:
-            raw = fftwf_plan_many_dft_c2r(
-                1, &n, hm, reinterpret_cast<fftwf_complex*>(in_buf.data()),
-                &in_n, 1, id, out_buf.data(), &out_n, 1, od, flags);
-            break;
-        case FFTKind::kC2CForward:
-        case FFTKind::kC2CBackward: {
-            auto* buf = reinterpret_cast<fftwf_complex*>(in_buf.data());
-            raw       = fftwf_plan_many_dft(
-                1, &n, hm, buf, &in_n, 1, id, buf, &out_n, 1, od,
-                kind == FFTKind::kC2CForward ? FFTW_FORWARD : FFTW_BACKWARD,
-                flags);
-            break;
-        }
-        }
+        fftwf_plan raw = plan_many(kind, n, hm, in_buf.data(), id,
+                                   out_buf.data(), od, flags);
         export_env_wisdom_locked(flags);
         if (raw == nullptr) {
             throw std::runtime_error(fmt::format(
@@ -573,7 +470,7 @@ public:
     [[nodiscard]] fftwf_plan get() const noexcept { return m_plan.get(); }
 
 private:
-    FFTWPlan m_plan{nullptr};
+    FFTWPlan m_plan;
 };
 
 FFTWRowPlan::FFTWRowPlan(FFTKind kind,

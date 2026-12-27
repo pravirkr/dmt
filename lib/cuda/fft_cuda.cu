@@ -1,4 +1,4 @@
-#include "dmt/fft_cuda.cuh"
+#include "lib/cuda/fft_cuda.cuh"
 
 #include <algorithm>
 #include <limits>
@@ -12,9 +12,9 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/logging.hpp"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/logging.hpp"
 
 namespace dmt::utils {
 
@@ -45,11 +45,9 @@ public:
          SizeType length,
          SizeType howmany,
          int device_id,
-         SizeType real_dist      = 0,
-         SizeType freq_dist      = 0,
-         SizeType real_stride    = 1,
-         SizeType freq_stride    = 1,
-         bool external_workspace = false)
+         bool external_workspace,
+         SizeType real_dist,
+         SizeType freq_dist)
         : m_kind(kind),
           m_length(length),
           m_howmany(howmany),
@@ -60,12 +58,9 @@ public:
             throw std::invalid_argument(
                 "CUFFTManager: length and howmany must be positive");
         }
-        m_real_dist   = real_dist == 0 ? length : real_dist;
-        m_freq_dist   = freq_dist == 0 ? m_n_complex : freq_dist;
-        m_real_stride = std::max<SizeType>(real_stride, 1);
-        m_freq_stride = std::max<SizeType>(freq_stride, 1);
-        if ((m_real_stride == 1 && m_real_dist < length) ||
-            (m_freq_stride == 1 && m_freq_dist < m_n_complex)) {
+        m_real_dist = real_dist == 0 ? length : real_dist;
+        m_freq_dist = freq_dist == 0 ? m_n_complex : freq_dist;
+        if (m_real_dist < length || m_freq_dist < m_n_complex) {
             throw std::invalid_argument(
                 "CUFFTManager: row distance shorter than a row");
         }
@@ -75,14 +70,7 @@ public:
         try {
             create_plan();
         } catch (...) {
-            if (m_has_plan) {
-                cufftDestroy(m_plan);
-                m_has_plan = false;
-            }
-            if (m_workspace != nullptr) {
-                cudaFree(m_workspace);
-                m_workspace = nullptr;
-            }
+            destroy();
             throw;
         }
         logging::debug("CUFFTManager: kind={} length={} howmany={} device={} "
@@ -94,14 +82,7 @@ public:
     ~Impl() {
         const gpu_utils::ScopedDevice dev(m_device_id,
                                           gpu_utils::ScopedDevice::kNoThrow);
-        if (m_has_plan) {
-            cufftDestroy(m_plan);
-            m_has_plan = false;
-        }
-        if (m_workspace != nullptr) {
-            cudaFree(m_workspace);
-            m_workspace = nullptr;
-        }
+        destroy();
     }
 
     Impl(const Impl&)            = delete;
@@ -121,10 +102,10 @@ public:
             throw std::logic_error(
                 "CUFFTManager: execute(complex) requires a C2C plan");
         }
-        const SizeType expected = extent(m_freq_dist, m_freq_stride, m_length);
+        const SizeType expected = extent(m_freq_dist, m_length);
         if (data.size() < expected) {
             throw std::invalid_argument(
-                fmt::format("CUFFTManager: complex span size {} != {}",
+                fmt::format("CUFFTManager: complex span size {} < {}",
                             data.size(), expected));
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
@@ -143,13 +124,11 @@ public:
             throw std::logic_error("CUFFTManager: execute(real, freq) requires "
                                    "an R2C or C2R plan");
         }
-        const SizeType n_real =
-            is_real(m_kind) ? extent(m_real_dist, m_real_stride, m_length) : 0;
-        const SizeType n_complex =
-            extent(m_freq_dist, m_freq_stride, m_n_complex);
+        const SizeType n_real    = extent(m_real_dist, m_length);
+        const SizeType n_complex = extent(m_freq_dist, m_n_complex);
         if (real.size() < n_real || freq.size() < n_complex) {
             throw std::invalid_argument(fmt::format(
-                "CUFFTManager: span sizes real={} freq={} != {} and {}",
+                "CUFFTManager: span sizes real={} freq={} < {} and {}",
                 real.size(), freq.size(), n_real, n_complex));
         }
         const gpu_utils::ScopedDevice dev(m_device_id);
@@ -168,9 +147,20 @@ public:
 
 private:
     // Elements spanned by the batch.
-    [[nodiscard]] SizeType
-    extent(SizeType dist, SizeType stride, SizeType row) const noexcept {
-        return ((m_howmany - 1) * dist) + ((row - 1) * stride) + 1;
+    [[nodiscard]] SizeType extent(SizeType dist, SizeType row) const noexcept {
+        return ((m_howmany - 1) * dist) + row;
+    }
+
+    // The caller holds a ScopedDevice.
+    void destroy() noexcept {
+        if (m_has_plan) {
+            cufftDestroy(m_plan);
+            m_has_plan = false;
+        }
+        if (m_workspace != nullptr) {
+            cudaFree(m_workspace);
+            m_workspace = nullptr;
+        }
     }
 
     static bool is_real(FFTKind kind) {
@@ -185,9 +175,7 @@ private:
             static_cast<long long>(to_cufft_int(m_howmany, "howmany"));
         const auto rdist = static_cast<long long>(m_real_dist);
         const auto fdist = static_cast<long long>(m_freq_dist);
-        const auto rstr  = static_cast<long long>(m_real_stride);
-        const auto fstr  = static_cast<long long>(m_freq_stride);
-        // Embedding: the row extent in elements (strides handle the rest).
+        // Embedding: the row extent in elements.
         const auto rrow       = static_cast<long long>(m_length);
         const auto frow       = static_cast<long long>(m_n_complex);
         const bool in_freq    = m_kind == FFTKind::kC2R || !is_real(m_kind);
@@ -196,8 +184,6 @@ private:
         long long onembed[1]  = {out_freq ? frow : rrow};
         const long long idist = in_freq ? fdist : rdist;
         const long long odist = out_freq ? fdist : rdist;
-        const long long istr  = in_freq ? fstr : rstr;
-        const long long ostr  = out_freq ? fstr : rstr;
         const cufftType type  = real_type(m_kind);
 
         gpu_utils::check_gpu_call(cufftCreate(&m_plan),
@@ -206,21 +192,16 @@ private:
         gpu_utils::check_gpu_call(cufftSetAutoAllocation(m_plan, 0),
                                   "CUFFTManager: cufftSetAutoAllocation");
         gpu_utils::check_gpu_call(
-            cufftMakePlanMany64(m_plan, 1, &n, inembed, istr, idist, onembed,
-                                ostr, odist, type, howmany, &m_workspace_size),
+            cufftMakePlanMany64(m_plan, 1, &n, inembed, 1, idist, onembed, 1,
+                                odist, type, howmany, &m_workspace_size),
             "CUFFTManager: cufftMakePlanMany64");
         if (m_workspace_size > 0 && !m_external_workspace) {
-            allocate_workspace();
+            gpu_utils::check_allocation(
+                cudaMalloc(&m_workspace, m_workspace_size), m_workspace_size,
+                "cuFFT work area allocation");
+            gpu_utils::check_gpu_call(cufftSetWorkArea(m_plan, m_workspace),
+                                      "CUFFTManager: cufftSetWorkArea");
         }
-    }
-
-    void allocate_workspace() {
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        gpu_utils::check_allocation(cudaMalloc(&m_workspace, m_workspace_size),
-                                    m_workspace_size,
-                                    "cuFFT work area allocation");
-        gpu_utils::check_gpu_call(cufftSetWorkArea(m_plan, m_workspace),
-                                  "CUFFTManager: cufftSetWorkArea");
     }
 
 public:
@@ -264,8 +245,6 @@ private:
     SizeType m_n_complex;
     SizeType m_real_dist{};
     SizeType m_freq_dist{};
-    SizeType m_real_stride{1};
-    SizeType m_freq_stride{1};
     int m_device_id;
     bool m_external_workspace{false};
     cufftHandle m_plan{0};
@@ -278,27 +257,16 @@ CUFFTManager::CUFFTManager(FFTKind kind,
                            SizeType length,
                            SizeType howmany,
                            int device_id,
-                           bool external_workspace)
-    : m_impl(std::make_unique<Impl>(
-          kind, length, howmany, device_id, 0, 0, 1, 1, external_workspace)) {}
-CUFFTManager::CUFFTManager(FFTKind kind,
-                           SizeType length,
-                           SizeType howmany,
-                           int device_id,
+                           bool external_workspace,
                            SizeType real_dist,
-                           SizeType freq_dist,
-                           SizeType real_stride,
-                           SizeType freq_stride,
-                           bool external_workspace)
+                           SizeType freq_dist)
     : m_impl(std::make_unique<Impl>(kind,
                                     length,
                                     howmany,
                                     device_id,
+                                    external_workspace,
                                     real_dist,
-                                    freq_dist,
-                                    real_stride,
-                                    freq_stride,
-                                    external_workspace)) {}
+                                    freq_dist)) {}
 SizeType CUFFTManager::workspace_bytes() const noexcept {
     return m_impl->workspace_bytes();
 }

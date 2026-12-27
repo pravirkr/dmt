@@ -1,4 +1,4 @@
-#include "dmt/logging.hpp"
+#include "lib/internal/logging.hpp"
 
 #include <atomic>
 #include <cstdio>

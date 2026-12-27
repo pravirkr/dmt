@@ -6,77 +6,64 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
 ### Added
 
-- **Multi-beam `BeamState`:** swappable per-beam streaming state
-  (`BeamState`, `BeamStorage::kHost` / `kPinnedHost` / `kDevice`) with
-  `create_beam_state(s)`, `execute_batch()`, checksummed `save()` /
-  `load_beam_state()`, and 2-slot async GPU state swapping across all seven
-  intensity engines (C++ and Python), keeping GPU VRAM `O(1)` in beam count.
-- **Memory budgeting and observability:** 10 GiB default `max_memory_bytes`,
-  `estimate_minimum_memory()`, `DMT_VERSION_*` macros, `CohFDMT.config`,
-  `BeamState.candidate_frontier`, `stepper_state` on `FDMTMemoryUsage`, plan
-  `memory_usage`, `buffer_size` in Python, and equality for
-  `FDMTBoxcarMemoryUsage`, `CohFDMTBoxcarMemoryUsage`,
-  `BasebandFilterbankMemoryUsage` and `BasebandDechirpMemoryUsage`.
-- **Intensity path reporting:** `selected_path` on intensity engines and
-  estimates (`DDMT`, `SDMT`, `DDMTFFT`, `FDMT`, `FDMTFFT`, `FDMTBoxcar`,
-  `FDMTFFTBoxcar`), plus `direct_levels()` on `FDMT` and `FDMTBoxcar`.
-- **Benchmarks and docs:** unified 5-preset suite on piecewise
-  `generate_dm_grid` (adding `dsa_full`, native 4-bit `FDMTBoxcar`,
-  multi-beam `BeamState` scaling, and boxcar screening/trapezoid studies),
-  plus `direct_dedispersion.md` and `multibeam.md` pipeline guides.
+- **Many beams on one engine:** a `BeamState` holds one beam's streaming state
+  in device, pinned host or host memory, so one `nbeams = 1` engine serves any
+  number of beams: `create_beam_state(s)`, `execute_batch()`, `save()` and
+  `load_beam_state()` on all seven intensity engines (C++ and Python).
+- **Memory:** `estimate_minimum_memory()` on every engine except
+  `BasebandFilterbank` and `BasebandDechirp`, and `memory_usage` on plans.
+- **Path reporting:** `selected_path` on the intensity engines and their
+  estimates; `direct_levels()` on `FDMT` and `FDMTBoxcar`.
+- **Other:** `DMT_VERSION_*` macros, `CohFDMT.config`, the `dsa_full` benchmark
+  preset, and guide pages on direct dedispersion and multi-beam searches.
 
 ### Changed
 
-- **Breaking — `CohFDMTBoxcarPlan` renamed to `CohFDMTBoxcarPlanEstimate`:**
-  returned by `CohFDMTBoxcar::estimate_plan()` (C++ and Python).
-- **Breaking — `DDMTPlanContainer::delay_table`:** removed the eager full
-  delay table field; use `delay()`, `fill_delays()`, or
-  `compute_delay_table()`.
-- **Breaking — default memory budgets (`DDMT`, `SDMT`, `DDMTFFT`):**
-  `max_memory_bytes` now defaults to 10 GiB (was unlimited) and raises
-  `MemoryBudgetError` when exceeded; pass `max_memory_bytes=0` for the
-  previous unbounded behaviour.
-- **Breaking — saved history format:** unified 64-byte validated headers
-  replace the 0.9.5 layout for `DDMT`, `SDMT`, `DDMTFFT`, and `FDMTFFT`
-  (supporting cold and partial-warmup snapshots and compact 8/16-bit
-  packed Fourier rings); snapshots saved by 0.9.5 are rejected by
-  `load_history()`.
-- **Input validation (Python):** `compute_fdmt`, `compute_fdmt_fft`, and
-  `add_frb_track` reject mismatched shapes; invalid notch inputs,
-  non-numeric `dt_grid` / `dm_grid` items and a negative or overflowing
-  `stream` now raise `ValueError`.
-- **Multi-beam intensity slabbing:** GPU intensity engines slab transient
-  buffers and host staging to 1 beam (`O(1)` transient VRAM, unlocking
-  `windowed_top` and CPU skewed-window paths at `nbeams > 1`); CPU engines
-  run coarse beam-parallel OpenMP with `O(min(nbeams, nthreads))` scratch.
-- **Direct and Fourier engine performance:** lazy on-demand `DDMTPlan`
-  delays; faster low-bit `DDMT`/`SDMT` kernels on CPU and GPU; faster
-  Fourier-domain transforms in `FDMTFFT` and `DDMTFFT` (real-FFT folding,
-  near 5-smooth length selection, deterministic fixed-point GPU NUFFT
-  spreading, and vectorized CPU `DDMTFFT`), which change their float output
-  at rounding level.
-- **FDMT, boxcar and baseband performance:** narrower integer GPU
-  `FDMTBoxcar` intermediates, faster CPU packed-input unpacking and
-  zero-copy kill-mask staging, faster GPU/CPU boxcar screening and
-  scoring, memoized `CohFDMT` plan tables, stateless `CohFDMTBoxcar`
-  scoring, and direct `BasebandFilterbank` kernels.
+- **Breaking — memory budget:** `max_memory_bytes` on `DDMT`, `SDMT` and
+  `DDMTFFT` defaults to 10 GiB (was unlimited); pass `0` for no limit.
+- **Breaking — saved histories:** `DDMT`, `SDMT`, `DDMTFFT` and `FDMTFFT`
+  reject histories saved by 0.9.5.
+- **Breaking — estimates and names:** `FDMT` and `FDMTFFT` estimates take a
+  plan only. `search_path` is now `selected_path`, `CohFDMT` `buffer_size` is
+  `dmt_size`, and `CohFDMTBoxcarPlan` is `CohFDMTBoxcarPlanEstimate`.
+- **Breaking — C++:** host overloads take `std::span` only (no braced lists).
+  `DDMTPlan::get_dm_grid()` is now `get_dm_arr()`, and
+  `DDMTPlanContainer::delay_table` is `DDMTPlan::compute_delay_table()`. The
+  unused `FDMTPlan` FFT phasor and buffer-size getters and `IntegralDataType`
+  are removed.
+- **Breaking — Python calls:** engine options are keyword-only after the grid,
+  plan or config; `compute_fdmt` and `compute_fdmt_fft` return shaped arrays.
+- **Breaking — Python names:** `dt_arr` and `dm_arr` are now `dt_grid` and
+  `dm_grid`. Getters that repeat a property (`get_dt_grid_final()`,
+  `get_dm_grid_final()`, `get_candidate_frontier()`), the `DDMTPlan` Levin grid
+  methods (use `dmtlib.generate_levin_dm_grid()`), and `SearchConfig`
+  `nsamps_ref` and `as_dict()` are removed.
+- **Breaking — build:** CUDA builds need CMake 3.25.2, and
+  `find_package(dmt 0.x)` accepts only the same minor version.
+- **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, `FDMTBoxcar`,
+  `CohFDMTBoxcar` and `BasebandFilterbank`. `FDMTFFT` and `DDMTFFT` outputs
+  change at the float rounding level.
+- **`nbeams > 1`:** GPU working memory no longer grows with the number of
+  beams, and CPU engines run beams in parallel.
+- **Python:** `dmtlib.sensitivity` loads on first use and is no longer part of
+  `import *`, the GIL is released while plans and grids are built, and more
+  invalid inputs raise `ValueError`.
 
 ### Fixed
 
-- **GPU and numeric safety:** accurate float32 running sums under
-  `-ffast-math`, NaN/Inf input sanitization and Kadane gate recovery,
-  GPU `BeamState` stream ordering and packed open-peak rescoring, skewed
-  `execute_tail()` padding and DM-grid history hashing, `FDMTFFT` tail
-  history reset and GPU-to-CPU history rotation, `DDMTFFT` zero-output
-  host sync and async geometry-cache eviction, `FDMT` integer-tree width
-  tracking across mid-stream narrowing, odd-aligned 16-bit `DDMT` reads,
-  and transactional host staging / deferred DLPack owner release.
-- **Planning and edge cases:** GPU sorting for unsorted `DDMT` grids,
-  budget-aware `CohFDMT` auto-block fitting, strict notch and mask
-  validation, overflow and zero-sample guards, and dead-code/helper
-  deduplication across engines, Python bindings, and CMake.
+- **`FDMT`:** `execute_tail()` padding and histories from another DM grid, on
+  the low-memory path for very large plans.
+- **`DDMT` / `DDMTFFT`:** unsorted DM grids on the GPU, calls that return no
+  samples, and the reported method when every channel is killed.
+- **`CohFDMT`:** automatic block length under a tight budget, notch and mask
+  checks, and NaN samples in complex float input.
+- **Other:** boxcar searches that stayed off after a NaN or Inf, the sign of
+  clipped samples in `pack_baseband()`, and Python device arrays released
+  before the GPU had read them.
 
 ## [0.9.5] - 2026-12-10
 
@@ -360,7 +347,8 @@ their changes are included here.
 
 - FDMT on the CPU (`FDMTCPU`) and GPU (`FDMTGPU`) with Python bindings.
 
-[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/pravirkr/dmt/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/pravirkr/dmt/compare/v0.9.5...v0.10.0
 [0.9.5]: https://github.com/pravirkr/dmt/compare/v0.9.0...v0.9.5
 [0.9.0]: https://github.com/pravirkr/dmt/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/pravirkr/dmt/compare/v0.7.0...v0.8.0

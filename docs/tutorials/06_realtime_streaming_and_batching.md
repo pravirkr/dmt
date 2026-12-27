@@ -158,39 +158,21 @@ print(f"Original block-1 peak: {dmt_out1.max():.2f}")
 print(f"Restored block-1 peak: {dmt_restored.max():.2f}")
 ```
 
+For many beams, `BeamState` does this for you; see
+[multi-beam searches](../pipeline_guide/multibeam.md).
+
 ## Multi-beam batching (`nbeams > 1`)
 
 Interferometers and phased-array feeds form many beams at once: tens for a
 phased-array feed, up to about a thousand tied-array beams for MeerKAT.
 
 Instead of creating one FDMT object per beam, pass `nbeams` to the
-constructor:
+constructor. The input is then `(nbeams, nchans, nsamps)` and the output
+`(nbeams, n_dm, n_times)`.
 
-```python
-# Configure FDMT instance for 16 simultaneous beams
-nbeams = 16
-fdmt_multibeam = FDMT(
-    f_min=1200.0,
-    f_max=1600.0,
-    nchans=256,
-    nsamps=1024,
-    tsamp=1e-3,
-    dt_max=100,
-    nbeams=nbeams,
-    nthreads=8, # Multi-threaded OpenMP execution
-)
-
-# Input waterfall must be a 3D NumPy array of shape (nbeams, nchans, nsamps)
-batch_input = np.zeros((nbeams, 256, 1024), dtype=np.float32)
-
-# Output shape will be (nbeams, n_delays, n_times)
-batch_output = fdmt_multibeam.execute(batch_input)
-print("Batch output shape:", batch_output.shape)
-```
-
-The plan is built once and shared by all beams; only the state and history
-buffers grow with `nbeams`. On a GPU the beams share one set of transform
-buffers and run in turn. See [multi-beam batching](../pipeline_guide/multibeam.md).
+The plan is built once and shared by all beams; the history grows with
+`nbeams`. On a GPU the beams share one set of transform buffers and run in
+turn. See [multi-beam batching](../pipeline_guide/multibeam.md).
 
 ```{code-cell} ipython3
 nbeams = 4
@@ -218,11 +200,11 @@ print(f"Batch input {batch.shape} -> output {batch_out.shape}")
   outputs are partial sums.
 - `save_history()` / `load_history()` let one engine time-multiplex several
   beams.
-- With `nbeams > 1` the plan is built once and shared; only the state and
-  history buffers grow with `nbeams`.
+- With `nbeams > 1` the plan is built once and shared; the history grows with
+  `nbeams`.
 :::
 
 {doc}`Tutorial 7 <07_fdmt_noise_statistics>` checks the noise statistics of
 FDMT and DDMT output. For API details, see the
 [Python API reference](../api/python_api.md) and the
-[C++ API reference](../api/cpp_api.md).
+[C++ API reference](../api/cpp_api.rst).

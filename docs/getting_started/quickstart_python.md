@@ -8,8 +8,13 @@ From one waterfall to a streaming engine in `dmtlib`. The
 ```python
 import numpy as np
 from dmtlib import compute_fdmt
+from dmtlib.simulate import generate_frb
 
-waterfall = np.random.normal(size=(256, 1024)).astype(np.float32)  # (nchans, nsamps)
+# A burst at DM 150 in noise, shape (nchans, nsamps), float32
+waterfall = generate_frb(
+    f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024, tsamp=1e-3,
+    dm=150.0, amp=3.0, offset=200, noise_rms=1.0,
+)
 
 dmt, plan = compute_fdmt(
     waterfall,
@@ -18,10 +23,12 @@ dmt, plan = compute_fdmt(
     nchans=256,
     nsamps=1024,
     tsamp=1e-3,     # sampling interval (s)
-    dt_max=150,     # largest delay trial (samples)
+    dt_max=256,     # largest delay trial (samples)
 )
-dmt_plane = dmt.reshape(plan.dmt_ndms, plan.dmt_nsamps)   # (n_dm, n_times)
-dms = plan.dm_grid_final                                  # DM of each row (pc cm^-3)
+dms = plan.dm_grid_final                        # DM of each row (pc cm^-3)
+
+i_dm, t = np.unravel_index(np.argmax(dmt), dmt.shape)     # dmt: (n_dm, n_times)
+print(f"Burst at DM {dms[i_dm]:.1f} pc cm^-3, sample {t}")
 ```
 
 ## Streaming with the `FDMT` engine
@@ -64,7 +71,7 @@ for block in stream:                        # contiguous (256, 1024) float32 blo
 - **Packed input.** `nbits` ∈ {1, 2, 4, 8, 16}, samples LSB-first within a
   byte, `row_bytes = ceil(nsamps * nbits / 8)`. Pass digitiser output as is:
   it is faster than converting to float, with the same result up to the
-  rounding of the box means (S/N loss ≤ 0.5%).
+  rounding of the box means (S/N loss at most about 1%).
 - **Errors.** Wrong sizes or `nbits` raise `ValueError`, as does a transposed
   (time-major `(nsamps, nchans)`) array; a `uint8` array without `nbits`
   raises `TypeError`.
@@ -91,52 +98,86 @@ dmt_plane = fdmt.execute(packed, nbits=nbits)
   [periodicity searches](../pipeline_guide/periodicity.md) for `f_ref=f_max`.
 
 SIGPROC headers give `fch1` (the first channel's centre) and a usually
-negative `foff`. Convert them and flip the data with:
-
-```python
-band = dmtlib.sigproc_band(hdr["fch1"], hdr["foff"], hdr["nchans"])
-wf = np.ascontiguousarray(dmtlib.to_ascending(data, band))  # (nchans, nsamps)
-fdmt = dmtlib.FDMT(band.f_min, band.f_max, band.nchans, nsamps, tsamp, dt_max)
-```
+negative `foff`. `dmtlib.sigproc_band` converts them to band edges and
+`dmtlib.to_ascending` flips the data; see
+[the example below](#search-a-filterbank-file).
 
 ## Custom trial grids
 
 Pass your own delays (`dt_grid=`, samples) or DMs (`dm_grid=`, pc cm⁻³)
-instead of `dt_max`, for example a sparse grid matched to the intra-channel
-smearing:
+instead of `dt_max`. For a search, let `generate_dm_grid` space the trials for
+a given S/N loss:
 
 ```python
-fdmt = FDMT(1200.0, 1600.0, 256, 1024, 1e-3,
-            dt_grid=np.array([0, 1, 2, 4, 8, 16, 32, 64, 128, 256]))
-fdmt.plan.dt_grid_final
+import dmtlib
+
+dms = dmtlib.generate_dm_grid(1200.0, 1600.0, 256, 1e-3, 0.0, 500.0, max_snr_loss=0.05)
+fdmt = FDMT(1200.0, 1600.0, 256, 1024, 1e-3, dm_grid=dms)
+fdmt.plan.dm_grid_final
 ```
 
-## Candidate search with `FDMTBoxcar`
+## Search a filterbank file
 
 `FDMTBoxcar` runs the FDMT and a boxcar (matched-filter) search together and
-returns candidates instead of the DM–time plane:
+returns candidates instead of the DM–time plane. dmt does not read files: use
+your own reader, or a package such as `sigpyproc` or `your`. The example needs
+`fch1`, `foff`, `nchans` and `tsamp` from the header and the samples as an
+array `data` of shape `(nsamps, nchans)`, the order of a `.fil` file. Here
+they are simulated:
 
 ```python
+import numpy as np
+import dmtlib
 from dmtlib import BoxcarConfig, FDMTBoxcar, FDMTPlan
+from dmtlib.simulate import generate_frb
 
-plan = FDMTPlan(1200.0, 1600.0, 256, 1024, 1e-3, 150)  # f_min, f_max, nchans, nsamps, tsamp, dt_max
-config = BoxcarConfig(64, detect_thresh=7.0)         # boxcars up to 64 samples, S/N >= 7
-search = FDMTBoxcar(plan, config, nthreads=4)        # backend="cuda" for a GPU
+# Stand-in for your reader: a burst at DM 150, highest channel first
+fch1, foff, nchans, tsamp = 1599.21875, -1.5625, 256, 1e-3
+wf = generate_frb(f_min=1200.0, f_max=1600.0, nchans=nchans, nsamps=10_000,
+                  tsamp=tsamp, dm=150.0, amp=1.0, offset=6000, noise_rms=1.0)
+data = 100.0 + 10.0 * wf[::-1].T                            # (nsamps, nchans)
 
-for block in stream:                       # contiguous (256, 1024) float32 blocks
-    res = search.execute(block)
-    keep(res.candidates)                   # structured array: peak_sample, snr, dm, width, ...
-keep(search.drain().candidates)            # end of stream: search the last samples
+# (nchans, nsamps), lowest channel first, each channel zero mean and unit sigma
+band = dmtlib.sigproc_band(fch1, foff, nchans)
+wf = np.ascontiguousarray(dmtlib.to_ascending(data.T, band), dtype=np.float32)
+wf -= wf.mean(axis=1, keepdims=True)
+sigma = wf.std(axis=1, keepdims=True)
+wf /= np.where(sigma > 0, sigma, 1.0)                       # dead channels stay zero
+
+nsamps = 2048                                               # samples per block
+dms = dmtlib.generate_dm_grid(band.f_min, band.f_max, nchans, tsamp, 0.0, 500.0)
+plan = FDMTPlan(band.f_min, band.f_max, nchans, nsamps, tsamp, dm_grid=dms)
+config = BoxcarConfig(64, detect_thresh=7.0)                # boxcars up to 64 samples, S/N >= 7
+search = FDMTBoxcar(plan, config, nthreads=4)               # backend="cuda" for a GPU
+
+found = []
+total = wf.shape[1]
+for start in range(0, total, nsamps):
+    block = wf[:, start:start + nsamps]
+    n = block.shape[1]
+    if start + n < total:
+        res = search.execute(np.ascontiguousarray(block))
+    else:                                                   # last block: pad it, then finish
+        last = np.zeros((nchans, nsamps), dtype=np.float32)
+        last[:, :n] = block
+        res = search.drain(last, n_tail=n)
+    found.append(res.candidates.copy())
+
+cands = np.concatenate(found)
+for c in cands[np.argsort(cands["snr"])[::-1]][:5]:
+    print(f"S/N {c['snr']:.1f}  DM {c['dm']:.1f}  sample {c['peak_sample']}  width {c['width']}")
 ```
 
-- **Input.** Each channel zero mean with a common sigma (`config.noise_sigma`,
-  default 1); detrend upstream. Packed input: `BoxcarConfig(...,
-  input_nbits=8, input_mean=..., noise_sigma=...)` and `uint8` blocks.
+- **Input.** Each channel needs zero mean and a common sigma
+  (`config.noise_sigma`, default 1); remove slow baseline drifts first. For
+  packed input, use `BoxcarConfig(..., input_nbits=8, input_mean=...,
+  noise_sigma=...)` and `uint8` blocks.
 - **Times.** `peak_sample` counts from the start of the stream, at the
   arrival at the lower edge `f_low_mhz` of the candidate's own subband (the
   full band's `f_min` unless the plan has `subband_depth > 0`).
-- **Last block.** A final block shorter than `nsamps` goes in as a whole
-  block whose first `n` samples are data: `search.drain(block, n_tail=n)`.
+- **Last block.** `drain(block, n_tail=n)` takes a whole block whose first
+  `n` samples are data. `drain()` without a block ends a stream that stopped
+  at a block boundary.
 - **Device arrays** (CuPy, PyTorch, Numba) are searched in place on a GPU
   backend; the candidates come back as NumPy arrays.
 

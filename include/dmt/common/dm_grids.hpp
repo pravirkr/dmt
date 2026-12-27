@@ -11,7 +11,7 @@
  * @brief Trial DM grids for searches (convenience generators).
  *
  * Every engine takes any DM grid (FDMTPlan rounds DMs to integer delays;
- * DDMT, SDMT and DDMTFFT require non-negative DMs >= 0);
+ * DDMT, SDMT and DDMTFFT require DMs >= 0);
  * these build common ones from the observation and a sensitivity target:
  *
  * - generate_dm_grid(): dmt's rule. Trials are spaced so a pulse halfway
@@ -70,13 +70,13 @@ struct DMGridConfig {
  *
  * The step at each DM keeps a pulse halfway between two trials at
  * 1 - max_snr_loss of the S/N it would have on a trial (pulse_width = 0:
- * only the sampling time broadens it). The grid starts at dm_min and ends
- * at dm_max
- * (a piecewise grid at dm_max or just past it). Negative DMs mirror
- * positive ones when chan_dm is 0. Throws std::invalid_argument on invalid
- * input (non-finite values, fewer than two active channels, a kill_mask of
- * the wrong length, negative DM range when unordered, negative loss / tol <=
- * 1).
+ * only the sampling time broadens it). The grid starts at dm_min and ends at
+ * dm_max (a piecewise grid at dm_max or just past it). Negative DMs mirror
+ * positive ones when chan_dm is 0.
+ *
+ * Throws std::invalid_argument for non-finite values, dm_max < dm_min, fewer
+ * than two active channels, a kill_mask of the wrong length, max_snr_loss
+ * outside (0, 1), a nonzero tol <= 1, or min_run = 0 on a piecewise grid.
  */
 [[nodiscard]] std::vector<double>
 generate_dm_grid(const DMGridConfig& config, double dm_min, double dm_max);

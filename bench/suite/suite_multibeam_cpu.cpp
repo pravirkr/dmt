@@ -3,7 +3,6 @@
 // engine with external BeamState(kHost) swapped sequentially via execute_batch.
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <random>
@@ -18,7 +17,7 @@
 #include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/common/beam_state.hpp"
 
-#include "dmt/boxcar.hpp"
+#include "lib/internal/boxcar.hpp"
 
 #include "suite_common.hpp"
 #include "suite_memory.hpp"
@@ -51,8 +50,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     PeakRss mem;
     mem.begin();
     const auto& cfg = suite_config();
-    const Point point{Sweep::kNdms, cfg.nsamps_ref, cfg.dm_max_ref,
-                      input_nbits};
+    const Point point{Sweep::kNdms, kNsampsRef, cfg.dm_max_ref, input_nbits};
     auto plan         = make_plan(point, subband_depth);
     const auto config = make_suite_boxcar_config(kRtWtsp, input_nbits, 4096);
 
@@ -68,11 +66,11 @@ void bench_multibeam_cpu(benchmark::State& state,
     }
 
     const SizeType per_beam_bytes =
-        cfg.nchans * (((cfg.nsamps_ref * input_nbits) + 7) / 8);
+        cfg.nchans * (((kNsampsRef * input_nbits) + 7) / 8);
     const SizeType slab_beams =
         use_beam_state ? std::min<SizeType>(nbeams, 8) : nbeams;
-    auto slab = make_cpu_packed_slab(slab_beams, cfg.nchans, cfg.nsamps_ref,
-                                     input_nbits);
+    auto slab =
+        make_cpu_packed_slab(slab_beams, cfg.nchans, kNsampsRef, input_nbits);
 
     std::vector<BeamState> states;
     std::vector<BeamState*> ptrs;
@@ -105,7 +103,7 @@ void bench_multibeam_cpu(benchmark::State& state,
     };
 
     const uint64_t warmup = boxcar_warmup_samples(search->get_search_plans());
-    for (uint64_t filled = 0; filled < warmup; filled += cfg.nsamps_ref) {
+    for (uint64_t filled = 0; filled < warmup; filled += kNsampsRef) {
         run_once();
     }
 
@@ -113,28 +111,10 @@ void bench_multibeam_cpu(benchmark::State& state,
         run_once();
     }
 
-    const auto usage = search->get_memory_usage();
-    const SizeType state_bytes =
-        use_beam_state ? search->beam_state_bytes() : 0;
-    const double block_seconds =
-        static_cast<double>(cfg.nsamps_ref) * cfg.tsamp;
-    set_counters(state, search->get_plan(), point, threads);
-    state.counters["nbeams"]           = static_cast<double>(nbeams);
-    state.counters["subband_depth"]    = static_cast<double>(subband_depth);
-    state.counters["input_nbits"]      = static_cast<double>(input_nbits);
-    state.counters["engine_bytes"]     = static_cast<double>(usage.total());
-    state.counters["beam_state_bytes"] = static_cast<double>(state_bytes);
-    state.counters["total_state_bytes"] =
-        static_cast<double>(state_bytes * nbeams);
-    state.counters["chunk_nsamps"] =
-        static_cast<double>(search->get_chunk_nsamps());
-    state.counters["realtime_factor"] =
-        benchmark::Counter(block_seconds * static_cast<double>(nbeams),
-                           benchmark::Counter::kIsIterationInvariantRate);
+    set_multibeam_counters(state, *search, point, nbeams,
+                           use_beam_state ? search->beam_state_bytes() : 0,
+                           threads);
     mem.report(state);
-    state.SetItemsProcessed(
-        state.iterations() *
-        static_cast<int64_t>(nbeams * cfg.nchans * cfg.nsamps_ref));
 }
 
 [[maybe_unused]] const bool kMultibeamCpuRegistered = [] {
@@ -143,12 +123,8 @@ void bench_multibeam_cpu(benchmark::State& state,
     }
     const auto cfg       = suite_config().name;
     const int threads    = cpu_threads();
-    const SizeType nbits = multibeam_nbits();
-    std::vector<SizeType> depths{0};
-    if (suite_config().subband_depth != 0) {
-        depths.push_back(suite_config().subband_depth);
-    }
-    for (const auto sb : depths) {
+    const SizeType nbits = kMultibeamNbits;
+    for (const auto sb : band_depths()) {
         for (const bool use_state : {false, true}) {
             const std::string_view mode = use_state ? "host_state" : "inline";
             for (const SizeType nbeams :

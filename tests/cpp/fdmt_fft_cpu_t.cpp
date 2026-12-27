@@ -20,9 +20,8 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/common/fft_config.hpp"
 
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fdmt_fft_tree.hpp"
-#include "dmt/fft.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/fft.hpp"
 
 #include "fdmt_fft_stepper_cases.hpp"
 #include "fft_estimate_cases.hpp"
@@ -43,17 +42,24 @@ random_waterfall(SizeType nchans, SizeType nsamps, unsigned seed = 42) {
                                                  10.0F);
 }
 
-// max |a - b| / max |b| over the first n values.
-double rel_max_err(const std::vector<float>& a,
-                   const std::vector<float>& b,
-                   SizeType n) {
-    double diff = 0.0;
-    double ref  = 0.0;
-    for (SizeType i = 0; i < n; ++i) {
-        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
-        ref  = std::max(ref, static_cast<double>(std::abs(b[i])));
-    }
-    return ref > 0.0 ? diff / ref : diff;
+// The stepper, stopping one level before the root, equals one call. Returns
+// the output.
+std::vector<float> check_stepper(FDMTFFT& fdmt,
+                                 const std::vector<float>& waterfall) {
+    const auto n = fdmt.get_plan().get_dmt_size();
+    std::vector<float> one(n, 0.0F);
+    std::vector<float> step(n, 0.0F);
+    fdmt.execute(waterfall, one);
+    fdmt.reset_history();
+    fdmt.reset(waterfall, step);
+    CHECK(fdmt.current_level() == 0);
+    fdmt.advance_until_remaining(1);
+    CHECK(fdmt.remaining_levels() == 1);
+    CHECK(fdmt.num_subbands() == 2);
+    CHECK(fdmt.view_subband(0).ndt > 0);
+    fdmt.finalize();
+    test::require_approx(step, one, n, 1e-4F);
+    return one;
 }
 
 } // namespace
@@ -101,122 +107,48 @@ TEST_CASE("FDMTFFT basic constructor and properties", "[fdmt_fft_cpu][cpu]") {
     }
 }
 
-TEST_CASE("FDMTFFT vs FDMT roll mode numerical equivalence",
-          "[fdmt_fft_cpu][cpu]") {
-    const float f_min   = 1000.0F;
-    const float f_max   = 1500.0F;
-    const size_t nchans = 32;
-    const size_t nsamps = 256;
-    const float tsamp   = 0.001F;
-    const size_t dt_max = 32;
-    const size_t dt_min = 0;
-    auto waterfall      = random_waterfall(nchans, nsamps);
+TEST_CASE("FDMTFFT vs FDMT without negative delays", "[fdmt_fft_cpu][cpu]") {
+    struct Case {
+        std::string_view mode;
+        bool box;
+        unsigned seed; // block b: seed + b
+        float f_min       = 1000.0F;
+        float f_max       = 1500.0F;
+        SizeType nchans   = 32;
+        SizeType nsamps   = 256;
+        SizeType dt_max   = 32;
+        SizeType n_blocks = 1;
+    };
+    const auto c =
+        GENERATE(Case{"roll", true, 42}, Case{"roll", false, 42},
+                 Case{"full", true, 7}, Case{"valid", true, 11},
+                 Case{"valid", true, 100, 1200.0F, 1600.0F, 16, 128, 24, 3});
+    CAPTURE(c.mode, c.box, c.nchans);
 
-    SECTION("With box smearing") {
-        FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                      true, "roll");
-        FDMTFFT fdmt_fft(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                         true, "roll", Exec::cpu(1), 1,
-                         /*fractional_delays=*/false);
-        const auto ndms = fdmt_cpu.get_plan().get_dmt_ndms();
+    FDMT fdmt_cpu(c.f_min, c.f_max, c.nchans, c.nsamps, 0.001F, c.dt_max, 0, 1,
+                  c.box, c.mode);
+    FDMTFFT fdmt_fft(c.f_min, c.f_max, c.nchans, c.nsamps, 0.001F, c.dt_max, 0,
+                     1, c.box, c.mode, Exec::cpu(1), 1,
+                     /*fractional_delays=*/false);
+    const auto ndms = fdmt_cpu.get_plan().get_dmt_ndms();
+    const auto nout = fdmt_cpu.get_plan().get_dmt_nsamps();
+    for (SizeType b = 0; b < c.n_blocks; ++b) {
+        CAPTURE(b);
+        const auto wf = random_waterfall(c.nchans, c.nsamps,
+                                         c.seed + static_cast<unsigned>(b));
         std::vector<float> dmt_cpu(fdmt_cpu.get_plan().get_buffer_size(), 0.0F);
-        std::vector<float> dmt_fft(ndms * nsamps, 0.0F);
-        fdmt_cpu.execute(waterfall, dmt_cpu);
-        fdmt_fft.execute(waterfall, dmt_fft);
-        test::require_approx(dmt_fft, dmt_cpu, ndms * nsamps, 0.05F);
-    }
-
-    SECTION("Without box smearing") {
-        FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                      false, "roll");
-        FDMTFFT fdmt_fft(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                         false, "roll", Exec::cpu(1), 1,
-                         /*fractional_delays=*/false);
-        const auto ndms = fdmt_cpu.get_plan().get_dmt_ndms();
-        std::vector<float> dmt_cpu(fdmt_cpu.get_plan().get_buffer_size(), 0.0F);
-        std::vector<float> dmt_fft(ndms * nsamps, 0.0F);
-        fdmt_cpu.execute(waterfall, dmt_cpu);
-        fdmt_fft.execute(waterfall, dmt_fft);
-        test::require_approx(dmt_fft, dmt_cpu, ndms * nsamps, 0.05F);
-    }
-}
-
-TEST_CASE("FDMTFFT vs FDMT full mode", "[fdmt_fft_cpu][cpu]") {
-    const float f_min   = 1000.0F;
-    const float f_max   = 1500.0F;
-    const size_t nchans = 32;
-    const size_t nsamps = 256;
-    const float tsamp   = 0.001F;
-    const size_t dt_max = 32;
-    auto waterfall      = random_waterfall(nchans, nsamps, 7);
-
-    FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                  "full");
-    FDMTFFT fdmt_fft(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                     "full", Exec::cpu(1), 1, /*fractional_delays=*/false);
-    const auto ndms       = fdmt_cpu.get_plan().get_dmt_ndms();
-    const auto nsamps_out = fdmt_cpu.get_plan().get_dmt_nsamps();
-    std::vector<float> dmt_cpu(fdmt_cpu.get_plan().get_buffer_size(), 0.0F);
-    std::vector<float> dmt_fft(ndms * nsamps_out, 0.0F);
-    fdmt_cpu.execute(waterfall, dmt_cpu);
-    fdmt_fft.execute(waterfall, dmt_fft);
-    // Linear (padded) FFT matches time-domain full on the input-aligned
-    // region t < nsamps. The extra delay tail t >= nsamps is produced by
-    // per-level buffer growth in FDMT and is not required to match.
-    for (SizeType dm = 0; dm < ndms; ++dm) {
-        for (SizeType t = 0; t < nsamps; ++t) {
-            const auto idx = (dm * nsamps_out) + t;
-            REQUIRE(dmt_fft[idx] == Approx(dmt_cpu[idx]).margin(1e-3F));
-        }
-    }
-}
-
-TEST_CASE("FDMTFFT vs FDMT valid first block", "[fdmt_fft_cpu][cpu]") {
-    const float f_min   = 1000.0F;
-    const float f_max   = 1500.0F;
-    const size_t nchans = 32;
-    const size_t nsamps = 256;
-    const float tsamp   = 0.001F;
-    const size_t dt_max = 32;
-    auto waterfall      = random_waterfall(nchans, nsamps, 11);
-
-    FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                  "valid");
-    FDMTFFT fdmt_fft(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                     "valid", Exec::cpu(1), 1, /*fractional_delays=*/false);
-    const auto n = fdmt_cpu.get_plan().get_dmt_size();
-    std::vector<float> dmt_cpu(fdmt_cpu.get_plan().get_buffer_size(), 0.0F);
-    std::vector<float> dmt_fft(n, 0.0F);
-    fdmt_cpu.execute(waterfall, dmt_cpu);
-    fdmt_fft.execute(waterfall, dmt_fft);
-    test::require_approx(dmt_fft, dmt_cpu, n, 0.08F);
-}
-
-TEST_CASE("FDMTFFT valid streaming vs FDMT valid", "[fdmt_fft_cpu][cpu]") {
-    const float f_min    = 1200.0F;
-    const float f_max    = 1600.0F;
-    const size_t nchans  = 16;
-    const size_t nsamps  = 128;
-    const float tsamp    = 0.001F;
-    const size_t dt_max  = 24;
-    const size_t nblocks = 3;
-
-    FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                  "valid");
-    FDMTFFT fdmt_fft(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                     "valid", Exec::cpu(1), 1, /*fractional_delays=*/false);
-    const auto nout = fdmt_cpu.get_plan().get_dmt_size();
-    fdmt_cpu.reset_history();
-    fdmt_fft.reset_history();
-
-    for (size_t b = 0; b < nblocks; ++b) {
-        auto wf =
-            random_waterfall(nchans, nsamps, 100 + static_cast<unsigned>(b));
-        std::vector<float> dmt_cpu(fdmt_cpu.get_plan().get_buffer_size(), 0.0F);
-        std::vector<float> dmt_fft(nout, 0.0F);
+        std::vector<float> dmt_fft(ndms * nout, 0.0F);
         fdmt_cpu.execute(wf, dmt_cpu);
         fdmt_fft.execute(wf, dmt_fft);
-        test::require_approx(dmt_fft, dmt_cpu, nout, 0.1F);
+        // Linear (padded) FFT matches time-domain full on the input-aligned
+        // region t < nsamps. The extra delay tail t >= nsamps is produced by
+        // per-level buffer growth in FDMT and is not required to match.
+        for (SizeType dm = 0; dm < ndms; ++dm) {
+            for (SizeType t = 0; t < c.nsamps; ++t) {
+                const auto idx = (dm * nout) + t;
+                REQUIRE(dmt_fft[idx] == Approx(dmt_cpu[idx]).margin(1e-3F));
+            }
+        }
     }
 }
 
@@ -278,7 +210,8 @@ TEST_CASE("FDMTFFT odd channel counts", "[fdmt_fft_cpu][cpu]") {
     std::vector<float> dmt_fft(ndms * nsamps, 0.0F);
     fdmt_cpu.execute(waterfall, dmt_cpu);
     fdmt_fft.execute(waterfall, dmt_fft);
-    test::require_approx(dmt_fft, dmt_cpu, ndms * nsamps, 0.05F);
+    CHECK(test::max_rel(dmt_fft, std::span(dmt_cpu).first(ndms * nsamps)) <
+          2e-5);
 }
 
 TEST_CASE("FDMTFFT multi-beam processing", "[fdmt_fft_cpu][cpu]") {
@@ -315,33 +248,6 @@ TEST_CASE("FDMTFFT multi-beam processing", "[fdmt_fft_cpu][cpu]") {
                     static_cast<std::ptrdiff_t>((b + 1) * ndms * nsamps)),
             single_dmt, 1e-4);
     }
-}
-
-TEST_CASE("FDMTFFT stepper matches execute", "[fdmt_fft_cpu][cpu]") {
-    const float f_min   = 1000.0F;
-    const float f_max   = 1500.0F;
-    const size_t nchans = 16;
-    const size_t nsamps = 128;
-    const float tsamp   = 0.001F;
-    const size_t dt_max = 16;
-    auto waterfall      = random_waterfall(nchans, nsamps, 5);
-
-    FDMTFFT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                 "roll", Exec::cpu(1), 1, /*fractional_delays=*/false);
-    const auto n = fdmt.get_plan().get_dmt_size();
-    std::vector<float> dmt_one(n, 0.0F);
-    fdmt.execute(waterfall, dmt_one);
-
-    std::vector<float> dmt_step(n, 0.0F);
-    fdmt.reset(waterfall, dmt_step);
-    CHECK(fdmt.current_level() == 0);
-    fdmt.advance_until_remaining(1);
-    CHECK(fdmt.remaining_levels() == 1);
-    CHECK(fdmt.num_subbands() == 2);
-    auto sub0 = fdmt.view_subband(0);
-    CHECK(sub0.ndt > 0);
-    fdmt.finalize();
-    test::require_approx(dmt_step, dmt_one, n, 1e-4F);
 }
 
 TEST_CASE(
@@ -405,7 +311,7 @@ TEST_CASE("FDMTFFT valid streaming with nsamps < dt_max",
         std::vector<float> dmt_fft(nout, 0.0F);
         fdmt_cpu.execute(wf, dmt_cpu);
         fdmt_fft.execute(wf, dmt_fft);
-        test::require_approx(dmt_fft, dmt_cpu, nout, 0.15F);
+        CHECK(test::max_rel(dmt_fft, std::span(dmt_cpu).first(nout)) < 2e-5);
     }
 }
 
@@ -447,26 +353,25 @@ TEST_CASE("FDMTFFT segmented execute matches single transform",
     const auto box = GENERATE(true, false);
     CAPTURE(mode, box);
 
-    FDMTFFT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, box, mode,
-                 Exec::cpu(), 1, /*fractional_delays=*/false);
-    const auto n = fdmt.get_plan().get_dmt_size();
+    const auto make = [&] {
+        return FDMTFFT(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, box,
+                       mode, Exec::cpu(), 1, /*fractional_delays=*/false);
+    };
+    auto a       = make();
+    auto b       = make();
+    const auto n = a.get_plan().get_dmt_size();
     for (unsigned blk = 0; blk < 3; ++blk) {
         auto wf = random_waterfall(nchans, nsamps, 700 + blk);
         std::vector<float> dmt_exec(n, 0.0F);
         std::vector<float> dmt_step(n, 0.0F);
-        // Same history for both paths: step first (it updates the overlap
-        // in finalize()), then rewind by replaying on a twin.
-        FDMTFFT twin(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, box,
-                     mode, Exec::cpu(), 1, /*fractional_delays=*/false);
-        for (unsigned prev = 0; prev < blk; ++prev) {
-            auto wp = random_waterfall(nchans, nsamps, 700 + prev);
-            std::vector<float> scratch(n, 0.0F);
-            twin.execute(wp, scratch);
-        }
-        twin.reset(wf, dmt_step);
-        twin.finalize();
-        fdmt.execute(wf, dmt_exec);
-        CHECK(rel_max_err(dmt_exec, dmt_step, n) < 2e-5);
+        // The engines swap roles every block, so each path also continues
+        // from the history the other one left.
+        auto& exec = blk % 2 == 0 ? a : b;
+        auto& step = blk % 2 == 0 ? b : a;
+        step.reset(wf, dmt_step);
+        step.finalize();
+        exec.execute(wf, dmt_exec);
+        CHECK(test::max_rel(dmt_exec, dmt_step) < 2e-5);
     }
 }
 
@@ -490,7 +395,7 @@ TEST_CASE("FDMTFFT segmented execute vs FDMT valid streaming",
         std::vector<float> dmt_fft(nout, 0.0F);
         fdmt_cpu.execute(wf, dmt_cpu);
         fdmt_fft.execute(wf, dmt_fft);
-        CHECK(rel_max_err(dmt_fft, dmt_cpu, nout) < 2e-5);
+        CHECK(test::max_rel(dmt_fft, std::span(dmt_cpu).first(nout)) < 2e-5);
     }
 }
 
@@ -509,7 +414,7 @@ TEST_CASE("FFT planner effort and wisdom", "[fdmt_fft_cpu][cpu]") {
     FDMTFFT meas(1000.0F, 1500.0F, nchans, nsamps, 0.001F, 40);
     std::vector<float> got(n, 0.0F);
     meas.execute(waterfall, got);
-    CHECK(rel_max_err(got, ref, n) < 2e-5);
+    CHECK(test::max_rel(got, ref) < 2e-5);
 
     const auto path = std::filesystem::temp_directory_path() /
                       "dmt_fdmt_fft_cpu_t_wisdom.txt";
@@ -521,8 +426,7 @@ TEST_CASE("FFT planner effort and wisdom", "[fdmt_fft_cpu][cpu]") {
     fft::set_planner(saved);
 }
 
-TEST_CASE("FDMTFFT fractional delays: stepper matches execute",
-          "[fdmt_fft_cpu][cpu]") {
+TEST_CASE("FDMTFFT stepper matches execute", "[fdmt_fft_cpu][cpu]") {
     const auto mode =
         GENERATE(std::string_view("roll"), std::string_view("valid"),
                  std::string_view("full"));
@@ -543,13 +447,17 @@ TEST_CASE("FDMTFFT fractional delays: stepper matches execute",
     twin.advance(2);
     CHECK(twin.view_subband(0).ndt > 0);
     twin.finalize();
-    CHECK(rel_max_err(step, one, n) < 2e-5);
+    CHECK(test::max_rel(step, one) < 2e-5);
 
     // Integer and fractional modes differ, but only slightly.
     FDMTFFT integer(1100.0F, 1500.0F, nchans, nsamps, 0.001F, 40, 0, 1, true,
                     mode, Exec::cpu(), 1, /*fractional_delays=*/false);
-    std::vector<float> ref(n, 0.0F);
-    integer.execute(waterfall, ref);
+    const auto ref = check_stepper(integer, waterfall);
+    if (mode == "roll") {
+        FDMTFFT small(1000.0F, 1500.0F, 16, 128, 0.001F, 16, 0, 1, true, mode,
+                      Exec::cpu(), 1, /*fractional_delays=*/false);
+        check_stepper(small, random_waterfall(16, 128, 5));
+    }
     // Valid mode lags by the look-ahead: output t is integer output t - lag.
     const auto lag  = fdmt.get_output_latency();
     const auto ndms = fdmt.get_plan().get_dmt_ndms();
@@ -564,7 +472,7 @@ TEST_CASE("FDMTFFT fractional delays: stepper matches execute",
             b.push_back(ref[(d * nout) + t - lag]);
         }
     }
-    const auto e = rel_max_err(a, b, a.size());
+    const auto e = test::max_rel(a, b);
     CHECK(e > 1e-6);
     CHECK(e < 0.75); // sub-sample shifts (incl. low-DM dt==0 merges)
                      // decorrelate white noise
@@ -834,7 +742,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         // (an allocation would throw std::bad_alloc), under no budget.
         const SizeType beams = SizeType{1} << 24;
         const auto e         = FDMTFFT::estimate_memory(
-            1000.0F, 1500.0F, 64, 1024, 0.001F, 80, 0, 1, true, "valid",
+            plans::FDMTPlan(1000.0F, 1500.0F, 64, 1024, 0.001F, 80), true,
             Exec::cpu(), beams, true, {}, std::numeric_limits<SizeType>::max());
         CHECK(e.usage.history > (SizeType{700} << 30));
     }
@@ -844,7 +752,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         for (const bool frac : {true, false}) {
             const auto before = utils::fft_allocation_count();
             const auto e      = FDMTFFT::estimate_memory(
-                1000.0F, 1500.0F, 256, 4096, 0.001F, 400, 0, 1, true, "valid",
+                plans::FDMTPlan(1000.0F, 1500.0F, 256, 4096, 0.001F, 400), true,
                 Exec::cpu(), 1, frac);
             CHECK(utils::fft_allocation_count() == before);
             CHECK(e.usage.plan > 0);
@@ -880,16 +788,6 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (cpu)",
         CHECK_THROWS_AS(FDMTFFT(plan, true, Exec::cpu(), 0),
                         std::invalid_argument);
     }
-    SECTION("memory_usage().output reports full output bytes on CPU") {
-        const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 0.001F, 32);
-        const SizeType nbeams = 2;
-        const FDMTFFT f(plan, true, Exec::cpu(), nbeams);
-        const auto mem = f.get_memory_usage();
-        CHECK(mem.output == nbeams * plan.get_dmt_size() * sizeof(float));
-        const auto est =
-            FDMTFFT::estimate_memory(plan, true, Exec::cpu(), nbeams);
-        CHECK(est.usage.output == mem.output);
-    }
 }
 
 TEST_CASE("FDMTFFT low-DM fractional delays keep unbiased alignment on dt==0 "
@@ -897,7 +795,7 @@ TEST_CASE("FDMTFFT low-DM fractional delays keep unbiased alignment on dt==0 "
           "[fdmt_fft][cpu]") {
     // 400-800 MHz, 64 ch, low positive root dt = 1..10: upper subbands have
     // dt == 0 merges that feed dt > 0 parents; fractional_delays must propagate
-    // dk on dt == 0 merges so head centroids h.k stay exact (FD-04).
+    // dk on dt == 0 merges so head centroids h.k stay exact.
     const float f_min     = 400.0F;
     const float f_max     = 800.0F;
     const SizeType nchans = 64;

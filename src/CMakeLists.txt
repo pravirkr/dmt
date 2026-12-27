@@ -30,11 +30,9 @@ pybind11_add_module(
   bindings/bind_ddmt_fft.cpp
 )
 target_compile_features(${DMT_PYMODULE_NAME} PRIVATE cxx_std_20)
-target_include_directories(
-  ${DMT_PYMODULE_NAME} PUBLIC ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}
-)
+target_include_directories(${DMT_PYMODULE_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(
-  ${DMT_PYMODULE_NAME} PUBLIC ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
+  ${DMT_PYMODULE_NAME} PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
 )
 if(dlpack_ADDED)
   target_include_directories(${DMT_PYMODULE_NAME} SYSTEM PRIVATE ${dlpack_SOURCE_DIR}/include)
@@ -55,7 +53,6 @@ target_include_directories(
   PRIVATE $<TARGET_PROPERTY:fmt::fmt-header-only,INTERFACE_INCLUDE_DIRECTORIES>
 )
 unset(_dmt_fmt_first)
-dmt_enable_coverage(${DMT_PYMODULE_NAME})
 # Only wheels install the module (into the dmtlib package); a CMake install of
 # a development tree with bindings must not drop a stray <prefix>/dmtlib/.
 if(DEFINED SKBUILD)

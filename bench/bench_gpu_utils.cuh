@@ -3,16 +3,21 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <stdexcept>
+#include <string>
 
 #include <benchmark/benchmark.h>
 #include <fmt/format.h>
+#include <thrust/device_vector.h>
 
 #include "dmt/common/backend.hpp"
+#include "dmt/common/types.hpp"
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 // Shared by the GPU benchmarks (dmt_bench and dmt_bench_suite), built for
 // CUDA or HIP.
@@ -35,6 +40,45 @@ inline dmt::Exec bench_gpu_exec(int device = 0) {
                                                  cudaGetErrorString(status))); \
         }                                                                      \
     } while (0)
+
+/// Whether a device is visible: the GPU benchmarks register only then.
+inline bool bench_gpu_available() {
+    int count = 0;
+    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+/// Device memory a point may use: 90% of what is free.
+inline double usable_device_bytes() {
+    std::size_t free_bytes  = 0;
+    std::size_t total_bytes = 0;
+    BENCH_GPU_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return 0.9 * static_cast<double>(free_bytes);
+}
+
+/// The whole vector as a span on the default device.
+template <typename T> dmt::DeviceSpan<T> dspan(thrust::device_vector<T>& v) {
+    return {thrust::raw_pointer_cast(v.data()), v.size()};
+}
+template <typename T>
+dmt::DeviceSpan<const T> dspan_c(const thrust::device_vector<T>& v) {
+    return {thrust::raw_pointer_cast(v.data()), v.size()};
+}
+
+/// Registers fn(state), timed with gpu_timed_loop(). A point that throws (a
+/// configuration that cannot fit the device) is reported as skipped, not
+/// aborted.
+template <typename Fn> void register_gpu_bench(const std::string& name, Fn fn) {
+    benchmark::RegisterBenchmark(name,
+                                 [fn](benchmark::State& s) {
+                                     try {
+                                         fn(s);
+                                     } catch (const std::exception& e) {
+                                         s.SkipWithError(e.what());
+                                     }
+                                 })
+        ->UseManualTime()
+        ->Unit(benchmark::kMillisecond);
+}
 
 /// Untimed calls before every GPU timing loop. After a pause (engine
 /// construction) the device runs its first calls on higher clocks than it

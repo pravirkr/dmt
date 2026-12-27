@@ -29,7 +29,7 @@
 
 namespace dmt::test::cfdmt {
 
-// Noise-only block geometry of check_noise_statistics().
+// Block geometry of the noise-only checks.
 inline CohFDMTConfig noise_config() {
     auto cfg         = small_config();
     cfg.block_nsamps = SizeType{1} << 18;
@@ -48,8 +48,6 @@ inline std::vector<float> run_masked(const CohFDMT& search,
     search.execute<uint8_t>(std::span<const uint8_t>(bytes), dmt, mask);
     return dmt;
 }
-
-inline bool finite_bits(float x) { return dmt::test::finite_bits(x); }
 
 struct VarianceRatio {
     double ratio; // mean over rows of measured / predicted variance
@@ -118,6 +116,25 @@ inline void check_variance(const CohFDMT& search,
         CHECK(r.ratio == Catch::Approx(1.0).epsilon(w == 1 ? tol1 : tol16));
         CHECK(std::abs(r.mean) < 0.05);
     }
+}
+
+// CohFDMT normalised noise matches the variance grid.
+inline void check_noise_statistics(const Exec& exec) {
+    const auto cfg = noise_config();
+    const CohFDMT search(cfg, exec);
+    const auto& plan = search.get_plan();
+    const auto v =
+        utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
+                                 plan.get_block_nsamps(), {}, 16.0F, 7, 1);
+    // check_variance() skips rows without a variance: here every row has one.
+    for (const SizeType w : {SizeType{1}, SizeType{16}}) {
+        CHECK(std::ranges::min(plan.get_effective_variance_grid(w)) > 0.0F);
+    }
+    // One noise realisation: w = 1 agrees within 0.3%. The w = 16 boxcars are
+    // strongly correlated (and so are neighbouring rows), so one block
+    // scatters by about +-2% over seeds (0.98-1.02, mean 0.99, with box sums
+    // and box means alike).
+    check_variance(search, run_masked(search, v, 1.0F), {}, 0.01, 0.03);
 }
 
 // Peak S/N of row `row` (w = 1).

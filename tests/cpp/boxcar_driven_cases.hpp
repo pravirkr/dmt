@@ -16,11 +16,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/boxcar_noise.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_search.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/boxcar_noise.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_search.hpp"
 
+#include "boxcar_driver_hook.hpp"
 #include "fdmt_boxcar_reference.hpp"
 
 namespace boxcar_test {
@@ -51,12 +52,10 @@ private:
 
 // search_driven(): the inner driver searches `host` (or `device`, when
 // set), its chunks moved by `offset` stream samples.
-class Driver final : public BoxcarDriver {
+class Driver final : public dmt::test::ForwardingBoxcarDriver {
 public:
     explicit Driver(std::unique_ptr<BoxcarDriver> inner)
-        : m_inner(std::move(inner)) {}
-
-    using BoxcarDriver::search; // packed input: unsupported
+        : ForwardingBoxcarDriver(std::move(inner)) {}
 
     std::span<const float> host;
     DeviceSpan<const float> device;
@@ -75,43 +74,6 @@ public:
             m_inner->search(host, shifted);
         }
     }
-    void search(std::span<const float> in, FDMTSearchSink& sink) override {
-        m_inner->search(in, sink);
-    }
-    void search(DeviceSpan<const float> in,
-                FDMTSearchSink& sink,
-                Stream stream) override {
-        m_inner->search(in, sink, stream);
-    }
-    void reset(Stream stream) override { m_inner->reset(stream); }
-    void allocate() override { m_inner->allocate(); }
-    [[nodiscard]] bool stages_host_input() const noexcept override {
-        return m_inner->stages_host_input();
-    }
-    bool set_search_keep(const uint8_t* keep, float fill) override {
-        return m_inner->set_search_keep(keep, fill);
-    }
-    [[nodiscard]] algorithms::FDMTMemoryUsage memory() const noexcept override {
-        return m_inner->memory();
-    }
-    [[nodiscard]] SizeType chunk_nsamps() const noexcept override {
-        return m_inner->chunk_nsamps();
-    }
-    [[nodiscard]] SizeType fuse_levels() const noexcept override {
-        return m_inner->fuse_levels();
-    }
-    [[nodiscard]] algorithms::detail::FDMTPath path() const noexcept override {
-        return m_inner->path();
-    }
-    [[nodiscard]] std::string search_path() const override {
-        return m_inner->search_path();
-    }
-    [[nodiscard]] uint64_t search_latency() const noexcept override {
-        return m_inner->search_latency();
-    }
-
-private:
-    std::unique_ptr<BoxcarDriver> m_inner;
 };
 
 // The engine keeps references to the plan and the planes: the planes live

@@ -12,21 +12,21 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/baseband_decode.cuh"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft_cuda.cuh"
-#include "dmt/fourier_gpu.cuh"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
-#include "dmt/host_staging.cuh"
+#include "lib/cuda/baseband_decode.cuh"
+#include "lib/cuda/baseband_engine_gpu.cuh"
+#include "lib/cuda/fft_cuda.cuh"
+#include "lib/cuda/fourier_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 
 namespace {
 
+using detail::SubbandDesc;
 using fourier_gpu::DevBuf;
 using fourier_gpu::kBlock;
 
@@ -38,14 +38,6 @@ constexpr SizeType kScratchBytes = SizeType{64} << 20;
 constexpr SizeType kChirpCacheMaxBytes = SizeType{32} << 20;
 constexpr SizeType kChirpTileMaxBytes  = SizeType{16} << 20;
 
-template <typename T> cuda::std::span<T> to_cuda(DeviceSpan<T> span) {
-    return {span.data(), span.size()};
-}
-
-cudaStream_t to_cuda(Stream stream) {
-    return static_cast<cudaStream_t>(stream.native);
-}
-
 __device__ __forceinline__ double strict_ddiv(double a, double b) {
 #if defined(__CUDA_ARCH__)
     return __ddiv_rn(a, b);
@@ -53,14 +45,6 @@ __device__ __forceinline__ double strict_ddiv(double a, double b) {
     return a / b;
 #endif
 }
-
-struct SubbandDesc {
-    const uint8_t* data;
-    uint64_t base; // subband offset (elements)
-    uint64_t pol;  // element strides
-    uint64_t ri;
-    uint64_t time;
-};
 
 struct SubbandChirp {
     double fc;
@@ -256,150 +240,26 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
-class BasebandDechirpCudaEngine final : public detail::BasebandDechirpEngine {
+class BasebandDechirpCudaEngine final
+    : public detail::BasebandGpuEngine<detail::BasebandDechirpEngine,
+                                       detail::BasebandDechirpGeometry,
+                                       BasebandDechirpMemoryUsage,
+                                       ComplexType,
+                                       ComplexTypeGPU> {
 public:
     BasebandDechirpCudaEngine(const detail::BasebandDechirpGeometry& geom,
                               const detail::BasebandDechirpEngineConfig& cfg)
-        : m_geom(geom),
-          m_device_id(cfg.exec.device),
-          m_desc_stage(cfg.exec.device),
-          m_host(cfg.exec.device),
-          m_allocated(!cfg.defer_allocation) {
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        {
-            const gpu_utils::DeferScope defer(cfg.defer_allocation ? &m_deferred
-                                                                   : nullptr);
-            initialise();
-        }
-        if (!cfg.defer_allocation) {
-            if (m_chirp_all) {
-                upload_chirp_table();
-            }
-            create_fft_plans();
-        }
+        : BasebandGpuEngine(detail::kDechirpName, geom, cfg.exec.device) {
+        construct(cfg.defer_allocation);
     }
-
-    ~BasebandDechirpCudaEngine() override {
-        const gpu_utils::ScopedDevice dev(m_device_id,
-                                          gpu_utils::ScopedDevice::kNoThrow);
-        try {
-            m_fence.wait();
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-        }
-    }
+    ~BasebandDechirpCudaEngine() override { wait_idle(); }
     BasebandDechirpCudaEngine(const BasebandDechirpCudaEngine&) = delete;
     BasebandDechirpCudaEngine&
     operator=(const BasebandDechirpCudaEngine&)                       = delete;
     BasebandDechirpCudaEngine(BasebandDechirpCudaEngine&&)            = delete;
     BasebandDechirpCudaEngine& operator=(BasebandDechirpCudaEngine&&) = delete;
 
-    void allocate() override {
-        if (m_allocated) {
-            return;
-        }
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        const auto planned = memory_usage();
-        const auto before  = gpu_utils::device_memory_info();
-        constexpr std::string_view kAdvice =
-            "free device memory before constructing BasebandDechirp";
-        gpu_utils::check_free_memory("BasebandDechirp (" DMT_GPU_NAME ")",
-                                     planned.total(), before, kAdvice);
-        try {
-            m_deferred.materialize();
-            if (m_chirp_all) {
-                upload_chirp_table();
-            }
-            create_fft_plans();
-        } catch (const std::logic_error&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw gpu_utils::allocation_failure(
-                "BasebandDechirp (" DMT_GPU_NAME ")", planned.total(), before,
-                e, kAdvice);
-        }
-        m_allocated    = true;
-        const auto got = memory_usage();
-        if (got.workspace != planned.workspace) {
-            throw std::logic_error("BasebandDechirp (" DMT_GPU_NAME
-                                   "): allocated memory differs from the plan");
-        }
-    }
-
-    void execute(std::span<const std::span<const uint8_t>> groups,
-                 std::span<ComplexType> out) override {
-        detail::validate_dechirp_groups(m_geom, groups);
-        detail::validate_dechirp_output(m_geom, out.size());
-        const gpu_utils::ScopedDevice dev(m_device_id);
-        allocate_host_staging();
-        cudaStream_t stream = m_host.stream();
-        gpu_utils::ScopedDeviceWork work(m_fence, stream);
-
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (SizeType g = 0; g < groups.size(); ++g) {
-            // m_raw[g] holds exactly input_bytes[g], the validated group size.
-            m_host.to_device(m_raw[g].data(), groups[g].data(),
-                             m_geom.input_bytes[g]);
-            d_groups.emplace_back(m_raw[g].data(), m_geom.input_bytes[g]);
-        }
-
-        run(d_groups, m_out.data(), stream);
-        work.mark();
-
-        const gpu_host::ChunkedStager::Segment seg{
-            out.data(), m_out.data(), m_geom.output_size * sizeof(ComplexType)};
-        m_host.to_host(std::span(&seg, 1)); // synchronises the stream
-    }
-
-    void execute(std::span<const DeviceSpan<const uint8_t>> groups,
-                 DeviceSpan<ComplexType> out,
-                 Stream stream) override {
-        detail::validate_dechirp_groups(m_geom, groups);
-        detail::validate_dechirp_output(m_geom, out.size());
-        const gpu_utils::ScopedDevice dev(m_device_id);
-
-        std::vector<cuda::std::span<const uint8_t>> d_groups;
-        d_groups.reserve(groups.size());
-        for (const auto& g : groups) {
-            d_groups.push_back(to_cuda(g));
-        }
-
-        const cudaStream_t s = to_cuda(stream);
-        gpu_utils::ScopedDeviceWork work(m_fence, s);
-        run(d_groups, reinterpret_cast<ComplexTypeGPU*>(to_cuda(out).data()),
-            s);
-        work.mark();
-    }
-
-    [[nodiscard]] BasebandDechirpMemoryUsage
-    memory_usage() const noexcept override {
-        const SizeType workspace = m_scratch.bytes() + m_fft_work.bytes() +
-                                   m_chirp_tbl.bytes() + m_chirps.bytes() +
-                                   m_desc.bytes();
-        SizeType staging         = m_out.bytes();
-        for (const auto& r : m_raw) {
-            staging += r.bytes();
-        }
-        const SizeType output_bytes = m_geom.output_size * sizeof(ComplexType);
-        return {.workspace = workspace + staging,
-                .output    = output_bytes,
-                .pinned = m_host.pinned_bytes() + m_desc_stage.pinned_bytes(),
-                .host_pinned  = detail::host_staging_pinned_bytes(output_bytes),
-                .host_staging = staging == 0 ? host_staging_bytes() : 0};
-    }
-
-protected:
-    [[nodiscard]] Backend backend() const noexcept override {
-        return detail::kGPUBackend;
-    }
-
 private:
-    const detail::BasebandDechirpGeometry& m_geom;
-    int m_device_id;
-    // Pending device buffers of a deferred construction (declared before
-    // them: a pending buffer leaves the list when it is destroyed).
-    gpu_utils::PendingList m_deferred;
-
     SizeType m_batch_blocks{1};
     SizeType m_tile_subs{1};
     bool m_chirp_all{false};
@@ -411,38 +271,22 @@ private:
     DevBuf<uint8_t> m_fft_work;
     DevBuf<float2> m_chirp_tbl; // cached all (<=32 MiB) or tile (<=16 MiB)
     DevBuf<SubbandChirp> m_chirps;
-    DevBuf<SubbandDesc> m_desc;
-    std::vector<SubbandDesc> m_desc_h;
-    gpu_utils::PinnedStage<SubbandDesc> m_desc_stage;
     std::vector<std::pair<SizeType, std::unique_ptr<utils::CUFFTManager>>>
         m_ffts;
 
-    // Lazy device copies for host-memory execute() calls (never allocated by
-    // device-only callers).
-    std::vector<DevBuf<uint8_t>> m_raw;
-    DevBuf<ComplexTypeGPU> m_out;
-    gpu_host::ChunkedStager m_host;
-    gpu_utils::DeviceWorkFence m_fence;
-    bool m_allocated{false};
+    [[nodiscard]] SizeType workspace_bytes() const noexcept override {
+        return m_scratch.bytes() + m_fft_work.bytes() + m_chirp_tbl.bytes() +
+               m_chirps.bytes();
+    }
 
-    [[nodiscard]] SizeType host_staging_bytes() const noexcept {
-        SizeType raw = 0;
-        for (const SizeType b : m_geom.input_bytes) {
-            raw += b;
+    void create_resources() override {
+        if (m_chirp_all) {
+            upload_chirp_table();
         }
-        return raw + (m_geom.output_size * sizeof(ComplexType));
+        create_fft_plans();
     }
 
-    void allocate_host_staging() {
-        gpu_host::allocate_staged_buffers(
-            m_raw, [&](SizeType g) { return m_geom.input_bytes[g]; }, &m_out,
-            m_geom.output_size,
-            "BasebandDechirp (" DMT_GPU_NAME ") host staging",
-            "pass device arrays (DeviceSpan / CuPy / PyTorch) or use a "
-            "shorter block_nsamps");
-    }
-
-    void initialise() {
+    void initialise() override {
         m_im_sign = m_geom.config.format.lower_sideband ? -1.0F : 1.0F;
         const SizeType nsub = m_geom.config.nsub;
         const SizeType nbin = m_geom.nbin;
@@ -510,10 +354,6 @@ private:
             }
             m_chirps.upload(chirps_h);
         }
-
-        m_desc.reserve(nsub);
-        m_desc_h.resize(nsub);
-        m_raw.resize(m_geom.groups.size());
     }
 
     // Strict host FP64 chirp table (immune to device -ffast-math at |phi|~1e7).
@@ -559,9 +399,7 @@ private:
             auto plan = std::make_unique<utils::CUFFTManager>(
                 utils::FFTKind::kC2CForward, nbin, 2 * nb, m_device_id,
                 /*external_workspace=*/true);
-            if (plan->workspace_bytes() > 0) {
-                plan->set_work_area(ws_ptr, ws);
-            }
+            plan->set_work_area(ws_ptr, ws);
             m_ffts.emplace_back(nb, std::move(plan));
         }
     }
@@ -575,27 +413,11 @@ private:
         throw std::logic_error("BasebandDechirp: missing cuFFT batch plan");
     }
 
-    void
-    upload_descriptors(std::span<const cuda::std::span<const uint8_t>> d_groups,
-                       cudaStream_t stream) {
-        const SizeType nsub = m_geom.config.nsub;
-        const bool desc     = m_geom.config.format.descending;
-        for (SizeType s = 0; s < nsub; ++s) {
-            const SizeType m = desc ? (nsub - 1 - s) : s;
-            const SizeType g = m_geom.sub_group[m];
-            const auto& st   = m_geom.strides[g];
-            m_desc_h[s]      = {d_groups[g].data(),
-                                (m - m_geom.group_offset[g]) * st.freq, st.pol,
-                                st.ri, st.time};
-        }
-        m_desc_stage.upload(m_desc.data(), m_desc_h.data(), nsub, stream,
-                            "BasebandDechirp: subband descriptors H2D");
-    }
-
     void run(std::span<const cuda::std::span<const uint8_t>> d_groups,
              ComplexTypeGPU* d_out,
-             cudaStream_t stream) {
-        upload_descriptors(d_groups, stream);
+             cudaStream_t stream) override {
+        upload_descriptors(d_groups, stream,
+                           "BasebandDechirp: subband descriptors H2D");
 
         const SizeType nsub          = m_geom.config.nsub;
         const SizeType nbin          = m_geom.nbin;
@@ -613,13 +435,9 @@ private:
 
         auto* scratch_f2        = reinterpret_cast<float2*>(m_scratch.data());
         auto* out_f2            = reinterpret_cast<float2*>(d_out);
-        const unsigned blocks_b = std::min<unsigned>(
-            fourier_gpu::blocks_for(static_cast<int64_t>(nbin), kBlock),
-            65535U);
+        const unsigned blocks_b = fourier_gpu::grid_x(nbin);
         const SizeType max_keep = std::min(step, output_nsamps);
-        const unsigned blocks_k = std::min<unsigned>(
-            fourier_gpu::blocks_for(static_cast<int64_t>(max_keep), kBlock),
-            65535U);
+        const unsigned blocks_k = fourier_gpu::grid_x(max_keep);
 
         for (SizeType s0 = 0; s0 < nsub; s0 += m_tile_subs) {
             const SizeType ns = std::min(m_tile_subs, nsub - s0);

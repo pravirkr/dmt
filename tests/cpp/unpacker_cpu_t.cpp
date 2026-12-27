@@ -13,8 +13,10 @@
 #include "dmt/common/baseband.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/baseband_layout.hpp"
-#include "dmt/unpacker.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/unpacker.hpp"
+
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -105,6 +107,40 @@ TEST_CASE("BasebandUnpackerCPU round-trips every order and bit width",
     const std::span<const uint8_t> in(bytes);
     unpacker.execute(std::span(&in, 1), out);
     check_blocks(v, out, nsub);
+}
+
+TEST_CASE("BasebandUnpackerCPU zeroes and counts non-finite float samples",
+          "[unpacker][cpu]") {
+    // FTPRI is decoded as whole samples, FPTRI component by component.
+    const auto* const order = GENERATE("FTPRI", "FPTRI");
+    CAPTURE(order);
+    const BasebandFormat format{.order = order, .nbits = 32};
+    const std::vector<SizeType> groups{1};
+    const BasebandUnpackerCPU unpacker(format, groups, kNbin, kNfft, kNoverlap,
+                                       1);
+    std::vector<float> raw(unpacker.input_size(0) / sizeof(float), 1.0F);
+    test::set_float_bits(raw[8], 0x7FC00000U);  // NaN, real
+    test::set_float_bits(raw[41], 0xFF800000U); // -inf, imaginary
+    const std::span<const uint8_t> in(
+        reinterpret_cast<const uint8_t*>(raw.data()),
+        raw.size() * sizeof(float));
+    std::vector<ComplexType> out(unpacker.output_size());
+    utils::BasebandRawStats stats;
+    for (SizeType j = 0; j < kNfft; ++j) {
+        auto* pol0 = out.data() + (j * 2 * kNbin);
+        unpacker.unpack_block(std::span(&in, 1), 0, j, pol0, pol0 + kNbin,
+                              &stats, kNsamps);
+    }
+    CHECK(stats.clips[0] + stats.clips[1] == 2);
+    SizeType zeros = 0;
+    for (const auto& x : out) {
+        const std::array<float, 2> c{x.real(), x.imag()};
+        for (const float v : c) {
+            CHECK(test::finite_bits(v));
+            zeros += (v == 0.0F) ? 1 : 0;
+        }
+    }
+    CHECK(zeros == 2); // both samples lie in the first block only
 }
 
 TEST_CASE("BasebandUnpackerCPU decodes hand-built GUPPI and LOFAR bytes",

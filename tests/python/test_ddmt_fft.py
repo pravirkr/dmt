@@ -105,7 +105,7 @@ def test_fdmt_fft_fractional_flag():
     dmt, _ = dmtlib.compute_fdmt_fft(
         wf, 1100.0, 1500.0, 32, 512, TSAMP, 40, fractional_delays=True
     )
-    np.testing.assert_allclose(dmt.reshape(a.shape), a, rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(dmt, a, rtol=1e-5, atol=1e-4)
 
 
 def test_fdmt_fft_latency_and_suggested_block():
@@ -137,9 +137,10 @@ def test_piecewise_grid_and_method_used():
     np.testing.assert_allclose(b, a, atol=1e-5 * np.abs(a).max())
 
     # DDplan-style Levin grid: uniform segments, never coarser than Levin.
-    args = (0.0, 2000.0, 6.4e-5, 1e-4, F_MIN, F_MAX, 1024, 1.2)
-    levin = dmtlib.DDMTPlan.generate_levin_dm_grid(*args)
-    pw = dmtlib.DDMTPlan.generate_levin_dm_grid_piecewise(*args)
+    args = (F_MIN, F_MAX, 1024, 6.4e-5, 0.0, 2000.0)
+    kw = dict(pulse_width=1e-4, tol=1.2)
+    levin = dmtlib.generate_levin_dm_grid(*args, **kw)
+    pw = dmtlib.generate_levin_dm_grid(*args, **kw, piecewise=True)
     assert len(levin) <= len(pw) < 2 * len(levin)
     assert pw[-1] >= 2000.0
     steps = np.diff(pw)
@@ -153,10 +154,10 @@ def test_piecewise_grid_and_method_used():
     assert cfg.piecewise_uniform
     eng = dmtlib.DDMTFFT(F_MIN, F_MAX, 1024, 6.4e-5, cfg)
     assert eng.method_used == "piecewise_nufft"
-    assert eng.plan.dm_arr.size == pw.size
+    assert eng.plan.dm_grid.size == pw.size
 
 
-def _check_estimate(backend: str) -> None:
+def test_estimate_memory_matches_warm_stream(backend: str) -> None:
     # A cold stream of equal calls, run until warm, holds the estimate (plus
     # the host-call staging); short calls take several warm-up calls.
     for dm_max, nbits, nsamps in ((20.0, 32, 800), (200.0, 32, 100), (20.0, 8, 700)):
@@ -180,23 +181,14 @@ def _check_estimate(backend: str) -> None:
         assert want.total > 0
 
 
-def test_estimate_memory_matches_warm_stream_cpu() -> None:
-    _check_estimate("cpu")
-
-
-def test_estimate_memory_matches_warm_stream_gpu(gpu_backend: str) -> None:
-    _check_estimate(gpu_backend)
-
-
 def test_dm_grid_final_and_dedisperse() -> None:
     # Uniform grid -> NUFFT exposes float64 arithmetic progression via
-    # dm_grid_final / get_dm_grid_final(), and dmtlib.dedisperse() wires it.
+    # dm_grid_final, and dmtlib.dedisperse() wires it.
     dms = np.linspace(0.0, 10.0, 48, dtype=np.float32)
-    eng = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_arr=dms)
+    eng = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_grid=dms)
     assert eng.method_used == "nufft"
     got = eng.dm_grid_final
     assert got.dtype == np.float64
-    np.testing.assert_array_equal(got, eng.get_dm_grid_final())
     assert got.shape == dms.shape
 
     wf = np.ones((NCHANS, 512), dtype=np.float32)
@@ -206,5 +198,31 @@ def test_dm_grid_final_and_dedisperse() -> None:
     np.testing.assert_array_equal(res.dms, got)
 
     # Brute force never mutates requested DMs.
-    brute = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_arr=dms, method="brute")
+    brute = dmtlib.DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, dm_grid=dms, method="brute")
     np.testing.assert_array_equal(brute.dm_grid_final, dms.astype(np.float64))
+
+
+def test_budget_and_kill_mask() -> None:
+    cls = dmtlib.DDMTFFT
+    plan = dmtlib.DDMTPlan(F_MIN, F_MAX, NCHANS, TSAMP, 30.0, 0.5)
+    least = cls.estimate_minimum_memory(plan, 512)
+    budget = least.max_memory_bytes
+    est = cls.estimate_memory(plan, 512, max_memory_bytes=budget)
+    assert least.usage.total <= est.max_memory_bytes == budget
+    assert cls(plan, max_memory_bytes=budget).max_memory_bytes == budget
+    with pytest.raises(dmtlib.MemoryBudgetError):
+        cls.estimate_memory(plan, 512, max_memory_bytes=budget - 1)
+    with pytest.raises(dmtlib.MemoryBudgetError):
+        cls(plan, max_memory_bytes=1)
+
+    # A killed channel adds nothing, whatever it holds.
+    wf = _noise((NCHANS, 512))
+    mask = np.ones(NCHANS, dtype=bool)
+    mask[3] = False
+    zeroed = wf.copy()
+    zeroed[3] = 0.0
+    band = (F_MIN, F_MAX, NCHANS, TSAMP, 30.0, 0.5)
+    got = cls(*band, kill_mask=mask).execute(wf)
+    np.testing.assert_allclose(got, cls(*band).execute(zeroed), atol=1e-4)
+    with pytest.raises(TypeError, match="bool or integer"):
+        cls(*band, kill_mask=mask * 1.0)

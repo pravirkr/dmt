@@ -14,9 +14,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
-#include "dmt/boxcar.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 using namespace dmt;
 using namespace dmt::algorithms::detail;

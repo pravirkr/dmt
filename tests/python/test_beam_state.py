@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import copy
 import ctypes
-import ctypes.util
 import pickle
 
-import dmtlib
 import numpy as np
 import pytest
 
@@ -27,31 +25,29 @@ from dmtlib import (
     add_frb_track,
 )
 
+from ._helpers import assert_same_candidates
+
 
 class _CudaArray:
-    """Minimal __cuda_array_interface__ wrapper over libcudart for GPU tests."""
+    """Minimal ``__cuda_array_interface__`` array for GPU tests.
 
-    _rt = None
+    It uses the driver, in the context of an engine made before it: loading a
+    CUDA runtime here can keep PyTorch from finding its own later.
+    """
+
+    _drv = None
 
     @classmethod
-    def rt(cls):
-        if cls._rt is None:
-            lib = ctypes.CDLL("libcudart.so")
-            lib.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-            lib.cudaMalloc.restype = ctypes.c_int
-            lib.cudaFree.argtypes = [ctypes.c_void_p]
-            lib.cudaFree.restype = ctypes.c_int
-            lib.cudaMemcpy.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int,
-            ]
-            lib.cudaMemcpy.restype = ctypes.c_int
-            lib.cudaDeviceSynchronize.argtypes = []
-            lib.cudaDeviceSynchronize.restype = ctypes.c_int
-            cls._rt = lib
-        return cls._rt
+    def drv(cls) -> ctypes.CDLL:
+        if cls._drv is None:
+            lib = ctypes.CDLL("libcuda.so.1")
+            ptr, size = ctypes.c_void_p, ctypes.c_size_t
+            lib.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ptr), size]
+            lib.cuMemFree_v2.argtypes = [ptr]
+            lib.cuMemcpyHtoD_v2.argtypes = [ptr, ptr, size]
+            lib.cuMemcpyDtoH_v2.argtypes = [ptr, ptr, size]
+            cls._drv = lib
+        return cls._drv
 
     def __init__(
         self, shape: tuple[int, ...], dtype: np.dtype, host: np.ndarray | None = None
@@ -61,13 +57,13 @@ class _CudaArray:
         self.nbytes = int(np.prod(self.shape, dtype=np.int64)) * self.dtype.itemsize
         ptr = ctypes.c_void_p()
         if self.nbytes > 0:
-            err = self.rt().cudaMalloc(ctypes.byref(ptr), self.nbytes)
-            assert err == 0, f"cudaMalloc failed: {err}"
+            err = self.drv().cuMemAlloc_v2(ctypes.byref(ptr), self.nbytes)
+            assert err == 0, f"cuMemAlloc failed: {err}"
         self._ptr = ptr.value or 0
         if host is not None and self.nbytes > 0:
             arr = np.ascontiguousarray(host, dtype=self.dtype)
-            err = self.rt().cudaMemcpy(self._ptr, arr.ctypes.data, self.nbytes, 1)
-            assert err == 0, f"cudaMemcpy H2D failed: {err}"
+            err = self.drv().cuMemcpyHtoD_v2(self._ptr, arr.ctypes.data, self.nbytes)
+            assert err == 0, f"cuMemcpyHtoD failed: {err}"
 
     @property
     def __cuda_array_interface__(self) -> dict:
@@ -79,34 +75,17 @@ class _CudaArray:
         }
 
     def to_host(self) -> np.ndarray:
-        self.rt().cudaDeviceSynchronize()
+        self.drv().cuCtxSynchronize()
         out = np.empty(self.shape, dtype=self.dtype)
         if self.nbytes > 0:
-            err = self.rt().cudaMemcpy(out.ctypes.data, self._ptr, self.nbytes, 2)
-            assert err == 0, f"cudaMemcpy D2H failed: {err}"
+            err = self.drv().cuMemcpyDtoH_v2(out.ctypes.data, self._ptr, self.nbytes)
+            assert err == 0, f"cuMemcpyDtoH failed: {err}"
         return out
 
     def __del__(self):
         if getattr(self, "_ptr", 0):
-            self.rt().cudaFree(self._ptr)
+            self.drv().cuMemFree_v2(self._ptr)
             self._ptr = 0
-
-
-def _same_cands(a: np.ndarray, b: np.ndarray) -> bool:
-    if a.shape != b.shape:
-        return False
-    order = [
-        "beam_idx",
-        "subband_level",
-        "subband_idx",
-        "dm_idx",
-        "filter_idx",
-        "peak_sample",
-        "begin_sample",
-        "end_sample",
-        "flags",
-    ]
-    return bool(np.array_equal(np.sort(a, order=order), np.sort(b, order=order)))
 
 
 @pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT])
@@ -203,12 +182,12 @@ def test_beam_state_fdmt_boxcar_cpu_masks_and_owned_result() -> None:
     plan = FDMTPlan(1200.0, 1500.0, nchans, nsamps, 1e-3, 64, 0, 1, "valid")
     cfg = BoxcarConfig(max_boxcar=16, wtsp=1.5, detect_thresh=5.5, per_call_masks=True)
 
-    shared = FDMTBoxcar(plan, cfg, True, 1, 1, backend="cpu")
-    est = FDMTBoxcar.estimate_memory(plan, cfg, True, 1, 1, backend="cpu")
+    shared = FDMTBoxcar(plan, cfg, backend="cpu")
+    est = FDMTBoxcar.estimate_memory(plan, cfg, backend="cpu")
     assert est.beam_state_bytes == shared.beam_state_bytes
 
     states = shared.create_beam_states(nbeams)
-    solos = [FDMTBoxcar(plan, cfg, True, 1, 1, backend="cpu") for _ in range(nbeams)]
+    solos = [FDMTBoxcar(plan, cfg, backend="cpu") for _ in range(nbeams)]
 
     wf = rng.standard_normal((nbeams, nchans, nsamps), dtype=np.float32)
     masks = np.ones((nbeams, nchans), dtype=np.uint8)
@@ -227,9 +206,9 @@ def test_beam_state_fdmt_boxcar_cpu_masks_and_owned_result() -> None:
     snap0_copy = snap0.candidates.copy()
     for b in range(nbeams):
         ref = solos[b].execute(wf[b], masks[b])
-        assert _same_cands(results[b].candidates, ref.candidates)
-        assert _same_cands(states[b].result.candidates, ref.candidates)
-        assert states[b].candidate_frontier == solos[b].get_candidate_frontier()
+        assert_same_candidates(results[b].candidates, ref.candidates)
+        assert_same_candidates(states[b].result.candidates, ref.candidates)
+        assert states[b].candidate_frontier == solos[b].candidate_frontier
 
     # Non-contiguous / negative-stride checkpoint buffer rejected cleanly.
     blob0 = np.frombuffer(states[0].save(), dtype=np.uint8)
@@ -239,7 +218,7 @@ def test_beam_state_fdmt_boxcar_cpu_masks_and_owned_result() -> None:
     # Mutate states[0] via drain and verify prior snap0 is unchanged!
     d0 = shared.drain(wf[0], n_tail=200, kill_mask=masks[0], state=states[0])
     ref_d0 = solos[0].drain(wf[0], n_tail=200, kill_mask=masks[0])
-    assert _same_cands(d0.candidates, ref_d0.candidates)
+    assert_same_candidates(d0.candidates, ref_d0.candidates)
     assert states[0].ended
     np.testing.assert_array_equal(snap0.candidates, snap0_copy)
 
@@ -254,11 +233,9 @@ def test_beam_state_fdmt_fft_boxcar_cpu() -> None:
     plan = FDMTPlan(1200.0, 1500.0, nchans, nsamps, 1e-3, 32, 0, 1, "valid")
     cfg = BoxcarConfig(max_boxcar=16, detect_thresh=5.5)
 
-    shared = FDMTFFTBoxcar(plan, cfg, True, 1, 1, True, backend="cpu")
+    shared = FDMTFFTBoxcar(plan, cfg, backend="cpu")
     states = shared.create_beam_states(nbeams)
-    solos = [
-        FDMTFFTBoxcar(plan, cfg, True, 1, 1, True, backend="cpu") for _ in range(nbeams)
-    ]
+    solos = [FDMTFFTBoxcar(plan, cfg, backend="cpu") for _ in range(nbeams)]
 
     wf = rng.standard_normal((nbeams, nchans, nsamps), dtype=np.float32)
     for b in range(nbeams):
@@ -267,10 +244,69 @@ def test_beam_state_fdmt_fft_boxcar_cpu() -> None:
     results = shared.execute_batch(wf, states)
     for b in range(nbeams):
         ref = solos[b].execute(wf[b])
-        assert _same_cands(results[b].candidates, ref.candidates)
-        assert _same_cands(
-            shared.drain(states[b]).candidates, solos[b].drain().candidates
+        assert_same_candidates(results[b].candidates, ref.candidates)
+        assert_same_candidates(
+            shared.drain(state=states[b]).candidates, solos[b].drain().candidates
         )
+
+
+def _check_batch_time_major(cls, backend: str, *, device: bool) -> None:
+    rng = np.random.default_rng(31)
+    nchans, nsamps, nbeams = 16, 128, 3
+    if cls is FDMTFFT:
+        plan = FDMTPlan(1200.0, 1500.0, nchans, nsamps, 1e-3, 32, 0, 1, "valid")
+        kw = {"nbits": 8}
+    else:
+        plan = DDMTPlan(1200.0, 1500.0, nchans, 1e-3, 20.0, 2.0, nbits=8)
+        kw = {"nsamps": nsamps}
+    tm = rng.integers(0, 256, size=(2, nbeams, nsamps, nchans), dtype=np.uint8)
+
+    shared = cls(plan, nbeams=1, backend=backend)
+    states = shared.create_beam_states(nbeams)
+    solos = [cls(plan, nbeams=1, backend=backend) for _ in range(nbeams)]
+    for block in tm:
+        want = np.stack(
+            [
+                eng.execute_time_major(beam, **kw)
+                for eng, beam in zip(solos, block, strict=True)
+            ]
+        )
+        if device:
+            out = _CudaArray(want.shape, want.dtype)
+            shared.execute_batch_time_major(
+                _CudaArray(block.shape, block.dtype, block), states, out=out, **kw
+            )
+            got = out.to_host()
+        else:
+            got = shared.execute_batch_time_major(block, states, **kw)
+        np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT, FDMTFFT])
+def test_execute_batch_time_major_cpu(cls) -> None:
+    _check_batch_time_major(cls, "cpu", device=False)
+
+
+@pytest.mark.parametrize("device", [False, True])
+@pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT, FDMTFFT])
+def test_execute_batch_time_major_gpu(cls, device: bool, gpu_backend: str) -> None:
+    if gpu_backend != "cuda":
+        pytest.skip("CUDA array interface helper requires cuda backend")
+    _check_batch_time_major(cls, gpu_backend, device=device)
+
+
+def test_execute_batch_without_beams_checks_the_shape() -> None:
+    nchans = 32
+    fdmt = FDMT(1000.0, 1500.0, nchans, 128, 1e-3, 16)
+    wf = np.empty((0, nchans, 999), dtype=np.uint8)
+    with pytest.raises(ValueError, match="must have shape"):
+        fdmt.execute_batch(wf, [], nbits=3)
+    for nbits, nsamps in ((8, 0), (32, 5)):
+        ddmt = DDMT(1000.0, 1500.0, nchans, 1e-3, 20.0, 1.0, nbits=nbits)
+        with pytest.raises(ValueError, match="must have shape"):
+            ddmt.execute_batch(wf, [], nsamps=nsamps)
+    # A float batch may have any length.
+    assert ddmt.execute_batch(wf.astype(np.float32), []).shape[0] == 0
 
 
 def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> None:
@@ -289,15 +325,13 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     # 1. FDMTBoxcar GPU mixed storage + device array execute_batch
     plan = FDMTPlan(1200.0, 1500.0, nchans, 512, 1e-3, 64, 0, 1, "valid")
     cfg = BoxcarConfig(max_boxcar=16, wtsp=1.5, detect_thresh=5.5, per_call_masks=True)
-    shared_box = FDMTBoxcar(plan, cfg, True, 1, 1, backend=gpu_backend)
-    est_box = FDMTBoxcar.estimate_memory(plan, cfg, True, 1, 1, backend=gpu_backend)
+    shared_box = FDMTBoxcar(plan, cfg, backend=gpu_backend)
+    est_box = FDMTBoxcar.estimate_memory(plan, cfg, backend=gpu_backend)
     assert est_box.beam_state_bytes == shared_box.beam_state_bytes
     assert est_box.beam_swap_slots_bytes == 2 * shared_box.beam_state_bytes
 
     states = [shared_box.create_beam_state(s) for s in storages]
-    solos = [
-        FDMTBoxcar(plan, cfg, True, 1, 1, backend=gpu_backend) for _ in range(nbeams)
-    ]
+    solos = [FDMTBoxcar(plan, cfg, backend=gpu_backend) for _ in range(nbeams)]
     wf = rng.standard_normal((nbeams, nchans, 512), dtype=np.float32)
     for b in range(nbeams):
         add_frb_track(wf[b], plan, 6 + b * 4, 3.0, 150, 4)
@@ -305,20 +339,20 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     res_batch = shared_box.execute_batch(d_wf, states)
     for b in range(nbeams):
         ref = solos[b].execute(wf[b])
-        assert _same_cands(res_batch[b].candidates, ref.candidates)
+        assert_same_candidates(res_batch[b].candidates, ref.candidates)
 
     # 2. Legacy multibeam device-array parity for FDMTBoxcar & SDMT (nbeams=4)
-    multi_box = FDMTBoxcar(plan, cfg, True, 1, nbeams, backend=gpu_backend)
+    multi_box = FDMTBoxcar(plan, cfg, nbeams=nbeams, backend=gpu_backend)
     r_dev = multi_box.execute(d_wf)
-    multi_box_h = FDMTBoxcar(plan, cfg, True, 1, nbeams, backend=gpu_backend)
+    multi_box_h = FDMTBoxcar(plan, cfg, nbeams=nbeams, backend=gpu_backend)
     r_host = multi_box_h.execute(wf)
-    assert _same_cands(r_dev.candidates, r_host.candidates)
+    assert_same_candidates(r_dev.candidates, r_host.candidates)
 
     dd_plan = DDMTPlan(1200.0, 1500.0, nchans, 1e-3, 40.0, 4.0)
     sdmt_multi = SDMT(dd_plan, nthreads=1, nbeams=nbeams, backend=gpu_backend)
     wf_dd = rng.standard_normal((nbeams, nchans, nsamps), dtype=np.float32)
     d_dd_in = _CudaArray(wf_dd.shape, wf_dd.dtype, wf_dd)
-    ndm = len(dd_plan.dm_arr)
+    ndm = len(dd_plan.dm_grid)
     nout = sdmt_multi.get_output_nsamps(nsamps)
     d_dd_out = _CudaArray((nbeams, ndm, nout), np.float32)
     sdmt_multi.execute(d_dd_in, out=d_dd_out)
@@ -353,10 +387,6 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     fft_box = FDMTFFTBoxcar(
         FDMTPlan(1200.0, 1500.0, 16, 512, 1e-3, 32, 0, 1, "valid"),
         BoxcarConfig(max_boxcar=16, detect_thresh=5.5),
-        True,
-        1,
-        1,
-        True,
         backend=gpu_backend,
     )
     sts = [fft_box.create_beam_state(s) for s in storages]
@@ -367,10 +397,6 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
         solo = FDMTFFTBoxcar(
             FDMTPlan(1200.0, 1500.0, 16, 512, 1e-3, 32, 0, 1, "valid"),
             BoxcarConfig(max_boxcar=16, detect_thresh=5.5),
-            True,
-            1,
-            1,
-            True,
             backend=gpu_backend,
         )
         r_solo = solo.execute(wf16[b])

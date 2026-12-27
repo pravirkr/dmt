@@ -1,4 +1,4 @@
-#include "dmt/fft_cuda.cuh"
+#include "lib/cuda/fft_cuda.cuh"
 
 #include <vector>
 
@@ -7,7 +7,7 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "test_helpers.hpp"
 
@@ -18,6 +18,7 @@ using utils::FFTKind;
 using utils::FFTWManager;
 
 TEST_CASE("CUFFTManager forward matches FFTWManager", "[fft][gpu][parity]") {
+    (void)test::gpu_exec(); // skips without a device
     const int nfft   = 2;
     const int nsub   = 1;
     const int nbin   = 16;

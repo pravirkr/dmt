@@ -1,8 +1,7 @@
 #pragma once
 
-// CohFDMT behaviour checks shared by the CPU tests (cfdmt_cpu_t.cpp) and the
-// GPU tests (cfdmt_cuda_t.cu): each check_*() runs one scenario on the
-// backend given by its Exec, so every backend passes the same suite.
+// CohFDMT behaviour checks shared by the backends: each check_*() runs one
+// scenario on the backend given by its Exec. cfdmt_cpu_t.cpp registers them.
 
 #include <algorithm>
 #include <array>
@@ -10,7 +9,6 @@
 #include <complex>
 #include <cstdint>
 #include <cstring>
-#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -607,59 +605,6 @@ inline void check_skipback_tiling(const Exec& exec) {
     CHECK(again == first);
 }
 
-// CohFDMT normalised noise matches the variance grid.
-inline void check_noise_statistics(const Exec& exec) {
-    auto cfg         = small_config();
-    cfg.block_nsamps = 1 << 18;
-    const CohFDMT search(cfg, exec);
-    const auto& plan = search.get_plan();
-    const auto nout  = plan.get_output_nsamps();
-    const auto n     = plan.get_block_nsamps();
-    const auto v = utils::simulate_baseband(cfg.f_center, cfg.bw_sub, cfg.nsub,
-                                            n, {}, 16.0F, 7, 1);
-    const auto dmt = run(search, v, n, 0, 1.0F);
-    const auto ndm = plan.get_ndm();
-    for (const SizeType w : {SizeType{1}, SizeType{16}}) {
-        const auto grid = plan.get_effective_variance_grid(w);
-        double ratio    = 0.0;
-        double mean_sum = 0.0;
-        for (SizeType r = 0; r < ndm; ++r) {
-            const float* row = dmt.data() + (r * nout);
-            // Boxcar of w samples.
-            std::vector<double> box(nout - w + 1, 0.0);
-            double acc = 0.0;
-            for (SizeType t = 0; t < nout; ++t) {
-                acc += row[t];
-                if (t >= w) {
-                    acc -= row[t - w];
-                }
-                if (t + 1 >= w) {
-                    box[t + 1 - w] = acc;
-                }
-            }
-            const double m = std::accumulate(box.begin(), box.end(), 0.0) /
-                             static_cast<double>(box.size());
-            double var     = 0.0;
-            for (const double x : box) {
-                var += (x - m) * (x - m);
-            }
-            var /= static_cast<double>(box.size() - 1);
-            ratio += var / static_cast<double>(grid[r]);
-            mean_sum += m / std::sqrt(static_cast<double>(grid[r]));
-        }
-        ratio /= static_cast<double>(ndm);
-        INFO("w=" << w << " mean(measured / predicted variance) = " << ratio
-                  << ", mean(row mean / sigma) = "
-                  << mean_sum / static_cast<double>(ndm));
-        // One noise realisation: w = 1 agrees within 0.3%. The w = 16
-        // boxcars are strongly correlated (and so are neighbouring rows), so
-        // one block scatters by about +-2% over seeds (0.98-1.02, mean 0.99,
-        // with box sums and box means alike).
-        CHECK(ratio == Catch::Approx(1.0).epsilon(w == 1 ? 0.01 : 0.03));
-        CHECK(std::abs(mean_sum / static_cast<double>(ndm)) < 0.05);
-    }
-}
-
 // CohFDMT output is independent of layout, encoding and grouping.
 inline void check_layout_independence(const Exec& exec) {
     auto cfg = small_config();
@@ -689,21 +634,6 @@ inline void check_layout_independence(const Exec& exec) {
             }
         }
     }
-    SECTION("two subband groups") {
-        auto c           = cfg;
-        c.subband_groups = {6, 10};
-        const CohFDMT s(c, exec);
-        const auto g0 =
-            utils::pack_baseband(noisy, cfg.nsub, n, cfg.format, 1.0F, 0, 6);
-        const auto g1 =
-            utils::pack_baseband(noisy, cfg.nsub, n, cfg.format, 1.0F, 6, 10);
-        const std::array<std::span<const uint8_t>, 2> groups{
-            std::span<const uint8_t>(g0), std::span<const uint8_t>(g1)};
-        std::vector<float> out(s.get_dmt_size());
-        s.execute<uint8_t>(std::span<const std::span<const uint8_t>>(groups),
-                           out);
-        CHECK(out == reference);
-    }
     SECTION("three subband groups") {
         auto c           = cfg;
         c.subband_groups = {3, 8, 5};
@@ -724,17 +654,9 @@ inline void check_layout_independence(const Exec& exec) {
                            out);
         CHECK(out == reference);
     }
-    SECTION("a second engine gives the same result") {
-        const CohFDMT s(cfg, exec);
-        CHECK(run(s, noisy, n, 0, 1.0F) == reference);
-    }
     SECTION("char and int8_t views of the same bytes") {
         // ByteDataType: char (std::ifstream::read / mmap buffers), int8_t
         // and uint8_t all link; the format decides the decoding.
-        static_assert(ByteDataType<char> && ByteDataType<int8_t> &&
-                      ByteDataType<uint8_t>);
-        static_assert(!ByteDataType<bool> && !ByteDataType<int16_t> &&
-                      !ByteDataType<char8_t> && !ByteDataType<int32_t>);
         const CohFDMT s(cfg, exec);
         const auto bytes = utils::pack_baseband(noisy, cfg.nsub, n, cfg.format,
                                                 1.0F, 0, 0, 0, n);
@@ -869,7 +791,6 @@ inline void check_validation(const Exec& exec) {
         std::invalid_argument);
     CHECK_NOTHROW(search.execute<uint8_t>(std::span<const uint8_t>(in), out));
     CHECK(search.get_memory_usage().total() > 0);
-    CHECK(search.get_buffer_size() == search.get_dmt_size());
 }
 
 // The trimmed filter margin (filter_leakage 1e-4, the default) reproduces

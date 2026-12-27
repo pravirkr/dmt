@@ -1,9 +1,11 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
 #include <span>
@@ -16,25 +18,23 @@
 #include <omp.h>
 
 #if defined(__AVX2__)
-#include "dmt/x86_intrinsics.hpp"
+#include "lib/internal/x86_intrinsics.hpp"
 #endif
 
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/ddmt_fft_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/fourier_history.hpp"
-#include "dmt/logging.hpp"
-#include "dmt/nufft.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/simd_math.hpp"
-#include "dmt/time_major_transpose.hpp"
-
-#include "fdmt_fft_cpu_kernels.hpp"
-#include "packed_source_cpu.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/ddmt_fft_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_cpu_kernels.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/fourier_history.hpp"
+#include "lib/internal/logging.hpp"
+#include "lib/internal/nufft.hpp"
+#include "lib/internal/planned_vector.hpp"
+#include "lib/internal/simd_math.hpp"
+#include "lib/internal/time_major_transpose.hpp"
 
 // DDMT-FFT on the CPU.
 //
@@ -53,14 +53,14 @@
 //   3. inverse C2R of each DM batch, writing or accumulating the segment's
 //      valid samples into the output buffer
 //
-// History is stored in a single circular ring per (beam, channel), compactly
-// typed to the plan's bit width (uint8_t for <= 8-bit, uint16_t for 16-bit,
-// float for 32-bit), eliminating double-buffering and old-sample copies.
+// History: one circular ring per (beam, channel) at the plan's bit width
+// (float for 32-bit).
 
 namespace dmt::algorithms {
 
 namespace {
 
+using ddmt_fft::check_size;
 using fft_cpu::copy_samples;
 using fft_cpu::Source;
 using utils::FFTVector;
@@ -140,54 +140,23 @@ inline void store_cpx_16(ComplexType* __restrict__ dst,
     }
 }
 
-template <unsigned NB>
-inline void unpack_range_u8(const uint8_t* row,
-                            SizeType s0,
-                            SizeType n,
-                            uint8_t* out) noexcept {
-    if constexpr (NB == 8) {
-        std::memcpy(out, row + s0, n);
-    } else {
-        for (SizeType i = 0; i < n; ++i) {
-            out[i] = static_cast<uint8_t>(
-                bit_pack_utils::read_packed_sample<NB>(row, s0 + i));
-        }
-    }
-}
-
+/// Input samples as history codes (T integer: float input is rounded into its
+/// range) or as floats.
 template <typename T>
 inline void
-copy_to_int(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
-    if (src.f != nullptr) {
+copy_to_hist(const Source& src, SizeType row, SizeType s0, SizeType n, T* out) {
+    if constexpr (std::is_same_v<T, float>) {
+        copy_samples(src, row, s0, n, out);
+    } else if (src.f != nullptr) {
         constexpr float kMax =
             static_cast<float>(std::numeric_limits<T>::max());
         const float* in = src.f + (row * src.nsamps) + s0;
         for (SizeType i = 0; i < n; ++i) {
             out[i] = static_cast<T>(std::lround(std::clamp(in[i], 0.0F, kMax)));
         }
-        return;
-    }
-    const uint8_t* r = src.p + (row * src.row_bytes);
-    if constexpr (sizeof(T) == 2) {
-        std::memcpy(out, r + (s0 * 2), n * sizeof(uint16_t));
     } else {
-        fft_cpu::dispatch_upto8(src.nbits, [&]<unsigned NB>() {
-            unpack_range_u8<NB>(r, s0, n, out);
-        });
+        fft_cpu::copy_codes(src, row, s0, n, out);
     }
-}
-
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, uint8_t* out) {
-    copy_to_int(src, row, s0, n, out);
-}
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, uint16_t* out) {
-    copy_to_int(src, row, s0, n, out);
-}
-inline void copy_to_hist(
-    const Source& src, SizeType row, SizeType s0, SizeType n, float* out) {
-    copy_samples(src, row, s0, n, out);
 }
 
 struct Geometry {
@@ -248,19 +217,15 @@ public:
                        to_string(m_opts.method), m_ndm, m_nact, m_model.max_tau,
                        m_model.guard, m_seg_n);
         // NUFFT runs (one plan per distinct run length); every other trial
-        // is summed by brute force. Match GPU: when m_nact == 0, skip NUFFT.
+        // is summed by brute force. With every
+        // channel killed there is no NUFFT.
         const bool nufft = m_opts.method == DDMTFFTMethod::kNUFFT && m_nact > 0;
         std::vector<bool> by_nufft(m_ndm, false);
         for (const auto& r : m_model.runs) {
             if (!nufft || !m_model.nufft_run(r, /*explicit_nufft=*/true)) {
                 continue;
             }
-            auto& plan_r = m_plans[r.count];
-            if (!plan_r) {
-                plan_r = std::make_unique<nufft::Type1Plan>(
-                    r.count, m_opts.tolerance, !cfg.defer_allocation);
-            }
-            m_runs.push_back({r, plan_r.get()});
+            m_runs.push_back({r, ensure_nufft_plan(r.count)});
             std::fill_n(by_nufft.begin() + static_cast<std::ptrdiff_t>(r.begin),
                         r.count, true);
         }
@@ -302,25 +267,15 @@ public:
     // The stream is taken as zero before its first sample: a cold history
     // is `guard` zero samples of look-behind.
     void reset_history() noexcept override {
-        if (!m_hist_u8.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist_u8.size());
+        with_hist(*this, [&](auto& h) {
+            using T      = std::decay_t<decltype(h)>::value_type;
+            const auto n = static_cast<std::int64_t>(h.size());
+            T* p         = h.data();
 #pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
             for (std::int64_t i = 0; i < n; ++i) {
-                m_hist_u8[static_cast<SizeType>(i)] = 0;
+                p[i] = T{0};
             }
-        } else if (!m_hist_u16.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist_u16.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
-            for (std::int64_t i = 0; i < n; ++i) {
-                m_hist_u16[static_cast<SizeType>(i)] = 0;
-            }
-        } else if (!m_hist.empty()) {
-            const auto n = static_cast<std::int64_t>(m_hist.size());
-#pragma omp parallel for schedule(static) num_threads(m_nthreads) if (n > 65536)
-            for (std::int64_t i = 0; i < n; ++i) {
-                m_hist[static_cast<SizeType>(i)] = 0.0F;
-            }
-        }
+        });
         m_hist_head = 0;
         m_hist_len  = m_model.guard;
     }
@@ -387,20 +342,9 @@ public:
     }
 
     [[nodiscard]] DDMTFFTMemoryEstimate estimate(SizeType nsamps) override {
-        const SizeType guard = m_model.guard;
-        if (nsamps == 0) {
-            prepare_call(guard, 0);
-        } else {
-            const SizeType silent = (m_ctx - guard) / nsamps;
-            if (silent > 0) {
-                prepare_call(guard, nsamps); // the calls with no output
-            }
-            const SizeType first = guard + (silent * nsamps); // first output
-            prepare_call(first, nsamps);
-            if (first < m_ctx) {
-                prepare_call(m_ctx, nsamps); // the first warm call
-            }
-        }
+        ddmt_fft::replay_cold_stream(
+            nsamps, m_model.guard, m_ctx,
+            [&](SizeType len, SizeType n_new) { prepare_call(len, n_new); });
         const bool packed = m_plan.get_nbits() != 32;
         DDMTFFTMemoryEstimate e{};
         e.usage = memory_usage();
@@ -441,16 +385,8 @@ public:
             return;
         }
         const auto loaded_len =
-            static_cast<SizeType>(detail::check_fourier_history_header(
-                in.first(detail::kFourierHistHeaderFloats),
-                detail::kDDMTFFTHistMagic, m_hist_hash, m_ctx, true,
-                "DDMTFFT"));
-        if (loaded_len < m_model.guard) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_history: history length {} is less than guard "
-                "{}",
-                loaded_len, m_model.guard));
-        }
+            ddmt_fft::check_history(in.first(detail::kFourierHistHeaderFloats),
+                                    m_hist_hash, m_model.guard, m_ctx);
         const auto payload = in.subspan(detail::kFourierHistHeaderFloats);
         const auto n       = payload.size();
         if (m_hist_nbits <= 8) {
@@ -532,14 +468,11 @@ public:
             core_beam(call, src, b, /*src_beam=*/0,
                       dmt.data() + (b * beam_out));
         }
-        advance_history_meta(nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, nsamps);
     }
 
     [[nodiscard]] SizeType beam_state_bytes() const noexcept override {
-        const SizeType elem = m_hist_nbits <= 8    ? sizeof(uint8_t)
-                              : m_hist_nbits == 16 ? sizeof(uint16_t)
-                                                   : sizeof(float);
-        return m_nchans * m_ctx * elem;
+        return m_nchans * m_ctx * ddmt_fft::history_elem_bytes(m_hist_nbits);
     }
     [[nodiscard]] detail::BeamScalars
     default_beam_scalars() const noexcept override {
@@ -552,23 +485,16 @@ public:
         return m_hist_hash;
     }
     void validate_beam_scalars(const detail::BeamScalars& sc) const override {
-        const uint64_t head_bound =
-            static_cast<uint64_t>(std::max<SizeType>(m_ctx, 1));
-        if (sc.words[0] >= head_bound ||
-            sc.words[1] < static_cast<uint64_t>(m_model.guard) ||
-            sc.words[1] > static_cast<uint64_t>(m_ctx)) {
-            throw std::invalid_argument(fmt::format(
-                "DDMTFFT::load_beam_state: invalid history scalars (head={}, "
-                "len={}, guard={}, ctx={})",
-                sc.words[0], sc.words[1], m_model.guard, m_ctx));
-        }
+        ddmt_fft::check_beam_ring(sc.words[0], sc.words[1], m_model.guard,
+                                  m_ctx);
     }
     void import_beam_state(const void* src,
                            const detail::BeamScalars& sc,
                            Stream /*s*/) override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            with_hist([&](auto& h) { std::memcpy(h.data(), src, bytes); });
+            with_hist(*this,
+                      [&](auto& h) { std::memcpy(h.data(), src, bytes); });
         }
         m_hist_head = static_cast<SizeType>(sc.words[0]);
         m_hist_len  = static_cast<SizeType>(sc.words[1]);
@@ -578,8 +504,9 @@ public:
                            Stream /*s*/) const override {
         const SizeType bytes = beam_state_bytes();
         if (bytes > 0) {
-            with_hist(
-                [&](const auto& h) { std::memcpy(dst, h.data(), bytes); });
+            with_hist(*this, [&](const auto& h) {
+                std::memcpy(dst, h.data(), bytes);
+            });
         }
         sc          = {};
         sc.words[0] = static_cast<uint64_t>(m_hist_head);
@@ -694,8 +621,28 @@ private:
         for (const auto& r : m_runs) {
             nu = std::max(nu, r.plan->scratch_size());
         }
-        for (auto& w : m_ws) {
-            size_scratch(w, acc, nph, nu);
+        for_each_worker([&](Workspace& w) { size_scratch(w, acc, nph, nu); });
+    }
+    // Calls fn(workspace) on the thread that uses it, so each thread allocates
+    // its own scratch: with all of it from one thread, blocks with few trials
+    // run 13-30% slower. An exception is passed on to the caller.
+    template <class F> void for_each_worker(const F& fn) {
+        const auto nws = static_cast<std::int64_t>(m_ws.size());
+        std::exception_ptr err;
+#pragma omp parallel for schedule(static, 1)                                   \
+    num_threads(m_nthreads) if (!m_deferred.deferring())
+        for (std::int64_t i = 0; i < nws; ++i) {
+            try {
+                fn(m_ws[static_cast<SizeType>(i)]);
+            } catch (...) {
+#pragma omp critical
+                if (!err) {
+                    err = std::current_exception();
+                }
+            }
+        }
+        if (err) {
+            std::rethrow_exception(err);
         }
     }
     void size_scratch(Workspace& w, SizeType acc, SizeType nph, SizeType nu) {
@@ -712,22 +659,14 @@ private:
         }
     }
 
-    template <class F> void with_hist(F&& f) {
-        if (m_hist_nbits <= 8) {
-            f(m_hist_u8);
-        } else if (m_hist_nbits == 16) {
-            f(m_hist_u16);
+    // f(the history vector of this bit width), const as `self` is.
+    template <class Self, class F> static void with_hist(Self& self, F&& f) {
+        if (self.m_hist_nbits <= 8) {
+            f(self.m_hist_u8);
+        } else if (self.m_hist_nbits == 16) {
+            f(self.m_hist_u16);
         } else {
-            f(m_hist);
-        }
-    }
-    template <class F> void with_hist(F&& f) const {
-        if (m_hist_nbits <= 8) {
-            f(m_hist_u8);
-        } else if (m_hist_nbits == 16) {
-            f(m_hist_u16);
-        } else {
-            f(m_hist);
+            f(self.m_hist);
         }
     }
 
@@ -737,11 +676,6 @@ private:
     void check_packed(std::string_view what) const {
         ddmt_fft::check_packed(m_plan.get_nbits(), what);
     }
-    static void
-    check_size(SizeType got, SizeType expected, std::string_view what) {
-        ddmt_fft::check_size(got, expected, what);
-    }
-
     [[nodiscard]] Workspace& ws() {
         return m_ws[static_cast<SizeType>(omp_get_thread_num())];
     }
@@ -791,39 +725,48 @@ private:
                                                SizeType ch_slab,
                                                SizeType dm_cap) const noexcept {
         const auto cur = memory_usage();
-        const SizeType base =
-            cur.plan + cur.history + extra_plan_bytes_for(dm_cap);
-        const SizeType bs = bins_stride_for(n_fft);
-        const SizeType spec_bytes =
-            std::max(m_deferred.size(m_spectra),
-                     spectra_floats_for(n_fft, ch_slab)) *
-            sizeof(float);
-        const SizeType out_bytes =
-            std::max(m_deferred.size(m_out_spec), dm_cap * bs) *
-            sizeof(ComplexType);
-        SizeType work      = 0;
-        const auto nt      = utils::fft_row_stride<float>(n_fft);
-        const auto fb      = fwd_batch();
-        const bool is_nu   = !m_runs.empty();
-        const SizeType l0n = is_nu ? ch_slab : SizeType{0};
-        const SizeType ybn =
-            is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
+        SizeType total =
+            cur.total() - cur.staging + extra_plan_bytes_for(dm_cap);
+        const auto add = [&](const auto& v, SizeType need) {
+            const SizeType held = m_deferred.size(v);
+            total += (std::max(held, need) - held) * sizeof(v[0]);
+        };
+        for_each_shared(*this, n_fft, ch_slab, dm_cap, add);
         for (const auto& w : m_ws) {
-            work +=
-                (std::max(m_deferred.size(w.time), nt) +
-                 m_deferred.size(w.acc) + m_deferred.size(w.turns) +
-                 m_deferred.size(w.ph_re) + m_deferred.size(w.ph_im) +
-                 std::max(m_deferred.size(w.nu_u), l0n) +
-                 std::max(m_deferred.size(w.nu_ar), l0n) +
-                 std::max(m_deferred.size(w.nu_ai), l0n)) *
-                    sizeof(float) +
-                std::max(m_deferred.size(w.nu_l0), l0n) * sizeof(std::int32_t) +
-                (std::max(m_deferred.size(w.batch), fb * bs) +
-                 m_deferred.size(w.nufft) +
-                 std::max(m_deferred.size(w.nu_ybuf), ybn)) *
-                    sizeof(ComplexType);
+            for_each_scratch(w, n_fft, ch_slab, dm_cap, add);
         }
-        return base + spec_bytes + out_bytes + work;
+        return total;
+    }
+
+    // for_each_shared() and for_each_scratch() call fn(buffer, elements
+    // needed) for the shared buffers, and for those of one workspace, that
+    // grow with a call's transform length, channel slab or DM batch.
+    template <class Self, class F>
+    static void for_each_shared(Self& self,
+                                SizeType n_fft,
+                                SizeType ch_slab,
+                                SizeType dm_cap,
+                                const F& fn) {
+        fn(self.m_spectra, self.spectra_floats_for(n_fft, ch_slab));
+        fn(self.m_out_spec, dm_cap * bins_stride_for(n_fft));
+    }
+    template <class W, class F>
+    void for_each_scratch(W& w,
+                          SizeType n_fft,
+                          SizeType ch_slab,
+                          SizeType dm_cap,
+                          const F& fn) const {
+        const bool is_nu  = !m_runs.empty();
+        const SizeType np = is_nu ? ch_slab : SizeType{0};
+        const SizeType ny =
+            is_nu ? static_cast<SizeType>(kNuBins) * dm_cap : SizeType{0};
+        fn(w.time, utils::fft_row_stride<float>(n_fft));
+        fn(w.batch, fwd_batch() * bins_stride_for(n_fft));
+        fn(w.nu_l0, np);
+        fn(w.nu_u, np);
+        fn(w.nu_ar, np);
+        fn(w.nu_ai, np);
+        fn(w.nu_ybuf, ny);
     }
 
     struct CallPlan {
@@ -846,9 +789,8 @@ private:
             return true;
         }
         const SizeType min_ch = std::min(m_nact, kMinChSlab);
-        const SizeType min_dm = m_runs.empty()
-                                    ? std::min(m_natural_dm_cap, kDmBlock)
-                                    : std::min(m_natural_dm_cap, SizeType{64});
+        // Brute-force work item, and the smallest NUFFT batch.
+        const SizeType min_dm = std::min(m_natural_dm_cap, kDmBlock);
         const SizeType bs     = bins_stride_for(n_fft);
         while (projected_total_for(n_fft, ch_slab, dm_cap) > budget) {
             const bool can_ch = ch_slab > min_ch;
@@ -859,41 +801,12 @@ private:
             const SizeType spec_b =
                 spectra_floats_for(n_fft, ch_slab) * sizeof(float);
             const SizeType out_b = dm_cap * bs * sizeof(ComplexType);
-            bool shrink_ch       = false;
-            if (can_ch && can_dm) {
-                shrink_ch = spec_b >= out_b;
+            if (can_ch && (!can_dm || spec_b >= out_b)) {
+                ch_slab = std::max(min_ch, align_up(ch_slab / 2, 16));
+            } else if (m_runs.empty()) {
+                dm_cap = std::max(min_dm, align_up(dm_cap / 2, kDmBlock));
             } else {
-                shrink_ch = can_ch;
-            }
-            if (shrink_ch) {
-                const SizeType next_ch =
-                    std::max(min_ch, align_up(ch_slab / 2, 16));
-                if (next_ch >= ch_slab) {
-                    ch_slab = min_ch;
-                } else {
-                    ch_slab = next_ch;
-                }
-            } else {
-                if (m_runs.empty()) {
-                    const SizeType next_dm =
-                        std::max(min_dm, align_up(dm_cap / 2, kDmBlock));
-                    dm_cap = next_dm >= dm_cap ? min_dm : next_dm;
-                } else {
-                    static constexpr SizeType kSteps[] = {4096, 2048, 1024, 512,
-                                                          256,  128,  64};
-                    SizeType next_dm                   = min_dm;
-                    for (const SizeType cand : kSteps) {
-                        if (cand < dm_cap && cand >= min_dm) {
-                            next_dm = cand;
-                            break;
-                        }
-                    }
-                    if (next_dm >= dm_cap) {
-                        dm_cap = min_dm;
-                    } else {
-                        dm_cap = next_dm;
-                    }
-                }
+                dm_cap = std::min<SizeType>(4096, std::bit_floor(dm_cap - 1));
             }
         }
         return true;
@@ -961,38 +874,16 @@ private:
                 }
             }
         }
-        const auto spec_floats = spectra_floats_for(n, ch_slab);
-        if (m_deferred.size(m_spectra) < spec_floats) {
-            m_deferred.assign(m_spectra, spec_floats, 0.0F);
-        }
-        const auto out_elems = dm_cap * g->bins_stride;
-        if (m_deferred.size(m_out_spec) < out_elems) {
-            m_deferred.assign(m_out_spec, out_elems, ComplexType{});
-        }
-        const auto nt      = utils::fft_row_stride<float>(n);
-        const auto fb      = fwd_batch();
-        const bool is_nu   = !m_runs.empty();
-        const SizeType l0n = is_nu ? ch_slab : SizeType{0};
-        const SizeType ybn =
-            is_nu ? (static_cast<SizeType>(kNuBins) * dm_cap) : SizeType{0};
-        const auto grow_ws = [&](Workspace& w) {
-            const auto grow = [&](auto& v, SizeType need) {
-                using Elem = std::decay_t<decltype(v)>::value_type;
-                if (m_deferred.size(v) < need) {
-                    m_deferred.assign(v, need, Elem{});
-                }
-            };
-            grow(w.time, nt);
-            grow(w.batch, fb * g->bins_stride);
-            grow(w.nu_l0, l0n);
-            grow(w.nu_u, l0n);
-            grow(w.nu_ar, l0n);
-            grow(w.nu_ai, l0n);
-            grow(w.nu_ybuf, ybn);
+        const auto grow = [&](auto& v, SizeType need) {
+            using Elem = std::decay_t<decltype(v)>::value_type;
+            if (m_deferred.size(v) < need) {
+                m_deferred.assign(v, need, Elem{});
+            }
         };
-        for (auto& w : m_ws) {
-            grow_ws(w);
-        }
+        for_each_shared(*this, n, ch_slab, dm_cap, grow);
+        for_each_worker([&](Workspace& w) {
+            for_each_scratch(w, n, ch_slab, dm_cap, grow);
+        });
         m_last_seg_n   = n;
         m_last_ch_slab = ch_slab;
         m_last_dm_cap  = dm_cap;
@@ -1109,7 +1000,7 @@ private:
         for (SizeType b = 0; b < m_nbeams; ++b) {
             core_beam(call, data, b, b, out + (b * beam_out));
         }
-        advance_history_meta(data.nsamps);
+        ddmt_fft::advance_ring(m_hist_head, m_hist_len, m_ctx, data.nsamps);
     }
 
     // Read logical positions [pos, pos + len) from circular history of row off.
@@ -1123,7 +1014,7 @@ private:
         const SizeType p0 = (m_hist_head + pos) % m_ctx;
         const SizeType n1 = std::min(len, m_ctx - p0);
         const SizeType n2 = len - n1;
-        with_hist([&](const auto& vec) {
+        with_hist(*this, [&](const auto& vec) {
             const auto* h = vec.data() + off;
             using Elem    = std::decay_t<decltype(vec)>::value_type;
             if constexpr (std::is_same_v<Elem, float>) {
@@ -1219,10 +1110,8 @@ private:
     }
 
     // Forward R2C for NUFFT / hybrid: bin-major split [n_bins][2][slab_pad].
-    // Channels are transformed in L3-resident batches of 16, transposed 16x8 in
-    // L1, and written in 64-byte full-cache-line aligned bursts (NT-stored when
-    // > LLC) so write-combining buffers flush whole lines without partial-line
-    // evictions.
+    // Batches of 16 channels are transposed 16x8 and written as whole cache
+    // lines, streamed above kStreamStoreBytes.
     void forward_nufft(Geometry& g,
                        const Source& data,
                        SizeType b,
@@ -1599,7 +1488,7 @@ private:
                     static_cast<SizeType>(gi) * static_cast<SizeType>(kNuBins);
                 const auto nk =
                     std::min(static_cast<SizeType>(kNuBins), g.n_bins - k0);
-                // Bin-major ybuf[b * dm_cnt + d]: unit-stride write of y_s!
+                // Bin-major ybuf[b * dm_cnt + d].
                 for (SizeType b = 0; b < nk; ++b) {
                     const SizeType k = k0 + b;
                     const float* re  = m_spectra.data() + (k * row_stride);
@@ -1721,23 +1610,6 @@ private:
         }
     }
 
-    void advance_history_meta(SizeType n_new) noexcept {
-        if (m_ctx == 0 || n_new == 0) {
-            return;
-        }
-        const auto total   = m_hist_len + n_new;
-        const auto new_len = std::min(total, m_ctx);
-        if (n_new >= m_ctx) {
-            m_hist_head = 0;
-            m_hist_len  = m_ctx;
-            return;
-        }
-        const SizeType keep = new_len - n_new;
-        const SizeType drop = m_hist_len - keep;
-        m_hist_head         = (m_hist_head + drop) % m_ctx;
-        m_hist_len          = new_len;
-    }
-
     // In-place circular ring update for one beam.
     void
     update_history_beam(const Source& data, SizeType beam, SizeType src_beam) {
@@ -1750,7 +1622,7 @@ private:
         const auto nc      = static_cast<std::int64_t>(m_nchans);
         if (n_new >= m_ctx) {
             const SizeType src_off = n_new - m_ctx;
-            with_hist([&](auto& vec) {
+            with_hist(*this, [&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
                 for (std::int64_t ci = 0; ci < nc; ++ci) {
                     const auto c  = static_cast<SizeType>(ci);
@@ -1768,7 +1640,7 @@ private:
         const SizeType write_pos = (new_head + keep) % m_ctx;
         const SizeType n1        = std::min(n_new, m_ctx - write_pos);
         const SizeType n2        = n_new - n1;
-        with_hist([&](auto& vec) {
+        with_hist(*this, [&](auto& vec) {
 #pragma omp parallel for schedule(static) num_threads(m_nthreads)
             for (std::int64_t ci = 0; ci < nc; ++ci) {
                 const auto c  = static_cast<SizeType>(ci);

@@ -27,7 +27,8 @@ permissions:
 
 env:
   CPM_SOURCE_CACHE: ${{ github.workspace }}/.cache/cpm
-  # Tests run on one thread each; ctest runs them in parallel, one per core.
+  # Tests run on one thread each (a few CPU tests on two); ctest runs them in
+  # parallel, one thread per core.
   # GNU `nproc` honours OMP_NUM_THREADS and would print 1 here, so every
   # --parallel/-j below uses `nproc --all`, which ignores it.
   OMP_NUM_THREADS: "1"

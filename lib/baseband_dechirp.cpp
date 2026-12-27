@@ -7,6 +7,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -14,8 +15,8 @@
 #include "dmt/common/backend.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/engines.hpp"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/engines.hpp"
 
 namespace dmt::algorithms {
 
@@ -162,8 +163,10 @@ SizeType BasebandDechirp::required_block_nsamps(float f_center,
     }
     const SizeType noverlap =
         detail::compute_dechirp_noverlap(f_center, bw_sub, nsub, dm_ref);
-    const SizeType two_ov = detail::dc_checked_mul(2, noverlap, "2 * noverlap");
-    return detail::dc_checked_add(output_nsamps, two_ov, "block_nsamps");
+    const SizeType two_ov =
+        utils::checked_mul(detail::kDechirpName, 2, noverlap, "2 * noverlap");
+    return utils::checked_add(detail::kDechirpName, output_nsamps, two_ov,
+                              "block_nsamps");
 }
 
 BasebandDechirpMemoryUsage BasebandDechirp::get_memory_usage() const noexcept {
@@ -178,36 +181,25 @@ BasebandDechirp::estimate_memory(const BasebandDechirpConfig& config,
     return probe.m_engine->memory_usage();
 }
 
-BasebandDechirpMemoryUsage
-BasebandDechirp::estimate_minimum_memory(const BasebandDechirpConfig& config,
-                                         Exec exec) {
-    return estimate_memory(config, exec);
-}
-
 std::string BasebandDechirp::summary() const {
-    const auto& g         = m_impl->m_geom;
-    const auto m          = get_memory_usage();
-    const double eff      = static_cast<double>(g.output_nsamps) /
-                            static_cast<double>(g.block_nsamps);
-    constexpr double kMiB = 1024.0 * 1024.0;
+    const auto& g    = m_impl->m_geom;
+    const auto m     = get_memory_usage();
+    const double eff = static_cast<double>(g.output_nsamps) /
+                       static_cast<double>(g.block_nsamps);
+    const auto mib   = detail::bytes_to_mib;
     return fmt::format(
         "BasebandDechirp ({}, dm_ref={:.4g}, {}x{:.4g} MHz, {:.3f}-{:.3f} MHz, "
         "nbin={}, noverlap={}, step={}, nfft={}, block={} -> out={} "
         "(eff={:.1f}%), workspace={:.2f} MiB, output={:.2f} MiB)",
         to_string(backend()), g.config.dm_ref, g.config.nsub, g.config.bw_sub,
         g.f_min, g.f_max, g.nbin, g.noverlap, g.step, g.nfft, g.block_nsamps,
-        g.output_nsamps, 100.0 * eff, static_cast<double>(m.workspace) / kMiB,
-        static_cast<double>(m.output) / kMiB);
+        g.output_nsamps, 100.0 * eff, mib(m.workspace), mib(m.output));
 }
 
 template <BasebandDataType DataType>
 void BasebandDechirp::execute(std::span<const DataType> data_in,
                               std::span<ComplexType> out) const {
-    utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
-                                               "BasebandDechirp");
-    const std::span<const uint8_t> one = utils::as_baseband_bytes(data_in);
-    const std::scoped_lock lock(m_impl->m_mutex);
-    m_impl->m_engine->execute(std::span(&one, 1), out);
+    execute<DataType>(std::span(&std::as_const(data_in), 1), out);
 }
 
 template <BasebandDataType DataType>
@@ -215,11 +207,7 @@ void BasebandDechirp::execute(std::span<const std::span<const DataType>> groups,
                               std::span<ComplexType> out) const {
     utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
                                                "BasebandDechirp");
-    std::vector<std::span<const uint8_t>> raw;
-    raw.reserve(groups.size());
-    for (const auto& s : groups) {
-        raw.push_back(utils::as_baseband_bytes(s));
-    }
+    const auto raw = utils::as_baseband_byte_groups(groups);
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(raw, out);
 }
@@ -228,16 +216,12 @@ template <BasebandDataType DataType>
 void BasebandDechirp::execute(DeviceSpan<const DataType> d_data_in,
                               DeviceSpan<ComplexType> d_out,
                               Stream stream) const {
+    // The input's type and device before the output's device.
     utils::check_baseband_input_type<DataType>(m_impl->m_geom.config.format,
                                                "BasebandDechirp");
     detail::check_device(d_data_in.device, backend(), device(),
                          "BasebandDechirp::execute input");
-    detail::check_device(d_out.device, backend(), device(),
-                         "BasebandDechirp::execute output");
-    const DeviceSpan<const uint8_t> one =
-        utils::as_baseband_bytes(d_data_in, "BasebandDechirp");
-    const std::scoped_lock lock(m_impl->m_mutex);
-    m_impl->m_engine->execute(std::span(&one, 1), d_out, stream);
+    execute<DataType>(std::span(&std::as_const(d_data_in), 1), d_out, stream);
 }
 
 template <BasebandDataType DataType>
@@ -249,13 +233,9 @@ void BasebandDechirp::execute(
                                                "BasebandDechirp");
     detail::check_device(d_out.device, backend(), device(),
                          "BasebandDechirp::execute output");
-    std::vector<DeviceSpan<const uint8_t>> raw;
-    raw.reserve(d_groups.size());
-    for (const auto& s : d_groups) {
-        detail::check_device(s.device, backend(), device(),
-                             "BasebandDechirp::execute input");
-        raw.push_back(utils::as_baseband_bytes(s, "BasebandDechirp"));
-    }
+    const auto raw = detail::as_baseband_byte_groups(
+        d_groups, {.backend = backend(), .id = device()}, "BasebandDechirp",
+        "BasebandDechirp::execute input");
     const std::scoped_lock lock(m_impl->m_mutex);
     m_impl->m_engine->execute(raw, d_out, stream);
 }

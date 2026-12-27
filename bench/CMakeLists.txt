@@ -5,9 +5,28 @@ CPMFindPackage(
   OPTIONS "BENCHMARK_ENABLE_WERROR OFF" "BENCHMARK_FORCE_WERROR OFF" "BENCHMARK_ENABLE_TESTING OFF"
 )
 
-# Define benchmark targets
-set(TARGET_BENCHMARKS ${PROJECT_NAME}_bench)
-set(TARGET_BENCHMARKS_MEM ${PROJECT_NAME}_bench_mem)
+# One benchmark executable: dmt_add_benchmark(<target> <main library> <sources>...)
+function(dmt_add_benchmark target main_lib)
+  add_executable(${target} ${ARGN})
+  target_include_directories(
+    ${target} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}
+                      ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+  target_compile_definitions(${target} PRIVATE ${DMT_BACKEND_DEFINITIONS})
+  # DMT_COMPILE_OPTIONS (the CPM fmt) before the benchmark package: a system fmt
+  # next to it (Homebrew's /opt/homebrew/include) would otherwise be found first
+  # and mix two fmt versions into one binary, which garbles formatted floats.
+  target_link_libraries(
+    ${target}
+    PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME}
+            ${DMT_COMPILE_OPTIONS}
+            ${main_lib}
+            OpenMP::OpenMP_CXX
+  )
+  if(DMT_GPU_BACKEND)
+    target_link_libraries(${target} PRIVATE ${DMT_GPU_OPTIONS} ${DMT_GPU_LIBRARIES})
+  endif()
+endfunction()
 
 # Developer microbenchmarks (dmt_bench): FDMT CPU/GPU fusion & packed studies,
 # the skewed-window stage breakdown, and CohFDMT GPU stages. The published,
@@ -15,74 +34,25 @@ set(TARGET_BENCHMARKS_MEM ${PROJECT_NAME}_bench_mem)
 set(BENCH_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cpu_b.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_cpu_b.cpp
 )
-
-# GPU benchmark sources (CUDA source, built for CUDA or HIP): FDMT packed/fusion
-# and CohFDMT stages.
 if(DMT_GPU_BACKEND)
   set(BENCH_SOURCES_CUDA
       ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_cuda_b.cu ${CMAKE_CURRENT_SOURCE_DIR}/cfdmt_cuda_b.cu
   )
   list(APPEND BENCH_SOURCES ${BENCH_SOURCES_CUDA})
-
   set_source_files_properties(${BENCH_SOURCES_CUDA} PROPERTIES LANGUAGE ${DMT_GPU_BACKEND})
 endif()
+dmt_add_benchmark(${PROJECT_NAME}_bench benchmark::benchmark_main ${BENCH_SOURCES})
 
-# Performance benchmarks executable
-add_executable(${TARGET_BENCHMARKS} ${BENCH_SOURCES})
-
-target_include_directories(
-  ${TARGET_BENCHMARKS} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
-)
-
-# DMT_COMPILE_OPTIONS (the CPM fmt) before the benchmark package: a system fmt
-# next to it (Homebrew's /opt/homebrew/include) would otherwise be found first
-# and mix two fmt versions into one binary, which garbles formatted floats.
-target_link_libraries(
-  ${TARGET_BENCHMARKS}
-  PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME}
-          ${DMT_COMPILE_OPTIONS}
-          benchmark::benchmark_main
-          OpenMP::OpenMP_CXX
-)
-
-target_compile_definitions(${TARGET_BENCHMARKS} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-if(DMT_GPU_BACKEND)
-  target_link_libraries(${TARGET_BENCHMARKS} PRIVATE ${DMT_GPU_OPTIONS} ${DMT_GPU_LIBRARIES})
-endif()
-
-# Memory benchmarks executable: peak memory of the tree and skewed-window
-# FDMT engines on the suite presets (fdmt_skew_mem_b.cpp), with a shared
-# bench_mem_utils.hpp and a single mem_b_main.cpp anchor TU
-# that owns the global operator new/delete overrides and main() -- these
-# must be defined exactly once across the binary (a replacement allocation
-# function must not be declared inline per [new.delete]), so they cannot
-# live in the shared header included by every algorithm file. Kept as a
-# separate target/binary since it installs those overrides and a custom
-# main() (incompatible with benchmark::benchmark_main, which the timing
-# executable above links).
-set(BENCH_SOURCES_MEM
-    ${CMAKE_CURRENT_SOURCE_DIR}/mem_b_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_mem_b.cpp
-)
-
-add_executable(${TARGET_BENCHMARKS_MEM} ${BENCH_SOURCES_MEM})
-
-target_include_directories(
-  ${TARGET_BENCHMARKS_MEM} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
-)
-
-target_link_libraries(
-  ${TARGET_BENCHMARKS_MEM}
-  PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME}
-          ${DMT_COMPILE_OPTIONS}
-          benchmark::benchmark
-          OpenMP::OpenMP_CXX
+# Peak memory of the tree and skewed-window FDMT engines on the suite presets.
+dmt_add_benchmark(
+  ${PROJECT_NAME}_bench_mem benchmark::benchmark_main
+  ${CMAKE_CURRENT_SOURCE_DIR}/fdmt_skew_mem_b.cpp
 )
 
 # Published benchmark suite (bench/suite): one fixed configuration shared by
 # FDMT, FDMT-FFT and DDMT on CPU and GPU (CUDA or HIP), run by bench/scripts/run_suite.py
 # and plotted by bench/scripts/plot_suite.py. See bench/README.md. Its own main()
 # (suite_main.cpp) makes one measurement per point the default.
-set(TARGET_BENCHMARKS_SUITE ${PROJECT_NAME}_bench_suite)
 set(BENCH_SOURCES_SUITE
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_main.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/suite/suite_cpu.cpp
@@ -105,16 +75,4 @@ if(DMT_GPU_BACKEND)
   list(APPEND BENCH_SOURCES_SUITE ${BENCH_SOURCES_SUITE_CUDA})
 endif()
 
-add_executable(${TARGET_BENCHMARKS_SUITE} ${BENCH_SOURCES_SUITE})
-target_include_directories(
-  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/lib
-                                     ${CMAKE_CURRENT_SOURCE_DIR}
-)
-target_compile_definitions(${TARGET_BENCHMARKS_SUITE} PRIVATE ${DMT_BACKEND_DEFINITIONS})
-target_link_libraries(
-  ${TARGET_BENCHMARKS_SUITE} PRIVATE ${PROJECT_NAME}::${DMT_LIBRARY_NAME} ${DMT_COMPILE_OPTIONS}
-                                     benchmark::benchmark
-)
-if(DMT_GPU_BACKEND)
-  target_link_libraries(${TARGET_BENCHMARKS_SUITE} PRIVATE ${DMT_GPU_OPTIONS} ${DMT_GPU_LIBRARIES})
-endif()
+dmt_add_benchmark(${PROJECT_NAME}_bench_suite benchmark::benchmark ${BENCH_SOURCES_SUITE})

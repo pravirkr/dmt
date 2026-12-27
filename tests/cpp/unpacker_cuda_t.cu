@@ -1,4 +1,4 @@
-#include "dmt/unpacker_cuda.cuh"
+#include "lib/cuda/unpacker_cuda.cuh"
 
 #include <array>
 #include <cmath>
@@ -18,8 +18,8 @@
 
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/gpu_compat.cuh"
-#include "dmt/unpacker.hpp"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/internal/unpacker.hpp"
 
 #include "test_helpers.hpp"
 
@@ -28,73 +28,22 @@ namespace dmt {
 using utils::BasebandUnpackerCPU;
 using utils::BasebandUnpackerCUDA;
 
-TEST_CASE("BasebandUnpackerCUDA matches BasebandUnpackerCPU",
-          "[unpacker][gpu][parity]") {
-    const SizeType nbin     = 64;
-    const SizeType nfft     = 3;
-    const SizeType noverlap = 8;
-    const SizeType nsub     = 5;
-    const SizeType nsamps   = (nfft * (nbin - (2 * noverlap))) + (2 * noverlap);
-    const auto order     = GENERATE(std::string("FTPRI"), std::string("PRITF"),
-                                    std::string("TFPRI"), std::string("RITFP"));
-    const auto nbits     = GENERATE(SizeType{8}, SizeType{4}, SizeType{2});
-    const auto is_signed = GENERATE(true, false);
-    const BasebandFormat format{
-        .order = order, .nbits = nbits, .is_signed = is_signed};
-    CAPTURE(order, nbits, is_signed);
-    std::mt19937 rng(3);
-    std::vector<ComplexType> v(2 * nsub * nsamps);
-    for (auto& x : v) {
-        x = {static_cast<float>(static_cast<int>(rng() % 15) - 7),
-             static_cast<float>(static_cast<int>(rng() % 15) - 7)};
-    }
-    const std::vector<SizeType> groups{2, 3};
-    const auto g0 = utils::pack_baseband(v, nsub, nsamps, format, 1.0F, 0, 2);
-    const auto g1 = utils::pack_baseband(v, nsub, nsamps, format, 1.0F, 2, 3);
-
-    const BasebandUnpackerCPU cpu(format, groups, nbin, nfft, noverlap);
-    std::vector<ComplexType> want(cpu.output_size());
-    const std::array<std::span<const uint8_t>, 2> h_groups{
-        std::span<const uint8_t>(g0), std::span<const uint8_t>(g1)};
-    cpu.execute(h_groups, want);
-
-    BasebandUnpackerCUDA gpu(format, groups, nbin, nfft, noverlap);
-    thrust::device_vector<uint8_t> d0(g0.begin(), g0.end());
-    thrust::device_vector<uint8_t> d1(g1.begin(), g1.end());
-    const std::array<cuda::std::span<const uint8_t>, 2> d_groups{
-        cuda::std::span<const uint8_t>(thrust::raw_pointer_cast(d0.data()),
-                                       d0.size()),
-        cuda::std::span<const uint8_t>(thrust::raw_pointer_cast(d1.data()),
-                                       d1.size())};
-    thrust::device_vector<ComplexTypeGPU> d_out(gpu.output_size());
-    gpu.execute(d_groups,
-                cuda::std::span<ComplexTypeGPU>(
-                    thrust::raw_pointer_cast(d_out.data()), d_out.size()));
-    const thrust::host_vector<ComplexTypeGPU> got = d_out;
-    REQUIRE(got.size() == want.size());
-    for (SizeType i = 0; i < want.size(); ++i) {
-        if (got[i].real() != want[i].real() ||
-            got[i].imag() != want[i].imag()) {
-            FAIL("mismatch at element " << i);
-        }
-    }
-}
-
 // Every byte value at every position: the full code range of each bit depth
 // (8-bit -128..127 and 0..255, every 4- and 2-bit code in both nibble or
 // crumb positions), both bit orders, descending order, lower sideband and a
 // custom 2-bit level table, the GPU equal to the CPU bit for bit.
 TEST_CASE("BasebandUnpackerCUDA matches the CPU over the full code range",
           "[unpacker][gpu][parity]") {
+    (void)test::gpu_exec(); // skips without a device
     const SizeType nbin     = 64;
     const SizeType nfft     = 3;
     const SizeType noverlap = 8;
     const SizeType nsub     = 5;
-    const auto order      = GENERATE(std::string("FTPRI"), std::string("PRITF"),
-                                     std::string("RITFP"));
-    const auto nbits      = GENERATE(SizeType{8}, SizeType{4}, SizeType{2});
-    const auto is_signed  = GENERATE(true, false);
-    const auto msb_first  = GENERATE(true, false);
+    const auto order     = GENERATE(std::string("FTPRI"), std::string("PRITF"),
+                                    std::string("TFPRI"), std::string("RITFP"));
+    const auto nbits     = GENERATE(SizeType{8}, SizeType{4}, SizeType{2});
+    const auto is_signed = GENERATE(true, false);
+    const auto msb_first = GENERATE(true, false);
     const auto descending = GENERATE(false, true);
     const auto lsb        = GENERATE(false, true);
     if (nbits == 8 && !msb_first) {
@@ -153,6 +102,7 @@ TEST_CASE("BasebandUnpackerCUDA matches the CPU over the full code range",
 
 TEST_CASE("BasebandUnpackerCUDA subband ranges equal one full unpack",
           "[unpacker][gpu]") {
+    (void)test::gpu_exec(); // skips without a device
     const SizeType nbin = 64, nfft = 3, noverlap = 8, nsub = 5;
     const SizeType nsamps = (nfft * (nbin - (2 * noverlap))) + (2 * noverlap);
     const BasebandFormat format{.order = "PRITF", .nbits = 4};
@@ -193,9 +143,7 @@ TEST_CASE("BasebandUnpackerCUDA subband ranges equal one full unpack",
 TEST_CASE("BasebandUnpackerCUDA stats match CPU on tail, partial unpack, and "
           "nbits=32 non-finite sanitization",
           "[unpacker][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    (void)test::gpu_exec(); // skips without a device
     const SizeType nsub     = 4;
     const SizeType nbin     = 128;
     const SizeType nfft     = 3;

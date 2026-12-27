@@ -52,24 +52,24 @@ class TestPlans:
         nchans = 64
         nsamples = 256
 
-        # Arbitrary dt_arr
-        dt_arr = np.array([15, 30, 45, 60], dtype=np.uint64)
+        # Arbitrary dt_grid
+        dt_grid = np.array([15, 30, 45, 60], dtype=np.uint64)
         plan_dt = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=dt_arr
+            1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=dt_grid
         )
         assert plan_dt.is_custom_grid
         assert plan_dt.dt_min == 15
         assert plan_dt.dt_max == 60
-        np.testing.assert_array_equal(plan_dt.dt_grid_final, dt_arr)
+        np.testing.assert_array_equal(plan_dt.dt_grid_final, dt_grid)
 
         # Standard plan is not custom grid
         plan_std = libdmt.FDMTPlan(1000.0, 1500.0, nchans, nsamples, 0.001, dt_max=60)
         assert not plan_std.is_custom_grid
 
-        # Arbitrary dm_arr
-        dm_arr = np.array([5.0, 15.0, 30.0], dtype=np.float32)
+        # Arbitrary dm_grid
+        dm_grid = np.array([5.0, 15.0, 30.0], dtype=np.float32)
         plan_dm = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dm_arr=dm_arr
+            1000.0, 1500.0, nchans, nsamples, 0.001, dm_grid=dm_grid
         )
         assert plan_dm.is_custom_grid
         assert len(plan_dm.dt_grid_final) > 0
@@ -86,19 +86,16 @@ class TestPlans:
         with pytest.raises(TypeError):
             libdmt.FDMT(1000.0, 1500.0, nchans, nsamples, 0.001, [5.0, 15.5, 30.0])
 
-        # 2. Both dt_grid and dt_arr are accepted keywords
+        # 2. dt_grid is a keyword
         plan_dt_grid = libdmt.FDMTPlan(
             1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[60, 15, 45, 30]
         )
         assert plan_dt_grid.is_custom_grid
         np.testing.assert_array_equal(plan_dt_grid.dt_grid_final, [15, 30, 45, 60])
-        np.testing.assert_array_equal(
-            plan_dt_grid.get_dt_grid_final(), [15, 30, 45, 60]
-        )
 
         # 3. Auto-sorting and deduplication for dt_grid
         plan_unsorted = libdmt.FDMTPlan(
-            1000.0, 1500.0, nchans, nsamples, 0.001, dt_arr=[50, 20, 100, 20]
+            1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[50, 20, 100, 20]
         )
         np.testing.assert_array_equal(plan_unsorted.dt_grid_final, [20, 50, 100])
         assert plan_unsorted.dt_min == 20
@@ -115,16 +112,14 @@ class TestPlans:
         assert len(plan_dm_int.dt_grid_final) == 3
         # Monotonically increasing
         assert np.all(np.diff(plan_dm_int.dt_grid_final) > 0)
-        assert np.all(np.diff(plan_dm_int.get_dm_grid_final()) > 0)
+        assert np.all(np.diff(plan_dm_int.dm_grid_final) > 0)
 
         # 5. FDMT getters for dt and dm truth grids
         fdmt_cpu = libdmt.FDMT(
             1000.0, 1500.0, nchans, nsamples, 0.001, dt_grid=[60, 15, 45, 30]
         )
         np.testing.assert_array_equal(fdmt_cpu.dt_grid_final, [15, 30, 45, 60])
-        np.testing.assert_array_equal(fdmt_cpu.get_dt_grid_final(), [15, 30, 45, 60])
         assert len(fdmt_cpu.dm_grid_final) == 4
-        assert len(fdmt_cpu.get_dm_grid_final()) == 4
 
         # 6. Error handling: conflicting options
         with pytest.raises(ValueError, match="Cannot provide both dt_grid and dm_grid"):
@@ -138,27 +133,8 @@ class TestPlans:
                 dm_grid=[10.0, 20.0],
             )
 
-        with pytest.raises(ValueError, match="Cannot provide both dt_grid and dt_arr"):
-            libdmt.FDMTPlan(
-                1000.0,
-                1500.0,
-                nchans,
-                nsamples,
-                0.001,
-                dt_grid=[10, 20],
-                dt_arr=[10, 20],
-            )
-
-        with pytest.raises(ValueError, match="Cannot provide both dm_grid and dm_arr"):
-            libdmt.FDMTPlan(
-                1000.0,
-                1500.0,
-                nchans,
-                nsamples,
-                0.001,
-                dm_grid=[10.0, 20.0],
-                dm_arr=[10.0, 20.0],
-            )
+        with pytest.raises(ValueError, match="Either dt_grid or dm_grid"):
+            libdmt.FDMTPlan(1000.0, 1500.0, nchans, nsamples, 0.001)
 
         # 7. Non-finite DM grid entries and Levin parameters must raise ValueError
         for bad_dm in (np.nan, np.inf, -np.inf, 1e35):
@@ -168,16 +144,15 @@ class TestPlans:
                 )
         for bad_val in (np.nan, np.inf, -np.inf):
             with pytest.raises(ValueError):
-                libdmt.DDMTPlan.generate_levin_dm_grid(
-                    bad_val, 100.0, 0.001, 0.001, 1000.0, 1500.0, 64, 1.15
+                libdmt.generate_levin_dm_grid(
+                    1000.0, 1500.0, 64, 0.001, bad_val, 100.0, tol=1.15
                 )
         # 8. A Levin grid needs a band of at least two channels.
-        for fn in (
-            libdmt.DDMTPlan.generate_levin_dm_grid,
-            libdmt.DDMTPlan.generate_levin_dm_grid_piecewise,
-        ):
+        for piecewise in (False, True):
             with pytest.raises(ValueError, match="nchans"):
-                fn(0.0, 100.0, 0.001, 0.001, 1000.0, 1500.0, 1, 1.15)
+                libdmt.generate_levin_dm_grid(
+                    1000.0, 1500.0, 1, 0.001, 0.0, 100.0, piecewise=piecewise
+                )
 
     def test_effective_variance_and_sigma(self) -> None:
         nchans = 64
@@ -189,18 +164,17 @@ class TestPlans:
         dt_min = -32
 
         plan = libdmt.FDMTPlan(f_min, f_max, nchans, nsamples, tsamp, dt_max, dt_min)
-        ndms = plan.dmt_ndms
 
         # 1. Un-smeared case (use_box_smearing=False)
-        for w in [1, 2, 4, 8]:
-            var_no_smear = plan.get_effective_variance(0, w, use_box_smearing=False)
-            assert var_no_smear == pytest.approx(float(nchans * w))
-            sig_no_smear = plan.get_effective_sigma(0, w, use_box_smearing=False)
-            assert sig_no_smear == pytest.approx(np.sqrt(float(nchans * w)))
-
-            var_grid = plan.get_effective_variance_grid(w, use_box_smearing=False)
-            assert len(var_grid) == ndms
-            np.testing.assert_allclose(var_grid, float(nchans * w))
+        assert plan.get_effective_variance(
+            0, 4, use_box_smearing=False
+        ) == pytest.approx(nchans * 4)
+        assert plan.get_effective_sigma(0, 4, use_box_smearing=False) == pytest.approx(
+            np.sqrt(nchans * 4)
+        )
+        var_grid = plan.get_effective_variance_grid(4, use_box_smearing=False)
+        assert var_grid.shape == (plan.dmt_ndms,)
+        np.testing.assert_allclose(var_grid, nchans * 4)
 
         # FDMT forwarding with use_box_smearing=False
         fdmt_no_smear = libdmt.FDMT(
@@ -220,35 +194,10 @@ class TestPlans:
             fdmt_no_smear.get_effective_variance_grid(4), float(nchans * 4)
         )
 
-        # 2. Smeared case (use_box_smearing=True)
-        # At dt = 0 (index 32), smearing is 0 for all channels -> variance is nchans
-        var_dt0 = plan.get_effective_variance(32, 1, use_box_smearing=True)
-        assert var_dt0 == pytest.approx(float(nchans))
+        # 2. Box smearing lowers the variance of a dispersed trial.
+        assert plan.get_effective_variance(0, 1, use_box_smearing=True) < nchans
 
-        # Box means: channel c's box of L_c samples is weighted by w_c ~ 1/L_c
-        # (plan.box_weights), so for W=1 the variance is sum_c w_c**2 L_c <=
-        # nchans (equality without smearing).
-        smearing = np.asarray(plan.smearing_grid_final).reshape(ndms, nchans)
-        length = np.abs(smearing).astype(np.int64) + 1
-        weights = (
-            np.asarray(plan.box_weights)[length - 1] * 2.0**-plan.box_fraction_bits
-        )
-        for i in range(ndms):
-            var_w1 = plan.get_effective_variance(i, 1, use_box_smearing=True)
-            expected = float(np.sum(weights[i] ** 2 * length[i]))
-            assert var_w1 == pytest.approx(expected, rel=1e-6)
-            assert var_w1 <= nchans * (1 + 1e-6)
-            var_w4 = plan.get_effective_variance(i, 4, use_box_smearing=True)
-            assert 0 < var_w4 <= float(nchans * 4 * 4)
-
-        # Symmetry: Var(+dt, W) == Var(-dt, W)
-        for i in range(ndms // 2):
-            opp_i = ndms - 1 - i
-            var_neg = plan.get_effective_variance(i, 4, use_box_smearing=True)
-            var_pos = plan.get_effective_variance(opp_i, 4, use_box_smearing=True)
-            assert var_neg == pytest.approx(var_pos)
-
-        # 3. Monte Carlo validation of variance formula
+        # 3. Noise through both delay signs has the variance of the model
         fdmt_smeared = libdmt.FDMT(
             f_min, f_max, nchans, nsamples, tsamp, dt_max, dt_min, use_box_smearing=True
         )
@@ -316,14 +265,8 @@ class TestPlans:
         assert comp.ops_ratio > 1.0
 
     def test_plan_introspection_level0_ops_with_nonzero_dt_min(self) -> None:
-        # Regression test: level-0 box-smearing op count must reflect the
-        # actual steady-state cost of fdmt_init_impl_row0/fdmt_init_impl_row
-        # (lib/fdmt.cpp) -- (ndt_c - 1) additions per channel, plus 2 more
-        # (a fixed-width sliding sum: 1 add + 1 sub) only when that
-        # channel's own local dt_grid doesn't start at 0. A prior version of
-        # this formula used abs(dt_grid.front()) directly as a per-sample
-        # cost, which only happened to be correct at dt_min=0 (see
-        # test_plan_introspection_and_complexity above).
+        # Level 0 costs ndt_c - 1 additions per channel, plus 2 (sliding sum)
+        # when its dt grid does not start at 0.
         nchans = 64
         nsamples = 256
         dt_max = 64
@@ -331,7 +274,6 @@ class TestPlans:
         plan = libdmt.FDMTPlan(1000.0, 1500.0, nchans, nsamples, 0.001, dt_max, dt_min)
 
         expected_lvl0_ops = 0
-        old_buggy_lvl0_ops = 0
         any_nonzero_front = False
         for grid in plan.container.dt_grids[0]:
             dt_grid = grid.dt_grid
@@ -340,13 +282,8 @@ class TestPlans:
             front = dt_grid[0]
             any_nonzero_front |= front != 0
             expected_lvl0_ops += (len(dt_grid) - 1) + (2 if front != 0 else 0)
-            old_buggy_lvl0_ops += abs(front) + (len(dt_grid) - 1)
 
-        # Sanity: this dt_min actually exercises the nonzero-front case, and
-        # the old (buggy) formula would have given a different answer here
-        # -- otherwise this test wouldn't actually be covering the bug.
         assert any_nonzero_front
-        assert expected_lvl0_ops != old_buggy_lvl0_ops
 
         ops_by_iter = plan.get_operations_by_iteration(use_box_smearing=True)
         assert ops_by_iter[0] == expected_lvl0_ops

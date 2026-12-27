@@ -27,23 +27,11 @@
 
 namespace boxcar_test {
 
-/// Rows [0, n) of each channel of `whole` (nchans x total) starting at t0, as
-/// a (nchans, nsamps) block padded with `pad`.
+using dmt::test::slice_block;
+
 template <typename T>
-std::vector<T> slice_block(const std::vector<T>& whole,
-                           SizeType nchans,
-                           SizeType total,
-                           SizeType t0,
-                           SizeType n,
-                           SizeType nsamps,
-                           T pad) {
-    std::vector<T> block(nchans * nsamps, pad);
-    for (SizeType c = 0; c < nchans; ++c) {
-        for (SizeType t = 0; t < n; ++t) {
-            block[(c * nsamps) + t] = whole[(c * total) + t0 + t];
-        }
-    }
-    return block;
+void append_block(std::vector<T>& to, const std::vector<T>& block) {
+    to.insert(to.end(), block.begin(), block.end());
 }
 
 /// Fills [n, nsamps) of every channel in `block` via set_float_bits so NaN/Inf
@@ -110,8 +98,75 @@ inline void check_fdmt_tail_padding(const Exec& exec) {
     }
 }
 
+/// execute_tail on two beams of a chan_dm plan: each beam's outputs equal
+/// those of one pass over its own samples.
+inline void check_fdmt_tail_beams(const Exec& exec) {
+    constexpr SizeType kNchans = 16;
+    constexpr SizeType kNsamps = 64;
+    constexpr SizeType kBlocks = 3;
+    constexpr SizeType kTail   = 37;
+    constexpr SizeType kTotal  = (kBlocks * kNsamps) + kTail;
+    const std::vector<IndexType> dts{0, 3, 8, 15, 24};
+    const auto plan = [&](SizeType nsamps) {
+        return plans::FDMTPlan(1200.0F, 1600.0F, kNchans, nsamps, 0.001F, dts,
+                               "valid", 0, 150.0);
+    };
+    for (const SizeType nbits : {SizeType{32}, SizeType{8}}) {
+        CAPTURE(nbits);
+        std::vector<std::vector<uint8_t>> values;
+        std::vector<std::vector<float>> refs;
+        for (const unsigned seed : {51U, 52U}) {
+            values.push_back(test_random::uniform_int<uint8_t>(kNchans * kTotal,
+                                                               seed, 0, 255));
+            FDMT whole(plan(kTotal), true, exec);
+            refs.emplace_back(whole.get_plan().get_dmt_size());
+            const std::vector<float> fvalues(values.back().begin(),
+                                             values.back().end());
+            nbits == 32 ? whole.execute(fvalues, refs.back())
+                        : whole.execute(std::span<const uint8_t>(values.back()),
+                                        8, refs.back());
+        }
+        FDMT stream(plan(kNsamps), true, exec, 2);
+        const SizeType dsz  = stream.get_plan().get_dmt_size();
+        const SizeType nrow = stream.get_plan().get_dmt_ndms();
+        std::vector<float> out(2 * dsz);
+        for (SizeType k = 0; k <= kBlocks; ++k) {
+            const SizeType n = k < kBlocks ? kNsamps : kTail;
+            std::vector<uint8_t> block;
+            for (const auto& v : values) {
+                append_block(block, slice_block(v, kNchans, kTotal, k * kNsamps,
+                                                n, kNsamps, uint8_t{255}));
+            }
+            const std::vector<float> fblock(block.begin(), block.end());
+            const std::span<const uint8_t> pspan(block);
+            const std::span<const float> fspan(fblock);
+            if (k < kBlocks) {
+                nbits == 32 ? stream.execute(fspan, out)
+                            : stream.execute(pspan, 8, out);
+            } else {
+                nbits == 32 ? stream.execute_tail(fspan, kTail, out)
+                            : stream.execute_tail(pspan, 8, kTail, out);
+            }
+            for (SizeType b = 0; b < 2; ++b) {
+                for (SizeType r = 0; r < nrow; ++r) {
+                    for (SizeType t = 0; t < n; ++t) {
+                        INFO("block " << k << " beam " << b << " row " << r
+                                      << " sample " << t);
+                        const float got = out[(b * dsz) + (r * kNsamps) + t];
+                        const float want =
+                            refs[b][(r * kTotal) + (k * kNsamps) + t];
+                        REQUIRE(std::abs(got - want) <=
+                                1e-4F * (1.0F + std::abs(want)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 inline void check_fdmt_tail(const Exec& exec) {
     check_fdmt_tail_padding(exec);
+    check_fdmt_tail_beams(exec);
     constexpr SizeType kNchans = 16;
     constexpr SizeType kNsamps = 64;
     constexpr SizeType kBlocks = 3;
@@ -495,7 +550,7 @@ inline void check_boxcar_tail(const Exec& exec) {
 
         const auto min_est =
             FDMTBoxcar::estimate_minimum_memory(splan, scfg, true, exec);
-        REQUIRE(min_est.search_path.find("skewed") != std::string::npos);
+        REQUIRE(min_est.selected_path.find("skewed") != std::string::npos);
         REQUIRE(min_est.search_latency > 0);
 
         const auto raw_i = test_random::uniform_int<int>(

@@ -19,46 +19,6 @@ F_MIN, F_MAX, NCHANS, TSAMP = 400.0, 800.0, 64, 0.001
 DF = (F_MAX - F_MIN) / NCHANS
 
 
-def centre_lags(dm: float) -> np.ndarray:
-    """Independent channel-centre lags (samples) behind the bottom edge f_min."""
-    centres = F_MIN + DF * (np.arange(NCHANS) + 0.5)
-    return dispersion_delay(dm, F_MIN, centres) / TSAMP
-
-
-@pytest.mark.parametrize("cls", [DDMT, SDMT])
-@pytest.mark.parametrize("dm", [37.3, 112.0])
-def test_direct_engines_use_channel_centres(cls: type, dm: float) -> None:
-    lags = np.rint(centre_lags(dm)).astype(int)
-    s, nsamps = 3000, 4096  # f_min arrival sample
-    x = np.zeros((NCHANS, nsamps), dtype=np.float32)
-    x[np.arange(NCHANS), s - lags] = 1
-    engine = cls(F_MIN, F_MAX, NCHANS, TSAMP, np.array([dm], dtype=np.float32))
-    y = np.asarray(engine.execute(x)).ravel()
-    assert engine.plan.f_ref == F_MIN
-    offset = engine.plan.time_offset
-    assert offset == int(np.ceil(centre_lags(dm)[-1]))
-    assert y.argmax() == s - offset
-    assert y[s - offset] == NCHANS
-
-
-def test_ddmt_fft_fractional_delays_use_channel_centres() -> None:
-    dm = 37.3
-    plan = DDMTPlan(F_MIN, F_MAX, NCHANS, TSAMP, np.array([dm], dtype=np.float32))
-    rate = np.asarray(plan.fractional_delay_table)
-    np.testing.assert_allclose(-rate * dm, centre_lags(dm), rtol=1e-5, atol=1e-3)
-    lags = centre_lags(dm)
-    s, nsamps = 3000, 4096
-    t = np.arange(nsamps)
-    # A band-limited (sinc) impulse at the exact fractional lag.
-    x = np.sinc(t[None, :] - (s - lags[:, None])).astype(np.float32)
-    engine = DDMTFFT(F_MIN, F_MAX, NCHANS, TSAMP, np.array([dm], dtype=np.float32))
-    y = np.asarray(engine.execute(x)).ravel()
-    offset = engine.plan.time_offset
-    assert engine.plan.f_ref == F_MIN
-    assert y.argmax() == s - offset
-    assert y[s - offset] == pytest.approx(NCHANS, rel=2e-2)
-
-
 def test_fdmt_references_band_bottom_edge() -> None:
     f = FDMT(F_MIN, F_MAX, NCHANS, 1024, TSAMP, dt_grid=np.array([256]))
     assert f.plan.f_ref == F_MIN
@@ -120,13 +80,13 @@ def ref_delays(dm: float, f_ref: float) -> np.ndarray:
     return DM_CONSTANT * dm * (centres**-2 - f_ref**-2) / TSAMP
 
 
-F_REFS = [F_MIN, F_MAX]
-
-
 @pytest.mark.parametrize("cls", [DDMT, SDMT, DDMTFFT])
-@pytest.mark.parametrize("f_ref", F_REFS)
-def test_direct_engines_take_band_edge_references(cls: type, f_ref: float) -> None:
-    dm, s, nsamps = 37.3, 3000, 6144
+@pytest.mark.parametrize("dm", [37.3, 112.0])
+@pytest.mark.parametrize("f_ref", [F_MIN, F_MAX])
+def test_direct_engines_take_band_edge_references(
+    cls: type, dm: float, f_ref: float
+) -> None:
+    s, nsamps = 3000, 6144
     delays = ref_delays(dm, f_ref)
     t = np.arange(nsamps)
     if cls is DDMTFFT:
@@ -137,11 +97,14 @@ def test_direct_engines_take_band_edge_references(cls: type, f_ref: float) -> No
     engine = cls(F_MIN, F_MAX, NCHANS, TSAMP, np.array([dm], np.float32), f_ref=f_ref)
     assert engine.plan.f_ref == pytest.approx(f_ref)
     offset = engine.plan.time_offset
-    if f_ref == F_MAX:
-        assert offset == 0
+    assert offset == (0 if f_ref == F_MAX else int(np.ceil(-delays[-1])))
+    if cls is DDMTFFT:
+        rate = np.asarray(engine.plan.fractional_delay_table)
+        np.testing.assert_allclose(rate.ravel() * dm, delays, rtol=1e-5, atol=1e-3)
     y = np.asarray(engine.execute(x)).ravel()
     assert y.argmax() == s - offset
-    assert y[s - offset] == pytest.approx(NCHANS, rel=2e-2)
+    # A truncated sinc sums to within 2%; whole-sample shifts are exact.
+    assert y[s - offset] == pytest.approx(NCHANS, rel=2e-2 if cls is DDMTFFT else 0)
 
 
 def test_dedisperse_top_reference_starts_at_sample_zero() -> None:

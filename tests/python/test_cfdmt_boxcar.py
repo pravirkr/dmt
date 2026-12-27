@@ -61,7 +61,7 @@ def brightest_near(c: np.ndarray, j: int) -> np.ndarray:
     return near[np.argmax(near["snr"])]
 
 
-def _stream(backend: str) -> None:
+def test_stream(backend: str) -> None:
     search = CohFDMTBoxcar(search_config(), backend=backend)
     plan = search.plan
     lead = search.lead_in_nsamps
@@ -110,14 +110,6 @@ def _stream(backend: str) -> None:
     )
 
 
-def test_stream_cpu() -> None:
-    _stream("cpu")
-
-
-def test_stream_gpu(gpu_backend: str) -> None:
-    _stream(gpu_backend)
-
-
 def test_gpu_finds_what_the_cpu_finds(gpu_backend: str) -> None:
     cpu = CohFDMTBoxcar(search_config())
     gpu = CohFDMTBoxcar(search_config(), backend=gpu_backend)
@@ -136,7 +128,7 @@ def test_gpu_finds_what_the_cpu_finds(gpu_backend: str) -> None:
         assert cg["snr"] == pytest.approx(ca["snr"], rel=1e-3)
 
 
-def _masks(backend: str) -> None:
+def test_masks(backend: str) -> None:
     cfg = search_config()
     nchans = CohFDMTPlan(cfg.cfdmt).nchans
     kill = np.ones(nchans, dtype=np.uint8)
@@ -168,15 +160,7 @@ def _masks(backend: str) -> None:
         CohFDMTBoxcar(cfg, backend=backend, kill_mask=kill[:-1])
 
 
-def test_masks_cpu() -> None:
-    _masks("cpu")
-
-
-def test_masks_gpu(gpu_backend: str) -> None:
-    _masks(gpu_backend)
-
-
-def _tail(backend: str) -> None:
+def test_tail(backend: str) -> None:
     search = CohFDMTBoxcar(search_config(), backend=backend)
     v, js, _ = three_blocks(search)
     raw = block(search, v, 0)
@@ -200,14 +184,6 @@ def _tail(backend: str) -> None:
     assert search.execute(raw).input_sample_begin == 0
 
 
-def test_tail_cpu() -> None:
-    _tail("cpu")
-
-
-def test_tail_gpu(gpu_backend: str) -> None:
-    _tail(gpu_backend)
-
-
 def test_complex64_equals_bytes() -> None:
     cfg8 = search_config()
     cfg32 = search_config(format=BasebandFormat(nbits=32))
@@ -224,7 +200,7 @@ def test_complex64_equals_bytes() -> None:
     assert cb["snr"] == pytest.approx(ca["snr"], rel=1e-4)
 
 
-def _memory(backend: str) -> None:
+def test_memory(backend: str) -> None:
     cfg = search_config()
     planned = CohFDMTBoxcar.estimate_plan(cfg, backend=backend)
     est = CohFDMTBoxcar.estimate_memory(cfg, backend=backend)
@@ -274,14 +250,6 @@ def _memory(backend: str) -> None:
     )
 
 
-def test_memory_cpu() -> None:
-    _memory("cpu")
-
-
-def test_memory_gpu(gpu_backend: str) -> None:
-    _memory(gpu_backend)
-
-
 def test_properties_and_refusals() -> None:
     cfg = search_config()
     search = CohFDMTBoxcar(cfg, 1)
@@ -327,7 +295,7 @@ def test_row_owned_follows_the_ownership_rule() -> None:
     assert dms[-1] == pytest.approx(plan.config.dm_max, abs=fine)
 
 
-def _max_candidates_per_plane(backend: str) -> None:
+def test_max_candidates_per_plane(backend: str) -> None:
     base = search_config()
     base.boxcar.detect_thresh = 5.0
     base.boxcar.peak_mode = dmtlib.PeakFindingMode.ALL_ABOVE_THRESHOLD
@@ -366,15 +334,7 @@ def _max_candidates_per_plane(backend: str) -> None:
             )
 
 
-def test_max_candidates_per_plane_cpu() -> None:
-    _max_candidates_per_plane("cpu")
-
-
-def test_max_candidates_per_plane_gpu(gpu_backend: str) -> None:
-    _max_candidates_per_plane(gpu_backend)
-
-
-def _auto_block_budget(backend: str) -> None:
+def test_auto_block_budget(backend: str) -> None:
     cfdmt = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
     cfg = CohFDMTBoxcarConfig(cfdmt, BoxcarConfig(64, detect_thresh=7.0))
     full_est = CohFDMTBoxcar.estimate_memory(cfg, backend=backend)
@@ -399,14 +359,6 @@ def _auto_block_budget(backend: str) -> None:
         CohFDMTBoxcar(floor_cfg, backend=backend)
     with pytest.raises(ValueError, match="min_useful_fraction"):
         CohFDMTBoxcar.estimate_memory(floor_cfg, backend=backend)
-
-
-def test_auto_block_budget_cpu() -> None:
-    _auto_block_budget("cpu")
-
-
-def test_auto_block_budget_gpu(gpu_backend: str) -> None:
-    _auto_block_budget(gpu_backend)
 
 
 def test_gpu_host_staging_lazy_allocation(gpu_backend: str) -> None:

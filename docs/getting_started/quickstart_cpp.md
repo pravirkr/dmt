@@ -67,8 +67,10 @@ int main() {
   edges; see {ref}`channel order <channel-order>`. For SIGPROC headers:
   `f_min = min(fch1, fch1 + (nchans - 1) * foff) - |foff| / 2`,
   `f_max = f_min + nchans * |foff|`.
-- **Custom grids.** Pass a `std::vector<int32_t>` of delays or a
+- **Custom grids.** Pass a `std::vector<dmt::IndexType>` of delays or a
   `std::vector<float>` of DMs instead of `dt_max, dt_min, dt_step`.
+  `dmt::plans::generate_dm_grid()` returns doubles; convert them with
+  `std::vector<float> grid(dms.begin(), dms.end())`.
 - **Errors.** Invalid sizes, `nbits` or configurations throw
   `std::invalid_argument`; stepper misuse throws `std::logic_error`.
 
@@ -141,6 +143,6 @@ for (size_t s = 0; s < fdmt.num_subbands(); ++s) {
 fdmt.finalize();                         // finish to the root, into dmt_buf
 ```
 
-Construct a stepping engine with `chunk_nsamps = nsamps`, and from an
-`FDMTPlan` with `subband_depth` to also get the staggered subbands. See
-{ref}`stepper rules <stepper-rules>`.
+Construct a stepping engine with `chunk_nsamps = nsamps`. An `FDMTPlan` with
+`subband_depth > 0` also gives extra subbands that straddle the boundaries
+between the others. See {ref}`stepper rules <stepper-rules>`.

@@ -23,7 +23,7 @@ constexpr const char* kMarker =
 
 const BuildInfo& build_info() noexcept {
     static const BuildInfo kInfo{
-        .version = DMT_BI_VERSION,
+        .version = DMT_VERSION_STRING,
         .git_sha = std::string_view(kMarker).substr(
             kPrefix.size(), std::string_view(DMT_GIT_SHA).size()),
         .git_dirty  = DMT_GIT_DIRTY != 0,

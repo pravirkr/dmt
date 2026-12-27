@@ -1,5 +1,3 @@
-#include "dmt/fdmt_fft_tree.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -17,10 +15,11 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_fft_common.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/modes.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_fft_common.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/modes.hpp"
 
 namespace dmt::algorithms::fdmt_fft {
 
@@ -507,6 +506,78 @@ void fit_segments(const Geometry& geom,
             throw std::logic_error(fmt::format(
                 "{}: the segment cap did not shorten the segments", who));
         }
+    }
+}
+
+void fit_budget(const Geometry& geom,
+                SizeType max_memory,
+                std::string_view who,
+                SizeType ndms,
+                SizeType min_dm_batch,
+                SizeType dm_batch_above,
+                detail::FDMTFFTEngineConfig& cfg,
+                const std::function<void()>& rebuild,
+                const std::function<SizeType()>& bytes,
+                const std::function<SizeType()>& hop) {
+    const auto over = [&] { return bytes() > max_memory; };
+    if (max_memory == 0 || !over()) {
+        return;
+    }
+    const bool on_cpu = cfg.exec.backend == Backend::kCPU;
+    const auto fit    = [&] {
+        fit_segments(geom, cfg.mode, max_memory, who, cfg.max_segment, rebuild,
+                     bytes, hop);
+    };
+    const auto cap_buffers = [&] {
+        for (SizeType q = ndms;
+             ndms > dm_batch_above && q > min_dm_batch && over();) {
+            q                = std::max(min_dm_batch, q / 2);
+            cfg.max_dm_batch = q;
+            rebuild();
+        }
+        if (over()) {
+            cfg.max_slab_bins = 32;
+            rebuild();
+        }
+        if (on_cpu && over()) {
+            cfg.max_slab_bins = 16;
+            rebuild();
+        }
+        for (SizeType strip = SizeType{16} << 20;
+             !on_cpu && strip >= SizeType{4} << 20 && over(); strip /= 2) {
+            cfg.max_strip_elems = strip;
+            rebuild();
+        }
+    };
+    if (on_cpu && cfg.mode != FDMTMode::kRoll) {
+        try {
+            fit();
+        } catch (const MemoryBudgetError&) {
+            cfg.max_segment = 0;
+            rebuild();
+            cap_buffers();
+            fit();
+        }
+        return;
+    }
+    cap_buffers();
+    if (!over() || cfg.mode == FDMTMode::kRoll) {
+        fit();
+        return;
+    }
+    const auto dm_batch    = std::exchange(cfg.max_dm_batch, 0);
+    const auto slab_bins   = std::exchange(cfg.max_slab_bins, 0);
+    const auto strip_elems = std::exchange(cfg.max_strip_elems, 0);
+    rebuild();
+    try {
+        fit();
+    } catch (const MemoryBudgetError&) {
+        cfg.max_dm_batch    = dm_batch;
+        cfg.max_slab_bins   = slab_bins;
+        cfg.max_strip_elems = strip_elems;
+        cfg.max_segment     = 0;
+        rebuild();
+        fit();
     }
 }
 

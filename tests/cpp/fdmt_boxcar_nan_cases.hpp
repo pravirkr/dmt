@@ -4,7 +4,6 @@
 // the rest of the stream: the cross-call Kadane carry restarts at 0 when it
 // is not finite, so a pulse a few blocks later is found as without the NaN.
 
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <span>
@@ -17,6 +16,7 @@
 #include "dmt/common/candidate.hpp"
 #include "dmt/common/plans.hpp"
 
+#include "test_helpers.hpp"
 #include "test_random.hpp"
 
 namespace dmt::test {
@@ -38,8 +38,8 @@ inline void check_nan_block_does_not_blind(const Exec& exec) {
             auto block = test_random::normal<float>(kNchans * kNsamps, 700 + k);
             if (with_nan && k == 1) {
                 // Bits, not quiet_NaN(): the tests build with -ffast-math.
-                block[(3 * kNsamps) + 100] = std::bit_cast<float>(0x7FC00000U);
-                block[(9 * kNsamps) + 101] = std::bit_cast<float>(0x7F800000U);
+                set_float_bits(block[(3 * kNsamps) + 100], 0x7FC00000U);
+                set_float_bits(block[(9 * kNsamps) + 101], 0x7F800000U);
             }
             if (k * kNsamps <= kPulse && kPulse < (k + 1) * kNsamps) {
                 for (SizeType c = 0; c < kNchans; ++c) {

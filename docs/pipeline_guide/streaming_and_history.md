@@ -11,7 +11,8 @@ a block boundary is not cut in two. You can cut a stream into blocks anywhere.
   consumes one block and returns `nsamps` outputs (`plan.dmt_nsamps`).
 - **Contiguous, non-overlapping blocks.** Don't overlap blocks yourself; the
   history supplies the past. Concatenated outputs equal one full-mode
-  transform of the whole stream, bit for bit.
+  transform of the whole stream: bit for bit, or within float rounding on the
+  paths named under "Output" below.
 - **Any block size.** `nsamps` may be smaller than $\Delta t_{\max}$; the
   history then spans several blocks. Pick it for latency and throughput.
 - **The first block starts cold.** After construction or `reset_history()`
@@ -37,13 +38,16 @@ working state is sized by the chunk, not the block.
 
 - **Default chunk.** The longest power of two ≥ 2048 whose state fits in
   2 GiB, capped at `nsamps`, and shorter on a GPU when that keeps the state
-  within a fixed 96 MiB cache target. For `cryopaf_low`
-  with 32 768-sample blocks: 5.5 GiB for the whole block, 1.4 GiB with the
-  automatic 8192-sample chunk.
-- **Output.** Bit-identical for any chunk with packed input (on the GPU
-  automatic direct levels while integer sums stay below $2^{24}$ units),
-  integer-valued input, explicit fusion depths and the CPU tree. Automatic GPU
-  direct levels otherwise agree within float rounding.
+  within a fixed 96 MiB cache target. For a 512-channel, DM 3000 plan with
+  32 768-sample blocks on the CPU, the tree state is 8.1 GiB for the whole
+  block and 1.0 GiB with the automatic 4096-sample chunk.
+- **Output.** Bit-identical for any chunk on the CPU tree and with an explicit
+  `fuse_levels`. Two paths the engine picks by itself are exact for packed or
+  integer-valued input while the sums stay below $2^{24}$ units, and
+  otherwise agree within float rounding: automatic GPU *direct levels* (for
+  plans with many delays per channel, the GPU sums some tree levels directly),
+  and the *skewed-window path* (a low-memory path the engine picks for very
+  large plans).
 - **Stepper.** It runs whole blocks: construct it with `chunk_nsamps=nsamps`.
 
 :::{dropdown} What the history holds
@@ -61,7 +65,7 @@ Both parts are kept per beam.
 ### Candidate frontier
 
 `FDMTBoxcar` and `FDMTFFTBoxcar` return a candidate when its excursion ends,
-possibly many blocks after it began. `get_candidate_frontier()` is the oldest
+possibly many blocks after it began. `candidate_frontier` is the oldest
 `begin_sample` a later call can still return. Release or group candidates
 older than it, instead of waiting a fixed lag (see the
 [Python API](../api/python_api.md)).
@@ -79,26 +83,26 @@ channel; `DDMTFFT` keeps overlap-save FFT guard segments instead.
   whole-stream call within floating-point / NUFFT tolerance).
 - **Time reference.** Output sample `k` is the pulse arriving at `plan.f_ref`
   at input sample `k + plan.time_offset`.
-- **One history for every overload.** Float and packed, channel- and
-  time-major, host and device input share it; you can mix them in one stream.
-- **GPU.** The history stays on the device. Device-memory calls are one
-  asynchronous launch sequence with no host sync. For `DDMT` and `SDMT`,
-  host-memory calls stream through the device in slabs of up to 64 MiB (at
-  least one beam), outside `max_memory_bytes`; the automatic gulp is shortened
-  to fit `max_memory_bytes` (default 10 GiB; `0` means unlimited) where it can,
-  while an explicit `set_gulp_size()` is used as given.
-  `DDMTFFT` transforms each call whole.
-- **Cold and partial-warmup snapshots.** `DDMT`, `SDMT`, `DDMTFFT` and
-  `FDMTFFT` history snapshots carry a validated 64-byte (16-float) header
-  (magic, version, layout hash, length/flags). They work at cold start,
-  during partial warmup, and once warm, are portable across CPU and GPU
-  (and between `DDMT` and `SDMT` for the same plan and beam count), zero
-  killed channels on save, and reject mismatched or uninitialized buffers.
+- **One history for every overload.** Channel- and time-major input (on a
+  packed plan), and host and device input, share it; you can mix them in one
+  stream. Float or packed is fixed by the plan's `nbits`.
+- **GPU.** The history stays on the device. `DDMT` and `SDMT` stream
+  host-memory calls through the device in parts. `DDMTFFT` copies them one beam at a
+  time, and transforms in overlap-save segments that keep it within the
+  {ref}`memory budget <memory-budget>`.
+- **Snapshots.** `save_history()` works at any point of the stream, also before
+  the history is full. `DDMT` and `SDMT` snapshots are interchangeable.
 
 ## Several streams through one engine
 
-To serve beams in turn from one thread, save and restore each beam's history
-around its call:
+To run many beams through one engine, give each a `BeamState`:
+`create_beam_states()` makes them and `execute_batch()` runs them, on every
+intensity engine, including `FDMTBoxcar` and `FDMTFFTBoxcar` (see
+[multi-beam searches](multibeam.md)).
+
+`save_history()` and `load_history()` are the lower-level snapshots of the
+engines that return a DM–time plane. Use them to checkpoint a stream, to move
+it between CPU and GPU, or to swap streams by hand:
 
 ::::{tab-set}
 :::{tab-item} Python
@@ -131,22 +135,19 @@ fdmt.load_history(std::span<const float>(beam0));
 - **Size.** Only the history is saved (`history_state_size()` floats), not
   the working buffers.
 - **Portable.** CPU and GPU use the same format, so a stream saved on one
-  continues on the other. Chunk length, fusion depth and thread count don't
+  continues on the other. Chunk length, `fuse_levels` and thread count don't
   change it.
 - **Checked.** `load_history()` raises (`std::invalid_argument`, Python
   `ValueError`) on a buffer from a different DM grid or tree, beam count, box
-  smearing or skewed layout, and on one without a header (a zeroed buffer, or
-  one saved before 0.8). Start a new stream with `reset_history()`.
+  smearing or skewed-window layout, and on one without a header, such as a
+  zeroed buffer. Start a new stream with `reset_history()`.
 - **`CohFDMT`** is stateless across blocks and needs none of this.
-- **For beams processed together**, `nbeams` is simpler (see
-  [multi-beam batching](multibeam.md)).
+- **For beams that arrive together**, `nbeams > 1` processes them in one call
+  (see [multi-beam searches](multibeam.md)).
 
 :::{dropdown} Format details and GPU caveats
 :icon: info
 
-- **Layout.** A 16-word header (magic number, format version, layout hash,
-  stream position), then the level-0 history, then the tree history, each
-  node's slot oldest sample first.
 - **Device memory.** The C++ `DeviceSpan` overloads are asynchronous on the
   given stream, except that `load_history()` first copies the header to the
   host to check it. The host overloads copy synchronously.
@@ -156,12 +157,10 @@ fdmt.load_history(std::span<const float>(beam0));
   CPU, 8- and 16-bit input is kept at its own width while only packed blocks
   have arrived, so the size changes: ask `history_state_size()` at each save
   (Python `save_history()` does).
-- **GPU direct levels.** With many delays per channel, a GPU engine computes
-  its lowest and highest levels directly, which keeps state the saved format
-  does not hold. After `load_history()` it runs the plain tree (same output)
-  until that state refills: up to the longest level-4 delay, about 21 000
-  samples for `cryopaf_low`. If that cost matters, give each stream its own
-  engine.
+- **GPU direct levels.** They keep state the saved format does not hold. After
+  `load_history()` the engine runs the plain tree (same output) until that
+  state refills, which takes up to nearly the whole sweep of the largest DM.
+  If that cost matters, give each stream its own engine.
 :::
 
 ```{seealso}

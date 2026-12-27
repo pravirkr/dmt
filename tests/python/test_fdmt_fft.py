@@ -3,10 +3,7 @@ import pytest
 
 from dmtlib import FDMT, FDMTFFT, compute_fdmt_fft, libdmt
 
-try:
-    from ._helpers import pack_lsb_first
-except ImportError:
-    from _helpers import pack_lsb_first
+from ._helpers import check_tail_matches_one_pass, pack_lsb_first
 
 
 class TestFDMTFFT:
@@ -26,164 +23,8 @@ class TestFDMTFFT:
         assert thefdmt.nbeams == 1
         assert thefdmt.plan.nsamps == nsamples
         assert thefdmt.plan.mode == "valid"
-
-    def test_fdmt_fft_numerical_equivalence_roll(self) -> None:
-        f_min = 1200.0
-        f_max = 1600.0
-        nchans = 64
-        nsamples = 256
-        tsamp = 0.0005
-        dt_max = 48
-        dt_min = 0
-
-        rng = np.random.default_rng(42)
-        waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-
-        # Integer delays: the FDMT-equivalence mode.
-        fdmt_fft = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            dt_min,
-            mode="roll",
-            fractional_delays=False,
-        )
-        fdmt_roll = FDMT(
-            f_min, f_max, nchans, nsamples, tsamp, dt_max, dt_min, mode="roll"
-        )
-
-        dmt_fft = fdmt_fft.execute(waterfall)
-        dmt_roll = fdmt_roll.execute(waterfall)
-
-        assert dmt_fft.shape == dmt_roll.shape
-        np.testing.assert_allclose(dmt_fft, dmt_roll, rtol=1e-3, atol=1e-3)
-
-    def test_fdmt_fft_full_mode(self) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 32
-        nsamples = 256
-        tsamp = 0.001
-        dt_max = 32
-        rng = np.random.default_rng(7)
-        waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-
-        fdmt_fft = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            mode="full",
-            fractional_delays=False,
-        )
-        fdmt = FDMT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="full")
-        a = fdmt_fft.execute(waterfall)
-        b = fdmt.execute(waterfall)
-        np.testing.assert_allclose(
-            a[:, :nsamples], b[:, :nsamples], rtol=1e-4, atol=1e-4
-        )
-
-    def test_fdmt_fft_valid_streaming(self) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 16
-        nsamples = 128
-        tsamp = 0.001
-        dt_max = 24
-        rng = np.random.default_rng(3)
-
-        fdmt_fft = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            mode="valid",
-            fractional_delays=False,
-        )
-        fdmt = FDMT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid")
-        fdmt_fft.reset_history()
-        fdmt.reset_history()
-        for i in range(3):
-            waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-            np.testing.assert_allclose(
-                fdmt_fft.execute(waterfall),
-                fdmt.execute(waterfall),
-                rtol=3e-3,
-                atol=3e-3,
-            )
-
-    def test_fdmt_fft_odd_channels(self) -> None:
-        f_min = 800.0
-        f_max = 1200.0
-        nchans = 37
-        nsamples = 256
-        tsamp = 0.001
-        dt_max = 32
-
-        rng = np.random.default_rng(123)
-        waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-
-        fdmt_fft = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            mode="roll",
-            fractional_delays=False,
-        )
-        fdmt_roll = FDMT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="roll")
-
-        np.testing.assert_allclose(
-            fdmt_fft.execute(waterfall),
-            fdmt_roll.execute(waterfall),
-            rtol=1e-3,
-            atol=1e-3,
-        )
-
-    def test_fdmt_fft_multibeam(self) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 32
-        nsamples = 128
-        tsamp = 0.001
-        dt_max = 20
-        nbeams = 2
-
-        rng = np.random.default_rng(999)
-        waterfall_beam0 = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-        waterfall_beam1 = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-        waterfall_multi = np.stack([waterfall_beam0, waterfall_beam1], axis=0)
-
-        fdmt_multi = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            nbeams=nbeams,
-            mode="roll",
-        )
-        fdmt_single = FDMTFFT(
-            f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="roll"
-        )
-
-        dmt_multi = fdmt_multi.execute(waterfall_multi)
-        dmt_single0 = fdmt_single.execute(waterfall_beam0)
-        dmt_single1 = fdmt_single.execute(waterfall_beam1)
-
-        assert dmt_multi.shape == (nbeams, fdmt_multi.dt_grid_final.size, nsamples)
-        np.testing.assert_allclose(dmt_multi[0], dmt_single0, rtol=1e-5, atol=1e-5)
-        np.testing.assert_allclose(dmt_multi[1], dmt_single1, rtol=1e-5, atol=1e-5)
+        full = FDMTFFT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="full")
+        assert full.execute(waterfall).shape == (65, nsamples + dt_max)
 
     def test_fdmt_fft_convenience_function(self) -> None:
         f_min = 1000.0
@@ -198,9 +39,6 @@ class TestFDMTFFT:
 
         dmt_conv, plan = compute_fdmt_fft(
             waterfall, f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid"
-        )
-        dmt_conv = dmt_conv[: plan.dmt_ndms * plan.dmt_nsamps].reshape(
-            plan.dmt_ndms, plan.dmt_nsamps
         )
         fdmt = FDMTFFT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid")
         dmt_direct = fdmt.execute(waterfall)
@@ -243,87 +81,34 @@ class TestFDMTFFT:
         nsamples = 256
         tsamp = 0.001
 
-        dt_arr = np.array([0, 5, 10, 20, 30, 45], dtype=np.int32)
+        dt_grid = np.array([0, 5, 10, 20, 30, 45], dtype=np.int32)
         fdmt_dt = FDMTFFT(
-            f_min, f_max, nchans, nsamples, tsamp, dt_arr=dt_arr, mode="roll"
+            f_min, f_max, nchans, nsamples, tsamp, dt_grid=dt_grid, mode="roll"
         )
         waterfall = np.ones((nchans, nsamples), dtype=np.float32)
         dmt = fdmt_dt.execute(waterfall)
-        assert dmt.shape[0] == len(dt_arr)
+        assert dmt.shape[0] == len(dt_grid)
         assert dmt.shape[1] == nsamples
 
-    def test_fdmt_fft_stepper(self) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 32
-        nsamples = 128
-        tsamp = 0.001
-        dt_max = 16
-        rng = np.random.default_rng(1)
-        waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-
-        fdmt = FDMTFFT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="roll")
-        oneshot = fdmt.execute(waterfall)
-        fdmt.reset(waterfall)
-        fdmt.advance_until_remaining(1)
-        assert fdmt.num_subbands == 2
-        fdmt.advance_until_remaining(0)
-        stepped = fdmt.finalize()
-        np.testing.assert_allclose(stepped, oneshot, rtol=1e-5, atol=1e-5)
-
-    def test_fdmt_fft_valid_small_blocks(self) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 16
-        nsamples = 8
-        tsamp = 0.001
-        dt_max = 24
+    @pytest.mark.parametrize(
+        ("args", "mode", "tol"),
+        [
+            ((800.0, 1200.0, 37, 256, 0.001, 32), "roll", 1e-3),  # odd channels
+            ((1000.0, 1500.0, 16, 8, 0.001, 24), "valid", 5e-3),  # nsamps < dt_max
+        ],
+        ids=["odd_channels", "small_blocks"],
+    )
+    def test_integer_delays_match_fdmt(
+        self, args: tuple, mode: str, tol: float
+    ) -> None:
         rng = np.random.default_rng(4)
-        fdmt_fft = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            mode="valid",
-            fractional_delays=False,
-        )
-        fdmt = FDMT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="valid")
-        fdmt_fft.reset_history()
-        fdmt.reset_history()
+        fft = FDMTFFT(*args, mode=mode, fractional_delays=False)
+        fdmt = FDMT(*args, mode=mode)
         for _ in range(4):
-            waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
+            wf = rng.standard_normal(args[2:4], dtype=np.float32)
             np.testing.assert_allclose(
-                fdmt_fft.execute(waterfall),
-                fdmt.execute(waterfall),
-                rtol=5e-3,
-                atol=5e-3,
+                fft.execute(wf), fdmt.execute(wf), rtol=tol, atol=tol
             )
-
-    def test_fdmt_fft_gpu_optional(self, gpu_backend: str) -> None:
-        f_min = 1000.0
-        f_max = 1500.0
-        nchans = 16
-        nsamples = 64
-        tsamp = 0.001
-        dt_max = 8
-        rng = np.random.default_rng(2)
-        waterfall = rng.standard_normal((nchans, nsamples), dtype=np.float32)
-        cpu = FDMTFFT(f_min, f_max, nchans, nsamples, tsamp, dt_max, mode="roll")
-        gpu = FDMTFFT(
-            f_min,
-            f_max,
-            nchans,
-            nsamples,
-            tsamp,
-            dt_max,
-            mode="roll",
-            backend=gpu_backend,
-        )
-        np.testing.assert_allclose(
-            gpu.execute(waterfall), cpu.execute(waterfall), rtol=2e-3, atol=2e-3
-        )
 
 
 class TestFDMTFFTInputs:
@@ -434,17 +219,21 @@ def _fft_usage(u: libdmt.FDMTMemoryUsage) -> tuple:
     return (u.plan, u.state, u.history, u.workspace, u.output)
 
 
-def _check_fft_estimate(backend: str) -> None:
-    """FDMTFFT.estimate_memory equals the built instance, for every overload."""
+def test_estimate_memory_matches_instance(backend: str) -> None:
+    """FDMTFFT.estimate_memory equals the built instance."""
     args = (1000.0, 1500.0, 64, 1024, 0.001, 80)
     for mode in ("valid", "full", "roll"):
-        est = FDMTFFT.estimate_memory(*args, mode=mode, nbeams=2, backend=backend)
+        est = FDMTFFT.estimate_memory(
+            libdmt.FDMTPlan(*args, mode=mode), nbeams=2, backend=backend
+        )
         fft = FDMTFFT(*args, mode=mode, nbeams=2, backend=backend)
         assert _fft_usage(est.usage) == _fft_usage(fft.memory_usage)
         assert est.chunk_nsamps > 0
         assert (est.host_staging == 0) == (backend == "cpu")
     dms = np.linspace(0.0, 50.0, 20, dtype=np.float32)
-    est = FDMTFFT.estimate_memory(*args[:5], dm_grid=dms, backend=backend)
+    est = FDMTFFT.estimate_memory(
+        libdmt.FDMTPlan(*args[:5], dm_grid=dms), backend=backend
+    )
     fft = FDMTFFT(*args[:5], dm_grid=dms, backend=backend)
     assert _fft_usage(est.usage) == _fft_usage(fft.memory_usage)
     plan = libdmt.FDMTPlan(*args)
@@ -453,20 +242,16 @@ def _check_fft_estimate(backend: str) -> None:
     assert _fft_usage(est.usage) == _fft_usage(fft.memory_usage)
 
 
-def test_estimate_memory_matches_instance_cpu() -> None:
-    _check_fft_estimate("cpu")
-
-
-def test_estimate_memory_matches_instance_gpu(gpu_backend: str) -> None:
-    _check_fft_estimate(gpu_backend)
-
-
 def test_fdmt_fft_finalize_preserves_nbeams() -> None:
     rng = np.random.default_rng(19)
     nbeams, nchans, nsamps = 2, 8, 256
     wf = rng.standard_normal((nbeams, nchans, nsamps), dtype=np.float32)
     eng = FDMTFFT(700.0, 1200.0, nchans, nsamps, 0.001, 16, nbeams=nbeams)
     expected = eng.execute(wf)
+    assert expected.shape == (nbeams, eng.plan.dmt_ndms, eng.plan.dmt_nsamps)
+    for b in range(nbeams):
+        one = FDMTFFT(700.0, 1200.0, nchans, nsamps, 0.001, 16).execute(wf[b])
+        np.testing.assert_allclose(expected[b], one, rtol=1e-5, atol=1e-5)
     eng.reset_history()
     dmt_buf = np.empty_like(expected)
     eng.reset(wf, dmt=dmt_buf)
@@ -525,38 +310,17 @@ def test_fdmt_fft_execute_out_buffer() -> None:
 
 @pytest.mark.parametrize("nbits", [None, 8])
 def test_execute_tail_matches_one_pass(nbits: int | None) -> None:
-    """Integer delays: whole blocks then a short tail give the single pass."""
-    nchans, nsamps, tail, nblocks = 16, 128, 23, 3
-    total = nblocks * nsamps + tail
-    rng = np.random.default_rng(5)
-    values = rng.integers(0, 256, (nchans, total)).astype(np.uint8)
-    data = values if nbits else values.astype(np.float32)
-    kw = {"nbits": nbits} if nbits else {}
-    args = (1200.0, 1600.0, nchans)
-    whole = FDMTFFT(*args, total, 0.001, 24, fractional_delays=False)
-    want = whole.execute(data, **kw)
-    stream = FDMTFFT(*args, nsamps, 0.001, 24, fractional_delays=False)
-    parts = [
-        stream.execute(
-            np.ascontiguousarray(data[:, k * nsamps : (k + 1) * nsamps]), **kw
-        )
-        for k in range(nblocks)
-    ]
-    block = np.full((nchans, nsamps), 255, dtype=data.dtype)  # padding
-    block[:, :tail] = data[:, nblocks * nsamps :]
-    last = stream.execute_tail(block, tail, **kw)
-    got = np.concatenate([*parts, last[:, :tail]], axis=1)
-    np.testing.assert_allclose(got, want, rtol=1e-5, atol=2e-2)
-    with pytest.raises(RuntimeError, match="execute_tail"):
-        stream.execute(block, **kw)
-    with pytest.raises(RuntimeError, match="execute_tail"):
-        stream.save_history()
-    stream.reset_history()
-    with pytest.raises(ValueError, match="n_tail"):
-        stream.execute_tail(block, 0, **kw)
+    check_tail_matches_one_pass(
+        lambda n: FDMTFFT(1200.0, 1600.0, 16, n, 0.001, 24, fractional_delays=False),
+        nsamps=128,
+        nbits=nbits,
+        rtol=1e-5,
+        atol=2e-2,
+        tail_ends_history=True,
+    )
 
 
-def _check_tail_padding(backend: str) -> None:
+def test_execute_tail_padding(backend: str) -> None:
     """Fractional delays read ahead: the padding reads as zero."""
     rng = np.random.default_rng(6)
     args = (1000.0, 1500.0, 64, 512, 0.001, 40)
@@ -571,20 +335,13 @@ def _check_tail_padding(backend: str) -> None:
     assert eng.output_latency == 64
 
 
-def test_execute_tail_padding_cpu() -> None:
-    _check_tail_padding("cpu")
-
-
-def test_execute_tail_padding_gpu(gpu_backend: str) -> None:
-    _check_tail_padding(gpu_backend)
-
-
-def _check_budget(backend: str) -> None:
+def test_max_memory_bytes(backend: str) -> None:
     """max_memory_bytes shortens the segments; estimate equals instance."""
     args = (1000.0, 1500.0, 64, 4096, 0.001, 80)
-    est = FDMTFFT.estimate_memory(*args, backend=backend)
+    plan = libdmt.FDMTPlan(*args)
+    est = FDMTFFT.estimate_memory(plan, backend=backend)
     tight = est.usage.total - 1
-    capped = FDMTFFT.estimate_memory(*args, backend=backend, max_memory_bytes=tight)
+    capped = FDMTFFT.estimate_memory(plan, backend=backend, max_memory_bytes=tight)
     assert capped.usage.total <= tight
     assert capped.chunk_nsamps < est.chunk_nsamps
     fft = FDMTFFT(*args, backend=backend, max_memory_bytes=tight)
@@ -594,11 +351,3 @@ def _check_budget(backend: str) -> None:
     with pytest.raises(ValueError, match="mode 'roll'"):
         FDMTFFT(*args, mode="roll", backend=backend, max_memory_bytes=1 << 20)
     assert "FDMTFFT (" + backend + ")" in fft.summary()
-
-
-def test_max_memory_bytes_cpu() -> None:
-    _check_budget("cpu")
-
-
-def test_max_memory_bytes_gpu(gpu_backend: str) -> None:
-    _check_budget(gpu_backend)

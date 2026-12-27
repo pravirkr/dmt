@@ -21,23 +21,39 @@
 #include "dmt/common/logging.hpp"
 #include "dmt/common/types.hpp"
 
+/// Shared pieces of the bindings. A binding converts its Python arguments
+/// first and then releases the GIL for the C++ call.
 namespace dmt {
 
 namespace py = pybind11;
 
-// helper function to avoid making a copy when returning a py::array_t
-// source: https://github.com/pybind/pybind11/issues/1042#issuecomment-642215028
+/// `seq` (an rvalue) as a NumPy array that owns it, without a copy.
 template <typename Sequence>
 inline py::array_t<typename Sequence::value_type> as_pyarray(Sequence&& seq) {
-    auto size = seq.size();
-    auto data = seq.data();
-    std::unique_ptr<Sequence> seq_ptr =
-        std::make_unique<Sequence>(std::forward<Sequence>(seq));
-    auto capsule = py::capsule(seq_ptr.get(), [](void* p) {
-        std::unique_ptr<Sequence>(reinterpret_cast<Sequence*>(p)); // NOLINT
+    static_assert(!std::is_lvalue_reference_v<Sequence>);
+    auto owned       = std::make_unique<Sequence>(std::forward<Sequence>(seq));
+    const auto size  = owned->size();
+    const auto* data = owned->data();
+    const py::capsule capsule(owned.get(), [](void* p) {
+        std::unique_ptr<Sequence>(static_cast<Sequence*>(p)); // NOLINT
     });
-    seq_ptr.release();
+    owned.release(); // NOLINT(bugprone-unused-return-value): capsule owns it
     return py::array(size, data, capsule);
+}
+
+/// A one-shot transform as execute() returns it, without a copy: (ndms,
+/// nsamps) for a 2-D input, (nbeams, ndms, nsamps) for a 3-D one.
+template <typename Plan>
+py::array_t<float> dmt_as_pyarray(std::vector<float>&& dmt,
+                                  const Plan& plan,
+                                  const py::array& waterfall) {
+    std::vector<py::ssize_t> shape{
+        static_cast<py::ssize_t>(plan.get_dmt_ndms()),
+        static_cast<py::ssize_t>(plan.get_dmt_nsamps())};
+    if (waterfall.ndim() == 3) {
+        shape.insert(shape.begin(), waterfall.shape(0));
+    }
+    return as_pyarray(std::move(dmt)).reshape(shape);
 }
 
 template <typename Sequence>
@@ -59,18 +75,21 @@ as_listof_pyarray(const std::vector<std::vector<T>>& vec_of_vecs) {
     return result;
 }
 
+/// "float32", "uint8", ...: NumPy's name of dtype T.
+template <typename T> std::string numpy_dtype_name() {
+    return py::str(py::dtype::of<T>()).cast<std::string>();
+}
+
 /// Strict zero-copy host array check: requires exact native dtype T (raises
 /// TypeError otherwise) and C-contiguous layout (raises ValueError otherwise).
 /// Never silently casts or copies.
 template <typename T>
 inline py::array_t<T, py::array::c_style>
-require_contiguous_array(const py::array& arr,
-                         std::string_view context,
-                         std::string_view dtype_name) {
+require_contiguous_array(const py::array& arr, std::string_view context) {
     if (!arr.dtype().equal(py::dtype::of<T>())) {
-        throw py::type_error(fmt::format("{}: expected dtype {}, got {}",
-                                         context, dtype_name,
-                                         std::string(py::str(arr.dtype()))));
+        throw py::type_error(fmt::format(
+            "{}: expected dtype {}, got {}", context, numpy_dtype_name<T>(),
+            py::str(arr.dtype()).cast<std::string>()));
     }
     if ((arr.flags() & py::array::c_style) == 0) {
         throw py::value_error(
@@ -79,207 +98,143 @@ require_contiguous_array(const py::array& arr,
     return py::array_t<T, py::array::c_style>::ensure(arr);
 }
 
-inline std::vector<IndexType> extract_dt_grid(const py::object& obj) {
-    std::vector<IndexType> result;
-    if (py::isinstance<py::array>(obj)) {
-        const auto raw  = py::reinterpret_borrow<py::array>(obj);
-        const char kind = raw.dtype().kind();
-        if (kind != 'i' && kind != 'u') {
-            throw py::value_error(
-                "dt_grid must have an integer dtype (got non-integer array)");
-        }
-        auto arr =
-            py::array_t<IndexType,
-                        py::array::c_style | py::array::forcecast>::ensure(obj);
-        if (!arr) {
-            throw py::value_error(
-                "dt_grid could not be converted to 1D integer array");
-        }
-        if (arr.ndim() != 1) {
-            throw py::value_error("dt_grid must be a 1D array");
-        }
-        result.assign(arr.data(), arr.data() + arr.size());
-    } else if (py::isinstance<py::sequence>(obj)) {
-        auto seq = py::reinterpret_borrow<py::sequence>(obj);
-        result.reserve(seq.size());
-        for (const auto& item : seq) {
-            try {
-                result.push_back(item.cast<IndexType>());
-            } catch (const py::cast_error&) {
-                throw py::value_error("dt_grid must hold integers");
-            }
-        }
-    } else {
-        throw py::value_error("dt_grid must be a list, tuple, or 1D array");
-    }
-    return result;
-}
-
-inline std::vector<float> extract_dm_grid(const py::object& obj) {
-    std::vector<float> result;
-    if (py::isinstance<py::array>(obj)) {
-        auto arr = py::array_t<float, py::array::c_style |
-                                          py::array::forcecast>::ensure(obj);
-        if (!arr) {
-            throw py::value_error(
-                "dm_grid could not be converted to 1D float array");
-        }
-        if (arr.ndim() != 1) {
-            throw py::value_error("dm_grid must be a 1D array");
-        }
-        result.assign(arr.data(), arr.data() + arr.size());
-    } else if (py::isinstance<py::sequence>(obj)) {
-        auto seq = py::reinterpret_borrow<py::sequence>(obj);
-        result.reserve(seq.size());
-        for (const auto& item : seq) {
-            try {
-                result.push_back(item.cast<float>());
-            } catch (const py::cast_error&) {
-                throw py::value_error("dm_grid must hold numbers");
-            }
-        }
-    } else {
-        throw py::value_error("dm_grid must be a list, tuple, or 1D array");
-    }
-    return result;
-}
-
-/// Copy a 1-D NumPy array of native `T`. A non-contiguous or negative-stride
-/// view is copied in logical order; a wrong rank or dtype is rejected.
-/// `forcecast` is intentionally absent so a float mask cannot become bytes.
+/// A trial grid from a 1-D array (any stride) or a sequence: delays (integer
+/// T, which rejects other dtypes) or DMs.
 template <typename T>
-inline std::vector<T> copy_native_1d(const py::handle& src,
-                                     std::string_view what) {
-    auto arr = py::array_t<T, py::array::c_style>::ensure(src);
-    if (!arr) {
-        const char* dtype = std::is_same_v<T, float> ? "float32" : "uint8";
-        throw py::type_error(
-            fmt::format("{} must be a 1-D {} array", what, dtype));
+std::vector<T> extract_grid(const py::object& obj, std::string_view name) {
+    constexpr bool kInteger = std::is_integral_v<T>;
+    std::vector<T> result;
+    if (py::isinstance<py::array>(obj)) {
+        const char kind = py::reinterpret_borrow<py::array>(obj).dtype().kind();
+        if (kInteger && kind != 'i' && kind != 'u') {
+            throw py::value_error(fmt::format(
+                "{} must have an integer dtype (got non-integer array)", name));
+        }
+        const auto arr =
+            py::array_t<T, py::array::c_style | py::array::forcecast>::ensure(
+                obj);
+        if (!arr) {
+            throw py::value_error(
+                fmt::format("{} could not be converted to 1D {} array", name,
+                            kInteger ? "integer" : "float"));
+        }
+        if (arr.ndim() != 1) {
+            throw py::value_error(fmt::format("{} must be a 1D array", name));
+        }
+        result.assign(arr.data(), arr.data() + arr.size());
+    } else if (py::isinstance<py::sequence>(obj)) {
+        const auto seq = py::reinterpret_borrow<py::sequence>(obj);
+        result.reserve(seq.size());
+        for (const auto& item : seq) {
+            try {
+                result.push_back(item.cast<T>());
+            } catch (const py::cast_error&) {
+                throw py::value_error(
+                    fmt::format("{} must hold {}", name,
+                                kInteger ? "integers" : "numbers"));
+            }
+        }
+    } else {
+        throw py::value_error(
+            fmt::format("{} must be a list, tuple, or 1D array", name));
     }
-    if (arr.ndim() != 1) {
-        throw py::value_error(fmt::format("{} must be a 1-D array", what));
-    }
-    if (arr.size() == 0) {
-        return {};
-    }
-    return std::vector<T>(arr.data(), arr.data() + arr.size());
+    return result;
 }
 
-/// Whether `obj.__dlpack_device__()` reports a non-host device.
-inline bool has_non_host_dlpack_device(py::handle obj) {
-    if (py::isinstance<py::array>(obj) ||
-        !py::hasattr(obj, "__dlpack_device__")) {
-        return false;
+/// `obj.__dlpack_device__()` as (DLDeviceType, device id), if it has one;
+/// id -1 if it reports a type only.
+inline std::optional<std::pair<int, int>> dlpack_device_of(py::handle obj) {
+    if (!py::hasattr(obj, "__dlpack_device__")) {
+        return std::nullopt;
     }
-    int type = kDLCPU;
     try {
         const auto dev = py::tuple(obj.attr("__dlpack_device__")());
         if (dev.empty()) {
-            return false;
+            return std::nullopt;
         }
-        type = dev[0].cast<int>();
+        return std::pair{dev[0].cast<int>(),
+                         dev.size() > 1 ? dev[1].cast<int>() : -1};
     } catch (const py::error_already_set&) {
-        return false;
+        return std::nullopt;
     } catch (const py::cast_error&) {
-        return false;
+        return std::nullopt;
     }
-    return type != kDLCPU && type != kDLCUDAHost && type != kDLROCMHost;
 }
 
-/// Validate a host mask object (rejecting device arrays and non-bool/integer
-/// dtypes). Returns empty optional when `obj` is None.
-inline std::optional<py::array>
-ensure_host_mask_array(const py::object& obj,
-                       std::string_view device_msg,
-                       std::string_view array_msg,
-                       std::string_view dtype_prefix,
-                       bool empty_is_ok_any_ndim) {
+/// Whether `obj` holds device memory by its attributes: rejected where an
+/// argument is read on the host (some arrays, like Numba's, would otherwise
+/// copy themselves to the host silently).
+inline bool is_device_array(py::handle obj) {
+    if (py::hasattr(obj, "__cuda_array_interface__")) {
+        return true;
+    }
+    if (py::isinstance<py::array>(obj)) {
+        return false;
+    }
+    const auto dev = dlpack_device_of(obj);
+    return dev && dev->first != kDLCPU && dev->first != kDLCUDAHost &&
+           dev->first != kDLROCMHost;
+}
+
+/// A keep mask on the host as 0/1 bytes: nonzero keeps (stored as 1) and 0
+/// drops. The value is tested before any narrowing, so 256 or -1 cannot wrap
+/// to 0, and floats are rejected rather than truncated. At most `max_ndim`
+/// (1 or 2) dimensions; None and an empty mask give an empty array.
+inline py::array_t<uint8_t, py::array::c_style>
+host_keep_mask(const py::object& obj, std::string_view what, int max_ndim) {
+    const char* rank = max_ndim == 1 ? "1-D" : "1-D or 2-D";
     if (obj.is_none()) {
-        return std::nullopt;
+        return {};
     }
-    if (py::hasattr(obj, "__cuda_array_interface__") ||
-        has_non_host_dlpack_device(obj)) {
-        throw py::type_error(std::string(device_msg));
+    if (is_device_array(obj)) {
+        throw py::type_error(fmt::format("{} must be a host array (NumPy or a "
+                                         "sequence), got a device array",
+                                         what));
     }
-    auto arr = py::array::ensure(obj);
+    const auto arr = py::array::ensure(obj);
     if (!arr) {
-        throw py::type_error(std::string(array_msg));
+        throw py::type_error(
+            fmt::format("{} must be a {} bool or integer array", what, rank));
     }
-    if (arr.size() == 0 && (empty_is_ok_any_ndim || arr.ndim() == 1)) {
-        return std::nullopt;
+    if (arr.size() == 0 && (max_ndim > 1 || arr.ndim() == 1)) {
+        return {};
     }
     const char kind = arr.dtype().kind();
     if (kind != 'b' && kind != 'i' && kind != 'u') {
         throw py::type_error(fmt::format(
-            "{}{}", dtype_prefix, py::str(arr.dtype()).cast<std::string>()));
+            "{} must be a {} bool or integer array (e.g. uint8 0/1), got "
+            "dtype {}",
+            what, rank, py::str(arr.dtype()).cast<std::string>()));
     }
-    return arr;
+    if (arr.ndim() < 1 || arr.ndim() > max_ndim) {
+        throw py::value_error(fmt::format("{} must be {}, got {} dimensions",
+                                          what, rank, arr.ndim()));
+    }
+    return py::array_t<uint8_t, py::array::c_style | py::array::forcecast>(
+        arr.attr("astype")(py::dtype::of<bool>()));
 }
 
-/// Convert a validated bool/integer host array to a contiguous 0/1 uint8 vec.
-inline std::vector<uint8_t> mask_array_to_u8(const py::array& arr,
-                                             std::string_view fail_msg) {
-    const auto keep =
-        py::array_t<uint8_t, py::array::c_style | py::array::forcecast>::ensure(
-            arr.attr("astype")(py::dtype::of<bool>()));
-    if (!keep) {
-        throw py::type_error(std::string(fail_msg));
-    }
-    return std::vector<uint8_t>(keep.data(), keep.data() + keep.size());
-}
-
-/// Per-channel kill mask from None (no mask), or a 1-D bool or integer array
-/// or sequence of any integer dtype. Nonzero keeps the channel (stored as 1)
-/// and 0 drops it; the value is tested before any narrowing, so 256 or -1
-/// cannot wrap to 0. Floats are rejected rather than truncated. The mask is
-/// read on the host, so device arrays are rejected (some, like Numba's, would
-/// otherwise copy themselves to the host silently).
+/// Per-channel kill mask: None (no mask), or a 1-D bool or integer array or
+/// sequence.
 inline std::vector<uint8_t> extract_kill_mask(const py::object& obj) {
-    const auto arr = ensure_host_mask_array(
-        obj,
-        "kill_mask must be a host array (NumPy or a sequence), got a device "
-        "array",
-        "kill_mask must be a 1-D bool or integer array",
-        "kill_mask must be a 1-D bool or integer array (e.g. uint8 0/1), got "
-        "dtype ",
-        /*empty_is_ok_any_ndim=*/false);
-    if (!arr.has_value()) {
-        return {};
-    }
-    if (arr->ndim() != 1) {
-        throw py::value_error(fmt::format(
-            "kill_mask must be a 1-D array, got {} dimensions", arr->ndim()));
-    }
-    return mask_array_to_u8(*arr, "kill_mask could not be converted to uint8");
+    const auto keep = host_keep_mask(obj, "kill_mask", 1);
+    return {keep.data(), keep.data() + keep.size()};
 }
 
-enum class CustomGridType { kDt, kDm };
-
-inline std::pair<CustomGridType, py::object>
-resolve_custom_grid(const py::object& dt_grid,
-                    const py::object& dt_arr,
-                    const py::object& dm_grid,
-                    const py::object& dm_arr) {
-    if (!dt_grid.is_none() && !dt_arr.is_none()) {
-        throw py::value_error("Cannot provide both dt_grid and dt_arr");
+/// Calls `build(grid)` with the custom trial grid given: integer delays from
+/// `dt_grid` or DMs from `dm_grid`, exactly one of them.
+template <typename Build>
+auto with_custom_grid(const py::object& dt_grid,
+                      const py::object& dm_grid,
+                      Build&& build) {
+    if (dt_grid.is_none() == dm_grid.is_none()) {
+        throw py::value_error(dt_grid.is_none()
+                                  ? "Either dt_grid or dm_grid must be provided"
+                                  : "Cannot provide both dt_grid and dm_grid");
     }
-    if (!dm_grid.is_none() && !dm_arr.is_none()) {
-        throw py::value_error("Cannot provide both dm_grid and dm_arr");
-    }
-    const py::object dt_obj = dt_grid.is_none() ? dt_arr : dt_grid;
-    const py::object dm_obj = dm_grid.is_none() ? dm_arr : dm_grid;
-
-    if (!dt_obj.is_none() && !dm_obj.is_none()) {
-        throw py::value_error("Cannot provide both dt_grid and dm_grid");
-    }
-    if (dt_obj.is_none() && dm_obj.is_none()) {
-        throw py::value_error("Either dt_grid (or dt_arr) or dm_grid (or "
-                              "dm_arr) must be provided");
-    }
-    if (!dt_obj.is_none()) {
-        return {CustomGridType::kDt, dt_obj};
-    }
-    return {CustomGridType::kDm, dm_obj};
+    return dm_grid.is_none()
+               ? build(extract_grid<IndexType>(dt_grid, "dt_grid"))
+               : build(extract_grid<float>(dm_grid, "dm_grid"));
 }
 
 /// Rejects overlapping byte ranges `[in_ptr, in_ptr + in_bytes)` and
@@ -304,37 +259,6 @@ inline void check_disjoint_bytes(const void* in_ptr,
     }
 }
 
-// An engine's float32 output buffer: the caller's `out` (validated, reused as
-// is) or a fresh array of `needed` floats.
-inline py::array_t<float, py::array::c_style>
-float_output_buffer(SizeType needed,
-                    std::string_view name,
-                    std::string_view size_expr,
-                    const std::optional<py::array>& out,
-                    std::string_view method = "execute") {
-    if (!out.has_value()) {
-        return py::array_t<float, py::array::c_style>(
-            static_cast<py::ssize_t>(needed));
-    }
-    const auto& arr = *out;
-    if (!arr.dtype().equal(py::dtype::of<float>())) {
-        throw py::type_error(
-            fmt::format("{}.{}: out must have dtype float32, got {}", name,
-                        method, std::string(py::str(arr.dtype()))));
-    }
-    if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
-        throw py::value_error(fmt::format(
-            "{}.{}: out must be a writeable, C-contiguous float32 array", name,
-            method));
-    }
-    if (std::cmp_less(arr.size(), needed)) {
-        throw std::invalid_argument(
-            fmt::format("{}.{}: out has {} elements, needs at least {} = {}",
-                        name, method, arr.size(), size_expr, needed));
-    }
-    return py::reinterpret_borrow<py::array_t<float, py::array::c_style>>(arr);
-}
-
 /// Bytes of `n` samples packed at `nbits` (1, 2, 4, 8 or 16); 0 for any
 /// other nbits, which the engines reject themselves.
 inline SizeType packed_bytes(SizeType n, SizeType nbits) noexcept {
@@ -348,6 +272,11 @@ inline SizeType packed_bytes(SizeType n, SizeType nbits) noexcept {
     default:
         return 0;
     }
+}
+
+/// The extents of a NumPy array.
+inline std::span<const py::ssize_t> shape_of(const py::array& arr) {
+    return {arr.shape(), static_cast<SizeType>(arr.ndim())};
 }
 
 /// Checks an input's extents: (rows, cols) for an instance of one beam, or
@@ -397,10 +326,7 @@ inline void check_input_shape(std::string_view what,
                               SizeType rows,
                               SizeType cols,
                               std::string_view axes) {
-    check_input_shape(what, name,
-                      std::span<const py::ssize_t>(
-                          arr.shape(), static_cast<SizeType>(arr.ndim())),
-                      nbeams, rows, cols, axes);
+    check_input_shape(what, name, shape_of(arr), nbeams, rows, cols, axes);
 }
 
 // A host output of `shape` (T elements): the caller's `out` (a writeable,
@@ -420,15 +346,14 @@ shaped_output(const std::vector<py::ssize_t>& shape,
     }
     const auto& arr = *out;
     if (!arr.dtype().equal(py::dtype::of<T>())) {
-        throw py::type_error(
-            fmt::format("{}: out must have dtype {}, got {}", what,
-                        py::str(py::dtype::of<T>()).cast<std::string>(),
-                        py::str(arr.dtype()).cast<std::string>()));
+        throw py::type_error(fmt::format(
+            "{}: out must have dtype {}, got {}", what, numpy_dtype_name<T>(),
+            py::str(arr.dtype()).cast<std::string>()));
     }
     if ((arr.flags() & py::array::c_style) == 0 || !arr.writeable()) {
         throw py::value_error(
             fmt::format("{}: out must be a writeable, C-contiguous {} array",
-                        what, py::str(py::dtype::of<T>()).cast<std::string>()));
+                        what, numpy_dtype_name<T>()));
     }
     if (arr.size() < count) {
         throw std::invalid_argument(
@@ -440,54 +365,22 @@ shaped_output(const std::vector<py::ssize_t>& shape,
         shape, static_cast<T*>(target.mutable_data()), target);
 }
 
-// The engine's output buffer: the caller's `out` (validated, reused as is)
-// or a fresh array of nbeams * get_dmt_size() floats.
-template <typename Engine>
-py::array_t<float, py::array::c_style>
-fdmt_output_buffer(const Engine& fdmt,
-                   std::string_view name,
-                   const std::optional<py::array>& out,
-                   std::string_view method = "execute") {
-    return float_output_buffer(fdmt.get_nbeams() *
-                                   fdmt.get_plan().get_dmt_size(),
-                               name, "nbeams * plan.dmt_size", out, method);
-}
-
-// FDMT execute(): runs `run(dmt_span)` into the output buffer
-// and returns a zero-copy view of the transform: (ndms, nsamps) when
-// `batched` is false (nbeams must be 1), else (nbeams, ndms, nsamps). A
-// fresh buffer is allocated per call unless `out` is given.
-template <typename Engine, typename Run>
-py::object fdmt_execute_to_array(const Engine& fdmt,
-                                 std::string_view name,
-                                 bool batched,
-                                 const void* in_ptr,
-                                 SizeType in_bytes,
-                                 const std::optional<py::array>& out,
-                                 Run&& run,
-                                 std::string_view method = "execute") {
-    const auto nbeams   = fdmt.get_nbeams();
-    const auto& plan    = fdmt.get_plan();
-    const auto ncoords  = static_cast<py::ssize_t>(plan.get_dmt_ndms());
-    const auto nsamps   = static_cast<py::ssize_t>(plan.get_dmt_nsamps());
-    const auto buf_size = static_cast<py::ssize_t>(plan.get_dmt_size());
-    const auto fsize    = static_cast<py::ssize_t>(sizeof(float));
-    auto buf            = fdmt_output_buffer(fdmt, name, out, method);
-    check_disjoint_bytes(in_ptr, in_bytes, buf.data(),
-                         static_cast<SizeType>(buf.nbytes()),
-                         fmt::format("{}.{}", name, method));
-    const std::span<float> dmt_span(buf.mutable_data(), buf.size());
-    {
-        const py::gil_scoped_release release;
-        run(dmt_span);
+/// The shape of a batch, (n, rows, cols); without `cols`, any length.
+template <typename Extent>
+void check_batch_shape(std::string_view what,
+                       std::string_view name,
+                       std::span<const Extent> shape,
+                       SizeType n,
+                       SizeType rows,
+                       std::optional<SizeType> cols) {
+    if (shape.size() == 3 && std::cmp_equal(shape[0], n) &&
+        std::cmp_equal(shape[1], rows) &&
+        (!cols || std::cmp_equal(shape[2], *cols))) {
+        return;
     }
-    if (!batched) {
-        return py::array_t<float>({ncoords, nsamps}, {nsamps * fsize, fsize},
-                                  buf.mutable_data(), buf);
-    }
-    return py::array_t<float>(
-        {static_cast<py::ssize_t>(nbeams), ncoords, nsamps},
-        {buf_size * fsize, nsamps * fsize, fsize}, buf.mutable_data(), buf);
+    throw std::invalid_argument(
+        fmt::format("{}: {} must have shape ({}, {}, {})", what, name, n, rows,
+                    cols ? fmt::to_string(*cols) : std::string("nsamps")));
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises
@@ -508,8 +401,7 @@ stepper_dmt_buffer(const Engine& engine,
                    std::string_view context,
                    const std::optional<py::array>& dmt_opt) {
     if (dmt_opt.has_value()) {
-        auto arr =
-            require_contiguous_array<float>(*dmt_opt, context, "float32");
+        auto arr = require_contiguous_array<float>(*dmt_opt, context);
         if (!arr.writeable()) {
             throw py::value_error(
                 fmt::format("{}: dmt buffer must be writeable", context));
@@ -518,6 +410,20 @@ stepper_dmt_buffer(const Engine& engine,
     }
     return py::array_t<float, py::array::c_style>(static_cast<py::ssize_t>(
         engine.get_nbeams() * engine.get_plan().get_dmt_size()));
+}
+
+/// backend, nthreads and device of an engine class.
+template <typename Engine, typename Cls> void bind_exec_properties(Cls& cls) {
+    cls.def_property_readonly(
+           "backend",
+           [](const Engine& eng) {
+               return std::string(to_string(eng.backend()));
+           },
+           "Backend this instance runs on ('cpu', 'cuda', ...).")
+        .def_property_readonly("nthreads", &Engine::nthreads,
+                               "OpenMP threads on the CPU; 1 on a GPU backend.")
+        .def_property_readonly("device", &Engine::device,
+                               "Device ordinal (GPU backend); -1 on the CPU.");
 }
 
 // Private setters behind dmtlib.set_log_level() / get_log_level().

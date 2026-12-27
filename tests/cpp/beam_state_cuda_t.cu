@@ -12,6 +12,7 @@
 
 #include "beam_state_cases.hpp"
 #include "test_gpu_compat.cuh"
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 namespace {
@@ -35,6 +36,7 @@ using dmt::algorithms::SDMT;
 using dmt::plans::DDMTPlan;
 using dmt::plans::FDMTPlan;
 
+namespace cases = dmt::test::beam_state_cases;
 using dmt::test::beam_state_cases::make_noise;
 using dmt::test::beam_state_cases::slice_beam;
 
@@ -85,13 +87,40 @@ template <typename T> struct DevBuf {
     }
 };
 
+/// HostTimeMajorCalls on device memory.
+struct DeviceTimeMajorCalls {
+    template <typename Out, typename Engine, typename... State>
+    static std::vector<Out> one(Engine& eng,
+                                const std::vector<uint8_t>& in,
+                                SizeType arg,
+                                SizeType elems,
+                                State&... state) {
+        DevBuf<uint8_t> d_in(in.size());
+        DevBuf<Out> d_out(elems);
+        d_in.copy_from(in);
+        eng.execute_time_major(d_in.cspan(), arg, d_out.span(), state...);
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        return d_out.copy_to_host();
+    }
+    template <typename Out, typename Engine>
+    static std::vector<Out> batch(Engine& eng,
+                                  const std::vector<uint8_t>& in,
+                                  SizeType arg,
+                                  SizeType elems,
+                                  std::span<BeamState* const> states) {
+        DevBuf<uint8_t> d_in(in.size());
+        DevBuf<Out> d_out(elems);
+        d_in.copy_from(in);
+        eng.execute_batch_time_major(d_in.cspan(), arg, d_out.span(), states);
+        REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
+        return d_out.copy_to_host();
+    }
+};
+
 } // namespace
 
 TEST_CASE("BeamState GPU all 7 intensity engines mixed storage parity",
           "[beam_state][gpu]") {
-    if (!dmt::test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto gexec                   = dmt::test::gpu_exec();
     constexpr SizeType kNchans         = 32;
     constexpr SizeType kNsamps         = 256;
@@ -370,75 +399,55 @@ TEST_CASE("BeamState GPU all 7 intensity engines mixed storage parity",
 
 TEST_CASE("GPU multibeam nbeams=4 parity across SDMT, FDMTFFT, DDMTFFT",
           "[multibeam][gpu]") {
-    if (!dmt::test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto gexec           = dmt::test::gpu_exec();
     constexpr SizeType kB      = 4;
     constexpr SizeType kNchans = 32;
     constexpr SizeType kNsamps = 256;
 
-    SECTION("SDMT GPU nbeams=4 matches 4 solo engines") {
-        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F);
-        const SizeType ndm = plan.get_container().dm_arr.size();
-        SDMT multi(plan, gexec, kB);
-        std::vector<SDMT> solos;
+    // Two blocks through make_eng(kB) equal kB engines of one beam each.
+    // out_elems(eng): the outputs per beam of its next call.
+    const auto check_vs_solos = [&](const auto& make_eng, SizeType nchans,
+                                    const auto& out_elems, uint32_t seed) {
+        auto multi = make_eng(kB);
+        std::vector<decltype(make_eng(1))> solos;
         for (SizeType b = 0; b < kB; ++b) {
-            solos.emplace_back(plan, gexec, 1);
+            solos.push_back(make_eng(1));
         }
         for (uint32_t blk = 0; blk < 2; ++blk) {
-            const auto wf   = make_noise(kB * kNchans * kNsamps, 3000 + blk);
-            const auto nout = multi.get_output_nsamps(kNsamps);
-            std::vector<float> got(kB * ndm * nout, 0.0F);
+            const auto wf    = make_noise(kB * nchans * kNsamps, seed + blk);
+            const SizeType n = out_elems(multi);
+            std::vector<float> got(kB * n, 0.0F);
             multi.execute(wf, got);
             for (SizeType b = 0; b < kB; ++b) {
-                std::vector<float> ref(ndm * nout, 0.0F);
-                solos[b].execute(slice_beam(wf, b, kNchans * kNsamps), ref);
-                REQUIRE(slice_beam(got, b, ndm * nout) == ref);
+                std::vector<float> ref(n, 0.0F);
+                solos[b].execute(slice_beam(wf, b, nchans * kNsamps), ref);
+                REQUIRE(slice_beam(got, b, n) == ref);
             }
         }
+    };
+    const auto ddmt_elems = [&](const auto& eng) {
+        return eng.get_plan().get_dm_arr().size() *
+               eng.get_output_nsamps(kNsamps);
+    };
+
+    SECTION("SDMT GPU nbeams=4 matches 4 solo engines") {
+        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F);
+        check_vs_solos([&](SizeType nb) { return SDMT(plan, gexec, nb); },
+                       kNchans, ddmt_elems, 3000);
     }
 
     SECTION("FDMTFFT GPU nbeams=4 matches 4 solo engines") {
         const FDMTPlan plan(1200.0F, 1500.0F, kNchans, kNsamps, 1e-3F, 64, 0, 1,
                             "valid");
-        const SizeType dmt_sz = plan.get_dmt_size();
-        FDMTFFT multi(plan, true, gexec, kB, true);
-        std::vector<FDMTFFT> solos;
-        for (SizeType b = 0; b < kB; ++b) {
-            solos.emplace_back(plan, true, gexec, 1, true);
-        }
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            const auto wf = make_noise(kB * kNchans * kNsamps, 3100 + blk);
-            std::vector<float> got(kB * dmt_sz, 0.0F);
-            multi.execute(wf, got);
-            for (SizeType b = 0; b < kB; ++b) {
-                std::vector<float> ref(dmt_sz, 0.0F);
-                solos[b].execute(slice_beam(wf, b, kNchans * kNsamps), ref);
-                REQUIRE(slice_beam(got, b, dmt_sz) == ref);
-            }
-        }
+        check_vs_solos(
+            [&](SizeType nb) { return FDMTFFT(plan, true, gexec, nb, true); },
+            kNchans, [&](const auto&) { return plan.get_dmt_size(); }, 3100);
     }
 
     SECTION("DDMTFFT GPU nbeams=4 matches 4 solo engines") {
         const DDMTPlan plan(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 2.0F);
-        const SizeType ndm = plan.get_container().dm_arr.size();
-        DDMTFFT multi(plan, gexec, kB);
-        std::vector<DDMTFFT> solos;
-        for (SizeType b = 0; b < kB; ++b) {
-            solos.emplace_back(plan, gexec, 1);
-        }
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            const auto wf   = make_noise(kB * 16 * kNsamps, 3200 + blk);
-            const auto nout = multi.get_output_nsamps(kNsamps);
-            std::vector<float> got(kB * ndm * nout, 0.0F);
-            multi.execute(wf, got);
-            for (SizeType b = 0; b < kB; ++b) {
-                std::vector<float> ref(ndm * nout, 0.0F);
-                solos[b].execute(slice_beam(wf, b, 16 * kNsamps), ref);
-                REQUIRE(slice_beam(got, b, ndm * nout) == ref);
-            }
-        }
+        check_vs_solos([&](SizeType nb) { return DDMTFFT(plan, gexec, nb); },
+                       16, ddmt_elems, 3200);
     }
 }
 
@@ -458,313 +467,65 @@ __global__ void reg_busy_wait_kernel(uint64_t cycles, volatile uint64_t* sink) {
 TEST_CASE("BeamState GPU packed inputs, time-major DDMT, subband FDMTBoxcar, "
           "and execute_tail",
           "[beam_state][gpu][packed]") {
-    if (!dmt::test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto gexec           = dmt::test::gpu_exec();
-    namespace test             = dmt::test;
     constexpr SizeType kNchans = 32;
     constexpr SizeType kNsamps = 256;
-    constexpr SizeType kBeams  = 3;
-
-    auto pack_batches = [](SizeType nbeams, SizeType nchans, SizeType nsamps,
-                           SizeType nbits, uint32_t seed) {
-        std::vector<std::vector<uint8_t>> per_beam(nbeams);
-        std::vector<uint8_t> flat;
-        for (SizeType b = 0; b < nbeams; ++b) {
-            per_beam[b] =
-                test::random_packed(nchans, nsamps, nbits, seed + b).packed;
-            flat.insert(flat.end(), per_beam[b].begin(), per_beam[b].end());
-        }
-        return std::pair{std::move(per_beam), std::move(flat)};
-    };
 
     SECTION("4-bit SDMT and 16-bit DDMT packed BeamState parity on GPU") {
-        auto run_ddmt_packed = [&](auto make_eng, SizeType nbits) {
-            const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F,
-                                0.0F, nbits);
-            const SizeType ndm = plan.get_dm_arr().size();
-            auto shared        = make_eng(plan);
-            auto states        = shared.create_beam_states(kBeams);
-            std::vector<decltype(make_eng(plan))> solos;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                solos.push_back(make_eng(plan));
-            }
-            std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-            for (uint32_t blk = 0; blk < 2; ++blk) {
-                auto [per_beam, flat] = pack_batches(kBeams, kNchans, kNsamps,
-                                                     nbits, 9100 + (blk * 10));
-                const SizeType nout =
-                    shared.get_output_nsamps(states[0], kNsamps);
-                std::vector<int32_t> got(kBeams * ndm * nout, 0);
-                shared.execute_batch(std::span<const uint8_t>(flat), kNsamps,
-                                     got, ptrs);
-                for (SizeType b = 0; b < kBeams; ++b) {
-                    std::vector<int32_t> ref(ndm * nout, 0);
-                    solos[b].execute(std::span<const uint8_t>(per_beam[b]),
-                                     kNsamps, ref);
-                    REQUIRE(slice_beam(got, b, ndm * nout) == ref);
-                }
-            }
-            const auto blob = states[1].save();
-            auto fresh      = make_eng(plan);
-            auto st1        = fresh.load_beam_state(blob);
-            auto next =
-                test::random_packed(kNchans, kNsamps, nbits, 9199).packed;
-            const SizeType nout = fresh.get_output_nsamps(st1, kNsamps);
-            std::vector<int32_t> got(ndm * nout, 0), ref(ndm * nout, 0);
-            fresh.execute(std::span<const uint8_t>(next), kNsamps, got, st1);
-            solos[1].execute(std::span<const uint8_t>(next), kNsamps, ref);
-            REQUIRE(got == ref);
-        };
-        run_ddmt_packed([&](const DDMTPlan& p) { return SDMT(p, gexec, 1); },
-                        4);
-        run_ddmt_packed([&](const DDMTPlan& p) { return DDMT(p, gexec, 1); },
-                        16);
+        cases::check_packed_ddmt(gexec, 9100);
     }
 
     SECTION("4-bit FDMT, 4-bit FDMTFFT, and 16-bit FDMTFFT packed BeamState "
             "and execute_tail on GPU") {
-        const FDMTPlan plan(1200.0F, 1500.0F, kNchans, kNsamps, 1e-3F, 64, 0, 1,
-                            "valid");
-        const SizeType dsz   = plan.get_dmt_size();
-        auto run_fdmt_packed = [&](auto make_eng, SizeType nbits) {
-            auto shared = make_eng();
-            auto states = shared.create_beam_states(kBeams);
-            std::vector<decltype(make_eng())> solos;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                solos.push_back(make_eng());
-            }
-            std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-            for (uint32_t blk = 0; blk < 2; ++blk) {
-                auto [per_beam, flat] = pack_batches(kBeams, kNchans, kNsamps,
-                                                     nbits, 9200 + (blk * 10));
-                std::vector<float> got(kBeams * dsz, 0.0F);
-                shared.execute_batch(std::span<const uint8_t>(flat), nbits, got,
-                                     ptrs);
-                for (SizeType b = 0; b < kBeams; ++b) {
-                    std::vector<float> ref(dsz, 0.0F);
-                    solos[b].execute(std::span<const uint8_t>(per_beam[b]),
-                                     nbits, ref);
-                    REQUIRE(slice_beam(got, b, dsz) == ref);
-                }
-            }
-            const auto blob = states[2].save();
-            auto fresh      = make_eng();
-            auto st2        = fresh.load_beam_state(blob);
-            auto next =
-                test::random_packed(kNchans, kNsamps, nbits, 9299).packed;
-            std::vector<float> got(dsz, 0.0F), ref(dsz, 0.0F);
-            fresh.execute(std::span<const uint8_t>(next), nbits, got, st2);
-            solos[2].execute(std::span<const uint8_t>(next), nbits, ref);
-            REQUIRE(got == ref);
-
-            // GPU execute_tail(state) on device spans.
-            const auto tail = make_noise(kNchans * kNsamps, 9298);
+        // execute_tail(state) on device spans.
+        const auto device_tail = [](const FDMTPlan& plan, auto& fresh,
+                                    BeamState& state, auto& solo) {
+            const SizeType dsz = plan.get_dmt_size();
+            const auto tail    = make_noise(kNchans * kNsamps, 9298);
             DevBuf<float> d_tail(tail.size());
             DevBuf<float> d_out(dsz);
             d_tail.copy_from(tail);
             std::vector<float> ref_t(dsz, 0.0F);
-            fresh.execute_tail(d_tail.cspan(), 77, d_out.span(), st2);
+            fresh.execute_tail(d_tail.cspan(), 77, d_out.span(), state);
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            solos[2].execute_tail(tail, 77, ref_t);
+            solo.execute_tail(tail, 77, ref_t);
             REQUIRE(d_out.copy_to_host() == ref_t);
-            REQUIRE(st2.ended());
-            REQUIRE_THROWS_AS(fresh.execute(tail, got, st2), std::logic_error);
+            REQUIRE(state.ended());
+            std::vector<float> got(dsz);
+            REQUIRE_THROWS_AS(fresh.execute(tail, got, state),
+                              std::logic_error);
         };
-        run_fdmt_packed([&] { return FDMT(plan, true, gexec, 1); }, 4);
-        run_fdmt_packed([&] { return FDMTFFT(plan, true, gexec, 1, true); }, 4);
-        run_fdmt_packed([&] { return FDMTFFT(plan, true, gexec, 1, true); },
-                        16);
+        cases::check_packed_fdmt(gexec, 9200, device_tail);
     }
 
     SECTION("4-bit DDMTFFT packed BeamState parity on GPU") {
-        const DDMTPlan plan(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 2.0F, 0.0F, 4);
-        const SizeType ndm = plan.get_dm_arr().size();
-        DDMTFFT shared(plan, gexec, 1);
-        auto states = shared.create_beam_states(kBeams);
-        std::vector<DDMTFFT> solos;
-        for (SizeType b = 0; b < kBeams; ++b) {
-            solos.emplace_back(plan, gexec, 1);
-        }
-        std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            auto [per_beam, flat] =
-                pack_batches(kBeams, 16, kNsamps, 4, 9300 + (blk * 10));
-            const SizeType nout = shared.get_output_nsamps(states[0], kNsamps);
-            std::vector<float> got(kBeams * ndm * nout, 0.0F);
-            shared.execute_batch(std::span<const uint8_t>(flat), kNsamps, got,
-                                 ptrs);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                std::vector<float> ref(ndm * nout, 0.0F);
-                solos[b].execute(std::span<const uint8_t>(per_beam[b]), kNsamps,
-                                 ref);
-                REQUIRE(slice_beam(got, b, ndm * nout) == ref);
-            }
-        }
-        const auto blob = states[0].save();
-        DDMTFFT fresh(plan, gexec, 1);
-        auto st0            = fresh.load_beam_state(blob);
-        auto next           = test::random_packed(16, kNsamps, 4, 9399).packed;
-        const SizeType nout = fresh.get_output_nsamps(st0, kNsamps);
-        std::vector<float> got(ndm * nout, 0.0F), ref(ndm * nout, 0.0F);
-        fresh.execute(std::span<const uint8_t>(next), kNsamps, got, st0);
-        solos[0].execute(std::span<const uint8_t>(next), kNsamps, ref);
-        REQUIRE(got == ref);
+        cases::check_packed_ddmt_fft(gexec, 9300);
     }
 
     SECTION("4-bit FDMTFFTBoxcar packed BeamState parity on GPU") {
-        const FDMTPlan plan(1200.0F, 1500.0F, 16, 512, 1e-3F, 32, 0, 1,
-                            "valid");
-        BoxcarConfig cfg{};
-        cfg.max_boxcar    = 16;
-        cfg.detect_thresh = 5.0F;
-        cfg.input_nbits   = 4;
-        cfg.input_mean    = 7.0F;
-        cfg.noise_sigma   = 2.0F;
-        FDMTFFTBoxcar shared(plan, cfg, true, gexec, 1, true);
-        auto states = shared.create_beam_states(kBeams);
-        std::vector<FDMTFFTBoxcar> solos;
-        for (SizeType b = 0; b < kBeams; ++b) {
-            solos.emplace_back(plan, cfg, true, gexec, 1, true);
-        }
-        std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-        auto make_burst_packed = [&](uint32_t seed, SizeType dm) {
-            auto wf = make_noise(16 * 512, seed);
-            for (float& v : wf) {
-                v *= cfg.noise_sigma;
-            }
-            dmt::algorithms::add_frb_track(wf, plan, dm, 3.0F * cfg.noise_sigma,
-                                           180, 4);
-            std::vector<uint32_t> codes(wf.size());
-            for (SizeType i = 0; i < wf.size(); ++i) {
-                codes[i] = static_cast<uint32_t>(std::clamp(
-                    std::round(cfg.input_mean + wf[i]), 0.0F, 15.0F));
-            }
-            return test::pack_rows(codes, 16, 512, 4);
-        };
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            std::vector<std::vector<uint8_t>> per_beam(kBeams);
-            std::vector<uint8_t> flat;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                per_beam[b] =
-                    make_burst_packed(9400 + (blk * 10) + b, 4 + (b * 4));
-                flat.insert(flat.end(), per_beam[b].begin(), per_beam[b].end());
-            }
-            shared.execute_batch(std::span<const uint8_t>(flat), ptrs);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                const auto ref =
-                    solos[b].execute(std::span<const uint8_t>(per_beam[b]));
-                REQUIRE(!ref.candidates.empty());
-                REQUIRE(same_candidates(states[b].result()->candidates,
-                                        ref.candidates));
-            }
-        }
-        const auto blob = states[1].save();
-        FDMTFFTBoxcar fresh(plan, cfg, true, gexec, 1, true);
-        auto st1       = fresh.load_beam_state(blob);
-        const auto nxt = make_burst_packed(9499, 8);
-        const auto g1  = fresh.execute(std::span<const uint8_t>(nxt), st1);
-        const auto r1  = solos[1].execute(std::span<const uint8_t>(nxt));
-        REQUIRE(same_candidates(g1.candidates, r1.candidates));
-        REQUIRE(same_candidates(fresh.drain(st1).candidates,
-                                solos[1].drain().candidates));
+        cases::check_packed_fdmt_fft_boxcar(gexec, 9400);
     }
 
-    SECTION("Time-major DDMT packed BeamState parity on GPU") {
-        const DDMTPlan plan(1200.0F, 1500.0F, kNchans, 1e-3F, 40.0F, 4.0F, 0.0F,
-                            8);
-        const SizeType ndm = plan.get_dm_arr().size();
-        DDMT shared(plan, gexec, 1);
-        auto states = shared.create_beam_states(kBeams);
-        std::vector<DDMT> solos;
-        for (SizeType b = 0; b < kBeams; ++b) {
-            solos.emplace_back(plan, gexec, 1);
-        }
-        std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-        auto make_tm = [&](uint32_t seed) {
-            return test::random_packed(kNsamps, kNchans, 8, seed).packed;
-        };
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            std::vector<std::vector<uint8_t>> per_beam(kBeams);
-            std::vector<uint8_t> flat;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                per_beam[b] = make_tm(9500 + (blk * 10) + b);
-                flat.insert(flat.end(), per_beam[b].begin(), per_beam[b].end());
-            }
-            const SizeType nout = shared.get_output_nsamps(states[0], kNsamps);
-            std::vector<int32_t> got(kBeams * ndm * nout, 0);
-            shared.execute_batch_time_major(std::span<const uint8_t>(flat),
-                                            kNsamps, got, ptrs);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                std::vector<int32_t> ref(ndm * nout, 0);
-                solos[b].execute_time_major(
-                    std::span<const uint8_t>(per_beam[b]), kNsamps, ref);
-                REQUIRE(slice_beam(got, b, ndm * nout) == ref);
-            }
-        }
-        const auto blob = states[2].save();
-        DDMT fresh(plan, gexec, 1);
-        auto st2            = fresh.load_beam_state(blob);
-        const auto nxt      = make_tm(9599);
-        const SizeType nout = fresh.get_output_nsamps(st2, kNsamps);
-        std::vector<int32_t> got(ndm * nout, 0), ref(ndm * nout, 0);
-        fresh.execute_time_major(std::span<const uint8_t>(nxt), kNsamps, got,
-                                 st2);
-        solos[2].execute_time_major(std::span<const uint8_t>(nxt), kNsamps,
-                                    ref);
-        REQUIRE(got == ref);
+    SECTION("Time-major batches match per-beam calls") {
+        cases::check_time_major_batches<cases::HostTimeMajorCalls>(gexec);
+        cases::check_time_major_batches<DeviceTimeMajorCalls>(gexec);
     }
 
     SECTION("FDMTBoxcar subband_depth=2 BeamState parity on GPU") {
-        const FDMTPlan plan(1200.0F, 1500.0F, kNchans, 512, 1e-3F, 64, 0, 1,
-                            "valid", 2);
-        BoxcarConfig cfg{};
-        cfg.max_boxcar    = 16;
-        cfg.detect_thresh = 5.5F;
-        FDMTBoxcar shared(plan, cfg, true, gexec, 1);
-        auto states = shared.create_beam_states(kBeams);
-        std::vector<FDMTBoxcar> solos;
-        for (SizeType b = 0; b < kBeams; ++b) {
-            solos.emplace_back(plan, cfg, true, gexec, 1);
-        }
-        std::vector<BeamState*> ptrs{&states[0], &states[1], &states[2]};
-        for (uint32_t blk = 0; blk < 2; ++blk) {
-            auto wf = make_noise(kBeams * kNchans * 512, 9600 + blk);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                auto sl = slice_beam(wf, b, kNchans * 512);
-                dmt::algorithms::add_frb_track(sl, plan, 6 + (b * 5), 3.0F, 160,
-                                               4);
-                std::copy(sl.begin(), sl.end(),
-                          wf.begin() +
-                              static_cast<std::ptrdiff_t>(b * kNchans * 512));
-            }
-            shared.execute_batch(wf, ptrs);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                const auto ref =
-                    solos[b].execute(slice_beam(wf, b, kNchans * 512));
-                REQUIRE(!ref.candidates.empty());
-                REQUIRE(same_candidates(states[b].result()->candidates,
-                                        ref.candidates));
-            }
-        }
-        const auto blob = states[1].save();
-        FDMTBoxcar fresh(plan, cfg, true, gexec, 1);
-        auto st1       = fresh.load_beam_state(blob);
-        const auto nxt = make_noise(kNchans * 512, 9699);
-        const auto g1  = fresh.execute(nxt, st1);
-        const auto r1  = solos[1].execute(nxt);
-        REQUIRE(same_candidates(g1.candidates, r1.candidates));
-        REQUIRE(same_candidates(fresh.drain(st1).candidates,
-                                solos[1].drain().candidates));
+        cases::check_subband_boxcar(gexec, 9600);
+    }
+}
+
+TEST_CASE("BeamState skewed-path GPU parity", "[beam_state][gpu]") {
+    const Exec exec = dmt::test::gpu_exec();
+    SECTION("FDMT") { dmt::test::beam_state_cases::check_skewed_fdmt(exec); }
+    SECTION("FDMTBoxcar") {
+        dmt::test::beam_state_cases::check_skewed_boxcar(exec);
     }
 }
 
 TEST_CASE("BeamState and streaming regressions (GPU)",
           "[beam_state][regression][gpu]") {
-    if (!dmt::test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto gexec = dmt::test::gpu_exec();
     const Device dev{gexec.backend, gexec.device};
     namespace test = dmt::test;
@@ -872,35 +633,34 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
         DevBuf<uint8_t> d_p1(p1.size());
         d_p1.copy_from(p1);
         DevBuf<float> d_o1(r8_1.size());
-        cudaStream_t nbs = nullptr;
-        REQUIRE(cudaStreamCreateWithFlags(&nbs, cudaStreamNonBlocking) ==
-                cudaSuccess);
+        const test::NonBlockingStream nbs;
         reg_busy_wait_kernel<<<1, 1, 0, nullptr>>>(kDelay, d_sink.ptr);
         std::vector<float> tmp8;
         eng8.execute(std::span<const uint8_t>(p0), nsamps, tmp8);
-        eng8.execute(d_p1.cspan(), nsamps * 4, d_o1.span(), dmt::Stream{nbs});
+        eng8.execute(d_p1.cspan(), nsamps * 4, d_o1.span(), nbs.stream());
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
         REQUIRE(d_o1.copy_to_host() == r8_1);
-        (void)cudaStreamDestroy(nbs);
     }
 
     SECTION("BeamState two non-blocking streams + save/reset/load sync across "
             "engines") {
         DevBuf<uint64_t> d_sink(1);
         constexpr uint64_t kDelay = 25'000'000ULL;
-        cudaStream_t s1           = nullptr;
-        cudaStream_t s2           = nullptr;
-        REQUIRE(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) ==
-                cudaSuccess);
-        REQUIRE(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking) ==
-                cudaSuccess);
+        const test::NonBlockingStream s1;
+        const test::NonBlockingStream s2;
 
         const FDMTPlan fplan(1000.0F, 1500.0F, 256, 8192, 1e-3F, 512, 0, 1,
                              "valid");
-        const SizeType fdsz = fplan.get_dmt_size();
         constexpr int kBlks = 4;
 
-        auto test_fdmt_family = [&](auto make_eng, uint32_t seed_base) {
+        // Two states of one engine on two streams, then save(),
+        // reset_history() and load_beam_state() right after an asynchronous
+        // call. out_elems(eng, state...): the outputs of the next call.
+        // head_wait delays s1 before the first call.
+        const auto test_two_streams = [&](const auto& make_eng,
+                                          SizeType in_elems,
+                                          const auto& out_elems, uint32_t seed,
+                                          bool head_wait) {
             auto shared = make_eng();
             auto soloA  = make_eng();
             auto soloB  = make_eng();
@@ -910,47 +670,67 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             std::vector<std::unique_ptr<DevBuf<float>>> inA, inB, outA, outB;
             std::vector<std::vector<float>> refA, refB;
             for (int i = 0; i < kBlks; ++i) {
-                auto hA = make_noise(256 * 8192, seed_base + (2 * i));
-                auto hB = make_noise(256 * 8192, seed_base + (2 * i) + 1);
+                auto hA = make_noise(in_elems, seed + (2 * i));
+                auto hB = make_noise(in_elems, seed + (2 * i) + 1);
                 inA.push_back(std::make_unique<DevBuf<float>>(hA.size()));
                 inB.push_back(std::make_unique<DevBuf<float>>(hB.size()));
                 inA.back()->copy_from(hA);
                 inB.back()->copy_from(hB);
-                outA.push_back(std::make_unique<DevBuf<float>>(fdsz));
-                outB.push_back(std::make_unique<DevBuf<float>>(fdsz));
-                std::vector<float> rA(fdsz), rB(fdsz);
+                std::vector<float> rA(out_elems(soloA)), rB(out_elems(soloB));
+                outA.push_back(std::make_unique<DevBuf<float>>(
+                    std::max<SizeType>(1, rA.size())));
+                outB.push_back(std::make_unique<DevBuf<float>>(
+                    std::max<SizeType>(1, rB.size())));
                 soloA.execute(hA, rA);
                 soloB.execute(hB, rB);
                 refA.push_back(std::move(rA));
                 refB.push_back(std::move(rB));
             }
-            // Launch s1 and s2 concurrently without a long head-of-line sleep
-            // so both streams overlap in shared GPU workspace/history buffers.
+            const auto launch = [&](const DevBuf<float>& in,
+                                    const DevBuf<float>& out, BeamState& state,
+                                    const test::NonBlockingStream& s) {
+                shared.execute(
+                    in.cspan(),
+                    DeviceSpan<float>(out.ptr, out_elems(shared, state), dev),
+                    state, s.stream());
+            };
+            const auto matches = [](const DevBuf<float>& out,
+                                    const std::vector<float>& ref) {
+                auto got = out.copy_to_host();
+                got.resize(ref.size());
+                return got == ref;
+            };
+            const auto busy_wait = [&] {
+                reg_busy_wait_kernel<<<1, 1, 0, s1.s>>>(kDelay, d_sink.ptr);
+            };
+
+            // Without a head wait s1 and s2 start together, so that the
+            // streams overlap in the engine's shared workspace and history
+            // buffers.
+            if (head_wait) {
+                busy_wait();
+            }
             for (int i = 0; i < kBlks; ++i) {
-                shared.execute(inA[i]->cspan(), outA[i]->span(), stA,
-                               dmt::Stream{s1});
-                shared.execute(inB[i]->cspan(), outB[i]->span(), stB,
-                               dmt::Stream{s2});
+                launch(*inA[i], *outA[i], stA, s1);
+                launch(*inB[i], *outB[i], stB, s2);
             }
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
             for (int i = 0; i < kBlks; ++i) {
-                const bool eqA = (outA[i]->copy_to_host() == refA[i]);
-                const bool eqB = (outB[i]->copy_to_host() == refB[i]);
+                const bool eqA = matches(*outA[i], refA[i]);
+                const bool eqB = matches(*outB[i], refB[i]);
                 REQUIRE(eqA);
                 REQUIRE(eqB);
             }
 
             // save() immediately after async device call on non-blocking stream
             auto st_ref = shared.create_beam_state(BeamStorage::kDevice);
-            shared.execute(inA[0]->cspan(), outA[0]->span(), st_ref,
-                           dmt::Stream{s1});
+            launch(*inA[0], *outA[0], st_ref, s1);
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
             const auto ref_blob = st_ref.save();
 
             auto st_live = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(), outA[0]->span(), st_live,
-                           dmt::Stream{s1});
+            busy_wait();
+            launch(*inA[0], *outA[0], st_live, s1);
             const auto live_blob = st_live.save();
             REQUIRE(live_blob == ref_blob);
 
@@ -958,136 +738,50 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             auto st_zero = shared.create_beam_state(BeamStorage::kDevice);
             const auto zero_blob = st_zero.save();
             auto st_rst = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(), outA[0]->span(), st_rst,
-                           dmt::Stream{s1});
+            busy_wait();
+            launch(*inA[0], *outA[0], st_rst, s1);
             shared.reset_history(st_rst);
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
             REQUIRE(st_rst.save() == zero_blob);
 
             // load_beam_state() immediately after async device call on s1
             auto st_bg = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(), outA[0]->span(), st_bg,
-                           dmt::Stream{s1});
+            busy_wait();
+            launch(*inA[0], *outA[0], st_bg, s1);
             auto st_loaded =
                 shared.load_beam_state(ref_blob, BeamStorage::kDevice);
-            shared.execute(inA[1]->cspan(), outA[1]->span(), st_loaded,
-                           dmt::Stream{s2});
+            launch(*inA[1], *outA[1], st_loaded, s2);
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            const bool eq0 = (outA[0]->copy_to_host() == refA[0]);
-            const bool eq1 = (outA[1]->copy_to_host() == refA[1]);
+            const bool eq0 = matches(*outA[0], refA[0]);
+            const bool eq1 = matches(*outA[1], refA[1]);
             REQUIRE(eq0);
             REQUIRE(eq1);
         };
+        const auto fdmt_elems = [&](const auto&...) {
+            return fplan.get_dmt_size();
+        };
 
         SECTION("FDMT") {
-            test_fdmt_family([&] { return FDMT(fplan, true, gexec, 1); }, 4000);
+            test_two_streams([&] { return FDMT(fplan, true, gexec, 1); },
+                             256 * 8192, fdmt_elems, 4000, false);
         }
         SECTION("FDMTFFT") {
-            test_fdmt_family(
-                [&] { return FDMTFFT(fplan, true, gexec, 1, true); }, 4100);
+            test_two_streams(
+                [&] { return FDMTFFT(fplan, true, gexec, 1, true); },
+                256 * 8192, fdmt_elems, 4100, false);
         }
 
         SECTION("DDMTFFT") {
+            // Its calls are short: only the wait keeps s1 busy as s2 starts.
             const DDMTPlan dplan(1200.0F, 1500.0F, 16, 1e-3F, 20.0F, 2.0F);
             const SizeType ndm    = dplan.get_dm_arr().size();
             const SizeType nsamps = 256;
-            DDMTFFT shared(dplan, gexec, 1);
-            DDMTFFT soloA(dplan, gexec, 1);
-            DDMTFFT soloB(dplan, gexec, 1);
-            auto stA = shared.create_beam_state(BeamStorage::kDevice);
-            auto stB = shared.create_beam_state(BeamStorage::kDevice);
-
-            std::vector<std::unique_ptr<DevBuf<float>>> inA, inB, outA, outB;
-            std::vector<std::vector<float>> refA, refB;
-            for (int i = 0; i < kBlks; ++i) {
-                auto hA = make_noise(16 * nsamps, 4200 + (2 * i));
-                auto hB = make_noise(16 * nsamps, 4201 + (2 * i));
-                inA.push_back(std::make_unique<DevBuf<float>>(hA.size()));
-                inB.push_back(std::make_unique<DevBuf<float>>(hB.size()));
-                inA.back()->copy_from(hA);
-                inB.back()->copy_from(hB);
-                const SizeType nout = soloA.get_output_nsamps(nsamps);
-                outA.push_back(std::make_unique<DevBuf<float>>(
-                    std::max<SizeType>(1, ndm * nout)));
-                outB.push_back(std::make_unique<DevBuf<float>>(
-                    std::max<SizeType>(1, ndm * nout)));
-                std::vector<float> rA(ndm * nout), rB(ndm * nout);
-                soloA.execute(hA, rA);
-                soloB.execute(hB, rB);
-                refA.push_back(std::move(rA));
-                refB.push_back(std::move(rB));
-            }
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            for (int i = 0; i < kBlks; ++i) {
-                const SizeType noutA =
-                    shared.get_output_nsamps(stA, nsamps) * ndm;
-                const SizeType noutB =
-                    shared.get_output_nsamps(stB, nsamps) * ndm;
-                shared.execute(inA[i]->cspan(),
-                               DeviceSpan<float>(outA[i]->ptr, noutA, dev), stA,
-                               dmt::Stream{s1});
-                shared.execute(inB[i]->cspan(),
-                               DeviceSpan<float>(outB[i]->ptr, noutB, dev), stB,
-                               dmt::Stream{s2});
-            }
-            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            for (int i = 0; i < kBlks; ++i) {
-                auto gA = outA[i]->copy_to_host();
-                gA.resize(refA[i].size());
-                auto gB = outB[i]->copy_to_host();
-                gB.resize(refB[i].size());
-                const bool eqA = (gA == refA[i]);
-                const bool eqB = (gB == refB[i]);
-                REQUIRE(eqA);
-                REQUIRE(eqB);
-            }
-
-            // save(), reset_history(state), load_beam_state() after async s1
-            auto st_ref       = shared.create_beam_state(BeamStorage::kDevice);
-            const SizeType n0 = shared.get_output_nsamps(st_ref, nsamps) * ndm;
-            shared.execute(inA[0]->cspan(),
-                           DeviceSpan<float>(outA[0]->ptr, n0, dev), st_ref,
-                           dmt::Stream{s1});
-            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            const auto ref_blob = st_ref.save();
-
-            auto st_live = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(),
-                           DeviceSpan<float>(outA[0]->ptr, n0, dev), st_live,
-                           dmt::Stream{s1});
-            REQUIRE(st_live.save() == ref_blob);
-
-            const auto zero_blob =
-                shared.create_beam_state(BeamStorage::kDevice).save();
-            auto st_rst = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(),
-                           DeviceSpan<float>(outA[0]->ptr, n0, dev), st_rst,
-                           dmt::Stream{s1});
-            shared.reset_history(st_rst);
-            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            REQUIRE(st_rst.save() == zero_blob);
-
-            auto st_bg = shared.create_beam_state(BeamStorage::kDevice);
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            shared.execute(inA[0]->cspan(),
-                           DeviceSpan<float>(outA[0]->ptr, n0, dev), st_bg,
-                           dmt::Stream{s1});
-            auto st_loaded =
-                shared.load_beam_state(ref_blob, BeamStorage::kDevice);
-            const SizeType n1 =
-                shared.get_output_nsamps(st_loaded, nsamps) * ndm;
-            shared.execute(inA[1]->cspan(),
-                           DeviceSpan<float>(outA[1]->ptr, n1, dev), st_loaded,
-                           dmt::Stream{s2});
-            REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-            auto g1 = outA[1]->copy_to_host();
-            g1.resize(refA[1].size());
-            const bool eq1 = (g1 == refA[1]);
-            REQUIRE(eq1);
+            test_two_streams(
+                [&] { return DDMTFFT(dplan, gexec, 1); }, 16 * nsamps,
+                [&](const auto& eng, const auto&... state) {
+                    return ndm * eng.get_output_nsamps(state..., nsamps);
+                },
+                4200, true);
         }
 
         SECTION("FDMTBoxcar") {
@@ -1124,11 +818,10 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             REQUIRE(!ref_b0.empty());
             REQUIRE(!ref_b1.empty());
 
-            reg_busy_wait_kernel<<<1, 1, 0, s1>>>(kDelay, d_sink.ptr);
-            static_cast<void>(async_eng.execute(d0.cspan(), dmt::Stream{s1}));
-            static_cast<void>(async_eng.execute(d1.cspan(), dmt::Stream{s2}));
-            const auto got_b1 =
-                copy_cands(async_eng.copy_result(dmt::Stream{s2}));
+            reg_busy_wait_kernel<<<1, 1, 0, s1.s>>>(kDelay, d_sink.ptr);
+            static_cast<void>(async_eng.execute(d0.cspan(), s1.stream()));
+            static_cast<void>(async_eng.execute(d1.cspan(), s2.stream()));
+            const auto got_b1 = copy_cands(async_eng.copy_result(s2.stream()));
             const auto got_fl = copy_cands(async_eng.flush());
             REQUIRE(same_candidates(got_b1, ref_b1));
             REQUIRE(same_candidates(got_fl, ref_fl));
@@ -1145,24 +838,24 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             const auto rB0 = copy_cands(soloB.execute(h2));
             const auto rB1 = copy_cands(soloB.execute(h0));
             REQUIRE(same_candidates(
-                shared.execute(d0.cspan(), stA, {}, dmt::Stream{s1}).candidates,
+                shared.execute(d0.cspan(), stA, {}, s1.stream()).candidates,
                 rA0));
             REQUIRE(same_candidates(
-                shared.execute(d2.cspan(), stB, {}, dmt::Stream{s2}).candidates,
+                shared.execute(d2.cspan(), stB, {}, s2.stream()).candidates,
                 rB0));
             const auto blobA = stA.save();
             REQUIRE(same_candidates(
-                shared.execute(d1.cspan(), stA, {}, dmt::Stream{s1}).candidates,
+                shared.execute(d1.cspan(), stA, {}, s1.stream()).candidates,
                 rA1));
             REQUIRE(same_candidates(
-                shared.execute(d0.cspan(), stB, {}, dmt::Stream{s2}).candidates,
+                shared.execute(d0.cspan(), stB, {}, s2.stream()).candidates,
                 rB1));
 
             const auto zero_blob =
                 shared.create_beam_state(BeamStorage::kDevice).save();
             auto st_rst = shared.create_beam_state(BeamStorage::kDevice);
             static_cast<void>(
-                shared.execute(d0.cspan(), st_rst, {}, dmt::Stream{s1}));
+                shared.execute(d0.cspan(), st_rst, {}, s1.stream()));
             shared.reset_history(st_rst);
             REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
             REQUIRE(st_rst.save() == zero_blob);
@@ -1170,355 +863,25 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
             auto st_loaded =
                 shared.load_beam_state(blobA, BeamStorage::kDevice);
             REQUIRE(same_candidates(
-                shared.execute(d1.cspan(), st_loaded, {}, dmt::Stream{s2})
+                shared.execute(d1.cspan(), st_loaded, {}, s2.stream())
                     .candidates,
                 rA1));
         }
-
-        (void)cudaStreamDestroy(s1);
-        (void)cudaStreamDestroy(s2);
     }
 
     SECTION("GPU FDMTBoxcar packed 4/8-bit BeamState unmasked->masked and "
             "reload") {
-        const FDMTPlan plan(1200.0F, 1500.0F, 32, 512, 1e-3F, 64, 0, 1,
-                            "valid");
-        constexpr SizeType kNchans = 32;
-        constexpr SizeType kNsamps = 512;
-        constexpr SizeType kBeams  = 3;
-        for (const SizeType nbits : {SizeType{4}, SizeType{8}}) {
-            const float mean  = (nbits == 4) ? 7.0F : 100.0F;
-            const float sigma = (nbits == 4) ? 2.0F : 8.0F;
-            const auto top = static_cast<float>(test::max_sample_value(nbits));
-            BoxcarConfig cfg{};
-            cfg.max_boxcar     = 16;
-            cfg.wtsp           = 1.5F;
-            cfg.detect_thresh  = 5.0F;
-            cfg.input_nbits    = nbits;
-            cfg.input_mean     = mean;
-            cfg.noise_sigma    = sigma;
-            cfg.per_call_masks = false;
-
-            std::vector<std::vector<uint8_t>> b0_b(kBeams), b1_b(kBeams);
-            std::vector<uint8_t> b0_all, b1_all;
-            for (SizeType b = 0; b < kBeams; ++b) {
-                auto n0 = make_noise(kNchans * kNsamps, 6200 + b);
-                auto n1 = make_noise(kNchans * kNsamps, 6300 + b);
-                for (float& v : n0) {
-                    v *= sigma;
-                }
-                for (float& v : n1) {
-                    v *= sigma;
-                }
-                for (SizeType c = 0; c < kNchans; ++c) {
-                    for (SizeType t = 508; t < kNsamps; ++t) {
-                        n0[(c * kNsamps) + t] += 2.5F * sigma;
-                    }
-                    for (SizeType t = 0; t < 2; ++t) {
-                        n1[(c * kNsamps) + t] += 1.5F * sigma;
-                    }
-                }
-                auto quant = [&](const std::vector<float>& f) {
-                    std::vector<uint32_t> codes(f.size());
-                    for (SizeType i = 0; i < f.size(); ++i) {
-                        codes[i] = static_cast<uint32_t>(
-                            std::clamp(std::round(mean + f[i]), 0.0F, top));
-                    }
-                    return test::pack_rows(codes, kNchans, kNsamps, nbits);
-                };
-                b0_b[b] = quant(n0);
-                b1_b[b] = quant(n1);
-                b0_all.insert(b0_all.end(), b0_b[b].begin(), b0_b[b].end());
-                b1_all.insert(b1_all.end(), b1_b[b].begin(), b1_b[b].end());
-            }
-            std::vector<uint8_t> masks(kBeams * kNchans, 1);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                masks[(b * kNchans) + b] = 0;
-            }
-            std::vector<std::vector<RawCandidate>> ref_all(kBeams);
-            for (SizeType b = 0; b < kBeams; ++b) {
-                FDMTBoxcar solo(plan, cfg, true, gexec, 1);
-                // A result view lasts until the next call: copy each one.
-                const auto keep = [&](const dmt::CandidateResultView& r) {
-                    ref_all[b].insert(ref_all[b].end(), r.candidates.begin(),
-                                      r.candidates.end());
-                };
-                keep(solo.execute(std::span<const uint8_t>(b0_b[b])));
-                keep(solo.execute(std::span<const uint8_t>(b1_b[b]),
-                                  std::span<const uint8_t>(
-                                      masks.data() + (b * kNchans), kNchans)));
-                keep(solo.drain());
-            }
-            for (const auto stor :
-                 {BeamStorage::kDevice, BeamStorage::kPinnedHost}) {
-                FDMTBoxcar shared(plan, cfg, true, gexec, 1);
-                auto states = shared.create_beam_states(kBeams, stor);
-                std::vector<BeamState*> ptrs;
-                for (auto& s : states) {
-                    ptrs.push_back(&s);
-                }
-                std::vector<std::vector<RawCandidate>> got_all(kBeams);
-                shared.execute_batch(std::span<const uint8_t>(b0_all), ptrs);
-                for (SizeType b = 0; b < kBeams; ++b) {
-                    const auto& c = states[b].result()->candidates;
-                    got_all[b].insert(got_all[b].end(), c.begin(), c.end());
-                }
-                shared.execute_batch(std::span<const uint8_t>(b1_all), ptrs,
-                                     masks);
-                for (SizeType b = 0; b < kBeams; ++b) {
-                    const auto& c = states[b].result()->candidates;
-                    got_all[b].insert(got_all[b].end(), c.begin(), c.end());
-                    auto rd = shared.drain(states[b]);
-                    got_all[b].insert(got_all[b].end(), rd.candidates.begin(),
-                                      rd.candidates.end());
-                    REQUIRE(!ref_all[b].empty());
-                    REQUIRE(same_candidates(got_all[b], ref_all[b]));
-                }
-
-                // Save masked packed state mid-pulse, load into fresh engine
-                if (nbits == 8) {
-                    std::vector<uint8_t> half_mask(kNchans, 1);
-                    for (SizeType c = kNchans / 2; c < kNchans; ++c) {
-                        half_mask[c] = 0;
-                    }
-                    FDMTBoxcar eng_ref(plan, cfg, true, gexec, 1);
-                    auto st_ref = eng_ref.create_beam_state(stor);
-                    std::vector<RawCandidate> ref_r;
-                    auto app = [](std::vector<RawCandidate>& dst,
-                                  dmt::CandidateResultView v) {
-                        dst.insert(dst.end(), v.candidates.begin(),
-                                   v.candidates.end());
-                    };
-                    app(ref_r,
-                        eng_ref.execute(std::span<const uint8_t>(b0_b[0]),
-                                        st_ref, half_mask));
-                    app(ref_r,
-                        eng_ref.execute(std::span<const uint8_t>(b1_b[0]),
-                                        st_ref, half_mask));
-                    app(ref_r, eng_ref.drain(st_ref));
-
-                    FDMTBoxcar eng_a(plan, cfg, true, gexec, 1);
-                    auto st_a = eng_a.create_beam_state(stor);
-                    std::vector<RawCandidate> got_r;
-                    app(got_r, eng_a.execute(std::span<const uint8_t>(b0_b[0]),
-                                             st_a, half_mask));
-                    const auto blob = st_a.save();
-
-                    FDMTBoxcar eng_b(plan, cfg, true, gexec, 1);
-                    auto st_b = eng_b.load_beam_state(blob, stor);
-                    app(got_r, eng_b.execute(std::span<const uint8_t>(b1_b[0]),
-                                             st_b, half_mask));
-                    app(got_r, eng_b.drain(st_b));
-                    REQUIRE(!ref_r.empty());
-                    REQUIRE(same_candidates(got_r, ref_r));
-                }
-            }
-        }
+        cases::check_mask_change(
+            gexec, 6200, {BeamStorage::kDevice, BeamStorage::kPinnedHost});
     }
 
     SECTION("GPU FDMT mixed-width narrowing matches float reference") {
-        const SizeType nchans = 32;
-        const SizeType nsamps = 256;
-        const float bound     = (0.5F * static_cast<float>(nchans)) + 1.0F;
-        for (const float chan_dm : {0.0F, 20.0F}) {
-            const FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 1e-3F, 64, 0,
-                                1, "valid", 0, chan_dm);
-            const SizeType dsz = plan.get_dmt_size();
-            for (const SizeType fuse :
-                 {SizeType{0}, dmt::algorithms::kFDMTAutoFuse}) {
-                for (const bool int_tree : {true, false}) {
-                    DYNAMIC_SECTION("chan_dm=" << chan_dm << " fuse=" << fuse
-                                               << " int_tree=" << int_tree) {
-                        FDMT eng(plan, true, gexec, 1, fuse, int_tree);
-                        FDMT ref(plan, true, gexec, 1, 0, false);
-                        std::vector<float> got(dsz), want(dsz);
-                        const auto check_bound = [&]() {
-                            for (SizeType i = 0; i < dsz; ++i) {
-                                INFO("i=" << i << " got=" << got[i]
-                                          << " want=" << want[i]);
-                                REQUIRE(std::abs(got[i] - want[i]) <= bound);
-                            }
-                        };
-                        const std::vector<float> wf_f0(nchans * nsamps, 0.0F);
-                        const std::vector<uint8_t> wf_u8_0(nchans * nsamps, 0);
-
-                        // 1. 8-bit 200, then 1-bit 0
-                        eng.reset_history();
-                        ref.reset_history();
-                        const std::vector<uint8_t> wf_u8_200(nchans * nsamps,
-                                                             200);
-                        const std::vector<float> wf_f_200(nchans * nsamps,
-                                                          200.0F);
-                        const std::vector<uint8_t> wf_u1_0(
-                            nchans * test::packed_row_bytes(nsamps, 1), 0);
-                        eng.execute(std::span<const uint8_t>(wf_u8_200), 8,
-                                    got);
-                        ref.execute(wf_f_200, want);
-                        eng.execute(std::span<const uint8_t>(wf_u1_0), 1, got);
-                        ref.execute(wf_f0, want);
-                        check_bound();
-
-                        // 2. float 5000, then 8-bit 0
-                        eng.reset_history();
-                        ref.reset_history();
-                        const std::vector<float> wf_f_5000(nchans * nsamps,
-                                                           5000.0F);
-                        eng.execute(wf_f_5000, got);
-                        ref.execute(wf_f_5000, want);
-                        eng.execute(std::span<const uint8_t>(wf_u8_0), 8, got);
-                        ref.execute(wf_f0, want);
-                        check_bound();
-
-                        // 3. 16-bit 60000, then 8-bit 0
-                        eng.reset_history();
-                        ref.reset_history();
-                        std::vector<uint8_t> wf_u16_60k(
-                            nchans * test::packed_row_bytes(nsamps, 16), 0);
-                        for (SizeType i = 0; i < nchans * nsamps; ++i) {
-                            const uint16_t v  = 60000U;
-                            wf_u16_60k[2 * i] = static_cast<uint8_t>(v & 0xFFU);
-                            wf_u16_60k[(2 * i) + 1] =
-                                static_cast<uint8_t>(v >> 8U);
-                        }
-                        const std::vector<float> wf_f_60k(nchans * nsamps,
-                                                          60000.0F);
-                        eng.execute(std::span<const uint8_t>(wf_u16_60k), 16,
-                                    got);
-                        ref.execute(wf_f_60k, want);
-                        eng.execute(std::span<const uint8_t>(wf_u8_0), 8, got);
-                        ref.execute(wf_f0, want);
-                        check_bound();
-
-                        // 4. float -1000, then 8-bit 0
-                        eng.reset_history();
-                        ref.reset_history();
-                        const std::vector<float> wf_f_neg(nchans * nsamps,
-                                                          -1000.0F);
-                        eng.execute(wf_f_neg, got);
-                        ref.execute(wf_f_neg, want);
-                        eng.execute(std::span<const uint8_t>(wf_u8_0), 8, got);
-                        ref.execute(wf_f0, want);
-                        check_bound();
-                    }
-                }
-            }
-        }
+        cases::check_mixed_width_narrowing(gexec);
     }
 
     SECTION("GPU FDMT BeamState preserves width record across beams and "
             "save/load") {
-        const SizeType nchans = 32;
-        const SizeType nsamps = 256;
-        const FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 1e-3F, 64, 0, 1,
-                            "valid");
-        const SizeType dsz = plan.get_dmt_size();
-        const float bound  = (0.5F * static_cast<float>(nchans)) + 1.0F;
-        const std::vector<uint8_t> wf_u8_200(nchans * nsamps, 200);
-        const std::vector<float> wf_f_200(nchans * nsamps, 200.0F);
-        const std::vector<uint8_t> wf_u1_0(
-            nchans * test::packed_row_bytes(nsamps, 1), 0);
-        const std::vector<uint8_t> wf_u1_1(
-            nchans * test::packed_row_bytes(nsamps, 1), 0xFFU);
-        const std::vector<float> wf_f_1000(nchans * nsamps, 1000.0F);
-        const std::vector<uint8_t> wf_u8_0(nchans * nsamps, 0);
-        const std::vector<float> wf_f_0(nchans * nsamps, 0.0F);
-
-        for (const SizeType fuse :
-             {SizeType{0}, dmt::algorithms::kFDMTAutoFuse}) {
-            DYNAMIC_SECTION("fuse=" << fuse) {
-                FDMT shared(plan, true, gexec, 1, fuse, true);
-                FDMT solo_a(plan, true, gexec, 1, fuse, true);
-                FDMT ref_f(plan, true, gexec, 1, 0, false);
-
-                // Case 1: Beam A 8-bit 200 -> Beam B 1-bit -> Beam A 1-bit 0
-                auto st_a = shared.create_beam_state(BeamStorage::kDevice);
-                auto st_b = shared.create_beam_state(BeamStorage::kDevice);
-                std::vector<float> out_a(dsz), out_b(dsz), out_solo(dsz),
-                    out_ref(dsz);
-                shared.execute(std::span<const uint8_t>(wf_u8_200), 8, out_a,
-                               st_a);
-                solo_a.execute(std::span<const uint8_t>(wf_u8_200), 8,
-                               out_solo);
-                ref_f.execute(wf_f_200, out_ref);
-                shared.execute(std::span<const uint8_t>(wf_u1_1), 1, out_b,
-                               st_b);
-                const auto blob_a = st_a.save();
-
-                shared.execute(std::span<const uint8_t>(wf_u1_0), 1, out_a,
-                               st_a);
-                solo_a.execute(std::span<const uint8_t>(wf_u1_0), 1, out_solo);
-                ref_f.execute(wf_f_0, out_ref);
-                REQUIRE_THAT(out_a, Catch::Matchers::Equals(out_solo));
-                for (SizeType i = 0; i < dsz; ++i) {
-                    REQUIRE(std::abs(out_a[i] - out_ref[i]) <= bound);
-                }
-
-                // Reload into fresh engine and finish second block
-                FDMT fresh(plan, true, gexec, 1, fuse, true);
-                auto st_reloaded =
-                    fresh.load_beam_state(blob_a, BeamStorage::kDevice);
-                std::vector<float> out_reloaded(dsz);
-                fresh.execute(std::span<const uint8_t>(wf_u1_0), 1,
-                              out_reloaded, st_reloaded);
-                REQUIRE_THAT(out_reloaded, Catch::Matchers::Equals(out_solo));
-
-                // Corrupted width word 13 and direct_nbits word 23 (2^40) must
-                // throw
-                const uint64_t bogus = uint64_t{1} << 40U;
-                for (const SizeType word_idx : {SizeType{13}, SizeType{23}}) {
-                    auto bad_blob = blob_a;
-                    std::memcpy(bad_blob.data() + 64 +
-                                    (word_idx * sizeof(uint64_t)),
-                                &bogus, sizeof(bogus));
-                    dmt::test::beam_state_cases::reseal(bad_blob);
-                    REQUIRE_THROWS_AS(
-                        fresh.load_beam_state(bad_blob, BeamStorage::kDevice),
-                        std::invalid_argument);
-                }
-
-                // Case 2: Beam A float 1000 -> Beam B 1-bit -> Beam A 8-bit 0
-                shared.reset_history(st_a);
-                solo_a.reset_history();
-                ref_f.reset_history();
-                shared.execute(wf_f_1000, out_a, st_a);
-                solo_a.execute(wf_f_1000, out_solo);
-                ref_f.execute(wf_f_1000, out_ref);
-                shared.execute(std::span<const uint8_t>(wf_u1_1), 1, out_b,
-                               st_b);
-                const auto blob_f = st_a.save();
-
-                shared.execute(std::span<const uint8_t>(wf_u8_0), 8, out_a,
-                               st_a);
-                solo_a.execute(std::span<const uint8_t>(wf_u8_0), 8, out_solo);
-                ref_f.execute(wf_f_0, out_ref);
-                REQUIRE_THAT(out_a, Catch::Matchers::Equals(out_solo));
-                for (SizeType i = 0; i < dsz; ++i) {
-                    REQUIRE(std::abs(out_a[i] - out_ref[i]) <= bound);
-                }
-
-                auto st_rf =
-                    fresh.load_beam_state(blob_f, BeamStorage::kDevice);
-                fresh.execute(std::span<const uint8_t>(wf_u8_0), 8,
-                              out_reloaded, st_rf);
-                REQUIRE_THAT(out_reloaded, Catch::Matchers::Equals(out_solo));
-            }
-        }
-
-        // FDMTBoxcar save/load after two blocks must not throw (word clash
-        // guard)
-        BoxcarConfig bcfg{};
-        bcfg.max_boxcar    = 8;
-        bcfg.detect_thresh = 6.0F;
-        bcfg.input_nbits   = 8;
-        bcfg.input_mean    = 128.0F;
-        bcfg.noise_sigma   = 16.0F;
-        FDMTBoxcar bc(plan, bcfg, true, gexec, 1);
-        auto b_st = bc.create_beam_state(BeamStorage::kDevice);
-        (void)bc.execute(std::span<const uint8_t>(wf_u8_200), b_st);
-        (void)bc.execute(std::span<const uint8_t>(wf_u8_0), b_st);
-        const auto bc_blob = b_st.save();
-        FDMTBoxcar bc2(plan, bcfg, true, gexec, 1);
-        REQUIRE_NOTHROW(bc2.load_beam_state(bc_blob, BeamStorage::kDevice));
+        cases::check_width_record(gexec, BeamStorage::kDevice, {13, 23});
     }
 
     SECTION("GPU BeamState, history, stepper, and DDMT checks") {
@@ -1631,24 +994,7 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
                 REQUIRE(dmt[i] == 7.0F);
             }
 
-            const FDMTPlan plan4(1000.0F, 1500.0F, 64, 1024, 1e-3F, 64, 0, 1,
-                                 "valid");
-            const auto est4 = FDMT::estimate_memory(
-                plan4, true, gexec, 4, dmt::algorithms::kFDMTAutoFuse, true,
-                1024);
-            const SizeType b4 = est4.usage.total();
-            FDMT eng4(plan4, true, gexec, 4, dmt::algorithms::kFDMTAutoFuse,
-                      true, 1024, b4);
-            auto wf4 = make_noise(4 * 64 * 1024, 12001);
-            std::vector<float> dmt4(4 * plan4.get_dmt_size(), 0.0F);
-            bool threw = false;
-            try {
-                eng4.reset(wf4, dmt4);
-                eng4.finalize();
-            } catch (const dmt::MemoryBudgetError&) {
-                threw = true;
-            }
-            REQUIRE((threw || eng4.get_memory_usage().total() <= b4));
+            cases::check_multibeam_stepper_budget(gexec, 12001);
         }
 
         // GPU DDMT/SDMT estimate_minimum_memory & staging outside budget
@@ -1696,32 +1042,6 @@ TEST_CASE("BeamState and streaming regressions (GPU)",
         }
 
         // GPU CohFDMT & CohFDMTBoxcar explicit block_nsamps + auto nbin
-        {
-            dmt::CohFDMTConfig cfg{};
-            cfg.f_center     = 1350.0F;
-            cfg.bw_sub       = 2.9296875F;
-            cfg.nsub         = 16;
-            cfg.t_p          = 4.0F / (2.9296875e6F);
-            cfg.dm_min       = 500.0F;
-            cfg.dm_max       = 510.0F;
-            cfg.block_nsamps = SizeType{1} << 20;
-            cfg.nbin         = 0;
-            const auto min_c =
-                dmt::algorithms::CohFDMT::estimate_minimum_memory(cfg, gexec);
-            auto c2             = cfg;
-            c2.max_memory_bytes = min_c.total();
-            REQUIRE_NOTHROW(dmt::algorithms::CohFDMT(c2, gexec));
-
-            dmt::CohFDMTBoxcarConfig bcfg{};
-            bcfg.cfdmt                = cfg;
-            bcfg.boxcar.max_boxcar    = 32;
-            bcfg.boxcar.detect_thresh = 6.0F;
-            const auto min_b =
-                dmt::algorithms::CohFDMTBoxcar::estimate_minimum_memory(bcfg,
-                                                                        gexec);
-            auto b2                   = bcfg;
-            b2.cfdmt.max_memory_bytes = min_b.budgeted();
-            REQUIRE_NOTHROW(dmt::algorithms::CohFDMTBoxcar(b2, gexec));
-        }
+        cases::check_coherent_minimum_memory(gexec);
     }
 }

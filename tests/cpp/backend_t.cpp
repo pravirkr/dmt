@@ -30,7 +30,9 @@ TEST_CASE("Backend names round-trip", "[backend][cpu]") {
 
 TEST_CASE("build_info identifies the build", "[backend][cpu]") {
     const auto& b = build_info();
-    CHECK(!b.version.empty());
+    CHECK(b.version == DMT_VERSION_STRING);
+    STATIC_REQUIRE(DMT_VERSION_MAJOR + DMT_VERSION_MINOR + DMT_VERSION_PATCH >=
+                   0);
     // A full SHA (40 hex digits), or "unknown" outside a git checkout.
     if (b.git_sha != "unknown") {
         CHECK(b.git_sha.size() == 40);
@@ -161,7 +163,7 @@ TEST_CASE("DeviceSpan::subspan keeps the handle and advances the offset",
     CHECK(cpart.data() == buf.data() + 6);
 }
 
-TEST_CASE("Exec replaces the old nthreads / device_id slot", "[backend][cpu]") {
+TEST_CASE("Exec holds the backend, device and thread count", "[backend][cpu]") {
     constexpr auto kCpu = Exec::cpu();
     STATIC_REQUIRE(kCpu.backend == Backend::kCPU);
     STATIC_REQUIRE(kCpu.nthreads == 1);

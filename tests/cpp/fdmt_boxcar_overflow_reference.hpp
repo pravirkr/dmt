@@ -139,22 +139,26 @@ keep_brightest_by_width(const std::vector<RawCandidate>& all,
     return kept;
 }
 
+// Appends one call's candidates, and its counters if `counts` is given.
+inline void take_call(const CandidateResultView& r,
+                      Calls& calls,
+                      std::vector<CandidateCounts>* counts) {
+    calls.emplace_back(r.candidates.begin(), r.candidates.end());
+    if (counts != nullptr) {
+        counts->push_back(static_cast<const CandidateCounts&>(r));
+    }
+}
+
 // Every call's candidates (execute per block, then flush).
 template <typename Search, typename Block>
 Calls run_calls(Search& search,
                 const std::vector<Block>& blocks,
                 std::vector<CandidateCounts>* counts = nullptr) {
     Calls calls;
-    const auto take = [&](const CandidateResultView& r) {
-        calls.emplace_back(r.candidates.begin(), r.candidates.end());
-        if (counts != nullptr) {
-            counts->push_back(static_cast<const CandidateCounts&>(r));
-        }
-    };
     for (const auto& block : blocks) {
-        take(search.execute(std::span(block)));
+        take_call(search.execute(std::span(block)), calls, counts);
     }
-    take(search.flush());
+    take_call(search.flush(), calls, counts);
     return calls;
 }
 
@@ -164,23 +168,30 @@ inline Calls run_calls_masked(algorithms::FDMTBoxcar& search,
                               const std::vector<std::vector<uint8_t>>& masks,
                               std::vector<CandidateCounts>* counts = nullptr) {
     Calls calls;
-    const auto take = [&](const CandidateResultView& r) {
-        calls.emplace_back(r.candidates.begin(), r.candidates.end());
-        if (counts != nullptr) {
-            counts->push_back(static_cast<const CandidateCounts&>(r));
-        }
-    };
     for (SizeType k = 0; k < blocks.size(); ++k) {
-        take(search.execute(std::span(blocks[k]),
-                            std::span<const uint8_t>(masks[k])));
+        take_call(search.execute(std::span(blocks[k]),
+                                 std::span<const uint8_t>(masks[k])),
+                  calls, counts);
     }
-    take(search.flush());
+    take_call(search.flush(), calls, counts);
     return calls;
 }
 
-inline void require_same(std::vector<RawCandidate> a,
-                         std::vector<RawCandidate> b) {
-    compare_exact(std::move(a), std::move(b));
+inline void check_same_counts(const CandidateCounts& got,
+                              const CandidateCounts& want) {
+    CHECK(got.total_detected == want.total_detected);
+    CHECK(got.emitted_count == want.emitted_count);
+    CHECK(got.dropped_per_dm == want.dropped_per_dm);
+    CHECK(got.dropped_global == want.dropped_global);
+}
+
+// Call by call, bit-exact.
+inline void compare_calls(const Calls& actual, const Calls& expected) {
+    REQUIRE(actual.size() == expected.size());
+    for (SizeType i = 0; i < actual.size(); ++i) {
+        INFO("call " << i);
+        compare_exact(actual[i], expected[i]);
+    }
 }
 
 } // namespace boxcar_test

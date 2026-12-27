@@ -19,10 +19,10 @@
 #include "dmt/common/plans.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/beam_state_internal.hpp"
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/modes.hpp"
+#include "lib/internal/beam_state_internal.hpp"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/modes.hpp"
 
 namespace dmt::algorithms {
 
@@ -42,42 +42,12 @@ make_fdmt_engine(const plans::FDMTPlan& plan,
     detail::throw_unavailable("FDMT", cfg.exec.backend);
 }
 
-detail::FDMTEngineAttempt
-try_make_fdmt_engine(const plans::FDMTPlan& plan,
-                     const detail::FDMTEngineConfig& cfg) {
-    if (cfg.exec.backend == Backend::kCPU) {
-        return detail::try_make_fdmt_cpu(plan, cfg);
-    }
-#ifdef DMT_ENABLE_GPU
-    if (cfg.exec.backend == detail::kGPUBackend) {
-        return detail::try_make_fdmt_gpu(plan, cfg);
-    }
-#endif
-    detail::throw_unavailable("FDMT", cfg.exec.backend);
-}
-
-struct ValidSamplesGuard {
-    detail::FDMTEngine& eng;
-    ValidSamplesGuard(detail::FDMTEngine& e, SizeType n_valid) noexcept
-        : eng(e) {
-        eng.set_valid_nsamps(n_valid);
-    }
-    ~ValidSamplesGuard() noexcept {
-        eng.set_valid_nsamps(std::numeric_limits<SizeType>::max());
-    }
-    ValidSamplesGuard(const ValidSamplesGuard&)            = delete;
-    ValidSamplesGuard& operator=(const ValidSamplesGuard&) = delete;
-    ValidSamplesGuard(ValidSamplesGuard&&)                 = delete;
-    ValidSamplesGuard& operator=(ValidSamplesGuard&&)      = delete;
-};
-
 } // namespace
 
 class FDMT::Impl {
 public:
     Impl(plans::FDMTPlan plan,
          bool use_box_smearing,
-         std::string_view mode,
          SizeType nbeams,
          SizeType fuse_levels,
          bool int_tree,
@@ -87,7 +57,7 @@ public:
         : m_plan(std::move(plan)),
           m_cfg{
               .use_box_smearing = use_box_smearing,
-              .mode             = parse_fdmt_mode(mode),
+              .mode             = parse_fdmt_mode(m_plan.get_mode()),
               .nbeams           = nbeams,
               .fuse_levels      = fuse_levels,
               .int_tree         = int_tree,
@@ -96,72 +66,30 @@ public:
               .max_memory_bytes = max_memory_bytes,
           },
           m_engine(make_fdmt_engine(m_plan, m_cfg)),
-          m_swapper(exec.backend != Backend::kCPU
-                        ? std::make_unique<detail::GpuBeamSwapper>(
-                              exec.device, m_engine->beam_state_bytes())
-                        : nullptr) {}
+          m_beams("FDMT", detail::BeamEngineKind::kFDMT, exec, nbeams) {
+        m_beams.attach(*m_engine, /*allocated=*/true);
+    }
 
     // The engine holds a reference to m_plan; declaration order matters.
     plans::FDMTPlan m_plan;
     detail::FDMTEngineConfig m_cfg;
     std::unique_ptr<detail::FDMTEngine> m_engine;
-    std::unique_ptr<detail::GpuBeamSwapper> m_swapper;
-    detail::BeamModeLatch m_beam_latch;
+    detail::BeamFacade m_beams;
 
-    [[nodiscard]] uint64_t beam_layout_id() const noexcept {
-        detail::BeamLayoutHasher h;
-        h.mix_u64(static_cast<uint64_t>(detail::BeamEngineKind::kFDMT));
-        h.mix_u64(m_engine->beam_state_layout_hash());
-        h.mix_u64(m_engine->beam_state_bytes());
-        return h.h;
-    }
-
-    void require_single_beam(std::string_view where) const {
-        if (m_cfg.nbeams != 1) {
-            throw std::invalid_argument(fmt::format(
-                "FDMT::{}: BeamState API requires nbeams == 1 (got {})", where,
-                m_cfg.nbeams));
-        }
-    }
-
+    /// Each of `states` through exec_fn(i, stream), advanced by
+    /// `advance_samples`.
     template <typename ExecFn>
     void run_beam_batch(std::span<BeamState* const> states,
-                        Stream compute_stream,
+                        Stream stream,
                         SizeType advance_samples,
                         bool mark_ended,
                         std::string_view where,
                         const ExecFn& exec_fn) {
-        require_single_beam(where);
-        const bool is_gpu = !on_cpu();
-        detail::BeamBatchGuard guard(states, beam_layout_id(),
-                                     is_gpu ? m_cfg.exec.device : -1, is_gpu,
-                                     fmt::format("FDMT::{}", where));
-        for (SizeType i = 0; i < states.size(); ++i) {
-            if (states[i]->ended()) {
-                throw std::logic_error(fmt::format(
-                    "FDMT::{}: BeamState {} already ended with execute_tail(); "
-                    "call reset_history(state) first",
-                    where, i));
-            }
-        }
-        m_beam_latch.enter_external(fmt::format("FDMT::{}", where),
-                                    m_cfg.nbeams);
-        if (states.empty()) {
-            return;
-        }
-        auto import_fn = [&](const void* src, const detail::BeamStateImpl& st,
-                             Stream s) {
-            m_engine->import_beam_state(src, st.scalars, s);
-        };
-        auto export_fn = [&](void* dst, detail::BeamStateImpl& st, Stream s) {
-            m_engine->export_beam_state(dst, st.scalars, s);
-            st.stream_position += advance_samples;
-            if (mark_ended) {
-                st.ended = true;
-            }
-        };
-        detail::run_beam_states(m_swapper.get(), states, compute_stream,
-                                import_fn, exec_fn, export_fn);
+        m_beams.run(states, stream, where, "already ended with execute_tail()",
+                    exec_fn, [&](detail::BeamStateImpl& st) {
+                        st.stream_position += advance_samples;
+                        st.ended = st.ended || mark_ended;
+                    });
     }
 
     [[nodiscard]] bool on_cpu() const noexcept {
@@ -189,7 +117,7 @@ public:
     void check_open(std::string_view what) const {
         if (m_ended) {
             throw std::logic_error(fmt::format(
-                "FDMT::{}: the stream ended with execute_tail(); call "
+                "{}: the stream ended with execute_tail(); call "
                 "reset_history() (or load_history()) to start another",
                 what));
         }
@@ -207,9 +135,28 @@ public:
         }
     }
 
-    void check_tail(SizeType n_tail) const {
-        check_open("execute_tail");
+    /// One legacy call `what` ("FDMT::execute"): checks the call mode, the
+    /// stream and the device views, then runs `call`.
+    template <typename Call, typename... Spans>
+    void
+    run_legacy(std::string_view what, const Call& call, const Spans&... views) {
+        const auto legacy = m_beams.latch.enter_legacy(what);
+        check_open(what);
+        (check_device(views, what), ...);
+        call();
+    }
+
+    /// The last block of a legacy stream: only its first n_tail samples count.
+    template <typename Call, typename... Spans>
+    void run_tail(SizeType n_tail, const Call& call, const Spans&... views) {
+        constexpr std::string_view kWhat = "FDMT::execute_tail";
+        const auto legacy                = m_beams.latch.enter_legacy(kWhat);
+        check_open(kWhat);
         check_tail_args(n_tail);
+        (check_device(views, kWhat), ...);
+        const detail::ValidSamplesGuard guard(*m_engine, n_tail);
+        call();
+        m_ended = true;
     }
 
     template <typename ExecFn>
@@ -222,7 +169,7 @@ public:
         run_beam_batch(
             std::span<BeamState* const>(&ptr, 1), stream, n_tail,
             /*mark_ended=*/true, "execute_tail", [&](SizeType /*i*/, Stream s) {
-                const ValidSamplesGuard valid_guard(*m_engine, n_tail);
+                const detail::ValidSamplesGuard guard(*m_engine, n_tail);
                 exec_fn(s);
             });
     }
@@ -284,7 +231,6 @@ FDMT::FDMT(float f_min,
                                                     dt_step,
                                                     mode),
                                     use_box_smearing,
-                                    mode,
                                     nbeams,
                                     fuse_levels,
                                     int_tree,
@@ -309,7 +255,6 @@ FDMT::FDMT(float f_min,
     : m_impl(std::make_unique<Impl>(
           plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_grid, mode),
           use_box_smearing,
-          mode,
           nbeams,
           fuse_levels,
           int_tree,
@@ -334,7 +279,6 @@ FDMT::FDMT(float f_min,
     : m_impl(std::make_unique<Impl>(
           plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dm_grid, mode),
           use_box_smearing,
-          mode,
           nbeams,
           fuse_levels,
           int_tree,
@@ -350,13 +294,14 @@ FDMT::FDMT(plans::FDMTPlan plan,
            bool int_tree,
            SizeType chunk_nsamps,
            SizeType max_memory_bytes)
-    // Read the mode (a string literal) before the plan is moved.
-    : m_impl([&] {
-          const auto mode = plan.get_mode();
-          return std::make_unique<Impl>(std::move(plan), use_box_smearing, mode,
-                                        nbeams, fuse_levels, int_tree, exec,
-                                        chunk_nsamps, max_memory_bytes);
-      }()) {}
+    : m_impl(std::make_unique<Impl>(std::move(plan),
+                                    use_box_smearing,
+                                    nbeams,
+                                    fuse_levels,
+                                    int_tree,
+                                    exec,
+                                    chunk_nsamps,
+                                    max_memory_bytes)) {}
 
 namespace {
 
@@ -380,18 +325,19 @@ FDMTMemoryEstimate make_fdmt_estimate(const plans::FDMTPlan& plan,
     return e;
 }
 
-FDMTMemoryEstimate estimate_fdmt(const plans::FDMTPlan& plan,
-                                 bool use_box_smearing,
-                                 std::string_view mode,
-                                 Exec exec,
-                                 SizeType nbeams,
-                                 SizeType fuse_levels,
-                                 bool int_tree,
-                                 SizeType chunk_nsamps,
-                                 SizeType max_memory_bytes) {
+} // namespace
+
+FDMTMemoryEstimate FDMT::estimate_memory(const plans::FDMTPlan& plan,
+                                         bool use_box_smearing,
+                                         Exec exec,
+                                         SizeType nbeams,
+                                         SizeType fuse_levels,
+                                         bool int_tree,
+                                         SizeType chunk_nsamps,
+                                         SizeType max_memory_bytes) {
     const detail::FDMTEngineConfig cfg{
         .use_box_smearing = use_box_smearing,
-        .mode             = parse_fdmt_mode(mode),
+        .mode             = parse_fdmt_mode(plan.get_mode()),
         .nbeams           = nbeams,
         .fuse_levels      = fuse_levels,
         .int_tree         = int_tree,
@@ -404,17 +350,16 @@ FDMTMemoryEstimate estimate_fdmt(const plans::FDMTPlan& plan,
     return make_fdmt_estimate(plan, *engine, exec, max_memory_bytes);
 }
 
-FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
-                                         bool use_box_smearing,
-                                         std::string_view mode,
-                                         Exec exec,
-                                         SizeType nbeams,
-                                         SizeType fuse_levels,
-                                         bool int_tree,
-                                         SizeType chunk_nsamps) {
+FDMTMemoryEstimate FDMT::estimate_minimum_memory(const plans::FDMTPlan& plan,
+                                                 bool use_box_smearing,
+                                                 Exec exec,
+                                                 SizeType nbeams,
+                                                 SizeType fuse_levels,
+                                                 bool int_tree,
+                                                 SizeType chunk_nsamps) {
     detail::FDMTEngineConfig cfg{
         .use_box_smearing = use_box_smearing,
-        .mode             = parse_fdmt_mode(mode),
+        .mode             = parse_fdmt_mode(plan.get_mode()),
         .nbeams           = nbeams,
         .fuse_levels      = fuse_levels,
         .int_tree         = int_tree,
@@ -428,7 +373,7 @@ FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
     std::unique_ptr<detail::FDMTEngine> found;
     for (int attempt = 0; attempt < 64 && !found; ++attempt) {
         cfg.max_memory_bytes = budget;
-        auto res             = try_make_fdmt_engine(plan, cfg);
+        auto res             = detail::try_make_fdmt("FDMT", plan, cfg);
         if (res.engine) {
             found = std::move(res.engine);
             break;
@@ -450,7 +395,7 @@ FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
     const SizeType usage = found->get_memory_usage().total();
     if (usage < budget && usage > failed) {
         cfg.max_memory_bytes = usage;
-        auto tighter         = try_make_fdmt_engine(plan, cfg);
+        auto tighter         = detail::try_make_fdmt("FDMT", plan, cfg);
         if (tighter.engine) {
             found  = std::move(tighter.engine);
             budget = usage;
@@ -467,7 +412,7 @@ FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
     while (lo < hi) {
         const SizeType mid   = lo + ((hi - lo) / 2);
         cfg.max_memory_bytes = mid;
-        auto res             = try_make_fdmt_engine(plan, cfg);
+        auto res             = detail::try_make_fdmt("FDMT", plan, cfg);
         if (res.engine) {
             found = std::move(res.engine);
             hi    = mid;
@@ -476,155 +421,6 @@ FDMTMemoryEstimate estimate_minimum_fdmt(const plans::FDMTPlan& plan,
         }
     }
     return make_fdmt_estimate(plan, *found, exec, hi);
-}
-
-} // namespace
-
-FDMTMemoryEstimate FDMT::estimate_memory(float f_min,
-                                         float f_max,
-                                         SizeType nchans,
-                                         SizeType nsamps,
-                                         float tsamp,
-                                         IndexType dt_max,
-                                         IndexType dt_min,
-                                         SizeType dt_step,
-                                         bool use_box_smearing,
-                                         std::string_view mode,
-                                         Exec exec,
-                                         SizeType nbeams,
-                                         SizeType fuse_levels,
-                                         bool int_tree,
-                                         SizeType chunk_nsamps,
-                                         SizeType max_memory_bytes) {
-    return estimate_fdmt(plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp,
-                                         dt_max, dt_min, dt_step, mode),
-                         use_box_smearing, mode, exec, nbeams, fuse_levels,
-                         int_tree, chunk_nsamps, max_memory_bytes);
-}
-
-FDMTMemoryEstimate FDMT::estimate_memory(float f_min,
-                                         float f_max,
-                                         SizeType nchans,
-                                         SizeType nsamps,
-                                         float tsamp,
-                                         const std::vector<IndexType>& dt_grid,
-                                         bool use_box_smearing,
-                                         std::string_view mode,
-                                         Exec exec,
-                                         SizeType nbeams,
-                                         SizeType fuse_levels,
-                                         bool int_tree,
-                                         SizeType chunk_nsamps,
-                                         SizeType max_memory_bytes) {
-    return estimate_fdmt(
-        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_grid, mode),
-        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
-        chunk_nsamps, max_memory_bytes);
-}
-
-FDMTMemoryEstimate FDMT::estimate_memory(float f_min,
-                                         float f_max,
-                                         SizeType nchans,
-                                         SizeType nsamps,
-                                         float tsamp,
-                                         const std::vector<float>& dm_grid,
-                                         bool use_box_smearing,
-                                         std::string_view mode,
-                                         Exec exec,
-                                         SizeType nbeams,
-                                         SizeType fuse_levels,
-                                         bool int_tree,
-                                         SizeType chunk_nsamps,
-                                         SizeType max_memory_bytes) {
-    return estimate_fdmt(
-        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dm_grid, mode),
-        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
-        chunk_nsamps, max_memory_bytes);
-}
-
-FDMTMemoryEstimate FDMT::estimate_memory(const plans::FDMTPlan& plan,
-                                         bool use_box_smearing,
-                                         Exec exec,
-                                         SizeType nbeams,
-                                         SizeType fuse_levels,
-                                         bool int_tree,
-                                         SizeType chunk_nsamps,
-                                         SizeType max_memory_bytes) {
-    return estimate_fdmt(plan, use_box_smearing, plan.get_mode(), exec, nbeams,
-                         fuse_levels, int_tree, chunk_nsamps, max_memory_bytes);
-}
-
-FDMTMemoryEstimate FDMT::estimate_minimum_memory(float f_min,
-                                                 float f_max,
-                                                 SizeType nchans,
-                                                 SizeType nsamps,
-                                                 float tsamp,
-                                                 IndexType dt_max,
-                                                 IndexType dt_min,
-                                                 SizeType dt_step,
-                                                 bool use_box_smearing,
-                                                 std::string_view mode,
-                                                 Exec exec,
-                                                 SizeType nbeams,
-                                                 SizeType fuse_levels,
-                                                 bool int_tree,
-                                                 SizeType chunk_nsamps) {
-    return estimate_minimum_fdmt(plans::FDMTPlan(f_min, f_max, nchans, nsamps,
-                                                 tsamp, dt_max, dt_min, dt_step,
-                                                 mode),
-                                 use_box_smearing, mode, exec, nbeams,
-                                 fuse_levels, int_tree, chunk_nsamps);
-}
-
-FDMTMemoryEstimate
-FDMT::estimate_minimum_memory(float f_min,
-                              float f_max,
-                              SizeType nchans,
-                              SizeType nsamps,
-                              float tsamp,
-                              const std::vector<IndexType>& dt_grid,
-                              bool use_box_smearing,
-                              std::string_view mode,
-                              Exec exec,
-                              SizeType nbeams,
-                              SizeType fuse_levels,
-                              bool int_tree,
-                              SizeType chunk_nsamps) {
-    return estimate_minimum_fdmt(
-        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dt_grid, mode),
-        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
-        chunk_nsamps);
-}
-
-FDMTMemoryEstimate
-FDMT::estimate_minimum_memory(float f_min,
-                              float f_max,
-                              SizeType nchans,
-                              SizeType nsamps,
-                              float tsamp,
-                              const std::vector<float>& dm_grid,
-                              bool use_box_smearing,
-                              std::string_view mode,
-                              Exec exec,
-                              SizeType nbeams,
-                              SizeType fuse_levels,
-                              bool int_tree,
-                              SizeType chunk_nsamps) {
-    return estimate_minimum_fdmt(
-        plans::FDMTPlan(f_min, f_max, nchans, nsamps, tsamp, dm_grid, mode),
-        use_box_smearing, mode, exec, nbeams, fuse_levels, int_tree,
-        chunk_nsamps);
-}
-
-FDMTMemoryEstimate FDMT::estimate_minimum_memory(const plans::FDMTPlan& plan,
-                                                 bool use_box_smearing,
-                                                 Exec exec,
-                                                 SizeType nbeams,
-                                                 SizeType fuse_levels,
-                                                 bool int_tree,
-                                                 SizeType chunk_nsamps) {
-    return estimate_minimum_fdmt(plan, use_box_smearing, plan.get_mode(), exec,
-                                 nbeams, fuse_levels, int_tree, chunk_nsamps);
 }
 
 FDMT::~FDMT()                                = default;
@@ -645,35 +441,34 @@ int FDMT::device() const noexcept {
 }
 
 void FDMT::execute(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute");
-    m_impl->check_open("execute");
-    m_impl->m_engine->execute(waterfall, dmt);
+    m_impl->run_legacy("FDMT::execute",
+                       [&] { m_impl->m_engine->execute(waterfall, dmt); });
 }
 void FDMT::execute(std::span<const uint8_t> waterfall_packed,
                    SizeType nbits,
                    std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute");
-    m_impl->check_open("execute");
-    m_impl->m_engine->execute(waterfall_packed, nbits, dmt);
+    m_impl->run_legacy("FDMT::execute", [&] {
+        m_impl->m_engine->execute(waterfall_packed, nbits, dmt);
+    });
 }
 void FDMT::execute(DeviceSpan<const float> d_waterfall,
                    DeviceSpan<float> d_dmt,
                    Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute");
-    m_impl->check_open("execute");
-    m_impl->check_device(d_waterfall, "FDMT::execute");
-    m_impl->check_device(d_dmt, "FDMT::execute");
-    m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
+    m_impl->run_legacy(
+        "FDMT::execute",
+        [&] { m_impl->m_engine->execute(d_waterfall, d_dmt, stream); },
+        d_waterfall, d_dmt);
 }
 void FDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
                    SizeType nbits,
                    DeviceSpan<float> d_dmt,
                    Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute");
-    m_impl->check_open("execute");
-    m_impl->check_device(d_waterfall_packed, "FDMT::execute");
-    m_impl->check_device(d_dmt, "FDMT::execute");
-    m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
+    m_impl->run_legacy(
+        "FDMT::execute",
+        [&] {
+            m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
+        },
+        d_waterfall_packed, d_dmt);
 }
 
 // The tail is a whole block whose samples from n_tail on are padding: the
@@ -682,46 +477,36 @@ void FDMT::execute(DeviceSpan<const uint8_t> d_waterfall_packed,
 void FDMT::execute_tail(std::span<const float> waterfall,
                         SizeType n_tail,
                         std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute_tail");
-    m_impl->check_tail(n_tail);
-    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-    m_impl->m_engine->execute(waterfall, dmt);
-    m_impl->m_ended = true;
+    m_impl->run_tail(n_tail,
+                     [&] { m_impl->m_engine->execute(waterfall, dmt); });
 }
 void FDMT::execute_tail(std::span<const uint8_t> waterfall_packed,
                         SizeType nbits,
                         SizeType n_tail,
                         std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute_tail");
-    m_impl->check_tail(n_tail);
-    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-    m_impl->m_engine->execute(waterfall_packed, nbits, dmt);
-    m_impl->m_ended = true;
+    m_impl->run_tail(n_tail, [&] {
+        m_impl->m_engine->execute(waterfall_packed, nbits, dmt);
+    });
 }
 void FDMT::execute_tail(DeviceSpan<const float> d_waterfall,
                         SizeType n_tail,
                         DeviceSpan<float> d_dmt,
                         Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute_tail");
-    m_impl->check_tail(n_tail);
-    m_impl->check_device(d_waterfall, "FDMT::execute_tail");
-    m_impl->check_device(d_dmt, "FDMT::execute_tail");
-    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-    m_impl->m_engine->execute(d_waterfall, d_dmt, stream);
-    m_impl->m_ended = true;
+    m_impl->run_tail(
+        n_tail, [&] { m_impl->m_engine->execute(d_waterfall, d_dmt, stream); },
+        d_waterfall, d_dmt);
 }
 void FDMT::execute_tail(DeviceSpan<const uint8_t> d_waterfall_packed,
                         SizeType nbits,
                         SizeType n_tail,
                         DeviceSpan<float> d_dmt,
                         Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::execute_tail");
-    m_impl->check_tail(n_tail);
-    m_impl->check_device(d_waterfall_packed, "FDMT::execute_tail");
-    m_impl->check_device(d_dmt, "FDMT::execute_tail");
-    const ValidSamplesGuard valid_guard(*m_impl->m_engine, n_tail);
-    m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
-    m_impl->m_ended = true;
+    m_impl->run_tail(
+        n_tail,
+        [&] {
+            m_impl->m_engine->execute(d_waterfall_packed, nbits, d_dmt, stream);
+        },
+        d_waterfall_packed, d_dmt);
 }
 
 SizeType FDMT::get_fuse_levels() const noexcept {
@@ -746,35 +531,34 @@ SizeType FDMT::direct_levels() const noexcept {
 std::string FDMT::summary() const { return m_impl->m_engine->summary(); }
 
 void FDMT::reset(std::span<const float> waterfall, std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::reset");
-    m_impl->check_open("reset");
-    m_impl->m_engine->reset(waterfall, dmt);
+    m_impl->run_legacy("FDMT::reset",
+                       [&] { m_impl->m_engine->reset(waterfall, dmt); });
 }
 void FDMT::reset(std::span<const uint8_t> waterfall_packed,
                  SizeType nbits,
                  std::span<float> dmt) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::reset");
-    m_impl->check_open("reset");
-    m_impl->m_engine->reset(waterfall_packed, nbits, dmt);
+    m_impl->run_legacy("FDMT::reset", [&] {
+        m_impl->m_engine->reset(waterfall_packed, nbits, dmt);
+    });
 }
 void FDMT::reset(DeviceSpan<const float> d_waterfall,
                  DeviceSpan<float> d_dmt,
                  Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::reset");
-    m_impl->check_open("reset");
-    m_impl->check_device(d_waterfall, "FDMT::reset");
-    m_impl->check_device(d_dmt, "FDMT::reset");
-    m_impl->m_engine->reset(d_waterfall, d_dmt, stream);
+    m_impl->run_legacy(
+        "FDMT::reset",
+        [&] { m_impl->m_engine->reset(d_waterfall, d_dmt, stream); },
+        d_waterfall, d_dmt);
 }
 void FDMT::reset(DeviceSpan<const uint8_t> d_waterfall_packed,
                  SizeType nbits,
                  DeviceSpan<float> d_dmt,
                  Stream stream) {
-    m_impl->m_beam_latch.enter_legacy("FDMT::reset");
-    m_impl->check_open("reset");
-    m_impl->check_device(d_waterfall_packed, "FDMT::reset");
-    m_impl->check_device(d_dmt, "FDMT::reset");
-    m_impl->m_engine->reset(d_waterfall_packed, nbits, d_dmt, stream);
+    m_impl->run_legacy(
+        "FDMT::reset",
+        [&] {
+            m_impl->m_engine->reset(d_waterfall_packed, nbits, d_dmt, stream);
+        },
+        d_waterfall_packed, d_dmt);
 }
 
 void FDMT::advance(SizeType levels, Stream stream) {
@@ -855,24 +639,24 @@ std::vector<float> FDMT::get_subband_sigma_grid(SizeType level,
 void FDMT::reset_history() noexcept {
     m_impl->m_engine->reset_history();
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.reset();
+    m_impl->m_beams.latch.reset();
 }
 SizeType FDMT::history_state_size() const noexcept {
     return m_impl->m_engine->history_state_size();
 }
 void FDMT::save_history(std::span<float> out) const {
-    m_impl->check_open("save_history");
-    m_impl->m_beam_latch.check_not_external("FDMT::save_history");
+    m_impl->check_open("FDMT::save_history");
+    m_impl->m_beams.latch.check_not_external("FDMT::save_history");
     m_impl->m_engine->save_history(out);
 }
 void FDMT::load_history(std::span<const float> in) {
     m_impl->m_engine->load_history(in);
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 void FDMT::save_history(DeviceSpan<float> out, Stream stream) const {
-    m_impl->check_open("save_history");
-    m_impl->m_beam_latch.check_not_external("FDMT::save_history");
+    m_impl->check_open("FDMT::save_history");
+    m_impl->m_beams.latch.check_not_external("FDMT::save_history");
     m_impl->check_device(out, "FDMT::save_history");
     m_impl->m_engine->save_history(out, stream);
 }
@@ -880,7 +664,7 @@ void FDMT::load_history(DeviceSpan<const float> in, Stream stream) {
     m_impl->check_device(in, "FDMT::load_history");
     m_impl->m_engine->load_history(in, stream);
     m_impl->m_ended = false;
-    m_impl->m_beam_latch.on_load_history();
+    m_impl->m_beams.latch.on_load_history();
 }
 
 SizeType FDMT::beam_state_bytes() const noexcept {
@@ -888,42 +672,20 @@ SizeType FDMT::beam_state_bytes() const noexcept {
 }
 
 BeamState FDMT::create_beam_state(std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMT");
-    return detail::create_beam_state_impl(
-        detail::BeamEngineKind::kFDMT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create(storage);
 }
 
 std::vector<BeamState>
 FDMT::create_beam_states(SizeType n, std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("create_beam_states");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMT");
-    return detail::create_beam_states_impl(
-        n, detail::BeamEngineKind::kFDMT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(),
-        m_impl->m_engine->default_beam_scalars(), {}, st, device());
+    return m_impl->m_beams.create_n(n, storage);
 }
 
 BeamState FDMT::load_beam_state(std::span<const std::byte> data,
                                 std::optional<BeamStorage> storage) const {
-    m_impl->require_single_beam("load_beam_state");
-    const auto st = detail::resolve_beam_storage(storage, backend(), "FDMT");
-    auto state    = detail::load_beam_state_impl(
-        data, detail::BeamEngineKind::kFDMT, m_impl->beam_layout_id(),
-        m_impl->m_engine->beam_state_bytes(), st, device(), "FDMT");
-    m_impl->m_engine->validate_beam_scalars(
-        detail::BeamStateAccess::get(state)->scalars);
-    return state;
+    return m_impl->m_beams.load(data, storage);
 }
 
-void FDMT::reset_history(BeamState& state) {
-    m_impl->require_single_beam("reset_history");
-    detail::reset_beam_state_impl(state, m_impl->beam_layout_id(),
-                                  m_impl->m_engine->default_beam_scalars(), {},
-                                  device(), !m_impl->on_cpu(), "FDMT");
-}
+void FDMT::reset_history(BeamState& state) { m_impl->m_beams.reset(state); }
 
 void FDMT::execute(std::span<const float> waterfall,
                    std::span<float> dmt,

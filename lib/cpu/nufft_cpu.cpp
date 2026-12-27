@@ -1,4 +1,4 @@
-#include "dmt/nufft.hpp"
+#include "lib/internal/nufft.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,14 +15,14 @@
 #include <fmt/format.h>
 
 #if defined(__AVX2__)
-#include "dmt/x86_intrinsics.hpp"
+#include "lib/internal/x86_intrinsics.hpp"
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/simd_math.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/simd_math.hpp"
 
 namespace dmt::nufft {
 
@@ -34,10 +34,8 @@ namespace {
 constexpr SizeType kPad = 16;
 constexpr int kMaxWidth = 8;
 
-// GCC drops __attribute__((vector_size(N))) on an alias template when N
-// depends on the parameter, so kernel_vec_t<KP> becomes plain float and
-// vec[i] fails ("subscripted value is neither array nor pointer"). Literal
-// sizes in explicit specializations stay real vectors on GCC and Clang.
+// Literal vector sizes: GCC drops vector_size on an alias template whose size
+// depends on the parameter.
 template <int KP> struct kernel_vec_type;
 
 template <> struct kernel_vec_type<4> {
@@ -50,10 +48,8 @@ template <> struct kernel_vec_type<8> {
 
 template <int KP> using kernel_vec_t = kernel_vec_type<KP>::type;
 
-// Copy KP lanes into a real float[KP]. GNU vectors do not subscript reliably
-// in C++ (a reference or a dependent type is not an array), and handing the
-// vector object itself to spread_point trips -Warray-bounds. memcpy into an
-// ordinary array is the portable materialization.
+// memcpy into a float[KP]: passing the vector object to spread_point trips
+// -Warray-bounds.
 template <int KP>
 inline void store_kernel_lanes(kernel_vec_t<KP> vec, float* dst) noexcept {
     static_assert(sizeof(kernel_vec_t<KP>) == KP * sizeof(float));
@@ -287,32 +283,6 @@ public:
         }
     }
 
-    // Generic points: locate, centre, then the located-point path.
-    void execute(std::span<const double> x,
-                 std::span<const ComplexType> a,
-                 std::span<ComplexType> f,
-                 utils::FFTVector<ComplexType>& scratch) const {
-        const auto np = x.size();
-        const Type1Plan::Locator loc{static_cast<double>(m_nf), 0.5 * m_w};
-        const auto halfd = static_cast<double>(m_half);
-        std::vector<std::int32_t> l0(np);
-        std::vector<float> u(np);
-        std::vector<float> ar(np);
-        std::vector<float> ai(np);
-        for (SizeType j = 0; j < np; ++j) {
-            locate(x[j], loc, l0[j], u[j]);
-            float sn = 0.0F;
-            float cs = 0.0F;
-            simd::sincos_turns(
-                static_cast<float>(simd::wrap_turns(halfd * x[j])), sn, cs);
-            const ComplexType aj = a[j] * ComplexType(cs, sn);
-            ar[j]                = aj.real();
-            ai[j]                = aj.imag();
-        }
-        execute_points(l0.data(), u.data(), ar.data(), ai.data(), np, f,
-                       scratch);
-    }
-
     // Located points: per point, the kernel on its KP cells by one Horner
     // pass over a KP-lane vector (coefficients transposed, zero past w), then
     // one vector multiply-add into the grid.
@@ -372,8 +342,8 @@ public:
                         dst, _mm512_fmadd_ps(d, a, _mm512_loadu_ps(dst)));
                 }
             };
-            // Interleave 8 strided point streams (distance Q = np / 8) using
-            // even/odd symmetric Horner (4 points per zmm, ~40% fewer FMAs).
+            // Interleave 8 strided point streams (distance q = np / 8), 4
+            // points per zmm, with an even/odd split Horner.
             const SizeType q = np / 8;
             for (SizeType j = 0; j < q; ++j) {
                 const SizeType i0 = j;
@@ -724,19 +694,6 @@ SizeType Type1Plan::fine_grid_for(SizeType modes, double tol) {
 }
 int Type1Plan::width() const noexcept { return m_impl->m_w; }
 
-void Type1Plan::execute(std::span<const double> x,
-                        std::span<const ComplexType> a,
-                        std::span<ComplexType> f,
-                        utils::FFTVector<ComplexType>& scratch) const {
-    if (x.size() != a.size() || f.size() != m_impl->m_modes) {
-        throw std::invalid_argument("NUFFT: size mismatch in execute()");
-    }
-    if (x.empty()) {
-        std::fill(f.begin(), f.end(), ComplexType{});
-        return;
-    }
-    m_impl->execute(x, a, f, scratch);
-}
 SizeType Type1Plan::half() const noexcept { return m_impl->m_half; }
 Type1Plan::Locator Type1Plan::locator() const noexcept {
     return {static_cast<double>(m_impl->m_nf), 0.5 * m_impl->m_w};
@@ -762,6 +719,5 @@ std::span<const float> Type1Plan::deconvolution() const noexcept {
 std::span<const float> Type1Plan::kernel_monomials() const noexcept {
     return m_impl->m_cheb;
 }
-int Type1Plan::kernel_degree() const noexcept { return m_impl->m_deg; }
 
 } // namespace dmt::nufft

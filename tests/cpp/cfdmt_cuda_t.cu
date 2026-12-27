@@ -4,7 +4,6 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,15 +21,15 @@
 #include "dmt/algorithms/cfdmt.hpp"
 #include "dmt/utils/simulate.hpp"
 
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_planned_vector.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/cfdmt_fused_gpu.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
 
 #include "cfdmt_behaviour.hpp"
 #include "cfdmt_estimate_cases.hpp"
-#include "cfdmt_mask_behaviour.hpp"
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 namespace dmt {
@@ -62,20 +61,10 @@ std::vector<uint8_t> make_block(const CohFDMTConfig& cfg, SizeType n) {
 }
 
 // Relative agreement: |gpu - cpu| <= rel * max|cpu| everywhere.
-void require_close(const std::vector<float>& gpu,
-                   const std::vector<float>& cpu,
+void require_close(std::span<const float> gpu,
+                   std::span<const float> cpu,
                    double rel) {
-    REQUIRE(gpu.size() == cpu.size());
-    double scale = 0.0;
-    for (const float x : cpu) {
-        scale = std::max(scale, static_cast<double>(std::abs(x)));
-    }
-    double worst = 0.0;
-    for (SizeType i = 0; i < cpu.size(); ++i) {
-        worst = std::max(worst, std::abs(static_cast<double>(gpu[i] - cpu[i])));
-    }
-    INFO("max |gpu - cpu| / max |cpu| = " << worst / scale);
-    CHECK(worst <= rel * scale);
+    test::require_close(gpu, cpu, rel, /*abs_tol=*/0.0, /*min_scale=*/0.0);
 }
 
 std::vector<float> run_cpu(const CohFDMTConfig& cfg,
@@ -112,33 +101,11 @@ CohFDMTConfig many_trials_config() {
 
 } // namespace
 
-// --- The CPU behaviour suite (cfdmt_behaviour.hpp) on the GPU ---
+// The checks shared with the CPU are registered in cfdmt_cpu_t.cpp: these
+// tests need device memory, one coherent path or both backends.
 
-TEST_CASE("CohFDMT (gpu) recovers an injected dispersed impulse",
+TEST_CASE("CohFDMT (gpu) execute_tail on device memory equals host memory",
           "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_impulse_recovery(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) fractional-delay ramp keeps sub-sample impulses",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_phase_ramp(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) execute_tail searches a zero-padded last block",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_tail(test::gpu_exec());
-    test::cfdmt::check_tail_statistics(test::gpu_exec());
-    test::cfdmt::check_tail_skewed(test::gpu_exec());
-    // Device memory gives the host result.
     auto cfg      = small_config();
     cfg.normalize = false;
     const CohFDMT gpu(cfg, test::gpu_exec());
@@ -152,24 +119,18 @@ TEST_CASE("CohFDMT (gpu) execute_tail searches a zero-padded last block",
         std::span<const uint8_t>(bytes), n_valid, want);
     thrust::device_vector<uint8_t> d_in(bytes.begin(), bytes.end());
     thrust::device_vector<float> d_out(gpu.get_dmt_size());
-    CHECK(gpu.execute_tail<uint8_t>(
-              DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d_in.data()),
-                                        d_in.size()),
-              n_valid,
-              DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                                d_out.size())) == n_out);
+    CHECK(gpu.execute_tail<uint8_t>(test::dcspan(d_in), n_valid,
+                                    test::dspan(d_out)) == n_out);
     const thrust::host_vector<float> got(d_out);
     CHECK(std::equal(got.begin(), got.end(), want.begin()));
 }
 
 TEST_CASE("CohFDMT (gpu) allocates host staging on the first host call",
           "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    const auto cfg = small_config();
-    const auto est = CohFDMT::estimate_memory(cfg, test::gpu_exec());
-    const CohFDMT gpu(cfg, test::gpu_exec());
+    const Exec exec = test::gpu_exec();
+    const auto cfg  = small_config();
+    const auto est  = CohFDMT::estimate_memory(cfg, exec);
+    const CohFDMT gpu(cfg, exec);
     const auto& plan = gpu.get_plan();
     const SizeType staging =
         plan.get_input_size(0) + (plan.get_dmt_size() * sizeof(float));
@@ -181,11 +142,7 @@ TEST_CASE("CohFDMT (gpu) allocates host staging on the first host call",
     const std::vector<uint8_t> bytes(gpu.get_input_size(), 0);
     thrust::device_vector<uint8_t> d_in(bytes.begin(), bytes.end());
     thrust::device_vector<float> d_out(gpu.get_dmt_size());
-    gpu.execute<uint8_t>(
-        DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d_in.data()),
-                                  d_in.size()),
-        DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                          d_out.size()));
+    gpu.execute<uint8_t>(test::dcspan(d_in), test::dspan(d_out));
     gpu_utils::check_gpu_call(cudaDeviceSynchronize(), "sync");
     const auto device_only = gpu.get_memory_usage();
     CHECK(device_only.host_staging == staging);
@@ -199,96 +156,31 @@ TEST_CASE("CohFDMT (gpu) allocates host staging on the first host call",
     CHECK(host.total() == est.total() + staging);
 }
 
-TEST_CASE("CohFDMT (gpu) complex float input equals int8 input",
+TEST_CASE("CohFDMT (gpu) complex float device input equals host input",
           "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_complex_float_input(test::gpu_exec());
-    // Device memory gives the host result.
     auto cfg         = small_config();
     cfg.format.nbits = 32;
     const CohFDMT gpu(cfg, test::gpu_exec());
     const auto& plan = gpu.get_plan();
     const auto v     = test::cfdmt::tail_stream(plan, plan.get_block_nsamps());
-    std::vector<std::complex<float>> cf(gpu.get_input_size() / 8);
-    const auto bytes = test::cfdmt::pack_block(plan, v, 0.01F);
-    std::memcpy(cf.data(), bytes.data(), bytes.size());
+    const auto cf = test::as_complex(test::cfdmt::pack_block(plan, v, 0.01F));
     std::vector<float> want(gpu.get_dmt_size());
     gpu.execute<std::complex<float>>(std::span<const std::complex<float>>(cf),
                                      want);
     thrust::device_vector<std::complex<float>> d_in(cf.begin(), cf.end());
     thrust::device_vector<float> d_out(gpu.get_dmt_size());
-    gpu.execute<std::complex<float>>(
-        DeviceSpan<const std::complex<float>>(
-            thrust::raw_pointer_cast(d_in.data()), d_in.size()),
-        DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                          d_out.size()));
+    gpu.execute<std::complex<float>>(test::dcspan(d_in), test::dspan(d_out));
     const thrust::host_vector<float> got(d_out);
     CHECK(std::equal(got.begin(), got.end(), want.begin()));
 }
 
-TEST_CASE("CohFDMT (gpu) impulse response does not depend on position",
+TEST_CASE("CohFDMT (gpu) execute validates device buffers",
           "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_position_independence(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) skipback blocks tile one long block",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_skipback_tiling(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) normalised noise matches the variance grid",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_noise_statistics(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) output is independent of layout, encoding and "
-          "grouping",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_layout_independence(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) reads descending and lower-sideband subbands",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_sideband_and_order(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) 4-bit input and dt_step recover the pulse",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_4bit_dt_step(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) execute validates buffers", "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_validation(test::gpu_exec());
     const CohFDMT gpu(small_config(), test::gpu_exec());
     thrust::device_vector<uint8_t> d_in(gpu.get_input_size());
     thrust::device_vector<float> d_out(gpu.get_dmt_size());
-    const DeviceSpan<const uint8_t> din(thrust::raw_pointer_cast(d_in.data()),
-                                        d_in.size());
-    const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_out.data()),
-                                 d_out.size());
+    const auto din  = test::dcspan(d_in);
+    const auto dout = test::dspan(d_out);
     CHECK_THROWS_AS(gpu.execute<uint8_t>(din.subspan(0, din.size() - 4), dout),
                     std::invalid_argument);
     CHECK_THROWS_AS(gpu.execute<uint8_t>(din, dout.subspan(0, dout.size() - 1)),
@@ -299,78 +191,11 @@ TEST_CASE("CohFDMT (gpu) execute validates buffers", "[cfdmt_gpu][gpu]") {
                     std::invalid_argument);
 }
 
-TEST_CASE("CohFDMT (gpu) trimmed filter margin matches a 1e-6 margin",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_filter_leakage(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) n_p = 1 with a 1026-point channel FFT",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_np1_odd_fft_length(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) single DM (dm_min == dm_max)", "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_single_dm(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) 2-bit input recovers the pulse", "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_2bit(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) smear_tol sets the coarse grid", "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_smear_tol(test::gpu_exec());
-}
-
 // --- CPU parity ---
-
-TEST_CASE("CohFDMT (gpu) skewed input matches unskewed input",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    for (const float dm_min : {0.0F, 10.0F}) {
-        test::cfdmt::check_skewed_equivalence(test::gpu_exec(), 1, false,
-                                              dm_min);
-    }
-    test::cfdmt::check_skewed_equivalence(test::gpu_exec(), 2, true, 10.0F);
-}
-
-TEST_CASE("CohFDMT (gpu) skewed input recovers a pulse at DM 500",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_skewed_high_dm(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) useful-fraction floor and memory budget",
-          "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    test::cfdmt::check_useful_floor_and_budget(test::gpu_exec());
-}
 
 TEST_CASE("CohFDMT (gpu) host execute matches the CPU engine",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec      = test::gpu_exec();
     const auto order     = GENERATE(std::string("FTPRI"), std::string("PRITF"),
                                     std::string("TFPRI"));
     const auto nbits     = GENERATE(SizeType{8}, SizeType{4}, SizeType{2});
@@ -382,7 +207,7 @@ TEST_CASE("CohFDMT (gpu) host execute matches the CPU engine",
     cfg.normalize        = normalize;
     cfg.dt_step          = dt_step;
     CAPTURE(order, nbits, normalize, dt_step);
-    const CohFDMT gpu(cfg, test::gpu_exec());
+    const CohFDMT gpu(cfg, exec);
     const auto in  = make_block(cfg, gpu.get_block_nsamps());
     const auto cpu = run_cpu(cfg, in);
     std::vector<float> out(gpu.get_dmt_size());
@@ -395,29 +220,14 @@ TEST_CASE("CohFDMT (gpu) host execute matches the CPU engine",
     CHECK(gpu.get_memory_usage().total() > 0);
 }
 
-TEST_CASE("CohFDMT (gpu) matches the CPU with many coarse trials",
-          "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    const auto cfg = many_trials_config();
-    const CohFDMT gpu(cfg, test::gpu_exec());
-    REQUIRE(gpu.get_plan().get_ndm_coh() >= 10);
-    const auto in = make_block(cfg, gpu.get_block_nsamps());
-    std::vector<float> out(gpu.get_dmt_size());
-    gpu.execute<uint8_t>(std::span<const uint8_t>(in), out);
-    require_close(out, run_cpu(cfg, in), 1.0E-4);
-}
-
 // --- Coherent-stage implementations ---
 
 TEST_CASE("CohFDMT (gpu) fused and cuFFT coherent stages agree",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    (void)test::gpu_exec(); // skips without a device
     const auto cfg = many_trials_config();
     const plans::CohFDMTPlan plan(cfg);
+    REQUIRE(plan.get_ndm_coh() >= 10);
     const auto in    = make_block(cfg, plan.get_block_nsamps());
     const auto cpu   = run_cpu(cfg, in);
     const auto fused = run_engine(cfg, in, CohFDMTCoherentPath::kFused);
@@ -425,6 +235,11 @@ TEST_CASE("CohFDMT (gpu) fused and cuFFT coherent stages agree",
     require_close(fused, cpu, 1.0E-4);
     require_close(cufft, cpu, 1.0E-4);
     require_close(fused, cufft, 1.0E-5);
+    // The public class, which chooses the path itself.
+    const CohFDMT gpu(cfg, test::gpu_exec());
+    std::vector<float> out(gpu.get_dmt_size());
+    gpu.execute<uint8_t>(std::span<const uint8_t>(in), out);
+    require_close(out, cpu, 1.0E-4);
     // The front end runs subbands in chunks of 24 MiB / (2 nfft nbin 8 B)
     // (lib/cuda/cfdmt_cuda.cu, kFrontEndChunkBytes): this plan must leave a
     // partial last chunk.
@@ -453,10 +268,12 @@ TEST_CASE("CohFDMT (gpu) fused and cuFFT coherent stages agree",
 
 TEST_CASE("CohFDMT (gpu) fused kernel at every channel FFT length",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    const auto log2n = GENERATE(range(4, 13));
+    (void)test::gpu_exec(); // skips without a device
+    // The last length, 8192, has its own kernel path (fused_single_pol()).
+    static_assert(cfdmt_gpu::kFusedMinLog2 <= 4 &&
+                  cfdmt_gpu::kFusedMaxLog2 >= 13);
+    const auto log2n =
+        GENERATE(range(cfdmt_gpu::kFusedMinLog2, cfdmt_gpu::kFusedMaxLog2 + 1));
     // Short margins (high frequency, tiny DM range, loose filter margin) so
     // that even 16-bin channel FFTs are valid.
     CohFDMTConfig cfg{.f_center       = 1400.0F,
@@ -487,10 +304,8 @@ TEST_CASE("CohFDMT (gpu) fused kernel at every channel FFT length",
 
 TEST_CASE("CohFDMT (gpu) falls back to cuFFT for non-power-of-two channels",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    auto cfg = small_config();
+    const Exec exec = test::gpu_exec();
+    auto cfg        = small_config();
     const plans::CohFDMTPlan base(cfg);
     cfg.nbin = base.get_n_p() * 3 * base.get_mbin() / 2;
     const plans::CohFDMTPlan plan(cfg);
@@ -498,7 +313,7 @@ TEST_CASE("CohFDMT (gpu) falls back to cuFFT for non-power-of-two channels",
     CHECK_THROWS_AS(run_engine(cfg, {}, CohFDMTCoherentPath::kFused),
                     std::invalid_argument);
     const auto in = make_block(cfg, plan.get_block_nsamps());
-    const CohFDMT gpu(cfg, test::gpu_exec()); // automatic: cuFFT path
+    const CohFDMT gpu(cfg, exec); // automatic: cuFFT path
     std::vector<float> out(gpu.get_dmt_size());
     gpu.execute<uint8_t>(std::span<const uint8_t>(in), out);
     require_close(out, run_cpu(cfg, in), 1.0E-4);
@@ -506,9 +321,7 @@ TEST_CASE("CohFDMT (gpu) falls back to cuFFT for non-power-of-two channels",
 
 TEST_CASE("CohFDMT (gpu) masked and notched blocks match the CPU engine",
           "[cfdmt_gpu][gpu][parity][mask]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec = test::gpu_exec();
     // Fused (mbin power of two) and cuFFT (1.5 x mbin) coherent paths.
     const auto cufft     = GENERATE(false, true);
     const auto normalize = GENERATE(true, false);
@@ -537,7 +350,7 @@ TEST_CASE("CohFDMT (gpu) masked and notched blocks match the CPU engine",
     std::fill_n(in.begin() + static_cast<std::ptrdiff_t>(11 * per), per,
                 uint8_t{0});
     const CohFDMT cpu(cfg, Exec::cpu(), kill);
-    const CohFDMT gpu(cfg, test::gpu_exec(), kill);
+    const CohFDMT gpu(cfg, exec, kill);
     std::vector<float> a(cpu.get_dmt_size());
     std::vector<float> b(gpu.get_dmt_size());
     cpu.execute<uint8_t>(std::span<const uint8_t>(in), a, mask);
@@ -568,12 +381,10 @@ TEST_CASE("CohFDMT (gpu) masked and notched blocks match the CPU engine",
 
 TEST_CASE("CohFDMT (gpu) device and multi-group execute match the host path",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec    = test::gpu_exec();
     auto cfg           = small_config();
     cfg.subband_groups = {6, 10};
-    const CohFDMT gpu(cfg, test::gpu_exec());
+    const CohFDMT gpu(cfg, exec);
     const auto n    = gpu.get_block_nsamps();
     auto one        = small_config();
     const auto full = make_block(one, n);
@@ -584,7 +395,7 @@ TEST_CASE("CohFDMT (gpu) device and multi-group execute match the host path",
     const std::vector<uint8_t> g1(
         full.begin() + static_cast<std::ptrdiff_t>(split), full.end());
 
-    const CohFDMT host_ref(one, test::gpu_exec());
+    const CohFDMT host_ref(one, exec);
     std::vector<float> want(host_ref.get_dmt_size());
     host_ref.execute<uint8_t>(std::span<const uint8_t>(full), want);
 
@@ -602,17 +413,11 @@ TEST_CASE("CohFDMT (gpu) device and multi-group execute match the host path",
     thrust::copy(g0.begin(), g0.end(), d0.begin() + kPad);
     thrust::copy(g1.begin(), g1.end(), d1.begin() + (2 * kPad));
     const std::array<DeviceSpan<const uint8_t>, 2> d_groups{
-        DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d0.data()),
-                                  d0.size())
-            .subspan(kPad, g0.size()),
-        DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d1.data()),
-                                  d1.size())
-            .subspan(2 * kPad, g1.size())};
+        test::dcspan(d0).subspan(kPad, g0.size()),
+        test::dcspan(d1).subspan(2 * kPad, g1.size())};
     thrust::device_vector<float> d_out(gpu.get_dmt_size() + 3);
-    gpu.execute<uint8_t>(
-        std::span<const DeviceSpan<const uint8_t>>(d_groups),
-        DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()), d_out.size())
-            .subspan(3, gpu.get_dmt_size()));
+    gpu.execute<uint8_t>(std::span<const DeviceSpan<const uint8_t>>(d_groups),
+                         test::dspan(d_out).subspan(3, gpu.get_dmt_size()));
     cudaDeviceSynchronize();
     const thrust::host_vector<float> h_out = d_out;
     CHECK(std::vector<float>(h_out.begin() + 3, h_out.end()) == want);
@@ -620,14 +425,12 @@ TEST_CASE("CohFDMT (gpu) device and multi-group execute match the host path",
 
 TEST_CASE("CohFDMT (gpu) skewed device groups match the host path",
           "[cfdmt_gpu][gpu][parity]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec = test::gpu_exec();
     // One subband per group, each read from its own offset, as from a file.
     auto cfg           = small_config();
     cfg.skewed_input   = true;
     cfg.subband_groups = std::vector<SizeType>(cfg.nsub, 1);
-    const CohFDMT gpu(cfg, test::gpu_exec());
+    const CohFDMT gpu(cfg, exec);
     const auto& plan = gpu.get_plan();
     const auto& off  = plan.get_subband_read_offsets();
     const auto total = *std::ranges::max_element(off) + plan.get_block_nsamps();
@@ -649,47 +452,37 @@ TEST_CASE("CohFDMT (gpu) skewed device groups match the host path",
     gpu.execute<uint8_t>(std::span<const std::span<const uint8_t>>(h_groups),
                          want);
     thrust::device_vector<float> d_out(gpu.get_dmt_size());
-    gpu.execute<uint8_t>(
-        std::span<const DeviceSpan<const uint8_t>>(d_groups),
-        DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                          d_out.size()));
+    gpu.execute<uint8_t>(std::span<const DeviceSpan<const uint8_t>>(d_groups),
+                         test::dspan(d_out));
     cudaDeviceSynchronize();
     const thrust::host_vector<float> h_out = d_out;
     CHECK(std::vector<float>(h_out.begin(), h_out.end()) == want);
 }
 
 TEST_CASE("CohFDMT (gpu) device execute on user streams", "[cfdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    const auto cfg = small_config();
-    const CohFDMT a(cfg, test::gpu_exec());
-    const CohFDMT b(cfg, test::gpu_exec());
+    const Exec exec = test::gpu_exec();
+    const auto cfg  = small_config();
+    const CohFDMT a(cfg, exec);
+    const CohFDMT b(cfg, exec);
     const auto in = make_block(cfg, a.get_block_nsamps());
     std::vector<float> want(a.get_dmt_size());
     a.execute<uint8_t>(std::span<const uint8_t>(in), want);
 
-    cudaStream_t s1 = nullptr;
-    cudaStream_t s2 = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking) ==
-            cudaSuccess);
-    REQUIRE(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking) ==
-            cudaSuccess);
+    const test::NonBlockingStream s1;
+    const test::NonBlockingStream s2;
     const thrust::device_vector<uint8_t> d_in(in.begin(), in.end());
-    const DeviceSpan<const uint8_t> din(thrust::raw_pointer_cast(d_in.data()),
-                                        d_in.size());
-    const auto n = a.get_dmt_size();
+    const auto din = test::dcspan(d_in);
+    const auto n   = a.get_dmt_size();
     thrust::device_vector<float> d_out(4 * n);
-    const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_out.data()),
-                                 d_out.size());
+    const auto dout = test::dspan(d_out);
     // Two engines at once on two streams, then one engine on both streams
     // back to back (its buffers are shared: the second call must wait).
-    a.execute<uint8_t>(din, dout.subspan(0, n), Stream{s1});
-    b.execute<uint8_t>(din, dout.subspan(n, n), Stream{s2});
-    a.execute<uint8_t>(din, dout.subspan(2 * n, n), Stream{s2});
-    a.execute<uint8_t>(din, dout.subspan(3 * n, n), Stream{s1});
-    REQUIRE(cudaStreamSynchronize(s1) == cudaSuccess);
-    REQUIRE(cudaStreamSynchronize(s2) == cudaSuccess);
+    a.execute<uint8_t>(din, dout.subspan(0, n), s1.stream());
+    b.execute<uint8_t>(din, dout.subspan(n, n), s2.stream());
+    a.execute<uint8_t>(din, dout.subspan(2 * n, n), s2.stream());
+    a.execute<uint8_t>(din, dout.subspan(3 * n, n), s1.stream());
+    REQUIRE(cudaStreamSynchronize(s1.s) == cudaSuccess);
+    REQUIRE(cudaStreamSynchronize(s2.s) == cudaSuccess);
     const thrust::host_vector<float> h = d_out;
     for (SizeType i = 0; i < 4; ++i) {
         CAPTURE(i);
@@ -699,22 +492,18 @@ TEST_CASE("CohFDMT (gpu) device execute on user streams", "[cfdmt_gpu][gpu]") {
     }
     // A host call right after device calls on another stream.
     std::vector<float> host_again(n);
-    a.execute<uint8_t>(din, dout.subspan(0, n), Stream{s1});
+    a.execute<uint8_t>(din, dout.subspan(0, n), s1.stream());
     a.execute<uint8_t>(std::span<const uint8_t>(in), host_again);
     CHECK(host_again == want);
-    REQUIRE(cudaStreamSynchronize(s1) == cudaSuccess);
-    cudaStreamDestroy(s1);
-    cudaStreamDestroy(s2);
+    REQUIRE(cudaStreamSynchronize(s1.s) == cudaSuccess);
 }
 
 // --- 64-bit indexing: ~40 GB of device memory, hidden; run it with
-// dmt_tests "[cfdmt_gpu_large]" ---
+// dmt_internal_tests "[cfdmt_gpu_large]" ---
 
 TEST_CASE("CohFDMT (gpu) spectrum beyond 2^31 elements",
           "[.][cfdmt_gpu_large]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec = test::gpu_exec();
     // 32 x 1 MHz, t_p 4 us, DM 0-0.2, a block of ~1.1 * 2^31 spectrum
     // elements (~19 GB of spectrum, a 4.7 GB input block).
     CohFDMTConfig cfg{.f_center = 1400.0F,
@@ -753,7 +542,7 @@ TEST_CASE("CohFDMT (gpu) spectrum beyond 2^31 elements",
         in[(s * per_sub) + (4 * s0) + 2] = 100; // pol 1 real
     }
     cfg.normalize = false;
-    const CohFDMT gpu(cfg, test::gpu_exec());
+    const CohFDMT gpu(cfg, exec);
     std::vector<float> out(gpu.get_dmt_size());
     gpu.execute<uint8_t>(std::span<const uint8_t>(in), out);
     const auto it    = std::ranges::max_element(out);
@@ -766,9 +555,6 @@ TEST_CASE("CohFDMT (gpu) spectrum beyond 2^31 elements",
 
 TEST_CASE("CohFDMT (gpu) estimate_memory equals the constructed instance",
           "[cfdmt_gpu][gpu][budget]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     cfdmt_estimate::check_all(test::gpu_exec());
     // The estimate allocates nothing: a configuration larger in all than
     // the device is sized (an estimate that allocated it would fail). It is
@@ -794,9 +580,7 @@ TEST_CASE("CohFDMT (gpu) estimate_memory equals the constructed instance",
 
 TEST_CASE("CohFDMT (gpu) deferred engines allocate what they planned",
           "[cfdmt_gpu][gpu][budget]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
+    const Exec exec = test::gpu_exec();
     // Both coherent paths: a deferred engine plans the direct engine's
     // memory, and once allocated computes the same output.
     const auto cfg = many_trials_config();
@@ -806,7 +590,7 @@ TEST_CASE("CohFDMT (gpu) deferred engines allocate what they planned",
          {CohFDMTCoherentPath::kFused, CohFDMTCoherentPath::kCuFFT}) {
         INFO("cuFFT " << (path == CohFDMTCoherentPath::kCuFFT));
         const CohFDMTEngineConfig direct_cfg{
-            .exec = test::gpu_exec(), .coherent_path = path, .kill_mask = {}};
+            .exec = exec, .coherent_path = path, .kill_mask = {}};
         auto deferred_cfg             = direct_cfg;
         deferred_cfg.defer_allocation = true;
         const auto direct =
@@ -825,57 +609,6 @@ TEST_CASE("CohFDMT (gpu) deferred engines allocate what they planned",
         deferred->execute(std::span(&group, 1), b, CohFDMTMask{}, {});
         CHECK(a == b);
     }
-}
-
-TEST_CASE("CohFDMT (gpu) noise with a quarter of the channels killed matches "
-          "the live grid",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_kill_quarter(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) equalises unequal polarisations",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_pol_equalisation(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) dead channels and an all-zero block",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_dead_channels(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) per-call mask equals the constructor mask",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_call_mask_matches_ctor(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) correlated polarisations keep unit variance",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_correlated_pols(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) notch removes a tone and keeps the noise model",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_notch(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) notch is the same under lower sideband and "
-          "descending order",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_notch_sideband_and_order(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) block statistics count the raw samples",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_block_stats_counts(test::gpu_exec());
-}
-
-TEST_CASE("CohFDMT (gpu) notch sliver auto-kill, remove_dc, stats and "
-          "estimate_plan",
-          "[cfdmt][gpu][mask]") {
-    test::cfdmt::check_notch_sliver_autokill(test::gpu_exec());
-    test::cfdmt::check_remove_dc(test::gpu_exec());
-    test::cfdmt::check_pre_execute_stats_and_validation(test::gpu_exec());
-    test::cfdmt::check_estimate_plan_and_tsamp(test::gpu_exec());
 }
 
 // GPU twin of "CohFDMT engine steps equal execute": prepare() of host or
@@ -902,9 +635,7 @@ TEST_CASE("CohFDMT (gpu) engine steps equal execute", "[cfdmt][gpu][step]") {
     engine->execute(std::span(&group, 1), dense, CohFDMTMask{}, {});
     CHECK_THROWS_AS(static_cast<void>(engine->trial(0)), std::invalid_argument);
 
-    cudaStream_t s = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) ==
-            cudaSuccess);
+    const test::NonBlockingStream s;
     const thrust::device_vector<uint8_t> d_bytes(bytes.begin(), bytes.end());
     const Device dev{.backend = exec.backend, .id = exec.device};
     const DeviceSpan<const uint8_t> d_group{
@@ -925,18 +656,18 @@ TEST_CASE("CohFDMT (gpu) engine steps equal execute", "[cfdmt][gpu][step]") {
           std::pair{step_engine.get(), true}}) {
         CAPTURE(eng == step_engine.get(), device_input);
         if (device_input) {
-            eng->prepare(std::span(&d_group, 1), CohFDMTMask{}, {}, Stream{s});
+            eng->prepare(std::span(&d_group, 1), CohFDMTMask{}, {}, s.stream());
         } else {
             eng->prepare(std::span(&group, 1), CohFDMTMask{}, {});
         }
         bool equal = true;
         for (SizeType k = p.get_ndm_coh(); k-- > 0;) {
-            const auto d_rows = eng->trial_device(k, Stream{s});
+            const auto d_rows = eng->trial_device(k, s.stream());
             REQUIRE(d_rows.size() == nfine * nf);
-            REQUIRE(cudaMemcpyAsync(rows.data(), d_rows.data(),
-                                    rows.size() * sizeof(float),
-                                    cudaMemcpyDeviceToHost, s) == cudaSuccess);
-            REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
+            REQUIRE(cudaMemcpyAsync(
+                        rows.data(), d_rows.data(), rows.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost, s.s) == cudaSuccess);
+            REQUIRE(cudaStreamSynchronize(s.s) == cudaSuccess);
             for (SizeType r = 0; r < nfine; ++r) {
                 equal =
                     equal &&
@@ -951,10 +682,9 @@ TEST_CASE("CohFDMT (gpu) engine steps equal execute", "[cfdmt][gpu][step]") {
         CHECK(equal);
     }
     CHECK_THROWS_AS(
-        static_cast<void>(engine->trial_device(p.get_ndm_coh(), Stream{s})),
+        static_cast<void>(engine->trial_device(p.get_ndm_coh(), s.stream())),
         std::out_of_range);
-    REQUIRE(cudaStreamSynchronize(s) == cudaSuccess);
-    cudaStreamDestroy(s);
+    REQUIRE(cudaStreamSynchronize(s.s) == cudaSuccess);
 }
 
 } // namespace dmt

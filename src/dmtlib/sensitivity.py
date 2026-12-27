@@ -17,12 +17,14 @@ dispersion curve is tested:
   the exact intra-channel smearing.
 
 Every pulse sits exactly on a trial of the search grid (the piecewise-uniform
-Levin grid of the configuration), and every engine is built with only that
-trial. For FDMT this is
-bit-identical to the same trial of the full grid (the plan computes exactly
-the tree nodes each trial needs); DDMT, SDMT and DDMT-FFT compute each trial
-independently anyway; FDMT-FFT's segmentation depends on the plan, which
-changes its output by ~1 per cent of the noise.
+Levin grid of the configuration), and every engine is built with that trial
+and one neighbour (two-trial plan). For FDMT this is bit-identical to the
+same trial of the full grid (the plan computes exactly the tree nodes each
+trial needs); DDMT and SDMT compute each trial independently anyway;
+DDMT-FFT evaluates direct phase rotations rather than a Type-1 NUFFT on a
+two-trial run; and FDMT-FFT's overlap-save segmentation depends on the plan,
+shifting its output by 1.1 per cent of the noise rms at low DM, falling to
+1.6e-4 at mid DM and 2.6e-7 at high DM.
 
 The engines are linear, so the noise-free response divided by the analytic
 noise of the trial gives the expected S/N exactly. Two references normalise
@@ -48,13 +50,7 @@ ceil(log2(L_c)) + 2`` (the plan's ``box_weights``): within 1/8 of
 ``1 / L_c``, the matched filter for intra-channel smearing. The FDMT without
 box smearing (:data:`VARIANTS`) is measured as well.
 
-:data:`CRYOPAF` is the 512-channel CryoPAF benchmark over 704-1216 MHz at
-512 us, DM 0-2000, with Levin tolerance 1.1. :data:`CRYOPAF_LBAND` is the
-1152-channel L-band streaming target. :data:`PARKES_UWL` covers 704-4032 MHz
-with 6656 channels at 64 us and Levin tolerance 1.6. :data:`MEERKAT_LBAND`
-is the 4096-channel MeerTRAP filterbank mode over 856-1712 MHz at 612.48 us
-(306.24 us downsampled by two).
-:data:`CONFIGS` holds these presets by name.
+:data:`CONFIGS` holds the presets by name.
 """
 
 from __future__ import annotations
@@ -69,7 +65,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from . import libdmt
-from .simulate import DM_CONSTANT
+from .grid import DM_CONSTANT
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -317,7 +313,9 @@ def box_smearing_variance(
     Parameters
     ----------
     smearing : numpy.ndarray
-        ``(ndm, nchans)`` per-channel level-0 smearing (``smearing_grid_final``).
+        ``(ndm, nchans)`` per-channel level-0 smearing (``smearing_grid_final``),
+        i.e. raw extra-sample span ``L - 1`` (not box length ``L``, because
+        this function adds ``+ 1`` internally).
     widths : sequence of int
         Boxcar widths in samples.
     weights : numpy.ndarray, optional
@@ -380,7 +378,7 @@ class SearchConfig:
     """One search configuration shared by every engine.
 
     The trial grid is the piecewise-uniform Levin grid
-    (:meth:`DDMTPlan.generate_levin_dm_grid_piecewise`) from ``dm_min`` to
+    (:func:`~dmtlib.grid.generate_levin_dm_grid`) from ``dm_min`` to
     ``dm_max``, the same grid for every engine (DDMT-FFT runs one NUFFT per
     uniform segment).
 
@@ -402,9 +400,6 @@ class SearchConfig:
         Threads per engine (default 1).
     name : str, optional
         Label stored with the results.
-    nsamps_ref : int, optional
-        Reference streaming block length (default 32768). Sensitivity
-        measurements may choose their own injection window length.
     subband_depth : int, optional
         Subband search depth of the FDMT plan (default 0: full band only);
         depth ``k`` searches ``2**k`` equal subbands and the ``2**k - 1``
@@ -421,7 +416,6 @@ class SearchConfig:
     levin_pulse_width: float = 0.0
     nthreads: int = 1
     name: str = "custom"
-    nsamps_ref: int = 32768
     subband_depth: int = 0
 
     def __post_init__(self) -> None:
@@ -432,15 +426,19 @@ class SearchConfig:
     @cached_property
     def dm_trials(self) -> np.ndarray:
         """The trial DMs of the search (float32, ascending)."""
-        dms = libdmt.DDMTPlan.generate_levin_dm_grid_piecewise(
-            self.dm_min,
-            self.dm_max,
-            self.tsamp,
-            self.levin_pulse_width or self.tsamp,
+        if not self.levin_tol > 1:  # the library reads 0 as its default
+            msg = f"need levin_tol > 1, got {self.levin_tol}"
+            raise ValueError(msg)
+        dms = libdmt.generate_levin_dm_grid(
             self.f_min,
             self.f_max,
             self.nchans,
-            self.levin_tol,
+            self.tsamp,
+            self.dm_min,
+            self.dm_max,
+            pulse_width=self.levin_pulse_width or self.tsamp,
+            tol=self.levin_tol,
+            piecewise=True,
         )
         return np.asarray(dms, dtype=np.float32)
 
@@ -459,10 +457,6 @@ class SearchConfig:
         sweep = channel_sweep(self.f_min, self.f_max, self.nchans, self.tsamp, dm)
         return float(sweep[1][0])
 
-    def as_dict(self) -> dict[str, Any]:
-        """Return the configuration as a JSON-serialisable dict."""
-        return asdict(self)
-
 
 CRYOPAF = SearchConfig(
     704.0, 1216.0, 512, 512e-6, dm_min=0.0, dm_max=2000.0, levin_tol=1.1,
@@ -474,7 +468,7 @@ Use ``dataclasses.replace(CRYOPAF, nthreads=8)`` to change the thread count."""
 
 CRYOPAF_LBAND = SearchConfig(
     1100.0, 1714.0, 1152, 455.6e-6, dm_min=0.0, dm_max=2000.0, levin_tol=1.1,
-    name="cryopaf_lband", nsamps_ref=32768, subband_depth=1,
+    name="cryopaf_lband", subband_depth=1,
 )  # fmt: skip
 """L-band real-time search target: 14.9291-second blocks, searching the full
 band, its two 576-channel halves and the staggered central half. The DM-2000
@@ -483,7 +477,7 @@ permits shorter blocks."""
 
 PARKES_UWL = SearchConfig(
     704.0, 4032.0, 6656, 64e-6, dm_min=0.0, dm_max=2000.0, levin_tol=1.6,
-    name="parkes_uwl", nsamps_ref=32768,
+    name="parkes_uwl",
 )  # fmt: skip
 """Ultra-wideband benchmark with 2.097152-second streaming blocks. Levin
 tolerance 1.6 keeps the grid under 5000 trials (4749; tolerance 1.1 would
@@ -492,7 +486,7 @@ must be warmed before steady-state timing. Full-band search is the default."""
 
 MEERKAT_LBAND = SearchConfig(
     856.0, 1712.0, 4096, 612.48e-6, dm_min=0.0, dm_max=2000.0, levin_tol=1.1,
-    name="meerkat_lband", nsamps_ref=32768,
+    name="meerkat_lband",
 )  # fmt: skip
 """MeerKAT L-band benchmark: the 4096-channel MeerTRAP / TRAPUM filterbank
 mode over 856-1712 MHz, downsampled by two to 612.48 us, DM 0-2000, Levin
@@ -656,20 +650,17 @@ class TrialRunner:
         self.row = pair.index(float(dm))
         grid = np.asarray(pair, dtype=np.float32)
         kw = {"nthreads": cfg.nthreads}
-        self.engine: Any = None
         if name in ("FDMT", "FDMT-nobox"):
             box = name == "FDMT"
             self.engine = libdmt.FDMT(
                 *band, nsamps, cfg.tsamp, dm_grid=grid, use_box_smearing=box, **kw
             )
-            self.plan = self.engine.plan
         elif name == "FDMT-FFT":
             self.engine = libdmt.FDMTFFT(*band, nsamps, cfg.tsamp, dm_grid=grid, **kw)
-            self.plan = self.engine.plan
         else:
             cls = {"DDMT": libdmt.DDMT, "SDMT": libdmt.SDMT, "DDMT-FFT": libdmt.DDMTFFT}
-            self.engine = cls[name](*band, cfg.tsamp, dm_arr=grid, **kw)
-            self.plan = self.engine.plan
+            self.engine = cls[name](*band, cfg.tsamp, dm_grid=grid, **kw)
+        self.plan = self.engine.plan
         if hasattr(self.plan, "smearing_grid_final"):
             dms = np.asarray(self.plan.dm_grid_final)
             if len(dms) != len(pair):
@@ -680,7 +671,7 @@ class TrialRunner:
             length = np.abs(self._smearing) + 1.0
             self._channel_weights = plan_box_weights(self.plan, length)
         else:
-            dms = np.asarray(self.plan.dm_arr)
+            dms = np.asarray(self.plan.dm_grid)
         self.dm = float(dms[self.row])
 
     def run(self, waterfall: np.ndarray) -> np.ndarray:
@@ -929,9 +920,10 @@ def tail_fit(
     correlated discrete sequence lies in between. The best boxcar over a
     ladder of widths is the maximum of a field in time and log-width, whose
     excursions grow as ``u * phi(u)`` (``beta = +1``, Siegmund & Worsley
-    1995). The fitted ``beta`` of the search statistic, and how well the fit
-    extrapolates to detection thresholds, are measured by the long
-    simulations of the sensitivity study (``paper/sensitivity_analysis``).
+    1995). Long synthetic tail checks (``validate_tail_threshold.py`` and the
+    v0.9.5 sensitivity campaign) show that fitting over 2.0-4.5 sigma has a
+    small positive threshold bias (+0.036 sigma white, +0.006 sigma high-DM
+    FDMT on CryoPAF-low) relative to 3.0-6.5 sigma high-tail fits.
     Weighted least squares on ``log`` counts (weights: the counts, i.e. Poisson); levels
     with fewer than ``min_count`` crossings are left out. Returns ``(c, beta)`` with
     the rate per sample; ``phi`` includes its ``1 / sqrt(2 pi)``.
@@ -1141,7 +1133,7 @@ def measure_recovery(
             progress(i + 1, len(dms), float(dm))
 
     result = RecoveryResult(
-        config=cfg.as_dict() | {"n_trials": len(cfg.dm_trials)},
+        config=asdict(cfg) | {"n_trials": len(cfg.dm_trials)},
         dms=np.asarray(dms, dtype=np.float64),
         dm=np.asarray(rows["dm"]),
         width=np.asarray(rows["width"]),

@@ -104,7 +104,8 @@ print(f"Injected DM = {dm:.2f} pc cm^-3 ({target_delay} samples across the band)
 : Runs one or more tree levels.
 
 `fdmt.current_level`
-: The current level, from $0$ to `total_levels`.
+: The current level, from $0$ (the input) to `total_levels - 1` (the finished
+  transform).
 
 `fdmt.view_subband_data(subband_idx)`
 : A zero-copy NumPy view of one sub-band's intermediate state, shape
@@ -117,7 +118,7 @@ print(f"Injected DM = {dm:.2f} pc cm^-3 ({target_delay} samples across the band)
 # Reset stepper with input waterfall
 fdmt.reset(waterfall)
 
-print(f"Level after reset: {fdmt.current_level} / {fdmt.total_levels}")
+print(f"Level after reset: {fdmt.current_level} / {fdmt.total_levels - 1}")
 print(f"Number of active subbands at Level 0: {fdmt.num_subbands}")
 
 # Step through levels and record subband statistics
@@ -144,7 +145,7 @@ print(f"\nFinal DM-time plane: {dmt_result.shape}")
 
 ```{code-cell} ipython3
 # Visualize the evolution of Subband 0 across tree levels
-fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+fig, axes = plt.subplots(3, 2, figsize=(9, 10))
 axes = axes.flatten()
 
 # Reset and capture subband 0 views at levels 0, 1, 2, 3, 4, 5

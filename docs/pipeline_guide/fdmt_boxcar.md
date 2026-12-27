@@ -97,68 +97,30 @@ only `nbeams * nchans` bytes). Without a mask there is no keep table.
 
 #### A mask per block
 
-A real-time pipeline flags RFI per gulp, so `execute()` also takes a mask
-for its block: `search.execute(block, kill_mask=mask)` in
-Python, `execute(waterfall, kill_mask)` in C++ (host or device waterfall;
-the mask is a host span, read before the call returns). The format and
-convention are the constructor's: one value per channel, nonzero active.
-The block's mask applies to every beam and sample of the block and is
-ANDed with the constructor mask; `None` (an empty span, or the overloads
-without a mask) means the constructor mask alone, not the previous block's.
-Static zaps can stay in the constructor and the dynamic flags go per call.
-The stream keeps its FDMT history, boxcar carry and open excursions across
-mask changes; samples keep the mask they were read with.
+`search.execute(block, kill_mask=mask)` (C++ `execute(waterfall, kill_mask)`)
+masks channels for one block. The mask has the constructor's format, applies to
+every beam and sample of the block, and is ANDed with the constructor's. `None`
+means the constructor mask alone, not the previous block's. The stream keeps
+its history and open excursions.
 
-While the mask stays the same, S/N is calibrated exactly as with that mask
-given to the constructor. When it changes, the endpoints whose input
-windows reach back before their block, the first `S + W - 1` of each row
-(`S` the row's FDMT support with every channel active, `W` the boxcar
-width), mix samples read under several masks. Those endpoints use the
-variance of the **history mask**: the block's channels and every channel
-live within `R = S_max + max_boxcar - 1` samples before it (for blocks of at
-least `R` samples, simply the OR of the previous and the current mask). It
-is an upper bound of their true variance: a change adds no false alarms,
-and S/N there is low by at most `sqrt(V_history / V_true)` (about
-`1 - k / 2G` when `k` of `G` similar channels flip). A wholly killed block
-still closes the excursions of the block before it.
-
-Any block length works, down to one sample, and the memory of the masks
-does not grow with the number of blocks a window spans: one timestamp per
-channel records when it was last live. Paths with a search latency (the
-skewed subband search) keep the blocks a call still searches; when the
-blocks are shorter than that needs, the oldest block kept stands for the
-older ones with a single **catch-all** table (every channel live within
-`R` samples before the oldest endpoint still searched), again an upper
-bound. Short blocks with masks that change often therefore score most
-high-DM endpoints with the history or catch-all variance, and computing
-the tables of new masks (below) costs time per call.
-
-The first per-call mask checks that its noise tables fit in
-`max_memory_bytes` and raises (`ValueError`; C++ `std::invalid_argument`)
-without changing the stream if not: on the CPU the noise model, a few table
-sets of `rows x widths x 8` bytes (16 for packed input) and the
-one-byte-per-beam-and-channel keep-flag table if the constructor had no mask; on GPUs the device copies of the tables (the host-side model
-and tables are reported in `memory_usage.host`).
-
-The tables of a new mask are computed on the host when it first appears,
-with the instance's `nthreads` (one thread on GPUs, which ignore `nthreads`);
-the cost grows with the number of searched rows. A change needs a set for the new
-mask and, unless it only kills or only revives channels, one for the OR;
-the last three masks are cached. `skip_cold_prefix` keeps the constructor mask's
-warm-up. `reset_history()` clears the mask state, and `drain()` pads with
-the last block's mask. `search_plans` (`get_search_plans()`) shows the
-constructor mask's tables only.
-
-**Packed input** (Python `search.execute(codes, kill_mask=mask)` with
-uint8 bytes; C++ `execute(waterfall, kill_mask)`, host or device input; CPU
-and GPU, every screen): channels the block's mask kills, but the
-constructor's keeps, read the code `input_mean` instead of 0, so
-`input_mean` must be an integer. Every window's expected sum is then the
-constructor plan's, exactly, and only the cutoffs and S/N scales change with
-the mask, by the same rules as on float32 input. Without box smearing the
-candidates equal those of the float32 search on `code - input_mean`.
-Per-width peaks whose samples use different tables are ranked by S/N, then
-by the raw sum as before.
+- **S/N.** While the mask stays the same, S/N is calibrated exactly as with a
+  constructor mask. After a change, windows that reach back into earlier
+  blocks mix samples read under different masks. They use the noise of every
+  channel that was live in that stretch, which is an upper bound: a change
+  never adds false alarms, and S/N there is slightly low, by about `k / 2G`
+  when `k` of `G` channels flip.
+- **Blocks of any length** work, and mask memory does not grow with the number
+  of blocks. With very short blocks and frequent changes most high-DM windows
+  use the upper bound.
+- **Cost.** A new mask computes its noise tables on the host, a set for the
+  mask and usually one for the change. The last three masks are cached. The
+  tables count towards `max_memory_bytes`; the first per-call mask raises
+  `ValueError`, without touching the stream, if they do not fit.
+- **Packed input.** Channels that the block's mask kills and the constructor's
+  keeps read as `input_mean`, which must be an integer. Channels killed by the
+  constructor's mask read as code 0.
+- **Other calls.** `drain()` uses the last block's mask. `reset_history()`
+  clears the mask state. `search_plans` shows the constructor mask's tables.
 
 ## Packed integer input
 
@@ -206,27 +168,9 @@ across-width reduction evaluates normalized S/N at threshold crossings because
 different widths have different baselines and noise scales.
 :::
 
-Accumulator bounds are checked at construction, including prefix workspace.
-The root merge is fused into scoring. The tree state is uint32 when the
-plan bounds every tree value below 2^32, else uint64. On the GPU the packed
-search computes levels 0–3 directly from integer running sums and, where the
-plan allows, sums the upper levels' rows straight from a lower level (the
-direct top of the float transform, see the performance guide), all in exact
-integers. 8-bit input is faster than float32 on the GPU at full band
-(0.87–0.96× of the float32 search time at subband depth 0 across the three
-presets, 0.93–1.05× across subband depths 1–3; boxcar suite). 4-bit input is
-faster than both float32 and 8-bit on the GPU across every preset and depth
-(0.74–0.96× of float32 at depth 0: 41.3 ms / 486× real time on
-`meerkat_lband`, 22.6 ms / 660× on `cryopaf_lband`, 36.2 ms / 463× on
-`cryopaf_low`; 0.86–0.95× at depth 3, 235–252× real time) and halves the
-input buffer relative to 8-bit, because tighter 4-bit value bounds keep more
-intermediate tree levels in `uint8`/`uint16`. On 8 CPU threads, the packed
-search fuses its first tree levels (with `uint16` low levels where bounds
-fit): 8-bit takes 0.98–1.00× the float32 time on `meerkat_lband` and
-`cryopaf_lband` at depth 0 and 4-bit matches or beats float32 across depths
-0–3 (0.92–1.00×); on `cryopaf_low`, both 8-bit and 4-bit switch to the
-compact skewed path, cutting memory from 1.44 to 0.59–0.60 GiB at 1.98–2.00×
-the float32 time (646–651 ms vs 326 ms at depth 0).
+On `cryopaf_low` the CPU takes the skewed-window path for packed input. It is
+2× slower there but needs 0.6 GiB instead of 1.4 GiB. Pass float input or
+`chunk_nsamps` to stay on the tree path.
 
 ## Running a search
 
@@ -421,7 +365,8 @@ winning peak's width.
 - **Candidate frontier.** In the contiguous modes an excursion is emitted
   only when it ends, and nothing limits how long it stays open, so a later
   call can return a candidate far older than `dt_max + max_boxcar` samples
-  (persistent RFI, a long bright event). `get_candidate_frontier()` gives
+  (persistent RFI, a long bright event). `candidate_frontier` (C++
+  `get_candidate_frontier()`) gives
   the oldest `begin_sample` any later `execute()`, `flush()` or `drain()`
   can still emit: the smallest begin of the excursions still open (any
   beam, row or width), or `get_searched_nsamps()` when none is open. It
@@ -560,36 +505,12 @@ Three constructor arguments touch memory, each with one job:
   plans. Leave it at 0 (automatic). Forcing a chunk can raise where the
   automatic choice fits.
 
-What dmt promises for `FDMTBoxcar`, on CPU and GPU (`FDMT` and the FDMT-FFT
-engines follow the same rules, except where noted):
-
-1. **dmt counts what it allocates, and only that.** `memory_usage` and the
-   estimates report the instance's own buffers, including (for
-   `FDMTBoxcar` and `FDMTFFTBoxcar`) the device copy it makes of host
-   (NumPy) input. Your input block and anything else your pipeline holds
-   are yours to plan.
-2. **It fits or raises at construction.** Nothing allocates during the
-   stream. The error states what the configuration needs. (Exception:
-   plain `FDMT` and `FDMTFFT` on a GPU still copy a host block and output
-   plane on their first host call, outside the budget; their estimates
-   report it as `host_staging`.)
-3. **A fast configuration that fits.** dmt picks the path and chunk from a
-   short list in measured speed order, by a simple rule that is close to
-   the fastest that fits (not an exhaustive search: planning stays cheap).
-   There is no timing trial at construction. A larger budget is not
-   always faster: in narrow windows a budget first fits a short chunk of
-   the faster path (see the table below).
-4. **Every budget from the minimum up builds.**
-   `estimate_minimum_memory()` reports the minimum.
-5. **The same candidates on every configuration**, to float precision: a
-   budget that moves the search to another path or chunk changes float
-   rounding only. (`FDMTFFTBoxcar` with fractional delays: shorter
-   segments also move rows by a few hundredths of sigma; see below.)
-6. **Memory follows the arguments only.** On a GPU, construction (never an
-   estimate) also checks the chosen configuration against the device's
-   free memory and raises `MemoryError` (`std::bad_alloc`) before
-   allocating anything when it does not fit; free memory never changes
-   the choice.
+The budget rules, and what is not counted, are in
+{ref}`memory budget <memory-budget>`. Every configuration returns the same
+candidates, to float precision: a budget that moves the search to another path
+or chunk changes float rounding only. (`FDMTFFTBoxcar` with fractional delays:
+shorter segments also move rows by a few hundredths of sigma; see
+[below](#fdmtfftboxcar).)
 
 To plan, estimate before you build (nothing is allocated):
 
@@ -597,7 +518,7 @@ To plan, estimate before you build (nothing is allocated):
 est = dmtlib.FDMTBoxcar.estimate_memory(
     plan, config, backend="cuda", max_memory_bytes=budget)
 est.usage.budgeted   # what dmt holds on the device
-est.chunk_nsamps, est.search_path, est.search_latency
+est.chunk_nsamps, est.selected_path, est.search_latency
 low = dmtlib.FDMTBoxcar.estimate_minimum_memory(plan, config, backend="cuda")
 low.max_memory_bytes # the smallest budget that builds
 ```
@@ -606,21 +527,15 @@ Your pipeline's total is `est.usage.budgeted` plus its own input blocks
 (and, on a GPU, `est.usage.host` of host memory). Parkes UWL depth 4 (6656
 channels at 64 µs, DM 100–1100 on the piecewise Levin grid at tolerance
 1.6, 3135 trials; `max_boxcar` 4096, 8-bit input, 65536-sample blocks;
-estimates for an RTX 6000 Ada, scanned in 0.2 GiB steps):
+estimates for an RTX 6000 Ada) builds from 3.35 GiB up. The default 10 GiB takes
+the direct path, with no search latency. Below 8.8 GiB the search moves to the
+skewed path, which adds a latency of 138 786 samples (8.9 s).
 
-| `max_memory_bytes` | path, chunk | budgeted | `search_latency` |
-| :--- | :--- | :--- | :--- |
-| minimum (3.35 GiB) | skewed, 256 | 3.35 GiB | 138786 samples (8.9 s) |
-| 6–6.8 GiB | skewed, 2048 | 5.00 GiB | 138786 |
-| 7–8.6 GiB | skewed, 4096 | 6.89 GiB | 138786 |
-| 8.8–9.2 GiB | direct, 512 | 8.72 GiB | 0 |
-| 9.4–10.2 GiB (default 10) | direct, 1024 | 9.24 GiB | 0 |
-| 10.4–12.2 GiB | direct, 2048 | 10.29 GiB | 0 |
-
-`max_boxcar` and `subband_max_snr_loss` are the other levers: with
-`max_boxcar` 1536 the minimum is 2.03 GiB, and with
-`subband_max_snr_loss` 0.2 as well 1.41 GiB. Both change what is searched.
-Float input needs more (minimum 5.54 GiB here).
+- Each searched row keeps `max_boxcar` carried samples, so `max_boxcar` and
+  `subband_max_snr_loss` are the other levers: with `max_boxcar` 1536 the
+  minimum is 2.03 GiB, and with `subband_max_snr_loss` 0.2 as well 1.41 GiB.
+  Both change what is searched.
+- Float input needs more (minimum 5.54 GiB here).
 
 A **search latency** above 0 means the skewed path: subband rows return
 their candidates up to that many samples later, and the end of a stream
@@ -628,67 +543,9 @@ needs `drain()` (not `flush()`) to search them. GPU subband searches take
 the skewed path when the budget gives it, and CPU subband searches on packed
 input take it first when its chunk is no shorter than the tree's automatic
 chunk (it is faster there, as on `parkes_uwl` at 64 and 256 µs), so plan for
-`drain()` whenever `est.search_latency > 0`.
-
-### Memory budget and wide bands
-
-`FDMTBoxcar(..., max_memory_bytes=...)` (default 10 GiB, `FDMT` takes the
-same argument) bounds what the instance allocates where it runs
-(`memory_usage.budgeted`, not the caller's input or output): everything on
-the CPU, device memory on a GPU. On a GPU the host plan copies, host result
-storage and the per-call mask noise model live in host memory; they are
-reported in `memory_usage.host` (included in `total`) but not budgeted. The
-boxcar's own buffers are fixed by the plan and config: each searched row
-keeps `max_boxcar` carried samples (float32, or uint32 for packed input
-when every tree value fits 32 bits) and its pending peaks. The FDMT takes
-a fast path that fits in the rest (rule 3 above):
-
-- **The tree path** when its streaming history fits: every preset except
-  `parkes_uwl`. Exception: on the CPU, packed input takes the skewed-window
-  path first where it applies when a skewed chunk (2048 or 4096, shorter
-  than the block) is no shorter than the 4-byte-state tree's automatic chunk
-  (see
-  [memory budget](skewed_window_fdmt.md#memory-budget-and-chunk-length)).
-- **The skewed-window path** otherwise (a wide band at fine time
-  resolution with a long DM sweep, such as 6656 channels at 64 µs to
-  DM 2000, whose tree history does not fit). It keeps only the raw input of each channel's
-  own dispersion reach and recomputes the upper levels over short per-row
-  windows ([](skewed_window_fdmt.md)), at the longest automatic chunk
-  (4096 down to 256 samples) that fits; a longer chunk is faster.
-- **GPU subband searches** (`subband_depth > 0`) take the first that fits
-  of a short list: the plan's 96 MiB cache-target chunk on the direct path,
-  the direct path at chunks 4096 down to `max_boxcar / 8`, the skewed path
-  at 4096 down to 256, then shorter direct chunks
-  ([details](skewed_window_fdmt.md#memory-budget-and-chunk-length)).
-- Construction raises `ValueError` (`std::invalid_argument`) when nothing
-  fits.
-
-On a GPU, host-memory input is copied to the device one chunk at a time,
-into a `beams x nchans x chunk` buffer reserved at construction and
-counted in `max_memory_bytes` (Parkes UWL, 8-bit, chunk 4096: 26 MiB;
-float32: 104 MiB). Host calls allocate nothing, and the buffer is held
-whether or not host input is used.
-
-On the skewed path a subband search reads every searched row (tree,
-staggered, and delays the full-band grid does not use) from the full
-band's windows, each at a fixed **per-row lag**: at the call whose
-full-band samples are `[T, T + n)` a subband row is searched over
-`[T - lag, T - lag + n)`. The lag is about the dispersion delay from the
-subband down to the bottom of the band (zero for the lowest subbands, up to
-the full sweep for the top ones), i.e. a subband candidate is reported at
-about the time the full-band search would report the same burst.
-Candidates and S/N are the tree path's, bit for bit; only the call that
-returns a candidate moves. `flush()` adds no samples, so at the end of a
-stream call `drain()`: it searches the last `lag` samples of each subband
-row, and the candidates then match the tree path's over the whole stream.
-
-The root merge is fused into scoring. Selected intermediate subbands are
-searched in their existing FDMT buffers before the next merge. FDMT state,
-sample histories, pending peaks, candidate buffers and bounded scoring
-workspace remain allocated; fusion does not mean zero scratch memory.
-`memory_usage` reports these categories and includes GPU host candidate
-storage and the host-input staging buffer. It excludes caller input and
-Python's owned output copies.
+`drain()` whenever `est.search_latency > 0`. How the path, the chunk and the
+latency of each row are chosen is described in
+[skewed windows](skewed_window_fdmt.md#memory-budget-and-chunk-length).
 
 :::{dropdown} How the scorer works on CPU and GPU
 :icon: info
@@ -729,22 +586,6 @@ direct float64 window sums, impulse-response energy, Gaussian noise, streaming
 boundaries, overflow and allocation checks. GPU tests are tagged
 `[gpu][boxcar]`.
 
-:::{dropdown} Building and running the GPU tests
-:icon: info
-
-```bash
-cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DDMT_GPU=CUDA -DDMT_BUILD_TESTING=ON -DDMT_BUILD_PYTHON=OFF
-cmake --build build-cuda -j
-ctest --test-dir build-cuda --output-on-failure
-for bin in dmt_tests dmt_internal_tests; do
-  compute-sanitizer --tool memcheck "build-cuda/tests/cpp/$bin" '[gpu][boxcar]'
-  compute-sanitizer --tool racecheck "build-cuda/tests/cpp/$bin" '[gpu][boxcar]'
-  compute-sanitizer --tool synccheck "build-cuda/tests/cpp/$bin" '[gpu][boxcar]'
-done
-```
-:::
-
 Build benchmarks with `DMT_BUILD_BENCHMARKS=ON`. The FDMTBoxcar benchmarks
 are the `boxcar` suite of `dmt_bench_suite`, at the reference point of each
 preset (`bench/README.md`) with widths up to 100 ms
@@ -755,31 +596,34 @@ python bench/scripts/run_suite.py --suite boxcar \
     --config meerkat_lband          # or cryopaf_lband, cryopaf_low, parkes_uwl
 ```
 
-On noise, with 32768-sample blocks, float32 input, warmed histories (NVIDIA
-RTX 6000 Ada, device-resident; AMD EPYC 9654, 8 threads one per CCD; GPU:
-median of 3 after warm-up; CPU: one measurement; the CPU `FDMT` column is the main suite's reference
-point):
+On noise, with warmed histories, on the [benchmark machine](../benchmarks.md):
 
-| preset, backend (DM 0–3000) | `FDMT` (writes the plane) | `FDMTBoxcar`, wtsp 1.5 (`sb:0`) | `FDMTBoxcar`, wtsp 1.0 (`sb:0`) | `FDMTBoxcar`, wtsp 1.5 (`sb:3`) |
-| :--- | ---: | ---: | ---: | ---: |
-| `meerkat_lband` (9158 trials), GPU | 48.8 ms | 55.6 ms (13 widths) | 57.2 ms (163 widths) | 99.4 ms |
-| `cryopaf_lband` (4192 trials), GPU | 25.3 ms | 28.4 ms (14 widths) | 29.4 ms (219 widths) | 69.0 ms |
-| `cryopaf_low` (2803 trials), GPU | 36.8 ms | 38.0 ms (13 widths) | 38.9 ms (195 widths) | 69.8 ms |
-| `meerkat_lband`, CPU | 296 ms | 309 ms | 321 ms | 571 ms |
-| `cryopaf_lband`, CPU | 139 ms | 151 ms | 179 ms | 282 ms |
-| `cryopaf_low`, CPU | 318 ms | 326 ms | 373 ms | 540 ms |
+```{image} ../../bench/results/plots/light/boxcar_cost.png
+:class: only-light
+:alt: Time per block of FDMT, of FDMTBoxcar over the full band and of FDMTBoxcar at subband depth 3, for float32 and 4-bit input on four presets, CPU and GPU
+```
+```{image} ../../bench/results/plots/dark/boxcar_cost.png
+:class: only-dark
+:alt: Time per block of FDMT, of FDMTBoxcar over the full band and of FDMTBoxcar at subband depth 3, for float32 and 4-bit input on four presets, CPU and GPU
+```
 
-On the GPU the root merge the search saves costs about as much as scoring a
-dozen widths, so the full-band search adds 3–14%; searching down to subband
-depth 3 (64–107 MHz subbands) takes 1.9–2.7× the transform time on the GPU
-(202–240× real time) and 1.7–2.0× on the CPU (31–53× real time on float32).
-On the CPU the scorer is a separate pass over each chunk's searched rows;
-full-band `wtsp = 1.5` adds 3–9%, and scoring every integer width up to
-100 ms (`wtsp = 1.0`) costs 2–4% more on the GPU and 4–19% more on the CPU.
+The `FDMT` bars are the reference point of the main suite, which writes the
+DM-time plane.
+
+- **Full band.** The search saves the root merge, which on the GPU costs about as
+  much as scoring a dozen widths. It adds 3–19% to the float32 transform on the
+  GPU and 1–8% on the CPU, where the scorer is a separate pass over each chunk.
+- **Subband depth 3** (64–163 MHz subbands) takes 1.6–2.9× the transform time on
+  the GPU and 1.7–2.1× on the CPU.
+- **Every integer width** up to 100 ms (`wtsp = 1.0`) costs 3–5% more on the GPU
+  and up to 18% more on the CPU.
+- **4-bit input** is as fast or faster, except on `cryopaf_low` on the CPU, which takes the
+  [skewed-window path](#packed-integer-input).
+
 Stage-1 tile screening (`screen_mode="auto"`, default) cuts deep subband
 scoring sharply — on 4-bit wide-band depth-4 search (`gpu_boxcar_screen` and
 `cpu_boxcar_screen` studies in `bench/results/studies/`), it delivers a 2.5×
-GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.2× CPU at
+GPU and 21× CPU speedup at threshold 6 (and still 2.0× GPU / 6.1× CPU at
 threshold 4 with over $10^6$ detections per block), while
 `use_trapezoid=True` adds 3% at full band and 18% at depth 4 on the GPU.
 `working_bytes` in the results is the allocation plus the input block, not
@@ -793,7 +637,7 @@ see [Benchmarks](../benchmarks.md#parkes-uwl-search).
 ```python
 from dmtlib import FDMTPlan, FDMTFFTBoxcar, BoxcarConfig
 
-plan = FDMTPlan(704.0, 1216.0, 512, 32768, 512e-6, dm_arr=dm_trials)
+plan = FDMTPlan(704.0, 1216.0, 512, 32768, 512e-6, dm_grid=dm_trials)
 search = FDMTFFTBoxcar(plan, BoxcarConfig(max_boxcar=195, wtsp=1.5),
                        backend="cuda")
 for block in blocks:

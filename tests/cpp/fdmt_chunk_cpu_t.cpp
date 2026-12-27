@@ -1,8 +1,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <random>
-#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -11,7 +9,7 @@
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/fdmt_chunk.hpp"
+#include "lib/internal/fdmt_chunk.hpp"
 
 #include "test_helpers.hpp"
 #include "test_random.hpp"
@@ -26,45 +24,28 @@ namespace dmt {
 
 using algorithms::FDMT;
 using algorithms::kFDMTAutoFuse;
+using test::kFMax;
+using test::kFMin;
+using test::kTsamp;
+using test::run_fdmt;
 
 namespace {
-
-constexpr float kFMin  = 1000.0F;
-constexpr float kFMax  = 1500.0F;
-constexpr float kTsamp = 0.001F;
 
 std::vector<float> random_block(SizeType n, unsigned seed) {
     return dmt::test_random::uniform_real<float>(n, seed, -1.0F, 1.0F);
 }
 
-struct Engine {
-    FDMT fdmt;
-
-    std::vector<float> run(const std::vector<float>& wf) {
-        std::vector<float> dmt(
-            fdmt.get_nbeams() * fdmt.get_plan().get_dmt_size(), -9.0F);
-        fdmt.execute(wf, dmt);
-        return dmt;
-    }
-    std::vector<float> run(const std::vector<uint8_t>& wf, SizeType nbits) {
-        std::vector<float> dmt(
-            fdmt.get_nbeams() * fdmt.get_plan().get_dmt_size(), -9.0F);
-        fdmt.execute(std::span<const uint8_t>(wf), nbits, dmt);
-        return dmt;
-    }
-};
-
-Engine make(SizeType nchans,
-            SizeType nsamps,
-            IndexType dt_max,
-            IndexType dt_min,
-            SizeType nbeams,
-            SizeType fuse,
-            bool int_tree,
-            SizeType chunk,
-            bool smear = true) {
-    return {FDMT(kFMin, kFMax, nchans, nsamps, kTsamp, dt_max, dt_min, 1, smear,
-                 "valid", Exec::cpu(), nbeams, fuse, int_tree, chunk)};
+FDMT make(SizeType nchans,
+          SizeType nsamps,
+          IndexType dt_max,
+          IndexType dt_min,
+          SizeType nbeams,
+          SizeType fuse,
+          bool int_tree,
+          SizeType chunk,
+          bool smear = true) {
+    return FDMT(kFMin, kFMax, nchans, nsamps, kTsamp, dt_max, dt_min, 1, smear,
+                "valid", Exec::cpu(), nbeams, fuse, int_tree, chunk);
 }
 
 } // namespace
@@ -95,23 +76,22 @@ TEST_CASE("FDMT chunked execution is bit-exact with whole blocks",
                         auto chunked =
                             make(c.nchans, c.nsamps, c.dt_max, c.dt_min, 2,
                                  fuse, true, chunk, smear);
-                        REQUIRE(whole.fdmt.get_chunk_nsamps() == c.nsamps);
-                        REQUIRE(chunked.fdmt.get_chunk_nsamps() ==
+                        REQUIRE(whole.get_chunk_nsamps() == c.nsamps);
+                        REQUIRE(chunked.get_chunk_nsamps() ==
                                 std::min<SizeType>(chunk, c.nsamps));
                         for (unsigned blk = 0; blk < 3; ++blk) {
                             const auto wf =
                                 random_block(2 * c.nchans * c.nsamps, 11 + blk);
                             REQUIRE_THAT(
-                                chunked.run(wf),
-                                Catch::Matchers::Equals(whole.run(wf)));
+                                run_fdmt(chunked, wf),
+                                Catch::Matchers::Equals(run_fdmt(whole, wf)));
                         }
                         // Same stream state, in the saved (FIFO) layout.
-                        std::vector<float> h_whole(
-                            whole.fdmt.history_state_size());
+                        std::vector<float> h_whole(whole.history_state_size());
                         std::vector<float> h_chunked(
-                            chunked.fdmt.history_state_size());
-                        whole.fdmt.save_history(h_whole);
-                        chunked.fdmt.save_history(h_chunked);
+                            chunked.history_state_size());
+                        whole.save_history(h_whole);
+                        chunked.save_history(h_chunked);
                         REQUIRE_THAT(h_chunked,
                                      Catch::Matchers::Equals(h_whole));
                     }
@@ -136,8 +116,9 @@ TEST_CASE("FDMT chunked execution with packed input and int tree",
                     const auto wf =
                         test::random_packed(nchans, nsamps, nbits, 40 + blk)
                             .packed;
-                    REQUIRE_THAT(chunked.run(wf, nbits),
-                                 Catch::Matchers::Equals(whole.run(wf, nbits)));
+                    REQUIRE_THAT(
+                        run_fdmt(chunked, wf, nbits),
+                        Catch::Matchers::Equals(run_fdmt(whole, wf, nbits)));
                 }
             }
         }
@@ -153,29 +134,27 @@ TEST_CASE("FDMT chunk streams interoperate through saved history",
     auto whole            = make(nchans, nsamps, 333, -40, 1, 0, true, nsamps);
     auto a                = make(nchans, nsamps, 333, -40, 1, 0, true, 64);
     auto b                = make(nchans, nsamps, 333, -40, 1, 2, true, 320);
-    std::vector<float> hist(whole.fdmt.history_state_size(), 0.0F);
-    whole.fdmt.save_history(hist); // a cold stream's history
+    std::vector<float> hist(whole.history_state_size(), 0.0F);
+    whole.save_history(hist); // a cold stream's history
     std::vector<float> h_ref(hist.size());
     for (unsigned blk = 0; blk < 6; ++blk) {
         const auto wf = random_block(nchans * nsamps, 70 + blk);
         auto& engine  = (blk % 2 == 0) ? a : b;
-        engine.fdmt.load_history(hist);
-        const auto got = engine.run(wf);
-        engine.fdmt.save_history(hist);
-        REQUIRE_THAT(got, Catch::Matchers::Equals(whole.run(wf)));
-        whole.fdmt.save_history(h_ref);
+        engine.load_history(hist);
+        const auto got = run_fdmt(engine, wf);
+        engine.save_history(hist);
+        REQUIRE_THAT(got, Catch::Matchers::Equals(run_fdmt(whole, wf)));
+        whole.save_history(h_ref);
         REQUIRE_THAT(hist, Catch::Matchers::Equals(h_ref));
     }
 }
 
 TEST_CASE("FDMT chunk length rules", "[fdmt_cpu][cpu][chunk]") {
     // Explicit chunks round up to a multiple of 64 and cap at nsamps.
-    CHECK(make(32, 1000, 50, 0, 1, 0, true, 100).fdmt.get_chunk_nsamps() ==
-          128);
-    CHECK(make(32, 1000, 50, 0, 1, 0, true, 5000).fdmt.get_chunk_nsamps() ==
-          1000);
+    CHECK(make(32, 1000, 50, 0, 1, 0, true, 100).get_chunk_nsamps() == 128);
+    CHECK(make(32, 1000, 50, 0, 1, 0, true, 5000).get_chunk_nsamps() == 1000);
     // Automatic: small plans run whole blocks.
-    CHECK(make(32, 1000, 50, 0, 1, 0, true, 0).fdmt.get_chunk_nsamps() == 1000);
+    CHECK(make(32, 1000, 50, 0, 1, 0, true, 0).get_chunk_nsamps() == 1000);
     // A plan whose whole-block state is far over the budget is chunked to
     // a power of two >= 2048, with the state of one chunk within budget.
     FDMT big(704.0F, 1216.0F, 512, 1 << 16, 64e-6F, 20000, 0, 1, true, "valid",
@@ -192,11 +171,11 @@ TEST_CASE("FDMT chunk length rules", "[fdmt_cpu][cpu][chunk]") {
     // The stepper runs whole blocks only.
     auto chunked  = make(32, 1000, 50, 0, 1, 0, true, 128);
     const auto wf = random_block(SizeType{32} * 1000, 3);
-    std::vector<float> dmt(chunked.fdmt.get_plan().get_dmt_size());
-    REQUIRE_THROWS_AS(chunked.fdmt.reset(wf, dmt), std::logic_error);
+    std::vector<float> dmt(chunked.get_plan().get_dmt_size());
+    REQUIRE_THROWS_AS(chunked.reset(wf, dmt), std::logic_error);
     // The output buffer needs only dmt_size.
-    std::vector<float> small(chunked.fdmt.get_plan().get_dmt_size() - 1);
-    REQUIRE_THROWS_AS(chunked.fdmt.execute(wf, small), std::invalid_argument);
+    std::vector<float> small(chunked.get_plan().get_dmt_size() - 1);
+    REQUIRE_THROWS_AS(chunked.execute(wf, small), std::invalid_argument);
 }
 
 TEST_CASE("FDMT chunk sizing does not wrap", "[fdmt_cpu][cpu][chunk]") {

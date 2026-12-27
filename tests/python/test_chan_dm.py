@@ -3,10 +3,7 @@
 import numpy as np
 import pytest
 
-try:
-    from ._helpers import sorted_candidates
-except ImportError:
-    from _helpers import sorted_candidates
+from ._helpers import assert_candidates_match, sorted_candidates
 
 from dmtlib import (
     FDMT,
@@ -20,16 +17,6 @@ from dmtlib import (
 
 K_DM = 1.0 / 2.41e-4
 AMP = 48.0 / np.sqrt(128 * 4)  # burst amplitude: matched S/N 48
-
-
-def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    # `backend`: the CPU and every usable GPU backend of this build.
-    if "backend" in metafunc.fixturenames:
-        try:
-            from .conftest import gpu_backends  # noqa: PLC0415
-        except ImportError:
-            from conftest import gpu_backends  # noqa: PLC0415
-        metafunc.parametrize("backend", ["cpu", *gpu_backends()])
 
 
 Case = tuple[float, float, int, float, np.ndarray, float]
@@ -406,11 +393,7 @@ def test_boxcar_gpu_matches_cpu(gpu_backend: str, subband_depth: int) -> None:
     got = [gpu.execute(b).candidates for b in blocks] + [gpu.flush().candidates]
     a, b = sorted_candidates(want), sorted_candidates(got)
     assert len(a) > 0
-    for name in a.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(b[name], a[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(b[name], a[name])
+    assert_candidates_match(b, a, 2e-5)
 
 
 def test_boxcar_finds_burst_at_chan_dm(backend: str) -> None:
@@ -495,11 +478,7 @@ def test_kill_masks_gpu_match_cpu(gpu_backend: str) -> None:
         res.append(sorted_candidates([*parts, search.flush().candidates]))
     a, b = res
     assert len(a) > 0
-    for name in a.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(b[name], a[name], rtol=2e-5)
-        else:
-            np.testing.assert_array_equal(b[name], a[name])
+    assert_candidates_match(b, a, 2e-5)
 
 
 @pytest.mark.parametrize("fuse", [0, 1, 3])
@@ -605,11 +584,7 @@ def test_boxcar_packed_matches_float(subband_depth: int, backend: str) -> None:
         + [floating.drain().candidates]
     )
     assert len(a) > 0
-    for name in a.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(a[name], b[name], rtol=2e-3)
-        else:
-            np.testing.assert_array_equal(a[name], b[name])
+    assert_candidates_match(a, b, 2e-3)
 
 
 @pytest.mark.parametrize("engine", ["fdmt", "fft"])

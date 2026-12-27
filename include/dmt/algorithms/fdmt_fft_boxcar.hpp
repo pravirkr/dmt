@@ -49,22 +49,17 @@ namespace dmt::algorithms {
  * short last block. Host calls block; device
  * calls are asynchronous on the given stream. Not safe for concurrent calls.
  *
- * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB;
- * 0 = unlimited) bounds get_memory_usage().budgeted() as on FDMTBoxcar (device
- * memory on a GPU, everything on the CPU). Over a positive budget, the
- * overlap-save segments are shortened (each try halves the transform length;
- * get_chunk_nsamps() reports the segment) until the instance fits. Construction
- * throws MemoryBudgetError (derived from std::invalid_argument), naming the
- * budget and the memory at the shortest segment, when nothing fits.
- * On a GPU the device copy of a host-memory block is reserved at
- * construction inside that budget (held whether or not host input is used),
- * so host calls allocate nothing. Shorter
- * segments change the rows as the block size does: by float rounding with
- * integer delays; with fractional delays every segment still keeps the
- * support behind and the 64-sample guard ahead of each output, and only the
- * interpolation kernel's tail beyond the guard changes with the transform
- * length (a few hundredths of sigma on noise rows, so near-threshold runs
- * can split or join; see the Fourier variants page of the pipeline guide).
+ * Memory: max_memory_bytes (default kFDMTDefaultMaxMemory, 10 GiB; 0 =
+ * unlimited) bounds get_memory_usage().budgeted() as on FDMTBoxcar. Over a
+ * positive budget the overlap-save segments are shortened (get_chunk_nsamps()
+ * reports the segment) until the instance fits; construction throws
+ * MemoryBudgetError (derived from std::invalid_argument) when nothing does. On
+ * a GPU the device copy of a host-memory block is reserved at construction
+ * inside that budget (held whether or not host input is used), so host calls
+ * allocate nothing. Shorter segments change the rows as the block size does: by
+ * float rounding with integer delays; with fractional delays only by the
+ * interpolation kernel's tail beyond the 64-sample guard (a few hundredths of
+ * sigma on noise rows, so near-threshold runs can split or join).
  */
 class FDMTFFTBoxcar {
 public:
@@ -134,15 +129,9 @@ public:
      */
     [[nodiscard]] CandidateResultView drain();
     /**
-     * End of stream with a short last block: searches the first @p n_tail
-     * samples of each channel of @p tail, then drains as drain(). @p tail
-     * is a whole block, laid out as for execute() (float or packed by
-     * config.input_nbits; host or device memory); its samples from
-     * @p n_tail on are padding and read as zero signal (as drain()'s
-     * padding: the fractional delays look ahead), never searched.
-     * get_searched_nsamps() then ends at the tail's n_tail-th sample, and
-     * no candidate reaches past it. Device input is read on @p stream; the
-     * call returns host results, as drain().
+     * As FDMTBoxcar::drain(tail, n_tail); samples past n_tail read as zero
+     * signal, since the fractional delays look ahead. Device input is read on
+     * @p stream and the call still returns host results.
      * @throws std::invalid_argument unless 1 <= n_tail <= nsamps.
      */
     [[nodiscard]] CandidateResultView drain(std::span<const float> tail,
@@ -153,22 +142,9 @@ public:
     drain(DeviceSpan<const float> tail, SizeType n_tail, Stream stream = {});
     [[nodiscard]] CandidateResultView
     drain(DeviceSpan<const uint8_t> tail, SizeType n_tail, Stream stream = {});
-    /// FDMT output samples [0, n) whose trailing endpoints every row has
-    /// searched (after drain(), the whole stream; for a chan_dm plan this is
-    /// the raw FDMT count without subtracting
-    /// FDMTPlan::get_level0_causal_delay()).
+    /// As FDMTBoxcar::get_searched_nsamps().
     [[nodiscard]] uint64_t get_searched_nsamps() const noexcept;
-    /**
-     * Every candidate emitted by a later execute(), flush() or drain() has
-     * begin_sample (hence peak_sample and end_sample) >= this value: the
-     * smallest begin_sample of the excursions still open (any beam, row,
-     * width), or get_searched_nsamps() when none is open — for a chan_dm plan
-     * minus FDMTPlan::get_level0_causal_delay() clamped at 0, matching
-     * candidate times. Non-decreasing between reset_history() calls, 0 after
-     * reset_history(). A pipeline can release candidate groups that end before
-     * it, however long an excursion stays open. A host call; after device
-     * calls, synchronize their stream first (as for reading a device result).
-     */
+    /// As FDMTBoxcar::get_candidate_frontier().
     [[nodiscard]] uint64_t get_candidate_frontier() const noexcept;
     [[nodiscard]] CandidateResultView copy_result(Stream stream = {});
     /// Discard all histories and pending peaks; restart stream sample 0.

@@ -1,4 +1,4 @@
-#include "dmt/boxcar_noise.hpp"
+#include "lib/internal/boxcar_noise.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,9 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/dm_utils.hpp"
-#include "dmt/fdmt_box_weights.hpp"
-#include "dmt/fdmt_variance.hpp"
+#include "lib/internal/dm_utils.hpp"
+#include "lib/internal/fdmt_box_weights.hpp"
+#include "lib/internal/fdmt_tree.hpp"
+#include "lib/internal/fdmt_variance.hpp"
 
 namespace dmt::algorithms::detail {
 
@@ -158,12 +159,8 @@ void BoxcarNoiseModel::fill(std::span<const uint8_t> mask, bool layout) {
             }
             for (std::ptrdiff_t i = 0; i < n; ++i) {
                 const auto& c = coords[i];
-                const auto dt = pc.grids[0][c.i_sub].dt_grid[c.i_dt];
-                const auto s =
-                    pc.level0_boxes.empty()
-                        ? static_cast<uint32_t>(std::abs(dt))
-                        : static_cast<uint32_t>(
-                              pc.level0_boxes[static_cast<SizeType>(i)].s);
+                const auto s  = static_cast<uint32_t>(
+                    level0_box_span(pc, pc.grids[0][c.i_sub], c.i_dt));
                 const auto len = m_smear ? s + 1U : 1U;
                 const bool on  = mask.empty() || mask[c.i_sub] != 0;
                 out[i]         = {len, on ? 1U : 0U};

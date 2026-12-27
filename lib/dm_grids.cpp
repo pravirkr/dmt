@@ -11,14 +11,11 @@
 
 #include <fmt/format.h>
 
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 namespace dmt::plans {
 
 namespace {
-
-// The dispersion constant of dmtlib (Manchester & Taylor), in double.
-constexpr double kDMConstant = kDispConst;
 
 // Boxcar widths (samples) the S/N model searches over.
 constexpr std::array<double, 19> kWidths{
@@ -111,19 +108,15 @@ public:
             const double f_hi  = f_lo + df;
             const double f_mid = 0.5 * (f_lo + f_hi);
             r_all.push_back(
-                kDMConstant *
+                kDispConst *
                 ((1.0 / (f_mid * f_mid)) - (1.0 / (c.f_max * c.f_max))) /
                 c.tsamp);
-            s_all.push_back(kDMConstant *
+            s_all.push_back(kDispConst *
                             ((1.0 / (f_lo * f_lo)) - (1.0 / (f_hi * f_hi))) /
                             c.tsamp);
         }
         // Contiguous groups of active channels, the first n % m one larger.
         const SizeType n = r_all.size();
-        if (n < 2) {
-            throw std::invalid_argument(fmt::format(
-                "DM grid: need at least 2 active channels (got {})", n));
-        }
         const SizeType m = std::min(n, kMaxGroups);
         SizeType start   = 0;
         for (SizeType g = 0; g < m; ++g) {
@@ -349,6 +342,11 @@ private:
 
 constexpr SizeType kMaxGridTrials = 10'000'000;
 
+[[noreturn]] void throw_too_many_trials() {
+    throw std::invalid_argument(fmt::format(
+        "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
+}
+
 /// Trials from a to b (a < b) by midpoint steps of h(|DM - chan_dm|).
 std::vector<double> step_grid(
     const HalfStep& h, double a, double b, double chan_dm, bool clamp_end) {
@@ -363,8 +361,7 @@ std::vector<double> step_grid(
                 "DM grid: step underflowed floating-point precision");
         }
         if (dms.size() >= kMaxGridTrials) {
-            throw std::invalid_argument(fmt::format(
-                "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
+            throw_too_many_trials();
         }
         if (nxt >= b) {
             dms.push_back(clamp_end ? b : nxt);
@@ -380,9 +377,6 @@ std::vector<double> step_grid(
 /// each at the smallest step inside it and at least min_run trials long.
 std::vector<double> piecewise_wrap(const std::vector<double>& dms,
                                    SizeType min_run) {
-    if (min_run == 0) {
-        throw std::invalid_argument("DM grid: min_run must be >= 1");
-    }
     const SizeType n = dms.size();
     if (n < 2) {
         return dms;
@@ -416,8 +410,7 @@ std::vector<double> piecewise_wrap(const std::vector<double>& dms,
         const double raw_count = std::ceil((b - a) / step);
         if (!utils::is_finite_bits(raw_count) ||
             raw_count > static_cast<double>(kMaxGridTrials)) {
-            throw std::invalid_argument(fmt::format(
-                "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
+            throw_too_many_trials();
         }
         SizeType count =
             std::max<SizeType>(static_cast<SizeType>(raw_count), 1);
@@ -430,16 +423,13 @@ std::vector<double> piecewise_wrap(const std::vector<double>& dms,
         }
         while (a + (step * static_cast<double>(count)) < b) {
             if (count >= kMaxGridTrials) {
-                throw std::invalid_argument(
-                    fmt::format("DM grid: trial count exceeds maximum ({})",
-                                kMaxGridTrials));
+                throw_too_many_trials();
             }
             ++count;
         }
         if (out.size() + 1 >= kMaxGridTrials ||
             count > kMaxGridTrials - out.size() - 1) {
-            throw std::invalid_argument(fmt::format(
-                "DM grid: trial count exceeds maximum ({})", kMaxGridTrials));
+            throw_too_many_trials();
         }
         for (SizeType q = 0; q < count; ++q) {
             const double v = a + (step * static_cast<double>(q));

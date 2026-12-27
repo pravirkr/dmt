@@ -84,17 +84,11 @@ inline std::optional<Device> gpu_device_of(py::handle obj) {
         return Device{.backend = Backend::kCUDA,
                       .id      = id < 0 ? kNotDeviceMemory : id};
     }
-    int type = 0;
-    int id   = 0;
-    try {
-        const auto dev = py::tuple(obj.attr("__dlpack_device__")());
-        type           = dev[0].cast<int>();
-        id             = dev[1].cast<int>();
-    } catch (const py::error_already_set&) {
-        return std::nullopt;
-    } catch (const py::cast_error&) {
+    const auto dev = dlpack_device_of(obj);
+    if (!dev) {
         return std::nullopt;
     }
+    const auto [type, id] = *dev;
     switch (type) {
     case kDLCUDA:
     case kDLCUDAManaged:
@@ -113,6 +107,24 @@ inline std::string device_name(const Device& dev) {
                            to_string(dev.backend));
     }
     return fmt::format("{}:{}", to_string(dev.backend), dev.id);
+}
+
+/// Whether strides (in units of which one element takes `unit`) are those of a
+/// C-ordered array. Empty arrays are, and axes of length 1 ignore theirs.
+inline bool c_contiguous(std::span<const int64_t> shape,
+                         std::span<const int64_t> strides,
+                         int64_t unit) noexcept {
+    if (std::ranges::find(shape, 0) != shape.end()) {
+        return true;
+    }
+    int64_t expected = unit;
+    for (std::size_t k = shape.size(); k-- > 0;) {
+        if (shape[k] != 1 && strides[k] != expected) {
+            return false;
+        }
+        expected *= shape[k];
+    }
+    return true;
 }
 
 /// A `__cuda_array_interface__` (v3) description as a DLTensor over the
@@ -158,9 +170,8 @@ struct CudaArrayInterface {
             }
             cai->contiguous =
                 strides.size() == cai->shape.size() &&
-                is_c_contiguous(cai->shape, strides,
-                                static_cast<int64_t>(cai->tensor.dtype.bits) /
-                                    8);
+                c_contiguous(cai->shape, strides,
+                             static_cast<int64_t>(cai->tensor.dtype.bits) / 8);
         }
         if (desc.contains("stream") && !desc["stream"].is_none()) {
             const auto stream = desc["stream"].cast<std::uintptr_t>();
@@ -235,26 +246,6 @@ private:
         }
         return {
             .code = code, .bits = static_cast<uint8_t>(bytes * 8), .lanes = 1};
-    }
-
-    /// C order with these byte strides (0-length and size-1 axes ignore their
-    /// stride).
-    static bool is_c_contiguous(const std::vector<int64_t>& shape,
-                                const std::vector<int64_t>& strides,
-                                int64_t itemsize) {
-        if (std::ranges::any_of(shape, [](int64_t dim) { return dim == 0; })) {
-            return true;
-        }
-        int64_t expected = itemsize;
-        for (auto i = static_cast<std::ptrdiff_t>(shape.size()) - 1; i >= 0;
-             --i) {
-            const auto k = static_cast<std::size_t>(i);
-            if (shape[k] != 1 && strides[k] != expected) {
-                return false;
-            }
-            expected *= shape[k];
-        }
-        return true;
     }
 };
 
@@ -347,15 +338,7 @@ public:
         }
     }
 
-private:
-    struct Entry {
-        Device device{};
-        void* event                         = nullptr;
-        DLManagedTensorVersioned* versioned = nullptr;
-        DLManagedTensor* unversioned        = nullptr;
-        PyObject* cai_owner                 = nullptr;
-    };
-
+    /// Runs the capsules' deleters and drops the reference to `cai_owner`.
     // NOLINTNEXTLINE(bugprone-exception-escape): the interpreter is running
     static void release_capsules(DLManagedTensorVersioned* versioned,
                                  DLManagedTensor* unversioned,
@@ -371,6 +354,15 @@ private:
             Py_DECREF(cai_owner);
         }
     }
+
+private:
+    struct Entry {
+        Device device{};
+        void* event                         = nullptr;
+        DLManagedTensorVersioned* versioned = nullptr;
+        DLManagedTensor* unversioned        = nullptr;
+        PyObject* cai_owner                 = nullptr;
+    };
 
     std::mutex m_mutex;
     std::atomic<bool> m_has_pending{false};
@@ -497,23 +489,10 @@ public:
         if (m_cai) {
             return m_cai->contiguous;
         }
-        const auto& t = tensor();
-        if (t.strides == nullptr) {
-            return true;
-        }
-        if (t.ndim > 0 &&
-            std::any_of(t.shape, t.shape + t.ndim,
-                        [](int64_t dim) noexcept { return dim == 0; })) {
-            return true;
-        }
-        int64_t expected = 1;
-        for (int32_t i = t.ndim - 1; i >= 0; --i) {
-            if (t.shape[i] != 1 && t.strides[i] != expected) {
-                return false;
-            }
-            expected *= t.shape[i];
-        }
-        return true;
+        const auto& t   = tensor();
+        const auto ndim = static_cast<std::size_t>(t.ndim);
+        return t.strides == nullptr ||
+               c_contiguous({t.shape, ndim}, {t.strides, ndim}, 1);
     }
 
     /// Marks this DLPack capsule for stream-ordered deferred release on
@@ -547,16 +526,8 @@ private:
                                             m_versioned, m_unversioned,
                                             cai_owner);
         } else {
-            if (m_versioned != nullptr && m_versioned->deleter != nullptr) {
-                m_versioned->deleter(m_versioned);
-            }
-            if (m_unversioned != nullptr && m_unversioned->deleter != nullptr) {
-                m_unversioned->deleter(m_unversioned);
-            }
-            if (cai_owner != nullptr && Py_IsInitialized() != 0) {
-                const py::gil_scoped_acquire gil;
-                Py_DECREF(cai_owner);
-            }
+            DeferredDLPackQueue::release_capsules(m_versioned, m_unversioned,
+                                                  cai_owner);
         }
         m_versioned   = nullptr;
         m_unversioned = nullptr;
@@ -571,6 +542,12 @@ private:
     Stream m_defer_stream;
     bool m_defer = false;
 };
+
+/// The extents of a device array.
+inline std::span<const int64_t> shape_of(const DeviceTensor& t) {
+    const auto& dl = t.tensor();
+    return {dl.shape, static_cast<SizeType>(dl.ndim)};
+}
 
 /// A Python object owning `tensor`, for memory an engine keeps using after
 /// the call returns (the stepper's reset()).
@@ -605,19 +582,6 @@ template <typename T> constexpr DLDataType dl_dtype() noexcept {
     } else {
         static_assert(std::is_same_v<T, uint8_t>);
         return {.code = kDLUInt, .bits = 8, .lanes = 1};
-    }
-}
-
-template <typename T> constexpr const char* dtype_name() noexcept {
-    if constexpr (std::is_same_v<T, float>) {
-        return "float32";
-    } else if constexpr (std::is_same_v<T, std::complex<float>>) {
-        return "complex64";
-    } else if constexpr (std::is_same_v<T, int32_t>) {
-        return "int32";
-    } else {
-        static_assert(std::is_same_v<T, uint8_t>);
-        return "uint8";
     }
 }
 
@@ -779,9 +743,9 @@ struct DeviceCall {
                std::string_view arg,
                bool writable = false) const {
         if (!same_dtype(t.tensor().dtype, dl_dtype<T>())) {
-            throw py::type_error(
-                fmt::format("{}: {} must be a {} array, got {}", what, arg,
-                            dtype_name<T>(), dl_dtype_name(t.tensor().dtype)));
+            throw py::type_error(fmt::format(
+                "{}: {} must be a {} array, got {}", what, arg,
+                dl_dtype_name(dl_dtype<T>()), dl_dtype_name(t.tensor().dtype)));
         }
         if (!t.is_c_contiguous()) {
             throw py::value_error(
@@ -865,7 +829,8 @@ DeviceOutput device_output(const DeviceCall& call,
     }
     const bool fresh = out.is_none();
     py::object array =
-        fresh ? device_helper("empty")(like, shape_tuple, dtype_name<T>(),
+        fresh ? device_helper("empty")(like, shape_tuple,
+                                       dl_dtype_name(dl_dtype<T>()),
                                        call.stream, call.device.id)
               : out;
     auto tensor = call.consume<T>(array, "out", /*writable=*/true);
@@ -929,42 +894,6 @@ void load_history_device(Engine& eng,
     eng.load_history(call.span<const T>(t), call.native_stream());
 }
 
-/// Checks a float32 DDMT-family waterfall (nchans, nsamps) or (nbeams,
-/// nchans, nsamps) against the engine; returns nsamps.
-template <typename Engine>
-SizeType ddmt_waterfall_nsamps(const Engine& eng,
-                               const DeviceCall& call,
-                               const DeviceTensor& waterfall) {
-    const auto& dl = waterfall.tensor();
-    const std::span<const int64_t> shape(dl.shape,
-                                         static_cast<SizeType>(dl.ndim));
-    check_input_shape(call.what, "waterfall", shape, eng.get_nbeams(),
-                      eng.get_plan().get_nchans(), 0, "nchans, nsamps");
-    return static_cast<SizeType>(shape.back());
-}
-
-/// Checks a packed DDMT-family input against the engine: channel-major
-/// (nchans, row_bytes) or time-major (nsamps, sample_bytes) at the plan's
-/// nbits, with a leading beam axis for nbeams > 1.
-template <typename Engine, typename Extent>
-void check_ddmt_packed_shape(const Engine& eng,
-                             std::string_view what,
-                             std::string_view name,
-                             std::span<const Extent> shape,
-                             SizeType nsamps,
-                             bool time_major) {
-    const auto& plan  = eng.get_plan();
-    const auto nbits  = plan.get_nbits();
-    const auto nchans = plan.get_nchans();
-    if (time_major) {
-        check_input_shape(what, name, shape, eng.get_nbeams(), nsamps,
-                          packed_bytes(nchans, nbits), "nsamps, sample_bytes");
-    } else {
-        check_input_shape(what, name, shape, eng.get_nbeams(), nchans,
-                          packed_bytes(nsamps, nbits), "nchans, row_bytes");
-    }
-}
-
 /// Host-memory save_history(), returning a 1D C-contiguous NumPy array.
 template <typename T, typename Engine>
 py::array_t<T, py::array::c_style> save_history_host(const Engine& eng) {
@@ -982,51 +911,11 @@ py::array_t<T, py::array::c_style> save_history_host(const Engine& eng) {
 template <typename T, typename Engine>
 void load_history_host(Engine& eng,
                        std::string_view what,
-                       const char* dtype_name,
                        const py::array& hist_obj) {
-    const auto hist = require_contiguous_array<T>(hist_obj, what, dtype_name);
+    const auto hist = require_contiguous_array<T>(hist_obj, what);
     const std::span<const T> in(hist.data(), hist.size());
     const py::gil_scoped_release release;
     eng.load_history(in);
-}
-
-/// Host output shape of the DDMT family: (nbeams, ndm, nout) when beam_axis,
-/// else (ndm, nout).
-inline std::vector<py::ssize_t>
-ddmt_out_shape(bool beam_axis, SizeType nbeams, SizeType ndm, SizeType nout) {
-    if (beam_axis) {
-        return {static_cast<py::ssize_t>(nbeams), static_cast<py::ssize_t>(ndm),
-                static_cast<py::ssize_t>(nout)};
-    }
-    return {static_cast<py::ssize_t>(ndm), static_cast<py::ssize_t>(nout)};
-}
-
-/// Device-memory execute() of the DDMT family (DDMT, SDMT, DDMTFFT): `In`
-/// input, `Out` output of shape (n_dm, nsamps_out), or
-/// (lead_extent, n_dm, nsamps_out) when `lead_extent > 0`; `like` is the input
-/// array. `run(in, out, stream)` calls the engine with the GIL released.
-template <typename In, typename Out, typename Engine, typename Run>
-py::object ddmt_execute_device(Engine& eng,
-                               const DeviceCall& call,
-                               py::handle like,
-                               const DeviceTensor& input,
-                               SizeType nsamps_out,
-                               SizeType lead_extent,
-                               const py::object& out,
-                               Run&& run) {
-    std::vector<SizeType> shape{eng.get_plan().get_container().dm_arr.size(),
-                                nsamps_out};
-    if (lead_extent > 0) {
-        shape.insert(shape.begin(), lead_extent);
-    }
-    auto result = device_output<Out>(call, like, out, shape);
-    check_disjoint_device(input, result.tensor, call.what);
-    {
-        const py::gil_scoped_release release;
-        run(call.span<const In>(input), call.span<Out>(result.tensor),
-            call.native_stream());
-    }
-    return std::move(result.array);
 }
 
 } // namespace dmt

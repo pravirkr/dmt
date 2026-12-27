@@ -1,4 +1,4 @@
-#include "dmt/dm_utils.hpp"
+#include "lib/internal/dm_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,7 @@
 #include "dmt/common/types.hpp"
 
 #include "delay_table_helper.hpp"
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -23,78 +24,27 @@ TEST_CASE("cff", "[fdmt_utils][cpu][internal]") {
 }
 
 TEST_CASE("find_nearest_sorted_idx", "[fdmt_utils][cpu][internal]") {
-    SECTION("Test case 1: Empty array") {
-        std::vector<size_t> arr_sorted;
-        REQUIRE_THROWS_AS(utils::find_nearest_sorted_idx(arr_sorted, 10),
-                          std::invalid_argument);
-    }
+    CHECK_THROWS_AS(utils::find_nearest_sorted_idx(std::vector<SizeType>{}, 10),
+                    std::invalid_argument);
 
-    SECTION("Test case 2: Array with one element - exact match") {
-        std::vector<size_t> arr_sorted{10};
-        size_t val      = 10;
-        size_t expected = 0;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION("Test case 3: Array with one element - closest match") {
-        std::vector<size_t> arr_sorted{10};
-        size_t val      = 15;
-        size_t expected = 0;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION("Test case 4: Array with multiple elements - exact match") {
-        std::vector<size_t> arr_sorted{10, 20, 30, 40, 50};
-        size_t val      = 30;
-        size_t expected = 2;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION(
-        "Test case 5: Array with multiple elements - closest match (lower)") {
-        std::vector<size_t> arr_sorted{10, 20, 30, 40, 50};
-        size_t val      = 24;
-        size_t expected = 1;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION(
-        "Test case 6: Array with multiple elements - closest match (upper)") {
-        std::vector<size_t> arr_sorted{10, 20, 30, 40, 50};
-        size_t val      = 26;
-        size_t expected = 2;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION("Test case 7: Array with multiple elements - value smaller than "
-            "all elements") {
-        std::vector<size_t> arr_sorted{10, 20, 30, 40, 50};
-        size_t val      = 5;
-        size_t expected = 0;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION("Test case 8: Array with multiple elements - value larger than all "
-            "elements") {
-        std::vector<size_t> arr_sorted{10, 20, 30, 40, 50};
-        size_t val      = 60;
-        size_t expected = 4;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
-    }
-
-    SECTION("Test case 9: Array with multiple elements - duplicate values") {
-        std::vector<size_t> arr_sorted{10, 20, 20, 30, 40, 50};
-        size_t val      = 20;
-        size_t expected = 1;
-        size_t result   = utils::find_nearest_sorted_idx(arr_sorted, val);
-        REQUIRE(result == expected);
+    struct Case {
+        std::vector<SizeType> arr;
+        SizeType val;
+        SizeType expected;
+    };
+    const std::vector<SizeType> five = {10, 20, 30, 40, 50};
+    for (const auto& [arr, val, expected] : {
+             Case{{10}, 10, 0},
+             Case{{10}, 15, 0},
+             Case{five, 30, 2},
+             Case{five, 24, 1},                     // nearest below
+             Case{five, 26, 2},                     // nearest above
+             Case{five, 5, 0},                      // below all
+             Case{five, 60, 4},                     // above all
+             Case{{10, 20, 20, 30, 40, 50}, 20, 1}, // first duplicate
+         }) {
+        CAPTURE(arr, val);
+        CHECK(utils::find_nearest_sorted_idx(arr, val) == expected);
     }
 }
 
@@ -138,8 +88,10 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
         CHECK_THROWS_AS(
             test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, -1.0),
             std::invalid_argument);
-        const auto nan_d = std::bit_cast<double>(0x7FF8000000000000ULL);
-        const auto inf_d = std::bit_cast<double>(0x7FF0000000000000ULL);
+        double nan_d = 0.0;
+        double inf_d = 0.0;
+        test::set_double_bits(nan_d, 0x7FF8000000000000ULL);
+        test::set_double_bits(inf_d, 0x7FF0000000000000ULL);
         CHECK_THROWS_AS(
             test::generate_delay_table(dm_arr, nchans, f_min, df, tsamp, nan_d),
             std::invalid_argument);
@@ -161,8 +113,10 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
     }
 
     SECTION("generate_levin_dm_grid rejects non-finite parameters") {
-        const auto nan_f = std::bit_cast<float>(0x7FC00000U);
-        const auto inf_f = std::bit_cast<float>(0x7F800000U);
+        float nan_f = 0.0F;
+        float inf_f = 0.0F;
+        test::set_float_bits(nan_f, 0x7FC00000U);
+        test::set_float_bits(inf_f, 0x7F800000U);
         CHECK_THROWS_AS(utils::generate_levin_dm_grid(0.0F, 100.0F, tsamp,
                                                       inf_f, f_min, f_max,
                                                       nchans, 1.25F),
@@ -179,8 +133,8 @@ TEST_CASE("get_dmconv and delay tables", "[fdmt_utils][cpu][internal]") {
 
     SECTION("generate_levin_dm_grid terminates and stays strictly ascending "
             "on sub-ULP steps") {
-        // With tiny tol and high DM, double next_dm - prev < 0.5 ULP_f32
-        // previously looped forever in float32.
+        // Tiny tol and high DM: steps below half a float32 ULP must still
+        // advance the grid.
         const auto grid =
             utils::generate_levin_dm_grid(1000.0F, 1000.005F, 64e-6F, 0.0F,
                                           1200.0F, 1500.0F, 65536, 1.0000001F);

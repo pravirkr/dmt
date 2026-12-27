@@ -20,6 +20,7 @@
 #include "dmt/utils/simulate.hpp"
 
 #include "cfdmt_behaviour.hpp"
+#include "cfdmt_boxcar_candidates.hpp"
 
 namespace dmt::test::cfdmt_boxcar {
 
@@ -133,14 +134,7 @@ inline void check_stream(const Exec& exec) {
     const auto bytes = block_bytes(search, v, total, 0);
     const auto again = search.execute<uint8_t>(std::span<const uint8_t>(bytes));
     REQUIRE(again.candidates.size() == first_block.size());
-    auto a         = std::vector<RawCandidate>(again.candidates.begin(),
-                                               again.candidates.end());
-    const auto key = [](const RawCandidate& c) {
-        return std::tuple(c.dm_idx, c.peak_sample, c.filter_idx, c.snr);
-    };
-    std::ranges::sort(a, {}, key);
-    std::ranges::sort(first_block, {}, key);
-    CHECK(std::ranges::equal(a, first_block, {}, key, key));
+    CHECK(same_candidates(again.candidates, first_block));
 }
 
 // Complex float samples give the int8 candidates.
@@ -163,22 +157,18 @@ inline void check_complex_input(const Exec& exec) {
     }
     const auto a =
         bytes_search.execute<uint8_t>(std::span<const uint8_t>(bytes));
-    const std::vector<RawCandidate> ca(a.candidates.begin(),
-                                       a.candidates.end());
     const auto b = float_search.execute<std::complex<float>>(
         std::span<const std::complex<float>>(f));
-    REQUIRE(ca.size() == b.candidates.size());
-    REQUIRE_FALSE(ca.empty());
-    std::vector<RawCandidate> cb(b.candidates.begin(), b.candidates.end());
+    REQUIRE(a.candidates.size() == b.candidates.size());
+    REQUIRE_FALSE(a.candidates.empty());
+    const auto sa  = sorted(a.candidates);
+    const auto sb  = sorted(b.candidates);
     const auto key = [](const RawCandidate& c) {
         return std::tuple(c.dm_idx, c.peak_sample, c.filter_idx);
     };
-    auto sa = ca;
-    std::ranges::sort(sa, {}, key);
-    std::ranges::sort(cb, {}, key);
     for (SizeType i = 0; i < sa.size(); ++i) {
-        CHECK(key(sa[i]) == key(cb[i]));
-        CHECK(std::abs(sa[i].snr - cb[i].snr) <= 1.0E-4F * sa[i].snr);
+        CHECK(key(sa[i]) == key(sb[i]));
+        CHECK(std::abs(sa[i].snr - sb[i].snr) <= 1.0E-4F * sa[i].snr);
     }
     CHECK_THROWS_AS(bytes_search.execute<std::complex<float>>(
                         std::span<const std::complex<float>>(f)),
@@ -201,25 +191,17 @@ inline void check_masks(const Exec& exec) {
         per_call.get_block_nsamps() + per_call.get_stride_nsamps();
     const SizeType j = core + lead + (core / 3);
     const auto v     = stream_of(plan, cfg.cfdmt, total, {j}, {2});
-    const auto key   = [](const RawCandidate& c) {
-        return std::tuple(c.dm_idx, c.peak_sample, c.filter_idx, c.snr);
-    };
     std::vector<RawCandidate> all;
     for (SizeType b = 0; b < 2; ++b) {
         CAPTURE(b);
         const auto bytes = block_bytes(per_call, v, total, b);
         const std::span<const uint8_t> in(bytes);
         const auto rc = ctor.execute<uint8_t>(in);
-        std::vector<RawCandidate> want(rc.candidates.begin(),
-                                       rc.candidates.end());
         const auto rp =
             per_call.execute<uint8_t>(in, CohFDMTMask{.channel = kill});
-        std::vector<RawCandidate> got(rp.candidates.begin(),
-                                      rp.candidates.end());
         CHECK(per_call.get_block_stats().live == kill);
-        std::ranges::sort(want, {}, key);
-        std::ranges::sort(got, {}, key);
-        CHECK(std::ranges::equal(want, got, {}, key, key));
+        CHECK(same_candidates(rc.candidates, rp.candidates));
+        const auto got = sorted(rp.candidates);
         all.insert(all.end(), got.begin(), got.end());
     }
     REQUIRE_FALSE(all.empty());
@@ -455,25 +437,6 @@ skewed_block_bytes(const CohFDMTBoxcar& s,
         out.insert(out.end(), one.begin(), one.end());
     }
     return out;
-}
-
-// Candidates sorted by (dm_idx, peak_sample, filter_idx): parallel output
-// order is unspecified.
-inline std::vector<RawCandidate> sorted(std::span<const RawCandidate> in) {
-    std::vector<RawCandidate> c(in.begin(), in.end());
-    std::ranges::sort(c, {}, [](const RawCandidate& x) {
-        return std::tuple(x.dm_idx, x.peak_sample, x.filter_idx);
-    });
-    return c;
-}
-
-inline bool same_candidates(std::span<const RawCandidate> a,
-                            std::span<const RawCandidate> b) {
-    return std::ranges::equal(
-        sorted(a), sorted(b), [](const auto& x, const auto& y) {
-            return x.dm_idx == y.dm_idx && x.peak_sample == y.peak_sample &&
-                   x.filter_idx == y.filter_idx && x.snr == y.snr;
-        });
 }
 
 // execute_tail() with skewed input: a whole tail (block + the largest read

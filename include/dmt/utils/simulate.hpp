@@ -100,8 +100,9 @@ simulate_baseband(float f_center,
 
 /**
  * @brief Quantises (pol, nsub, nsamps) complex voltages into a baseband
- * block of @p format, for subbands [@p sub_begin, @p sub_begin + @p
- * sub_count) and samples [@p t_begin, @p t_begin + @p t_count).
+ * block of @p format, for subbands [@p sub_begin, @p sub_begin + @p sub_count)
+ * and samples [@p t_begin, @p t_begin + @p t_count); a count of 0 means to the
+ * end.
  *
  * Each component v becomes round(v * scale) clipped to the format's range
  * (2-bit: the nearest of format.levels_2bit to v * scale; nbits 32: the

@@ -5,21 +5,21 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 #include <omp.h>
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/baseband_dechirp_common.hpp"
-#include "dmt/baseband_decode.hpp"
-#include "dmt/baseband_layout.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/simd_math.hpp"
+#include "lib/internal/baseband_dechirp_common.hpp"
+#include "lib/internal/baseband_decode.hpp"
+#include "lib/internal/baseband_layout.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/planned_vector.hpp"
+#include "lib/internal/simd_math.hpp"
 
 namespace dmt::algorithms {
 
@@ -33,35 +33,27 @@ public:
           m_nthreads(std::max(1, cfg.exec.nthreads)),
           m_table(utils::make_decode_table(geom.config.format)),
           m_im_sign(geom.config.format.lower_sideband ? -1.0F : 1.0F),
-          m_stride(utils::fft_row_stride<ComplexType>(geom.nbin)),
-          m_fwd(utils::FFTKind::kC2CForward, geom.nbin, 2, m_stride, m_stride),
-          m_inv(utils::FFTKind::kC2CBackward, geom.nbin, 2, m_stride, m_stride),
-          m_allocated(!cfg.defer_allocation) {
+          m_stride(utils::fft_row_stride<ComplexType>(geom.nbin)) {
         m_deferred.defer(cfg.defer_allocation);
         const auto nt = static_cast<SizeType>(m_nthreads);
         m_deferred.resize(m_scratch, nt * 2 * m_stride);
         m_deferred.resize(m_chirp_buf, nt * m_stride);
+        if (!cfg.defer_allocation) {
+            create_fft_plans();
+        }
     }
 
     void allocate() override {
-        if (m_allocated) {
-            return;
-        }
-        const auto planned = memory_usage();
-        m_deferred.materialize();
-        m_allocated    = true;
-        const auto got = memory_usage();
-        if (got.workspace != planned.workspace) {
-            throw std::logic_error(
-                "BasebandDechirp (cpu): allocated memory differs from the "
-                "plan");
-        }
+        create_fft_plans();
+        m_deferred.materialize_checked("BasebandDechirp (cpu)", [this] {
+            return memory_usage().workspace;
+        });
     }
 
     void execute(std::span<const std::span<const uint8_t>> groups,
                  std::span<ComplexType> out) override {
-        detail::validate_dechirp_groups(m_geom, groups);
-        detail::validate_dechirp_output(m_geom, out.size());
+        detail::validate_groups(m_geom, groups);
+        detail::validate_output(m_geom, out.size());
 
         const auto nsub          = m_geom.config.nsub;
         const auto nbin          = m_geom.nbin;
@@ -71,7 +63,6 @@ public:
         const auto block_nsamps  = m_geom.block_nsamps;
         const auto output_nsamps = m_geom.output_nsamps;
         const auto nfft          = m_geom.nfft;
-        const bool desc          = m_geom.config.format.descending;
         const double bw_sub      = static_cast<double>(m_geom.config.bw_sub);
         const double bw_bin      = bw_sub / static_cast<double>(nbin);
         const double inv_bw_sub  = 1.0 / bw_sub;
@@ -94,14 +85,9 @@ public:
 
 #pragma omp for schedule(static)
             for (SizeType task = 0; task < total_tasks; ++task) {
-                const SizeType s    = task / nfft;
-                const SizeType j    = task % nfft;
-                const SizeType m    = desc ? (nsub - 1 - s) : s;
-                const SizeType g    = m_geom.sub_group[m];
-                const auto& st      = m_geom.strides[g];
-                const uint8_t* data = groups[g].data();
-                const SizeType sub_base =
-                    (m - m_geom.group_offset[g]) * st.freq;
+                const SizeType s = task / nfft;
+                const SizeType j = task % nfft;
+                const auto row   = utils::subband_row(m_geom, groups, s);
 
                 const SizeType out_start = j * step;
                 const bool last          = (j + 1 == nfft);
@@ -111,11 +97,12 @@ public:
                 const SizeType keep_offset =
                     last ? (nbin - noverlap - keep) : noverlap;
 
-                utils::decode_baseband_block(m_geom.config.format, m_table,
-                                             data,
-                                             sub_base + (in_start * st.time),
-                                             st, nbin, m_im_sign, pol0, pol1);
-                m_fwd.c2c(scratch);
+                utils::decode_baseband_block(
+                    m_geom.config.format, m_table, row.data,
+                    row.base + (in_start * row.st->time), *row.st, nbin,
+                    m_im_sign, pol0, pol1);
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                m_fwd->c2c(scratch);
 
                 if (s != cached_sub) {
                     build_chirp(chirp, nbin, half, bw_bin, inv_bw_sub,
@@ -125,7 +112,8 @@ public:
                 }
                 multiply_chirp(pol0, pol1, chirp, nbin);
 
-                m_inv.c2c(scratch);
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                m_inv->c2c(scratch);
 
                 // Write contiguous FTPRI complex64: (s, out_start + t, pol).
                 auto* dst = reinterpret_cast<float*>(
@@ -210,17 +198,25 @@ private:
         }
     }
 
+    void create_fft_plans() {
+        if (!m_fwd) {
+            m_fwd.emplace(utils::FFTKind::kC2CForward, m_geom.nbin, 2, m_stride,
+                          m_stride);
+            m_inv.emplace(utils::FFTKind::kC2CBackward, m_geom.nbin, 2,
+                          m_stride, m_stride);
+        }
+    }
+
     const detail::BasebandDechirpGeometry& m_geom;
     int m_nthreads;
     utils::BasebandDecodeTable m_table;
     float m_im_sign;
     SizeType m_stride;
-    utils::FFTWRowPlan m_fwd;
-    utils::FFTWRowPlan m_inv;
+    std::optional<utils::FFTWRowPlan> m_fwd; // empty until allocated
+    std::optional<utils::FFTWRowPlan> m_inv;
     utils::FFTVector<ComplexType> m_scratch;
     utils::FFTVector<ComplexType> m_chirp_buf;
     planned::HostPlan m_deferred;
-    bool m_allocated{false};
 };
 
 } // namespace

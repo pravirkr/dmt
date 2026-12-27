@@ -14,12 +14,16 @@
 
 #include "dmt/algorithms/fdmt_fft.hpp"
 
+#include "test_helpers.hpp"
 #include "test_random.hpp"
 
 namespace dmt::fft_estimate {
 
 using algorithms::FDMTFFT;
 using algorithms::FDMTMemoryEstimate;
+using test::kFMax;
+using test::kFMin;
+using test::kTsamp;
 
 struct Case {
     std::string mode;
@@ -47,19 +51,18 @@ inline void check(const FDMTMemoryEstimate& e, const FDMTFFT& f) {
     CHECK(e.usage.history == got.history);
     CHECK(e.usage.workspace == got.workspace);
     CHECK(e.usage.output == got.output);
+    CHECK(got.output ==
+          f.get_nbeams() * f.get_plan().get_dmt_size() * sizeof(float));
     CHECK(e.chunk_nsamps > 0);
 }
 
 /// Every overload and case on `exec` equals the built instance.
 inline void check_all(const Exec& exec) {
-    constexpr float kFMin  = 1000.0F;
-    constexpr float kFMax  = 1500.0F;
-    constexpr float kTsamp = 0.001F;
     for (const auto& c : cases()) {
         INFO(c.mode << " beams " << c.beams << " frac " << c.frac);
-        const auto e =
-            FDMTFFT::estimate_memory(kFMin, kFMax, 64, 1024, kTsamp, 80, 0, 1,
-                                     true, c.mode, exec, c.beams, c.frac);
+        const auto e = FDMTFFT::estimate_memory(
+            plans::FDMTPlan(kFMin, kFMax, 64, 1024, kTsamp, 80, 0, 1, c.mode),
+            true, exec, c.beams, c.frac);
         const FDMTFFT f(kFMin, kFMax, 64, 1024, kTsamp, 80, 0, 1, true, c.mode,
                         exec, c.beams, c.frac);
         check(e, f);
@@ -68,14 +71,16 @@ inline void check_all(const Exec& exec) {
     std::vector<uint8_t> kill(64, 1);
     kill[5] = 0;
     const std::vector<IndexType> dt_grid{0, 3, 9, 20, 41, 80};
-    check(FDMTFFT::estimate_memory(kFMin, kFMax, 64, 1024, kTsamp, dt_grid,
-                                   true, "valid", exec, 1, true, kill),
+    check(FDMTFFT::estimate_memory(
+              plans::FDMTPlan(kFMin, kFMax, 64, 1024, kTsamp, dt_grid), true,
+              exec, 1, true, kill),
           FDMTFFT(kFMin, kFMax, 64, 1024, kTsamp, dt_grid, true, "valid", exec,
                   1, true, kill));
     const std::vector<float> dm_grid{0.0F, 10.0F, 25.0F, 50.0F};
     check(
-        FDMTFFT::estimate_memory(kFMin, kFMax, 64, 1024, kTsamp, dm_grid, false,
-                                 "valid", exec),
+        FDMTFFT::estimate_memory(
+            plans::FDMTPlan(kFMin, kFMax, 64, 1024, kTsamp, dm_grid), false,
+            exec),
         FDMTFFT(kFMin, kFMax, 64, 1024, kTsamp, dm_grid, false, "valid", exec));
     const plans::FDMTPlan plan(kFMin, kFMax, 64, 1024, kTsamp, 80, 0, 1,
                                "valid", 1);
@@ -87,21 +92,19 @@ inline void check_all(const Exec& exec) {
 /// shortens the segments (estimate == instance, under the budget), and one
 /// below the shortest segment, or any for an over-budget "roll", throws.
 inline void check_budget(const Exec& exec) {
-    constexpr float kFMin     = 1000.0F;
-    constexpr float kFMax     = 1500.0F;
-    constexpr float kTsamp    = 0.001F;
     constexpr SizeType kNs    = 4096;
     constexpr SizeType kNoCap = std::numeric_limits<SizeType>::max();
     const auto estimate = [&](const char* mode, bool frac, SizeType budget) {
-        return FDMTFFT::estimate_memory(kFMin, kFMax, 64, kNs, kTsamp, 80, 0, 1,
-                                        true, mode, exec, 1, frac, {}, budget);
+        return FDMTFFT::estimate_memory(
+            plans::FDMTPlan(kFMin, kFMax, 64, kNs, kTsamp, 80, 0, 1, mode),
+            true, exec, 1, frac, {}, budget);
     };
     for (const char* mode : {"valid", "full"}) {
         for (const bool frac : {true, false}) {
             INFO(mode << " frac " << frac);
-            const auto e0 =
-                FDMTFFT::estimate_memory(kFMin, kFMax, 64, kNs, kTsamp, 80, 0,
-                                         1, true, mode, exec, 1, frac);
+            const auto e0 = FDMTFFT::estimate_memory(
+                plans::FDMTPlan(kFMin, kFMax, 64, kNs, kTsamp, 80, 0, 1, mode),
+                true, exec, 1, frac);
             const auto open  = estimate(mode, frac, kNoCap);
             const auto zero0 = estimate(mode, frac, 0);
             CHECK(e0.usage.total() == open.usage.total());

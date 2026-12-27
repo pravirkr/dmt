@@ -15,12 +15,12 @@
 #include "dmt/algorithms/fdmt.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/cfdmt_common.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fft.hpp"
-#include "dmt/planned_vector.hpp"
-#include "dmt/simd_math.hpp"
-#include "dmt/unpacker.hpp"
+#include "lib/internal/cfdmt_common.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fft.hpp"
+#include "lib/internal/planned_vector.hpp"
+#include "lib/internal/simd_math.hpp"
+#include "lib/internal/unpacker.hpp"
 
 namespace dmt::algorithms {
 
@@ -44,11 +44,6 @@ public:
                      plan.get_noverlap(),
                      m_nthreads),
           m_fstride(utils::fft_row_stride<ComplexType>(plan.get_nbin())),
-          m_fwd(utils::FFTKind::kC2CForward,
-                plan.get_nbin(),
-                2,
-                m_fstride,
-                m_fstride),
           m_mstride(utils::fft_row_stride<ComplexType>(plan.get_mbin())),
           m_kill(cfg.kill_mask) {
         // Deferred: the working buffers and the fine FDMT wait for
@@ -105,9 +100,8 @@ public:
         const auto lc   = mbin - (2 * (plan.get_noverlap() / plan.get_n_p()));
         const auto nwin = ((plan.get_fdmt_nsamps() + lc - 1) / lc) + 1;
         m_chunk         = std::min<SizeType>(kChunk, nwin);
-        for (SizeType n = 1; n <= m_chunk; ++n) {
-            m_inv.emplace_back(utils::FFTKind::kC2CBackward, mbin, 2 * n,
-                               m_mstride, m_mstride);
+        if (!cfg.defer_allocation) {
+            create_fft_plans();
         }
         // Per thread: chirp (mbin) + two pol rows (2 * mstride).
         m_deferred.resize(m_scratch,
@@ -119,6 +113,7 @@ public:
             return;
         }
         const auto planned = memory_usage();
+        create_fft_plans();
         m_deferred.materialize();
         if (m_phases.base.empty()) {
             m_phases = cfdmt::make_chirp_phases(m_plan);
@@ -251,6 +246,15 @@ protected:
     }
 
 private:
+    void create_fft_plans() {
+        m_fwd.emplace(utils::FFTKind::kC2CForward, m_plan.get_nbin(), 2,
+                      m_fstride, m_fstride);
+        for (SizeType n = 1; n <= m_chunk; ++n) {
+            m_inv.emplace_back(utils::FFTKind::kC2CBackward, m_plan.get_mbin(),
+                               2 * n, m_mstride, m_mstride);
+        }
+    }
+
     const plans::CohFDMTPlan& m_plan; // owned by the CohFDMT facade
     // The last call's raw samples per subband that are data (empty: all).
     std::vector<SizeType> m_valid;
@@ -266,8 +270,9 @@ private:
     static constexpr SizeType kPowerSlots = 4;
 
     utils::BasebandUnpackerCPU m_unpacker;
-    SizeType m_fstride;       // spectrum row pitch (>= nbin, aligned)
-    utils::FFTWRowPlan m_fwd; // both pols of one FFT block
+    SizeType m_fstride; // spectrum row pitch (>= nbin, aligned)
+    /// Both pols of one FFT block; empty, as m_inv, until allocated.
+    std::optional<utils::FFTWRowPlan> m_fwd;
     SizeType m_mstride;
     std::optional<algorithms::FDMT> m_fdmt; // built by allocate() if deferred
     FDMTMemoryUsage m_fdmt_planned{};       // its estimate until then
@@ -359,7 +364,8 @@ private:
                 groups, isub, task % nfft, row0, row1, &m_raw_stats[task],
                 valid.empty() ? std::numeric_limits<SizeType>::max()
                               : valid[isub]);
-            m_fwd.c2c(row0);
+            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+            m_fwd->c2c(row0);
             if (remove_dc) {
                 row0[0] = ComplexType{};
                 row1[0] = ComplexType{};

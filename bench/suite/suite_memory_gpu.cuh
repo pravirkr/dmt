@@ -26,7 +26,7 @@
 
 #include "dmt/common/types.hpp"
 
-#include "dmt/gpu_compat.cuh"
+#include "lib/cuda/gpu_compat.cuh"
 
 #include "suite_memory.hpp"
 

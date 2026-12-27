@@ -1,10 +1,14 @@
 import math
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 
 import dmtlib
 from dmtlib import libdmt
+
+from ._helpers import check_overlap_rejected
 
 
 def test_generate_pure_frb_binding() -> None:
@@ -127,7 +131,7 @@ def _engines(backend: str) -> list[tuple[str, str, object]]:
     ]
 
 
-def _check_summaries(backend: str) -> None:
+def test_summaries(backend: str) -> None:
     """summary(): the plan, the engine line with its backend, the memory."""
     for plan, name, eng in _engines(backend):
         text = eng.summary()
@@ -135,14 +139,6 @@ def _check_summaries(backend: str) -> None:
         assert f"*** {name} ({backend}) ***" in text
         assert ("threads" if backend == "cpu" else "device 0") in text
         assert "Memory: " in text
-
-
-def test_summaries_cpu() -> None:
-    _check_summaries("cpu")
-
-
-def test_summaries_gpu(gpu_backend: str) -> None:
-    _check_summaries(gpu_backend)
 
 
 class TestBackends:
@@ -183,28 +179,51 @@ class TestBackends:
         for backend in missing:
             with pytest.raises(ValueError, match="not available"):
                 dmtlib.FDMT(1000.0, 1500.0, 16, 64, 0.001, 8, backend=backend)
-            with pytest.raises(ValueError, match="not available"):
-                dmtlib.DDMT(1000.0, 1500.0, 16, 0.001, 10.0, 1.0, backend=backend)
+            for cls in (dmtlib.DDMT, dmtlib.SDMT):
+                with pytest.raises(ValueError, match="not available"):
+                    cls(1000.0, 1500.0, 16, 0.001, 10.0, 1.0, backend=backend)
 
-    def test_backend_is_keyword_only(self) -> None:
-        with pytest.raises(TypeError):
-            dmtlib.FDMT(
-                1000.0,
-                1500.0,
-                16,
-                64,
-                0.001,
-                8,
-                0,
-                1,
-                True,
-                "valid",
-                1,
-                1,
-                None,
-                True,
-                "cpu",
-            )
+    def test_options_are_keyword_only(self) -> None:
+        band = (1000.0, 1500.0, 16)
+        wf = np.zeros((16, 64), dtype=np.float32)
+        for cls in (dmtlib.FDMT, dmtlib.FDMTFFT):
+            with pytest.raises(TypeError, match="incompatible"):
+                cls(*band, 64, 0.001, 8, 0, 1, True)
+        for fn in (dmtlib.compute_fdmt, dmtlib.compute_fdmt_fft):
+            with pytest.raises(TypeError, match="incompatible"):
+                fn(wf, *band, 64, 0.001, 8, 0, 1, True)
+        plan = dmtlib.FDMTPlan(*band, 64, 0.001, 8)
+        cfg = dmtlib.BoxcarConfig(8)
+        for cls in (dmtlib.FDMTBoxcar, dmtlib.FDMTFFTBoxcar):
+            for fn in (cls, cls.estimate_memory, cls.estimate_minimum_memory):
+                with pytest.raises(TypeError, match="incompatible"):
+                    fn(plan, cfg, 8)
+        # An FDMT-ordered (max, min, step) grid must not swap step and minimum.
+        grid = np.array([0.0, 5.0], dtype=np.float32)
+        ddmt_plan = dmtlib.DDMTPlan(*band, 0.001, grid)
+        for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT, dmtlib.DDMTPlan):
+            with pytest.raises(TypeError, match="incompatible"):
+                cls(*band, 0.001, 10.0, 5.0, 0.0)
+            with pytest.raises(TypeError, match="incompatible"):
+                cls(*band, 0.001, grid, 1)
+        for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
+            with pytest.raises(TypeError, match="incompatible"):
+                cls(ddmt_plan, 1)
+
+    def test_compute_fdmt_returns_the_shape_of_execute(self) -> None:
+        args = (1000.0, 1500.0, 16, 64, 0.001)
+        wf = np.random.default_rng(1).normal(size=(2, 16, 64)).astype(np.float32)
+        for fn, cls in (
+            (dmtlib.compute_fdmt, dmtlib.FDMT),
+            (dmtlib.compute_fdmt_fft, dmtlib.FDMTFFT),
+        ):
+            for data, nbeams in ((wf, 2), (wf[0], 1), (wf[:1], 1)):
+                for grid in ({"dt_max": 8}, {"dt_grid": [0, 4, 8]}):
+                    dmt, plan = fn(data, *args, nbeams=nbeams, **grid)
+                    want = cls(*args, nbeams=nbeams, **grid).execute(data)
+                    assert dmt.shape == want.shape
+                    assert dmt.shape[-2:] == (plan.dmt_ndms, plan.dmt_nsamps)
+                    np.testing.assert_array_equal(dmt, want)
 
 
 class TestStrictWaterfallInput:
@@ -564,7 +583,7 @@ class TestPlanAndHostParity:
         assert got_out.shape == (51, 0)
 
 
-class TestPhaseEContracts:
+class TestBufferAndBudgetContracts:
     """MemoryBudgetError/=0, UAF/writeable, endianness, 3D packed, BoxcarConfig defaults."""
 
     def test_unified_memory_budget_contract_all_six_engines(self) -> None:
@@ -635,7 +654,7 @@ class TestPhaseEContracts:
         )
         cbox = dmtlib.CohFDMTBoxcar(cbox_cfg)
         assert isinstance(cbox.memory_usage.transform, dmtlib.CohFDMTMemoryUsage)
-        assert cbox.get_candidate_frontier() == cbox.candidate_frontier == 0
+        assert cbox.candidate_frontier == 0
 
     def test_finalize_and_view_subband_lifetime_no_uaf(self) -> None:
         import gc  # noqa: PLC0415
@@ -789,27 +808,12 @@ class TestPhaseEContracts:
 
     def test_overlapping_out_buffers_rejected_host(self) -> None:
         """Overlapping input and out= views raise ValueError; adjacent slices work."""
-        nchans, nsamps, dt_max = 16, 64, 8
-        plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, dt_max)
-        in_f32 = nchans * nsamps
-        out_f32 = plan.dmt_size
-        backing = np.zeros(in_f32 + out_f32, dtype=np.float32)
-        wf = backing[:in_f32].reshape(nchans, nsamps)
-        out_overlap = backing[in_f32 - 4 : in_f32 - 4 + out_f32]
-        out_disjoint = backing[in_f32 : in_f32 + out_f32]
+        check_overlap_rejected("cpu")
 
-        for cls in (dmtlib.FDMT, dmtlib.FDMTFFT):
-            eng = cls(plan, nthreads=1)
-            with pytest.raises(ValueError, match="out must not overlap input"):
-                eng.execute(wf, out=out_overlap)
-            with pytest.raises(ValueError, match="out must not overlap input"):
-                eng.execute_tail(wf, nsamps // 2, out=out_overlap)
-            with pytest.raises(ValueError, match="out must not overlap input"):
-                eng.reset(wf, dmt=out_overlap)
-            got = eng.execute(wf, out=out_disjoint)
-            assert got.shape == (plan.dmt_ndms, plan.dmt_nsamps)
-
-        # Packed host view overlapping float32 out= on FDMT / FDMTFFT.
+        # Packed host view overlapping float32 out= on FDMTFFT.
+        nchans, nsamps = 16, 64
+        plan = dmtlib.FDMTPlan(1000.0, 1500.0, nchans, nsamps, 0.001, 8)
+        in_f32, out_f32 = nchans * nsamps, plan.dmt_size
         raw_bytes = np.zeros(in_f32 + out_f32 * 4, dtype=np.uint8)
         wf_u8 = raw_bytes[:in_f32].reshape(nchans, nsamps)
         out_u8_overlap = raw_bytes[in_f32 - 4 : in_f32 - 4 + out_f32 * 4].view(
@@ -824,22 +828,6 @@ class TestPhaseEContracts:
                 wf_u8.reshape(nsamps, nchans), nbits=8, out=out_u8_overlap
             )
         ff.execute(wf_u8, nbits=8, out=out_u8_disjoint)
-
-        # DDMT, SDMT and DDMTFFT host paths.
-        dms = np.array([0.0, 1.0], dtype=np.float32)
-        ddmt_nsamps = 256
-        ddmt_in = nchans * ddmt_nsamps
-        for cls in (dmtlib.DDMT, dmtlib.SDMT, dmtlib.DDMTFFT):
-            eng = cls(1000.0, 1500.0, nchans, 0.001, dms, nthreads=1)
-            nout = eng.get_output_nsamps(ddmt_nsamps)
-            assert nout > 0
-            need = len(dms) * nout
-            buf = np.zeros(ddmt_in + need, dtype=np.float32)
-            x = buf[:ddmt_in].reshape(nchans, ddmt_nsamps)
-            with pytest.raises(ValueError, match="out must not overlap input"):
-                eng.execute(x, out=buf[ddmt_in - 2 : ddmt_in - 2 + need])
-            got = eng.execute(x, out=buf[ddmt_in : ddmt_in + need])
-            assert got.shape == (len(dms), nout)
 
         # CohFDMT, BasebandFilterbank and BasebandDechirp host paths.
         coh_cfg = dmtlib.CohFDMTConfig(
@@ -884,7 +872,7 @@ class TestPhaseEContracts:
         dc.execute(dbuf[:dc_in], out=dbuf[dc_in : dc_in + dc_out].view(np.complex64))
 
 
-def test_api_and_validation_regressions() -> None:
+def test_shape_and_argument_errors() -> None:
     """Verify shape validation, memory estimates, and public API properties."""
     # compute_fdmt / compute_fdmt_fft / add_frb_track reject transposed shapes
     nchans, nsamps = 16, 64
@@ -923,7 +911,7 @@ def test_api_and_validation_regressions() -> None:
         assert est.selected_path
         eng = cls(plan, dmtlib.BoxcarConfig(8))
         assert eng.selected_path == est.selected_path
-        assert eng.candidate_frontier == eng.get_candidate_frontier()
+        assert eng.candidate_frontier == 0
 
     # CohFDMT.config, CohFDMTBoxcarPlanEstimate, and execute_tail error naming
     coh_cfg = dmtlib.CohFDMTConfig(
@@ -941,3 +929,14 @@ def test_api_and_validation_regressions() -> None:
     )
     assert isinstance(box_est, dmtlib.CohFDMTBoxcarPlanEstimate)
     assert box_est.plan.config.max_memory_bytes == coh_cfg.max_memory_bytes
+
+
+def test_import_leaves_sensitivity_and_numba_out() -> None:
+    code = (
+        "import sys, dmtlib\n"
+        "lazy = {'numba', 'dmtlib.simulate', 'dmtlib.sensitivity'}\n"
+        "assert not lazy & set(sys.modules)\n"
+        "assert dmtlib.sensitivity.CONFIGS\n"
+        "assert not hasattr(dmtlib, 'no_such_name')\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

@@ -3,7 +3,7 @@
 #   DMT_GPU_BACKEND    "CUDA", "HIP" or "" (no GPU backend)
 #   DMT_GPU_OPTIONS    interface target with the GPU compile options (if any)
 #   DMT_GPU_LIBRARIES  the GPU runtime, FFT and thrust targets to link
-# The same CUDA sources are compiled by either toolchain: dmt/gpu_compat.cuh
+# The same CUDA sources are compiled by either toolchain: lib/cuda/gpu_compat.cuh
 # maps the CUDA runtime, cuFFT and thrust names onto HIP, hipFFT and
 # rocThrust.
 
@@ -26,12 +26,6 @@ if(NOT
    "^(AUTO|CUDA|HIP|OFF)$"
 )
   message(FATAL_ERROR "DMT_GPU must be AUTO, CUDA, HIP or OFF. Got: '${DMT_GPU}'.")
-endif()
-if(DEFINED DMT_CUDA)
-  message(
-    FATAL_ERROR "DMT_CUDA was replaced by DMT_GPU=AUTO|CUDA|HIP|OFF. Remove it from the cache "
-                "(cmake -UDMT_CUDA ...) and pass DMT_GPU instead."
-  )
 endif()
 option(DMT_GPU_CHECK_DEVICE
        "With DMT_GPU=CUDA or HIP, require a visible GPU at configure time (OFF for build-only CI)"
@@ -76,6 +70,12 @@ if(DMT_GPU STREQUAL "CUDA" OR DMT_GPU STREQUAL "AUTO")
   endif()
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
+    # The first CMake that knows nvcc's C++20 flag.
+    if(CMAKE_VERSION VERSION_LESS 3.25.2)
+      message(FATAL_ERROR "The CUDA backend needs CMake >= 3.25.2 (found ${CMAKE_VERSION}). "
+                          "Use a newer CMake or DMT_GPU=OFF."
+      )
+    endif()
     enable_language(CUDA)
     set(DMT_GPU_BACKEND "CUDA")
   elseif(DMT_GPU STREQUAL "CUDA")

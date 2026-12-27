@@ -1,7 +1,7 @@
 """Run the published dmt benchmark suite on this machine.
 
-One command per preset and suite; the JSON it writes is what plot_suite.py,
-plot_cfdmt.py and plot_uwl.py read:
+One command per preset and suite; the JSON it writes is what the plot scripts
+read:
 
     python bench/scripts/run_suite.py                         # meerkat_lband
     python bench/scripts/run_suite.py --config cryopaf_lband
@@ -10,26 +10,11 @@ plot_cfdmt.py and plot_uwl.py read:
     python bench/scripts/run_suite.py --suite boxcar --config parkes_uwl
     python bench/scripts/run_suite.py --suite cfdmt
 
-GPU: median of 3 after warm-up; CPU: one measurement, each after the
-streaming history fill that defines steady state. CPU points run 8 threads, one per core
-complex (``OMP_PLACES='{8}:8:8'``, ``OMP_PROC_BIND=true``, ``--places``);
-GPU points are device-resident. Before each CPU (GPU) run the runner checks
-that those core complexes (the GPU) are idle and refuses to start otherwise
-(``--ignore-gate``); the check, the placement and a hash of the benchmarked
-sources (``lib/``, ``include/``, ``bench/``) go into the JSON context.
-
-Every timed point also records its peak memory in the same run: process peak
-RSS (``peak_rss_bytes``; the kernel's high-water mark is reset per point) and,
-on the GPU, peak device memory in use (``peak_device_bytes``), next to the
-library's own accounting (``working_bytes``) where the suite reports it.
-
-Every result lands in ``bench/results/<config>/<machine>/`` (``cfdmt`` for
-``--suite cfdmt``): ``suite_{cpu,<gpu>}.json`` (main), ``boxcar_{cpu,<gpu>}.json``
-(FDMTBoxcar at the preset's reference point; for ``parkes_uwl`` also the
-real-time sweep at 64-1024 us) or ``suite_cfdmt_{cpu,<gpu>}.json``, where
-``gpu`` is ``cuda`` or ``hip``, whichever the build has (Google Benchmark
-JSON with the machine description in its ``context``). The machine defaults
-to the reference node, ``rtx6000ada-epyc9654``. See bench/README.md.
+Every result lands in ``bench/results/<config>/<machine>/`` (``cfdmt`` and
+``cfdmt_boxcar`` for those suites): ``suite_{cpu,<gpu>}.json`` (main),
+``boxcar_{cpu,<gpu>}.json``, ``suite_cfdmt_{cpu,<gpu>}.json`` or
+``suite_cfdmt_boxcar_{cpu,<gpu>}.json``, where ``gpu`` is ``cuda`` or ``hip``,
+whichever the build has. Method: bench/README.md.
 """
 
 from __future__ import annotations
@@ -73,12 +58,6 @@ def validate_screen_mode(spec: str) -> str:
     return ",".join(tokens)
 
 
-def compact_benchmark_json(path: Path) -> None:
-    """Drop pretty-printing so suite JSON stays under pre-commit size limits."""
-    data = json.loads(path.read_text())
-    path.write_text(json.dumps(data, separators=(",", ":")) + "\n")
-
-
 def _run(cmd: list[str]) -> str:
     try:
         return subprocess.run(  # noqa: S603 - fixed local tools
@@ -88,18 +67,18 @@ def _run(cmd: list[str]) -> str:
         return ""
 
 
-def find_binary(build_dir: str | None) -> Path:
+def find_binary(build_dir: str | None, binary: str = BINARY) -> Path:
     candidates = (
         [Path(build_dir)]
         if build_dir
         else [REPO / "build", REPO / "build2", *sorted(REPO.glob("build*"))]
     )
     for base in candidates:
-        path = (base if base.is_absolute() else REPO / base) / "bench" / BINARY
+        path = (base if base.is_absolute() else REPO / base) / "bench" / binary
         if path.is_file():
             return path
     sys.exit(
-        f"{BINARY} not found (looked in {', '.join(str(c) for c in candidates)}). "
+        f"{binary} not found (looked in {', '.join(str(c) for c in candidates)}). "
         "Build with -DCMAKE_BUILD_TYPE=Release -DDMT_BUILD_BENCHMARKS=ON, "
         "or pass --build-dir."
     )
@@ -113,7 +92,6 @@ SOURCE_PATHS = (
     "include",
     "bench/suite",
     "bench/bench_gpu_utils.cuh",
-    "bench/bench_mem_utils.hpp",
     "bench/CMakeLists.txt",
     "cmake",
     "CMakeLists.txt",
@@ -240,6 +218,66 @@ def context_arg(ctx: dict[str, str]) -> str:
     return ",".join(f"{k}={v}" for k, v in clean.items())
 
 
+def _strip_paths(flags: str) -> str:
+    """Compiler flags without the ones that name directories."""
+    pattern = r"(?:^|\s)(?:(?:-isystem|-I|-L)\s*\S+|-\S+=/\S*)"
+    return re.sub(pattern, "", flags).strip()
+
+
+def run_benchmark(
+    exe: Path,
+    regex: str,
+    out: Path,
+    env: dict[str, str],
+    ctx: dict[str, str],
+    *extra: str,
+    quiet: bool = False,
+) -> bool:
+    """Run the benchmarks matching `regex` once each and write their JSON to `out`.
+
+    False when nothing matched: a failed or empty run keeps the old results.
+    """
+    # Google Benchmark re-executes itself to disable ASLR. With OMP_PROC_BIND
+    # set, libgomp has already bound the main thread to its first place by
+    # then, and the re-executed process inherits that one-CPU affinity: every
+    # OpenMP thread runs on one core. Starting with ASLR off (setarch -R)
+    # skips the re-exec.
+    setarch = shutil.which("setarch") if sys.platform == "linux" else None
+    # Written next to the result and moved over it only when the run produced
+    # benchmarks.
+    tmp = out.with_name(out.name + ".partial")
+    cmd = [
+        *([setarch, "-R"] if setarch else []),
+        str(exe),
+        f"--benchmark_filter={regex}",
+        # One timing loop per point: one CPU measurement, or the median of
+        # three GPU calls.
+        "--benchmark_repetitions=1",
+        "--benchmark_min_time=1x",
+        *extra,
+        f"--benchmark_out={tmp}",
+        "--benchmark_out_format=json",
+        f"--benchmark_context={context_arg({**ctx, 'load_start': load_average()})}",
+    ]
+    stdout = subprocess.DEVNULL if quiet else None
+    subprocess.run(cmd, check=True, env=env, cwd=REPO, stdout=stdout)  # noqa: S603
+    text = tmp.read_text() if tmp.is_file() else ""
+    data = json.loads(text) if text.strip() else {}
+    if not data.get("benchmarks"):
+        tmp.unlink(missing_ok=True)
+        return False
+    context = data.setdefault("context", {})
+    context["load_end"] = load_average()
+    for key in ("host_name", "executable"):
+        context.pop(key, None)
+    if "dmt_build_cxx_flags" in context:
+        context["dmt_build_cxx_flags"] = _strip_paths(context["dmt_build_cxx_flags"])
+    # Compact, to stay under the pre-commit size limit.
+    tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n")
+    tmp.replace(out)
+    return True
+
+
 def results_root(suite: str, config: str) -> Path:
     """bench/results/<config> (or bench/results/<suite> for baseband suites)."""
     return (
@@ -315,14 +353,7 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
             "parkes_uwl",
             "dsa_full",
         ],
-        help="data configuration of --suite main / boxcar "
-        "(bench/suite/suite_common.hpp): meerkat_lband (default; 4096 "
-        "channels, 856-1712 MHz at 612.48 us, subband depth 3), "
-        "cryopaf_lband (1152 channels, 1100-1714 MHz at 455.6 us, subband "
-        "depth 3), cryopaf_low (512 channels, 704-1216 MHz at 512 us, "
-        "subband depth 3), dsa_full (10752 channels, 700-2000 MHz at 1 ms, "
-        "subband depth 4), or parkes_uwl (6656 channels, 704-4032 MHz at "
-        "64 us, max_snr_loss 0.10, subband depth 4; boxcar suite only)",
+        help="preset (bench/README.md); parkes_uwl: boxcar suite only",
     )
     ap.add_argument("--filter", default="", help="extra regex AND-ed with the suite")
     ap.add_argument(
@@ -431,8 +462,8 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
 
     if args.suite == "main" and args.config == "parkes_uwl":
         sys.exit(
-            "parkes_uwl is benchmarked with --suite boxcar (FDMT-FFT needs "
-            "~480 GiB on it and CPU DDMT hours)"
+            "parkes_uwl is benchmarked with --suite boxcar (float32 FDMT-FFT does "
+            "not fit the 10 GiB budget; see bench/README.md)"
         )
     runs = []
     if args.suite == "boxcar":
@@ -473,52 +504,20 @@ def main() -> None:  # noqa: C901, PLR0912, PLR0915
         print(f"[{kind}] gate: {gate}", flush=True)
         if not ok and not args.ignore_gate:
             sys.exit(f"[{kind}] not started: {gate} (--ignore-gate runs anyway)")
-        # Google Benchmark >= 1.10 re-executes itself to disable ASLR. With
-        # OMP_PROC_BIND set, libgomp has already bound the main thread to
-        # its first place by then, and the re-executed process inherits that
-        # one-CPU affinity: every OpenMP thread runs on one core. Starting
-        # with ASLR off (setarch -R) skips the re-exec.
-        setarch = shutil.which("setarch") if sys.platform == "linux" else None
-        # Written next to the result and moved over it only when the run
-        # produced benchmarks: a failed or empty run keeps the old results.
-        tmp = out.with_name(out.name + ".partial")
-        cmd = [
-            *([setarch, "-R"] if setarch else []),
-            str(binary),
-            f"--benchmark_filter={regex}",
-            # One timing loop per point (also the suite binary's default):
-            # one CPU measurement, or the median of three GPU calls.
-            "--benchmark_repetitions=1",
-            "--benchmark_min_time=1x",
-            f"--benchmark_out={tmp}",
-            "--benchmark_out_format=json",
-            "--benchmark_context="
-            + context_arg(
-                {
-                    **ctx,
-                    "gate": gate,
-                    "omp_places": run_env.get("OMP_PLACES", "-"),
-                    "load_start": load_average(),
-                }
-            ),
-        ]
         print(f"[{kind}] {binary.name} -> {out.relative_to(REPO)}", flush=True)
         start = time.monotonic()
-        subprocess.run(cmd, check=True, env=run_env, cwd=REPO)  # noqa: S603
-        text = tmp.read_text() if tmp.is_file() else ""
-        data = json.loads(text) if text.strip() else {}
-        if not data.get("benchmarks"):
-            tmp.unlink(missing_ok=True)
+        run_ctx = {
+            **ctx,
+            "gate": gate,
+            "omp_places": run_env.get("OMP_PLACES", "-"),
+        }
+        if not run_benchmark(binary, regex, out, run_env, run_ctx):
             sys.exit(f"[{kind}] no benchmark matched; {out.name} left unchanged")
-        data.setdefault("context", {})["load_end"] = load_average()
-        tmp.write_text(json.dumps(data))
-        compact_benchmark_json(tmp)
-        tmp.replace(out)
         print(f"[{kind}] done in {(time.monotonic() - start) / 60:.1f} min")
     if args.suite == "cfdmt":
         print("Next: python bench/scripts/plot_cfdmt.py")
     elif args.suite == "cfdmt_boxcar":
-        print("Next: python bench/scripts/summarize_cfdmt_boxcar.py")
+        print("Next: python bench/scripts/plot_cfdmt_boxcar.py")
     elif args.suite == "boxcar" and args.config == "parkes_uwl":
         print("Next: python bench/scripts/plot_uwl.py")
     elif args.suite == "main":

@@ -66,7 +66,7 @@ dmt::algorithms::CohFDMT search(cfg, dmt::Exec::cpu(8));
 | `skewed_input` | Read each subband from `plan.subband_read_offsets` so the block only needs the sweep of `dm_max - dm_min` (default off). |
 | `format` | Input layout and encoding (below; supports `nbits` 2, 4, 8, 32 and mirrored `descending`/`lower_sideband` flags). |
 | `subband_groups` | Subbands per input array, e.g. `[64] * 8` for eight GUPPI node files. |
-| `max_memory_bytes` | Engine memory budget in bytes (default 10 GiB; `0` = unlimited). |
+| `max_memory_bytes` | The {ref}`memory budget <memory-budget>` (default 10 GiB). |
 
 ## Input formats
 
@@ -148,17 +148,11 @@ most when there are few coarse trials, and memory grows with the block:
 | waterfall | `nchans` × `plan.fdmt_nsamps` floats (one coarse trial) |
 | result | `plan.ndm` × `plan.output_nsamps` floats (your buffer) |
 
-`CohFDMT.estimate_plan(config, backend=...)` resolves the budget-fitted plan
-and exact memory breakdown (`CohFDMTPlanEstimate`, with `.plan` and `.memory`)
-without allocating buffers. `CohFDMT.estimate_memory(config, backend=...)`
-returns the `CohFDMTMemoryUsage` breakdown alone, equal to `search.memory_usage`
-after construction (`plan.memory_estimate()` is only a rough lower bound).
-`CohFDMT.estimate_minimum_memory(config, backend=...)` reports the smallest
-budget that builds: any `max_memory_bytes >= min_mem.total` succeeds without
-gaps, while tighter budgets raise `MemoryBudgetError`. Set `max_memory_bytes=0`
-for an unlimited budget.
-The automatic choice aims for four times as many valid samples as the sweep
-costs, within 1 GiB of spectrum.
+`CohFDMT.estimate_plan(config, backend=...)` returns the plan that would be
+built (`.plan`) and its memory (`.memory`) without allocating. The automatic
+block aims for four times as many valid samples as the sweep costs, within
+1 GiB of spectrum, and is shortened to fit the
+{ref}`memory budget <memory-budget>`.
 
 ### Overlap
 
@@ -199,24 +193,14 @@ resolution, not by `dm_max`: coherent dedispersion keeps a pulse `t_p` wide at
 every DM, so the DM step has to stay at one sample of band delay. Use
 `dt_step` (or a narrow DM range) when you only need to detect wider pulses.
 
+DMs use the same dispersion constant as TEMPO2, PRESTO and DSPSR (see
+[quirks and gotchas](quirks_and_gotchas.md#search-results-and-known-limits)).
+
 ## Noise statistics and S/N
 
 With `normalize=True`, every channel is scaled by its own noise statistics,
 measured once per block from the forward spectrum (Parseval). The chirp only
 changes phase, so these statistics are the same for all coarse trials.
-
-Set `remove_dc=True` on `CohFDMTConfig` to zero baseband DC bin 0 of each
-subband before power measurement and dedispersion (for ADC DC offsets). When
-passing sky-frequency `notch=` ranges, `min_notch_bw_frac` (default `0.5`)
-auto-kills any fine channel whose surviving unnotched power fraction drops
-below the threshold so thin notch slivers do not corrupt channel variance.
-
-```{note}
-All `dmt` engines use the TEMPO2 dispersion constant `kDispConstMT = 1 / 2.41e-4`
-s MHz² cm³ pc⁻¹. When comparing against PRESTO, DSPSR or PSRCHIVE ephemerides
-(which use `kDispConstSI = 4148.8064`), convert via
-`DM_dmt = DM_SI * (kDispConstSI / kDispConstMT)` (~0.0138% lower).
-```
 
 Under stationary, uncorrelated dual-polarisation Gaussian noise with every
 channel live (and up to the finite-block estimation of each channel's mean and
@@ -257,36 +241,18 @@ block's mean power; use blocks much longer than the pulses you search for.
 With `normalize=False` the output is raw detected power in box-mean units.
 `plan.get_cumulative_count_grid()[i]` is row `i`'s DC gain, the output for a
 unit constant input: $\sum_c w_c L_c$ over channels, box-mean weight times
-box length, about `nchans` (no longer the number of channel samples summed).
+box length, about `nchans`.
 
 ## Performance notes
 
 - **FFTW planning** matters for the non-power-of-two forward transforms.
   Use `dmtlib.set_fft_planner(dmtlib.FFTPlanner.MEASURE)` together with a
   wisdom file (see [Fourier-domain variants](fourier_variants.md)).
-- **CPU.** On the CPU, a single-coarse-trial search is bound by the forward FFT. With
-  several coarse trials, the per-trial inverse FFTs and the fine FDMT dominate.
-  Both run at the speed of FFTW and the FDMT; the chirp, detection and
-  alignment are fused into the per-channel inverse-FFT pass.
-- **GPU front end.** On the GPU, the block's front end (unpack, forward cuFFT, channel powers)
-  runs in fixed 24 MiB subband chunks, so each chunk's passes can stay on chip.
-  The chunks also pace the host-array upload.
-- **GPU coherent stage.** The GPU coherent stage is one fused kernel per coarse trial: gather times
-  chirp, an in-shared-memory inverse FFT, detection, normalisation and the
-  delay-aligned write. It reads the spectrum once and writes the waterfall once.
-  This covers power-of-two channel transforms of 16–8192 bins (`plan.mbin`),
-  which is what the automatic `nbin` gives (within 64 KiB shared memory for
-  both NVIDIA and AMD HIP). Other lengths fall back to batched cuFFT through a
-  shared work buffer, which is slower. The output matches the CPU engine to
-  1e-4 relative.
-- **Fine FDMT.** With many coarse trials, the fine FDMT becomes the largest GPU cost per
-  trial: 1.9 ms per trial for DM 50–250, against 1.0 ms for the coherent
-  stage (study `gpu_cfdmt_stages`).
-- **Host arrays.** The host-array `execute()` on the GPU uploads the block chunk by chunk on a
-  copy stream. The front end of each chunk starts as soon as its bytes have
-  landed, and the result comes back through pinned staging. It is bound by the
-  host-to-device copy: about 124 MiB per block in the GUPPI reference search.
-  Pass device arrays (`DeviceSpan`, C++) to keep the input on the GPU.
+- **Channel transform length.** Use a power-of-two `plan.mbin` on a GPU, which
+  is what the automatic `nbin` gives. Up to 8192 bins the whole coherent stage
+  then runs in one pass over the spectrum; other lengths are slower.
+- **Device arrays.** A host-array `execute()` on a GPU is bound by the copy to
+  the device. Pass device arrays to keep the input on the GPU.
 
 ```{seealso}
 - [Coherent search with candidates](coherent_boxcar.md) for `CohFDMTBoxcar`,

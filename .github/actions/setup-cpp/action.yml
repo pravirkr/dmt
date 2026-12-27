@@ -15,9 +15,6 @@ inputs:
   ccache:
     description: Restore (and on main, save) a ccache object store.
     default: "true"
-  ccache-size:
-    description: ccache max-size.
-    default: 500M
 
 runs:
   using: composite
@@ -35,7 +32,7 @@ runs:
       uses: hendrikmuhs/ccache-action@v1.2
       with:
         key: ${{ inputs.cache-key }}
-        max-size: ${{ inputs.ccache-size }}
+        max-size: 500M
         save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
     - name: Cache CPM sources

@@ -1,8 +1,7 @@
-// Throughput of the skewed-window streaming FDMT prototype
-// (lib/dmt/fdmt_skew.hpp) against the tree engine, at the active
-// bench/suite preset's reference point (DMT_BENCH_CONFIG; 32768-sample
-// blocks, DM 0-2000), float and packed 8-bit input, steady-state streaming
-// (one warm-up block, then one block per iteration).
+// Throughput of the skewed-window CPU engine (lib/internal/fdmt_skew.hpp)
+// against the tree engine at the reference point of the preset
+// (DMT_BENCH_CONFIG), float and packed 8-bit input, steady-state streaming (one
+// warm-up block, then one block per iteration).
 
 #include <cstdint>
 #include <cstdlib>
@@ -11,11 +10,10 @@
 #include <vector>
 
 #include <benchmark/benchmark.h>
-#include <fmt/format.h>
 
 #include "dmt/algorithms/fdmt.hpp"
 
-#include "dmt/fdmt_skew.hpp"
+#include "lib/internal/fdmt_skew.hpp"
 
 #include "suite/suite_common.hpp"
 
@@ -31,6 +29,31 @@ Point ref_point(SizeType nbits) {
     return {Sweep::kNdms, kNsampsRef, kDmMaxRef, nbits};
 }
 
+/// Times one block per iteration after one untimed warm-up block.
+template <class Engine>
+void time_stream(benchmark::State& state,
+                 Engine& engine,
+                 const plans::FDMTPlan& plan,
+                 const Point& p) {
+    std::vector<float> dmt(plan.get_dmt_size());
+    const auto wf_f = p.nbits == 32 ? make_float_input(kNchans * p.nsamps)
+                                    : std::vector<float>{};
+    const auto wf_p = p.nbits == 32
+                          ? std::vector<uint8_t>{}
+                          : make_packed_input(packed_bytes(p.nsamps, p.nbits));
+    const auto run  = [&] {
+        if (p.nbits == 32) {
+            engine.execute(wf_f, dmt);
+        } else {
+            engine.execute(std::span<const uint8_t>(wf_p), p.nbits, dmt);
+        }
+    };
+    run();
+    for (auto _ : state) {
+        run();
+    }
+}
+
 void bm_tree(benchmark::State& state,
              SizeType nbits,
              int nthreads,
@@ -38,23 +61,7 @@ void bm_tree(benchmark::State& state,
     const auto p    = ref_point(nbits);
     const auto plan = make_plan(p);
     FDMT fdmt(plan, true, Exec::cpu(nthreads), 1, kFDMTAutoFuse, true, chunk);
-    std::vector<float> dmt(plan.get_dmt_size());
-    const auto wf_f = nbits == 32 ? make_float_input(kNchans * p.nsamps)
-                                  : std::vector<float>{};
-    const auto wf_p = nbits == 32
-                          ? std::vector<uint8_t>{}
-                          : make_packed_input(packed_bytes(p.nsamps, nbits));
-    const auto run  = [&] {
-        if (nbits == 32) {
-            fdmt.execute(wf_f, dmt);
-        } else {
-            fdmt.execute(std::span<const uint8_t>(wf_p), nbits, dmt);
-        }
-    };
-    run();
-    for (auto _ : state) {
-        run();
-    }
+    time_stream(state, fdmt, plan, p);
     state.counters["chunk"] = static_cast<double>(fdmt.get_chunk_nsamps());
     state.counters["fuse"]  = static_cast<double>(fdmt.get_fuse_levels());
     state.counters["engine_MB"] =
@@ -71,23 +78,7 @@ void bm_skew(benchmark::State& state,
     const auto p    = ref_point(nbits);
     const auto plan = make_plan(p);
     FDMTSkewCpu skew(plan, true, nthreads, chunk, level, nbits);
-    std::vector<float> dmt(plan.get_dmt_size());
-    const auto wf_f = nbits == 32 ? make_float_input(kNchans * p.nsamps)
-                                  : std::vector<float>{};
-    const auto wf_p = nbits == 32
-                          ? std::vector<uint8_t>{}
-                          : make_packed_input(packed_bytes(p.nsamps, nbits));
-    const auto run  = [&] {
-        if (nbits == 32) {
-            skew.execute(wf_f, dmt);
-        } else {
-            skew.execute(std::span<const uint8_t>(wf_p), nbits, dmt);
-        }
-    };
-    run();
-    for (auto _ : state) {
-        run();
-    }
+    time_stream(state, skew, plan, p);
     state.counters["chunk"] = static_cast<double>(chunk);
     state.counters["level"] = static_cast<double>(level);
     state.counters["engine_MB"] =
@@ -96,8 +87,7 @@ void bm_skew(benchmark::State& state,
 }
 
 /// Developer sweep: DMT_SKEW_NBITS (32), DMT_SKEW_CHUNK (4096),
-/// DMT_SKEW_LEVEL (4) and DMT_SKEW_FUSE (0: automatic) select the engine;
-/// prints its summary once.
+/// DMT_SKEW_LEVEL (4) and DMT_SKEW_FUSE (0: automatic) select the engine.
 void bm_skew_env(benchmark::State& state) {
     const auto env = [](const char* name, SizeType def) {
         const char* v = std::getenv(name); // NOLINT
@@ -113,28 +103,7 @@ void bm_skew_env(benchmark::State& state) {
     const auto p         = ref_point(nbits);
     const auto plan      = make_plan(p);
     FDMTSkewCpu skew(plan, true, nthreads, chunk, level, nbits, fuse);
-    static bool printed = false;
-    if (!printed) {
-        fmt::print("{}\n", skew.summary());
-        printed = true;
-    }
-    std::vector<float> dmt(plan.get_dmt_size());
-    const auto wf_f = nbits == 32 ? make_float_input(kNchans * p.nsamps)
-                                  : std::vector<float>{};
-    const auto wf_p = nbits == 32
-                          ? std::vector<uint8_t>{}
-                          : make_packed_input(packed_bytes(p.nsamps, nbits));
-    const auto run  = [&] {
-        if (nbits == 32) {
-            skew.execute(wf_f, dmt);
-        } else {
-            skew.execute(std::span<const uint8_t>(wf_p), nbits, dmt);
-        }
-    };
-    run();
-    for (auto _ : state) {
-        run();
-    }
+    time_stream(state, skew, plan, p);
     state.counters["level"] = static_cast<double>(skew.get_leaf_level());
     state.counters["fuse"]  = static_cast<double>(skew.get_fuse_level());
     state.counters["engine_MB"] =
@@ -145,7 +114,7 @@ void bm_skew_env(benchmark::State& state) {
 
 BENCHMARK(bm_skew_env)->UseRealTime()->Unit(benchmark::kMillisecond);
 
-// Tree engine: automatic chunk, and the prototype's 4096.
+// Tree engine: automatic chunk, and the skewed-window engine's 4096.
 BENCHMARK_CAPTURE(bm_tree, float32_t8_auto, 32, 8, 0)->UseRealTime();
 BENCHMARK_CAPTURE(bm_tree, float32_t8_c4096, 32, 8, 4096)->UseRealTime();
 BENCHMARK_CAPTURE(bm_tree, packed8_t8_auto, 8, 8, 0)->UseRealTime();

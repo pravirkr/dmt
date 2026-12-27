@@ -12,17 +12,10 @@ from dmtlib import (
     PeakFindingMode,
 )
 
+from ._helpers import assert_candidates_match, sorted_candidates
+
 F_MIN, F_MAX, NCHANS, TSAMP, NSAMPS = 704.0, 1216.0, 128, 256e-6, 2048
 DMS = dmtlib.generate_dm_grid(F_MIN, F_MAX, NCHANS, TSAMP, 0.0, 300.0, max_snr_loss=0.1)
-
-
-def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
-    if "backend" in metafunc.fixturenames:
-        try:
-            from .conftest import gpu_backends  # noqa: PLC0415
-        except ImportError:
-            from conftest import gpu_backends  # noqa: PLC0415
-        metafunc.parametrize("backend", ["cpu", *gpu_backends()])
 
 
 def make_plan(loss: float, depth: int = 3, nsamps: int = NSAMPS) -> FDMTPlan:
@@ -99,18 +92,6 @@ def keyed(plan: FDMTPlan, search: FDMTBoxcar, cands: np.ndarray) -> dict:
         )
         out[key] = float(c["snr"])
     return out
-
-
-def sort(c: np.ndarray) -> np.ndarray:
-    keys = [
-        "filter_idx",
-        "begin_sample",
-        "peak_sample",
-        "dm_idx",
-        "subband_idx",
-        "subband_level",
-    ]
-    return c[np.lexsort([c[k] for k in keys])]
 
 
 def test_off_by_default() -> None:
@@ -198,14 +179,11 @@ def test_gpu_matches_cpu(gpu_backend: str) -> None:
         for policy in (OverflowPolicy.DROP_NEW, OverflowPolicy.KEEP_BRIGHTEST):
             data = blocks(nbits)
             cfg = config(nbits, policy)
-            cpu = sort(run(FDMTBoxcar(plan, cfg), data))
-            gpu = sort(run(FDMTBoxcar(plan, cfg, backend=gpu_backend), data))
+            cpu = sorted_candidates([run(FDMTBoxcar(plan, cfg), data)])
+            search = FDMTBoxcar(plan, cfg, backend=gpu_backend)
+            gpu = sorted_candidates([run(search, data)])
             assert len(cpu) > 0
-            for name in cpu.dtype.names:
-                if name == "snr":
-                    np.testing.assert_allclose(gpu[name], cpu[name], rtol=2e-5)
-                else:
-                    np.testing.assert_array_equal(gpu[name], cpu[name])
+            assert_candidates_match(gpu, cpu, 2e-5)
 
 
 def test_per_call_mask_matches_a_masked_engine(backend: str) -> None:
@@ -222,13 +200,9 @@ def test_per_call_mask_matches_a_masked_engine(backend: str) -> None:
     per_call = run(
         FDMTBoxcar(plan, config(), backend=backend), data, [mask] * len(data)
     )
-    a, b = sort(fixed), sort(per_call)
+    a, b = sorted_candidates([fixed]), sorted_candidates([per_call])
     assert len(a) > 0
-    for name in a.dtype.names:
-        if name == "snr":
-            np.testing.assert_allclose(b[name], a[name], rtol=1e-6)
-        else:
-            np.testing.assert_array_equal(b[name], a[name])
+    assert_candidates_match(b, a, 1e-6)
 
 
 def test_history_of_another_plan_is_refused() -> None:

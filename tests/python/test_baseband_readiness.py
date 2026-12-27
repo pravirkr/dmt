@@ -1,17 +1,11 @@
-"""Pre-v1.0.0 baseband readiness tests: memory budgets, wide boxcars, coupled pipelines,
-sanitization, batch overflow replay, bindings parity, and non-default GPU streams."""
+"""Baseband engines: budgets, wide boxcars, chains, bad samples and GPU parity."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-import dmtlib
-
-try:
-    from ._helpers import sorted_candidates
-except ImportError:
-    from _helpers import sorted_candidates
+from ._helpers import sorted_candidates
 
 from dmtlib import (
     BasebandDechirp,
@@ -32,8 +26,8 @@ from dmtlib import (
 )
 
 
-def _check_minimum_memory(backend: str) -> None:
-    """estimate_minimum_memory(), MemoryUsage.__eq__, buffer_size, and __repr__."""
+def test_bindings_minimum_memory_eq_and_repr(backend: str) -> None:
+    """estimate_minimum_memory(), MemoryUsage.__eq__ and __repr__."""
     coh_cfg = CohFDMTConfig(400.0, 1.0, 16, 4.0e-6, 10.0, 11.0)
     assert "CohFDMTConfig" in repr(coh_cfg)
     min_coh = CohFDMT.estimate_minimum_memory(coh_cfg, backend=backend)
@@ -46,7 +40,6 @@ def _check_minimum_memory(backend: str) -> None:
     )
     eng = CohFDMT(cfg_ok, backend=backend)
     assert eng.memory_usage == CohFDMT.estimate_memory(cfg_ok, backend=backend)
-    assert eng.buffer_size == eng.dmt_size
     assert "CohFDMT" in repr(eng)
 
     cfg_fail = CohFDMTConfig(
@@ -98,23 +91,15 @@ def _check_minimum_memory(backend: str) -> None:
         CohFDMTBoxcar.estimate_plan(box_fail, backend=backend)
     assert exc_b.value.required_bytes == min_box.budgeted
 
-    # BasebandDechirp & BasebandFilterbank estimate_minimum_memory & __eq__.
+    # BasebandDechirp & BasebandFilterbank estimate_memory & __eq__.
     dc_cfg = BasebandDechirpConfig(400.0, 1.0, 16, 10.0, block_nsamps=4096)
-    assert BasebandDechirp.estimate_minimum_memory(
+    assert BasebandDechirp.estimate_memory(
         dc_cfg, backend=backend
     ) == BasebandDechirp.estimate_memory(dc_cfg, backend=backend)
     fb_cfg = BasebandFilterbankConfig(400.0, 1.0, 16, 4096, n_v=32, tscrunch=8)
-    assert BasebandFilterbank.estimate_minimum_memory(
+    assert BasebandFilterbank.estimate_memory(
         fb_cfg, backend=backend
     ) == BasebandFilterbank.estimate_memory(fb_cfg, backend=backend)
-
-
-def test_bindings_minimum_memory_eq_and_repr_cpu() -> None:
-    _check_minimum_memory("cpu")
-
-
-def test_bindings_minimum_memory_eq_and_repr_gpu(gpu_backend: str) -> None:
-    _check_minimum_memory(gpu_backend)
 
 
 def test_notch_validation_errors_and_empty() -> None:
@@ -362,7 +347,7 @@ def test_filterbank_precision_nv1_odd_and_pow2_parity(gpu_backend: str) -> None:
         og = fg.execute(raw)
         np.testing.assert_allclose(og, oc, rtol=1e-5, atol=1e-4)
 
-    # kFrame non-pow2 large tscrunch FP64 accumulator precision check (<= 1e-5 rel).
+    # Non-power-of-two n_v, all 42 frames in one row: FP64 accumulator precision.
     fb_kframe = BasebandFilterbankConfig(f_c, bw_sub, 1, 65536, n_v=3000, tscrunch=0)
     raw_kf = rng.integers(0, 256, size=65536 * 4, dtype=np.uint8)
     oc_kf = BasebandFilterbank(fb_kframe, nthreads=1, backend="cpu").execute(raw_kf)
@@ -420,11 +405,12 @@ def test_cfdmt_boxcar_batch_overflow_replay_parity(
         )
 
 
-def test_nbits32_nan_inf_sanitization_cpu() -> None:
-    """nbits=32 NaN/Inf samples are zeroed and counted on CPU."""
+def test_nbits32_nan_inf_sanitization(backend: str) -> None:
+    """nbits=32 NaN/Inf samples are zeroed and counted alike on every backend."""
     fmt = BasebandFormat("FTPRI", nbits=32)
     cfg = CohFDMTConfig(400.0, 1.0, 4, 4.0e-6, 5.0, 5.5, format=fmt)
     cpu = CohFDMT(cfg, backend="cpu")
+    eng = CohFDMT(cfg, backend=backend)
 
     rng = np.random.default_rng(505)
     c64 = rng.standard_normal((4, cpu.block_nsamps, 2)).astype(
@@ -434,77 +420,12 @@ def test_nbits32_nan_inf_sanitization_cpu() -> None:
     c64[2, 20, 1] = np.complex64(complex(float("inf"), float("-inf")))
 
     oc = cpu.execute(c64)
+    got = eng.execute(c64)
     assert np.all(np.isfinite(oc))
+    assert np.all(np.isfinite(got))
+    np.testing.assert_allclose(got, oc, rtol=1e-4, atol=1e-4)
     sc = cpu.block_stats()
+    stats = eng.block_stats()
+    np.testing.assert_array_equal(stats["clip_count"], sc["clip_count"])
     assert int(sc["clip_count"][1, 0]) == 1
     assert int(sc["clip_count"][2, 1]) == 2
-
-
-def test_nbits32_nan_inf_sanitization_parity(gpu_backend: str) -> None:
-    """nbits=32 NaN/Inf samples are zeroed and counted identically on CPU & GPU."""
-    fmt = BasebandFormat("FTPRI", nbits=32)
-    cfg = CohFDMTConfig(400.0, 1.0, 4, 4.0e-6, 5.0, 5.5, format=fmt)
-    cpu = CohFDMT(cfg, backend="cpu")
-    gpu = CohFDMT(cfg, backend=gpu_backend)
-
-    rng = np.random.default_rng(505)
-    c64 = rng.standard_normal((4, cpu.block_nsamps, 2)).astype(
-        np.float32
-    ) + 1j * rng.standard_normal((4, cpu.block_nsamps, 2)).astype(np.float32)
-    c64[1, 10, 0] = np.complex64(complex(float("nan"), 1.0))
-    c64[2, 20, 1] = np.complex64(complex(float("inf"), float("-inf")))
-
-    oc = cpu.execute(c64)
-    og = gpu.execute(c64)
-    assert np.all(np.isfinite(oc))
-    assert np.all(np.isfinite(og))
-    np.testing.assert_allclose(og, oc, rtol=1e-4, atol=1e-4)
-    sc = cpu.block_stats()
-    sg = gpu.block_stats()
-    np.testing.assert_array_equal(sg["clip_count"], sc["clip_count"])
-    assert int(sc["clip_count"][1, 0]) == 1
-    assert int(sc["clip_count"][2, 1]) == 2
-
-
-def test_non_default_stream_and_cai_lifetime(gpu_backend: str) -> None:
-    """Non-default CUDA stream ordering and __cuda_array_interface__ owner lifetime."""
-    cfg = CohFDMTConfig(400.0, 1.0, 8, 4.0e-6, 5.0, 5.5)
-    gpu = CohFDMT(cfg, backend=gpu_backend)
-    rng = np.random.default_rng(606)
-    raw_h = rng.integers(0, 256, size=gpu.input_size(), dtype=np.uint8)
-    want = gpu.execute(raw_h)
-
-    class CAIWrapper:
-        """Pure __cuda_array_interface__ view (no __dlpack__) owning a device buffer."""
-
-        def __init__(self, arr: object) -> None:
-            self._arr = arr
-            self.__cuda_array_interface__ = arr.__cuda_array_interface__
-
-    try:
-        import cupy as cp  # type: ignore[import-not-found]
-    except ImportError:
-        cp = None
-    if cp is not None:
-        stream = cp.cuda.Stream(non_blocking=True)
-        with stream:
-            d_raw = cp.asarray(raw_h)
-            d_out = gpu.execute(CAIWrapper(d_raw), stream=stream)
-        stream.synchronize()
-        np.testing.assert_allclose(cp.asnumpy(d_out), want, rtol=1e-6, atol=1e-6)
-        return
-
-    try:
-        import torch  # type: ignore[import-not-found]
-    except ImportError:
-        torch = None
-    if torch is not None and torch.cuda.is_available():
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
-            d_raw = torch.as_tensor(raw_h, device="cuda")
-            d_out = gpu.execute(CAIWrapper(d_raw), stream=stream)
-        stream.synchronize()
-        np.testing.assert_allclose(d_out.cpu().numpy(), want, rtol=1e-6, atol=1e-6)
-        return
-
-    pytest.skip("neither cupy nor torch+cuda installed in this env")

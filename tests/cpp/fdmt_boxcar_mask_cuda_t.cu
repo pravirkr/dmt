@@ -14,156 +14,68 @@
 
 #include <thrust/device_vector.h>
 
-#include "dmt/bit_pack_utils.hpp"
-#include "dmt/boxcar.hpp"
-#include "dmt/engines.hpp"
-#include "dmt/fdmt_int_tree.hpp"
-#include "dmt/gpu_compat.cuh"
-#include "dmt/gpu_utils.cuh"
+#include "lib/cuda/gpu_compat.cuh"
+#include "lib/cuda/gpu_utils.cuh"
+#include "lib/internal/bit_pack_utils.hpp"
+#include "lib/internal/boxcar.hpp"
+#include "lib/internal/engines.hpp"
+#include "lib/internal/fdmt_int_tree.hpp"
 
+#include "fdmt_boxcar_mask_cases.hpp"
 #include "fdmt_boxcar_reference.hpp"
+#include "fdmt_boxcar_stream_run.cuh"
 #include "test_helpers.hpp"
 
 using namespace boxcar_test;
 
 namespace {
 
-using Masks = std::vector<std::vector<uint8_t>>;
-
-plans::FDMTPlan gpu_mask_plan(SizeType depth) {
-    return {700,     1200,   32,
-            400,     0.001F, std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120},
-            "valid", depth};
-}
-
-std::vector<uint8_t> gpu_random_mask(SizeType n, unsigned seed, double killed) {
-    std::mt19937 gen(seed);
-    std::bernoulli_distribution kill(killed);
-    std::vector<uint8_t> m(n);
-    for (auto& v : m) {
-        v = kill(gen) ? 0 : 1;
-    }
-    return m;
-}
-
-Masks gpu_masks() {
-    return {gpu_random_mask(32, 11, 0.2), gpu_random_mask(32, 11, 0.2),
-            gpu_random_mask(32, 12, 0.5), {},
-            std::vector<uint8_t>(32, 0),  gpu_random_mask(32, 13, 0.1),
-            std::vector<uint8_t>(32, 1),  gpu_random_mask(32, 14, 0.6)};
-}
-
-const Exec kGpu = test::gpu_exec();
-
-// The stream of `blocks` (one beam, nchans rows of `ns` samples each) cut
-// into blocks of `short_ns` samples (the tail that fills no block dropped).
-std::vector<std::vector<float>>
-gpu_reblock(const std::vector<std::vector<float>>& blocks,
-            SizeType nchans,
-            SizeType ns,
-            SizeType short_ns) {
-    const SizeType total = blocks.size() * ns;
-    std::vector<std::vector<float>> out(total / short_ns,
-                                        std::vector<float>(nchans * short_ns));
-    for (SizeType t = 0; t < (total / short_ns) * short_ns; ++t) {
-        for (SizeType c = 0; c < nchans; ++c) {
-            out[t / short_ns][(c * short_ns) + (t % short_ns)] =
-                blocks[t / ns][(c * ns) + (t % ns)];
-        }
-    }
-    return out;
+// run_on_stream() with per-block masks.
+template <typename T>
+std::vector<RawCandidate>
+run_masked_on_stream(FDMTBoxcar& search,
+                     const std::vector<std::vector<T>>& blocks,
+                     const Masks& masks,
+                     EmptyMask empty,
+                     const Exec& exec,
+                     cudaStream_t stream,
+                     bool drain) {
+    return run_on_stream(
+        search, blocks, exec, stream, drain,
+        [&](SizeType k, const DeviceSpan<const T>& block, Stream s) {
+            (void)execute_masked(search, block, masks, k, empty, s);
+        });
 }
 
 } // namespace
 
 TEST_CASE("GPU FDMTBoxcar per-call masks match the reference",
           "[gpu][parity][boxcar][kill][mask]") {
-    const auto masks = gpu_masks();
-    for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        const auto plan  = gpu_mask_plan(depth);
-        const auto input = waterfalls(plan, 1, masks.size());
-        for (const bool with_ctor : {false, true}) {
-            const auto ctor = with_ctor ? gpu_random_mask(32, 99, 0.25)
-                                        : std::vector<uint8_t>{};
-            for (const auto mode :
-                 {PeakFindingMode::kContiguousPeakPerWidth,
-                  PeakFindingMode::kContiguousPeakAcrossWidths,
-                  PeakFindingMode::kAllAboveThreshold}) {
-                for (const bool trap : {false, true}) {
-                    DYNAMIC_SECTION("depth " << depth << " ctor " << with_ctor
-                                             << " mode "
-                                             << static_cast<int>(mode)
-                                             << " trapezoid " << trap) {
-                        BoxcarConfig cfg;
-                        cfg.max_boxcar       = 37;
-                        cfg.wtsp             = 1.5F;
-                        cfg.detect_thresh    = 2.7F;
-                        cfg.peak_mode        = mode;
-                        cfg.max_candidates   = 1U << 20;
-                        cfg.max_cands_per_dm = 0;
-                        cfg.use_trapezoid    = trap;
-                        const auto expected  = masked_reference(
-                            plan, cfg, true, input, ctor, masks);
-                        REQUIRE(expected.candidates.size() > 50);
-                        for (const SizeType chunk :
-                             {SizeType{64}, plan.get_nsamps()}) {
-                            FDMTBoxcar search(plan, cfg, true, kGpu, 1,
-                                              algorithms::kFDMTAutoFuse, chunk,
-                                              algorithms::kFDMTDefaultMaxMemory,
-                                              ctor);
-                            // Host input.
-                            std::vector<RawCandidate> host;
-                            for (SizeType k = 0; k < input.size(); ++k) {
-                                append(host,
-                                       search.execute(
-                                           std::span<const float>(input[k]),
-                                           std::span<const uint8_t>(masks[k])));
-                            }
-                            append(host, search.flush());
-                            compare(host, expected.candidates);
-                            // Device input on a nondefault stream.
-                            cudaStream_t stream;
-                            gpu_utils::check_gpu_call(
-                                cudaStreamCreate(&stream));
-                            search.reset_history(Stream{stream});
-                            thrust::device_vector<float> buf(
-                                input.front().size());
-                            auto* ptr = thrust::raw_pointer_cast(buf.data());
-                            std::vector<RawCandidate> dev;
-                            for (SizeType k = 0; k < input.size(); ++k) {
-                                gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                                    ptr, input[k].data(),
-                                    input[k].size() * sizeof(float),
-                                    cudaMemcpyHostToDevice, stream));
-                                (void)search.execute(
-                                    DeviceSpan<const float>(ptr,
-                                                            input[k].size(),
-                                                            {kGpu.backend, 0}),
-                                    std::span<const uint8_t>(masks[k]),
-                                    Stream{stream});
-                                append(dev, search.copy_result(Stream{stream}));
-                            }
-                            (void)search.flush_device(Stream{stream});
-                            append(dev, search.copy_result(Stream{stream}));
-                            compare(dev, expected.candidates);
-                            gpu_utils::check_gpu_call(
-                                cudaStreamDestroy(stream));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Host input, then device input on a nondefault stream; an omitted mask is
+    // an empty span, in mid-stream too.
+    const Exec gexec = test::gpu_exec();
+    check_masks_every_block(
+        gexec, EmptyMask::kSpan,
+        [&](FDMTBoxcar& search, const std::vector<std::vector<float>>& input,
+            const Masks& masks, const std::vector<RawCandidate>& expected) {
+            cudaStream_t stream;
+            gpu_utils::check_gpu_call(cudaStreamCreate(&stream));
+            compare(run_masked_on_stream(search, input, masks, EmptyMask::kSpan,
+                                         gexec, stream, false),
+                    expected);
+            gpu_utils::check_gpu_call(cudaStreamDestroy(stream));
+        });
 }
 
 TEST_CASE("GPU FDMTBoxcar per-call masks: calls queued without host sync",
           "[gpu][boxcar][kill][mask]") {
+    const Exec gexec = test::gpu_exec();
     // Every block in its own device buffer, all queued back to back with a
     // different mask each (the masks are host temporaries freed after each
     // call); only the last call's result and the flush are read. They must
     // equal a run that synchronises after every call.
-    const auto plan  = gpu_mask_plan(2);
-    const auto masks = gpu_masks();
+    const auto plan  = mask_plan(2);
+    const auto masks = mask_list();
     const auto input = waterfalls(plan, 1, masks.size());
     BoxcarConfig cfg;
     cfg.max_boxcar       = 37;
@@ -176,7 +88,7 @@ TEST_CASE("GPU FDMTBoxcar per-call masks: calls queued without host sync",
         bufs.emplace_back(block.begin(), block.end());
     }
     const auto run = [&](bool sync) {
-        FDMTBoxcar search(plan, cfg, true, kGpu);
+        FDMTBoxcar search(plan, cfg, true, gexec);
         cudaStream_t stream;
         gpu_utils::check_gpu_call(cudaStreamCreate(&stream));
         std::vector<RawCandidate> out;
@@ -184,7 +96,7 @@ TEST_CASE("GPU FDMTBoxcar per-call masks: calls queued without host sync",
             const auto mask = masks[k]; // freed after the call
             (void)search.execute(DeviceSpan<const float>(
                                      thrust::raw_pointer_cast(bufs[k].data()),
-                                     bufs[k].size(), {kGpu.backend, 0}),
+                                     bufs[k].size(), {gexec.backend, 0}),
                                  std::span<const uint8_t>(mask),
                                  Stream{stream});
             if (sync || k + 1 == input.size()) {
@@ -206,6 +118,7 @@ TEST_CASE("GPU FDMTBoxcar per-call masks: calls queued without host sync",
 
 TEST_CASE("GPU FDMTBoxcar masks device input without a block copy",
           "[gpu][boxcar][kill][mask]") {
+    const Exec gexec = test::gpu_exec();
     // 1024 channels x 65536 samples (256 MiB per block). The budget leaves
     // less than half a block above the unmasked search, so a staging copy
     // of the block (the 0.8.0 behaviour) could not fit; the transform reads
@@ -216,7 +129,7 @@ TEST_CASE("GPU FDMTBoxcar masks device input without a block copy",
     const SizeType block_bytes =
         plan.get_nchans() * plan.get_nsamps() * sizeof(float);
     const SizeType base =
-        FDMTBoxcar(plan, cfg, true, kGpu).get_memory_usage().budgeted();
+        FDMTBoxcar(plan, cfg, true, gexec).get_memory_usage().budgeted();
     const SizeType budget = base + (block_bytes / 2);
     std::vector<float> host(plan.get_nchans() * plan.get_nsamps());
     std::mt19937 rng(3);
@@ -226,12 +139,12 @@ TEST_CASE("GPU FDMTBoxcar masks device input without a block copy",
     }
     const thrust::device_vector<float> buf(host.begin(), host.end());
     const DeviceSpan<const float> span(thrust::raw_pointer_cast(buf.data()),
-                                       buf.size(), {kGpu.backend, 0});
-    const auto ctor_mask = gpu_random_mask(plan.get_nchans(), 5, 0.2);
-    FDMTBoxcar search(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0,
+                                       buf.size(), {gexec.backend, 0});
+    const auto ctor_mask = random_mask(plan.get_nchans(), 5, 0.2);
+    FDMTBoxcar search(plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse, 0,
                       budget, ctor_mask);
     for (unsigned k = 0; k < 3; ++k) {
-        const auto mask = gpu_random_mask(plan.get_nchans(), 11 + k, 0.1);
+        const auto mask = random_mask(plan.get_nchans(), 11 + k, 0.1);
         REQUIRE_NOTHROW(search.execute(span, std::span<const uint8_t>(mask)));
         (void)search.copy_result();
     }
@@ -243,15 +156,16 @@ TEST_CASE("GPU FDMTBoxcar masks device input without a block copy",
 
 TEST_CASE("GPU FDMTBoxcar per-call masks: memory is accounted",
           "[gpu][boxcar][kill][mask]") {
-    const auto plan  = gpu_mask_plan(1);
+    const Exec gexec = test::gpu_exec();
+    const auto plan  = mask_plan(1);
     const auto input = waterfalls(plan, 1, 2);
     BoxcarConfig cfg;
     cfg.max_boxcar = 37;
-    FDMTBoxcar search(plan, cfg, true, kGpu);
+    FDMTBoxcar search(plan, cfg, true, gexec);
     // Device input: no host staging before the first mask.
     thrust::device_vector<float> buf(input[0].begin(), input[0].end());
     const DeviceSpan<const float> span(thrust::raw_pointer_cast(buf.data()),
-                                       buf.size(), {kGpu.backend, 0});
+                                       buf.size(), {gexec.backend, 0});
     (void)search.execute(span);
     (void)search.copy_result();
     const auto before = search.get_memory_usage();
@@ -259,7 +173,7 @@ TEST_CASE("GPU FDMTBoxcar per-call masks: memory is accounted",
     // drain()'s zero blocks from the start; the first mask reuses them.
     REQUIRE(plan.get_subband_depth() > 0);
     CHECK(before.staging == plan.get_nchans());
-    const auto mask = gpu_random_mask(32, 3, 0.3);
+    const auto mask = random_mask(32, 3, 0.3);
     (void)search.execute(span, std::span<const uint8_t>(mask));
     (void)search.copy_result();
     const auto after = search.get_memory_usage();
@@ -276,10 +190,11 @@ TEST_CASE("GPU FDMTBoxcar per-call masks: memory is accounted",
 
 TEST_CASE("GPU FDMTBoxcar per-call masks support kKadane and kNone",
           "[gpu][parity][boxcar][kill][mask][kadane]") {
-    const auto masks = gpu_masks();
-    const auto plan  = gpu_mask_plan(2);
+    const Exec gexec = test::gpu_exec();
+    const auto masks = mask_list();
+    const auto plan  = mask_plan(2);
     const auto input = waterfalls(plan, 1, masks.size());
-    const auto ctor  = gpu_random_mask(32, 99, 0.25);
+    const auto ctor  = random_mask(32, 99, 0.25);
 
     for (const auto screen :
          {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
@@ -296,7 +211,7 @@ TEST_CASE("GPU FDMTBoxcar per-call masks support kKadane and kNone",
 
             FDMTBoxcar cpu(plan, cfg, true, Exec::cpu(), 1, 0, 64,
                            algorithms::kFDMTDefaultMaxMemory, ctor);
-            FDMTBoxcar gpu(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar gpu(plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse,
                            64, algorithms::kFDMTDefaultMaxMemory, ctor);
             std::vector<RawCandidate> expected;
             std::vector<RawCandidate> actual;
@@ -317,10 +232,11 @@ TEST_CASE("GPU FDMTBoxcar per-call masks support kKadane and kNone",
 TEST_CASE("GPU FDMTBoxcar declared per-call masks: reserved at construction, "
           "usage fixed",
           "[gpu][boxcar][kill][mask][memory]") {
-    const auto masks = gpu_masks();
+    const Exec gexec = test::gpu_exec();
+    const auto masks = mask_list();
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
         DYNAMIC_SECTION("depth " << depth) {
-            const auto plan  = gpu_mask_plan(depth);
+            const auto plan  = mask_plan(depth);
             const auto input = waterfalls(plan, 1, masks.size());
             BoxcarConfig cfg;
             cfg.max_boxcar          = 37;
@@ -331,21 +247,16 @@ TEST_CASE("GPU FDMTBoxcar declared per-call masks: reserved at construction, "
             auto declared           = cfg;
             declared.per_call_masks = true;
             const auto est =
-                FDMTBoxcar::estimate_memory(plan, declared, true, kGpu);
+                FDMTBoxcar::estimate_memory(plan, declared, true, gexec);
             const auto lazy_est =
-                FDMTBoxcar::estimate_memory(plan, cfg, true, kGpu);
+                FDMTBoxcar::estimate_memory(plan, cfg, true, gexec);
             // Device table slots and row supports, up front.
             CHECK(est.usage.budgeted() > lazy_est.usage.budgeted());
             CHECK(est.usage.host > lazy_est.usage.host);
-            FDMTBoxcar search(plan, declared, true, kGpu);
-            FDMTBoxcar lazy(plan, cfg, true, kGpu);
+            FDMTBoxcar search(plan, declared, true, gexec);
+            FDMTBoxcar lazy(plan, cfg, true, gexec);
             const auto same = [&](const algorithms::FDMTBoxcarMemoryUsage& u) {
-                CHECK(u.plan == est.usage.plan);
-                CHECK(u.history == est.usage.history);
-                CHECK(u.workspace == est.usage.workspace);
-                CHECK(u.candidates == est.usage.candidates);
-                CHECK(u.staging == est.usage.staging);
-                CHECK(u.host == est.usage.host);
+                check_same_usage(u, est.usage);
                 CHECK(u.total() == est.usage.total());
             };
             same(search.get_memory_usage());
@@ -358,7 +269,7 @@ TEST_CASE("GPU FDMTBoxcar declared per-call masks: reserved at construction, "
                 thrust::copy(input[k].begin(), input[k].end(), buf.begin());
                 const DeviceSpan<const float> span(
                     thrust::raw_pointer_cast(buf.data()), buf.size(),
-                    {kGpu.backend, 0});
+                    {gexec.backend, 0});
                 (void)search.execute(span, std::span<const uint8_t>(masks[k]));
                 gpu_utils::check_gpu_call(cudaDeviceSynchronize());
                 append(got, search.copy_result());
@@ -378,6 +289,7 @@ TEST_CASE("GPU FDMTBoxcar declared per-call masks: reserved at construction, "
 TEST_CASE("GPU FDMTBoxcar declared per-call masks: a search latency over one "
           "block builds, at its estimate",
           "[gpu][boxcar][kill][mask]") {
+    const Exec gexec = test::gpu_exec();
     // The windowed top of a 4096-channel subband search at DM 2000 on
     // 4096-sample blocks waits several blocks; the estimate reports it. The
     // older blocks share the catch-all, so declared masks build (they were
@@ -392,72 +304,30 @@ TEST_CASE("GPU FDMTBoxcar declared per-call masks: a search latency over one "
         (plan.get_history_size() + plan.get_tree_history_size()) *
         sizeof(float) * 8 / 10;
     const auto est = FDMTBoxcar::estimate_memory(
-        plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0, budget);
-    INFO(est.search_path);
-    REQUIRE(est.search_path.find("windowed top") != std::string::npos);
+        plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse, 0, budget);
+    INFO(est.selected_path);
+    REQUIRE(est.selected_path.find("windowed top") != std::string::npos);
     REQUIRE(est.search_latency > plan.get_nsamps());
     cfg.per_call_masks  = true;
     const auto declared = FDMTBoxcar::estimate_memory(
-        plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0, budget);
-    const FDMTBoxcar search(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse,
-                            0, budget);
+        plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse, 0, budget);
+    const FDMTBoxcar search(plan, cfg, true, gexec, 1,
+                            algorithms::kFDMTAutoFuse, 0, budget);
     CHECK(search.get_memory_usage().total() == declared.usage.total());
     CHECK(search.get_search_latency() > plan.get_nsamps());
 }
 
 TEST_CASE("GPU FDMTBoxcar per-call masks on blocks shorter than a window",
           "[gpu][parity][boxcar][kill][mask]") {
-    // As the CPU test: windows reach over several blocks and use the
-    // history mask; search latency 0 (no catch-all).
-    const plans::FDMTPlan long_plan(
-        700, 1200, 32, 400, 0.001F,
-        std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120}, "valid", 0);
-    const auto stream = waterfalls(long_plan, 1, 2);
-    BoxcarConfig cfg;
-    cfg.max_boxcar       = 37;
-    cfg.wtsp             = 1.5F;
-    cfg.detect_thresh    = 2.7F;
-    cfg.max_candidates   = 1U << 20;
-    cfg.max_cands_per_dm = 0;
-    for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        for (const SizeType ns : {SizeType{1}, SizeType{7}, SizeType{64}}) {
-            DYNAMIC_SECTION("depth " << depth << " block " << ns) {
-                const plans::FDMTPlan plan(
-                    700, 1200, 32, ns, 0.001F,
-                    std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120}, "valid",
-                    depth);
-                const auto input = gpu_reblock(stream, 32, 400, ns);
-                Masks masks;
-                std::mt19937 gen(7);
-                const auto pool = gpu_masks();
-                while (masks.size() < input.size()) {
-                    const auto& m = pool[gen() % pool.size()];
-                    for (SizeType i = 0;
-                         i < 1 + (gen() % 6) && masks.size() < input.size();
-                         ++i) {
-                        masks.push_back(m);
-                    }
-                }
-                const auto expected =
-                    masked_reference(plan, cfg, true, input, {}, masks);
-                REQUIRE(expected.candidates.size() > 20);
-                FDMTBoxcar search(plan, cfg, true, kGpu);
-                REQUIRE(search.get_search_latency() == 0);
-                std::vector<RawCandidate> out;
-                for (SizeType k = 0; k < input.size(); ++k) {
-                    append(out,
-                           search.execute(std::span<const float>(input[k]),
-                                          std::span<const uint8_t>(masks[k])));
-                }
-                append(out, search.drain());
-                compare(out, expected.candidates);
-            }
-        }
-    }
+    const Exec gexec = test::gpu_exec();
+    check_masks_short_blocks(gexec, {1, 7, 64}, {false},
+                             {PeakFindingMode::kContiguousPeakPerWidth},
+                             EmptyMask::kSpan, mask_list());
 }
 
 TEST_CASE("GPU FDMTBoxcar per-call mask: the catch-all through the facade",
           "[gpu][boxcar][kill][mask]") {
+    const Exec gexec = test::gpu_exec();
     // The windowed top of a 4096-channel DM 2000 subband search on
     // 256-sample blocks waits ~66 blocks: the facade asks for the
     // catch-all. A constant mask gives the same tables everywhere, so the
@@ -471,17 +341,18 @@ TEST_CASE("GPU FDMTBoxcar per-call mask: the catch-all through the facade",
     cfg.detect_thresh    = 4.5F;
     cfg.skip_cold_prefix = false;
     cfg.per_call_masks   = true;
-    const auto min = FDMTBoxcar::estimate_minimum_memory(plan, cfg, true, kGpu);
-    INFO(min.search_path);
+    const auto min =
+        FDMTBoxcar::estimate_minimum_memory(plan, cfg, true, gexec);
+    INFO(min.selected_path);
     REQUIRE(min.search_latency > 2 * plan.get_nsamps());
-    FDMTBoxcar call(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0,
+    FDMTBoxcar call(plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse, 0,
                     min.max_memory_bytes);
     REQUIRE(call.get_search_latency() > 2 * plan.get_nsamps());
     const SizeType nb   = 90;
     const SizeType size = 4096 * 256;
-    const auto m        = gpu_random_mask(4096, 7, 0.3);
+    const auto m        = random_mask(4096, 7, 0.3);
     cfg.per_call_masks  = false;
-    FDMTBoxcar ctor(plan, cfg, true, kGpu, 1, algorithms::kFDMTAutoFuse, 0,
+    FDMTBoxcar ctor(plan, cfg, true, gexec, 1, algorithms::kFDMTAutoFuse, 0,
                     min.max_memory_bytes, m);
     std::vector<RawCandidate> base;
     std::vector<RawCandidate> out;
@@ -501,49 +372,7 @@ TEST_CASE("GPU FDMTBoxcar per-call mask: the catch-all through the facade",
 
 namespace {
 
-// Codes round(mean + scale x) clamped to the depth, packed per row.
-std::vector<std::vector<uint8_t>>
-gpu_pack(const std::vector<std::vector<float>>& input,
-         SizeType rows,
-         SizeType ns,
-         unsigned nbits,
-         uint32_t mean,
-         float scale) {
-    const uint32_t top = nbits == 16 ? 65535U : (1U << nbits) - 1U;
-    const SizeType rb  = bit_pack_utils::packed_row_bytes(ns, nbits);
-    std::vector<std::vector<uint8_t>> out;
-    for (const auto& block : input) {
-        std::vector<uint8_t> p(rows * rb, 0);
-        for (SizeType r = 0; r < rows; ++r) {
-            for (SizeType t = 0; t < ns; ++t) {
-                const float v   = std::round(static_cast<float>(mean) +
-                                             (scale * block[(r * ns) + t]));
-                const auto code = static_cast<uint32_t>(
-                    std::clamp(v, 0.0F, static_cast<float>(top)));
-                uint8_t* row = p.data() + (r * rb);
-                switch (nbits) {
-                case 1:
-                    bit_pack_utils::write_packed_sample<1>(row, t, code);
-                    break;
-                case 2:
-                    bit_pack_utils::write_packed_sample<2>(row, t, code);
-                    break;
-                case 4:
-                    bit_pack_utils::write_packed_sample<4>(row, t, code);
-                    break;
-                case 8:
-                    bit_pack_utils::write_packed_sample<8>(row, t, code);
-                    break;
-                default:
-                    bit_pack_utils::write_packed_sample<16>(row, t, code);
-                    break;
-                }
-            }
-        }
-        out.push_back(std::move(p));
-    }
-    return out;
-}
+constexpr Depth kDepth16{16, 30000, 3000.0F};
 
 BoxcarConfig
 packed_cfg(PeakFindingMode mode, unsigned nbits = 8, SizeType width = 37) {
@@ -561,40 +390,14 @@ packed_cfg(PeakFindingMode mode, unsigned nbits = 8, SizeType width = 37) {
     return cfg;
 }
 
-// Kept candidates of every call; `flags` records each call's overflow (only
-// kKeepBrightest may overflow).
+// run() with an empty span for every omitted mask but the first block's.
 std::vector<RawCandidate>
 host_run(FDMTBoxcar& search,
          const std::vector<std::vector<uint8_t>>& input,
          const Masks& masks,
          bool drain               = false,
          std::vector<bool>* flags = nullptr) {
-    std::vector<RawCandidate> out;
-    const auto add = [&](CandidateResultView view) {
-        if (flags == nullptr) {
-            append(out, view);
-            return;
-        }
-        flags->push_back(view.overflowed());
-        out.insert(out.end(), view.candidates.begin(), view.candidates.end());
-    };
-    for (SizeType k = 0; k < input.size(); ++k) {
-        if (masks[k].empty() && k == 0) {
-            add(search.execute(std::span<const uint8_t>(input[k])));
-        } else {
-            add(search.execute(std::span<const uint8_t>(input[k]),
-                               std::span<const uint8_t>(masks[k])));
-        }
-    }
-    add(drain ? search.drain() : search.flush());
-    return out;
-}
-
-// The first block without a mask: per-call masks then start mid-stream.
-Masks packed_masks() {
-    auto m = gpu_masks();
-    m[0]   = {};
-    return m;
+    return run(search, input, masks, drain, EmptyMask::kOverloadFirst, flags);
 }
 
 FDMTBoxcar make_packed(const plans::FDMTPlan& plan,
@@ -610,14 +413,15 @@ FDMTBoxcar make_packed(const plans::FDMTPlan& plan,
 
 TEST_CASE("GPU FDMTBoxcar packed per-call masks equal the CPU",
           "[gpu][parity][boxcar][kill][mask][packed]") {
-    const auto masks = packed_masks();
+    const Exec gexec = test::gpu_exec();
+    const auto masks = mask_list(true);
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        const auto plan   = gpu_mask_plan(depth);
+        const auto plan   = mask_plan(depth);
         const auto stream = waterfalls(plan, 1, masks.size());
-        const auto input  = gpu_pack(stream, 32, 400, 8, 128, 10.0F);
+        const auto input  = pack_stream(stream, 32, 400, kDepth8).packed;
         for (const bool with_ctor : {false, true}) {
-            const auto ctor = with_ctor ? gpu_random_mask(32, 99, 0.25)
-                                        : std::vector<uint8_t>{};
+            const auto ctor =
+                with_ctor ? random_mask(32, 99, 0.25) : std::vector<uint8_t>{};
             for (const auto screen :
                  {BoxcarScreenMode::kPrefix, BoxcarScreenMode::kNone,
                   BoxcarScreenMode::kKadane}) {
@@ -641,40 +445,18 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks equal the CPU",
                             for (const SizeType chunk :
                                  {SizeType{128}, plan.get_nsamps()}) {
                                 auto gpu =
-                                    make_packed(plan, cfg, kGpu, ctor, chunk);
+                                    make_packed(plan, cfg, gexec, ctor, chunk);
                                 compare_exact(host_run(gpu, input, masks, true),
                                               want);
                                 // Device input on a nondefault stream.
                                 cudaStream_t st;
                                 gpu_utils::check_gpu_call(
                                     cudaStreamCreate(&st));
-                                gpu.reset_history(Stream{st});
-                                thrust::device_vector<uint8_t> buf(
-                                    input.front().size());
-                                auto* ptr =
-                                    thrust::raw_pointer_cast(buf.data());
-                                std::vector<RawCandidate> dev;
-                                for (SizeType k = 0; k < input.size(); ++k) {
-                                    gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                                        ptr, input[k].data(), input[k].size(),
-                                        cudaMemcpyHostToDevice, st));
-                                    const DeviceSpan<const uint8_t> span(
-                                        ptr, input[k].size(),
-                                        {kGpu.backend, 0});
-                                    if (k == 0) {
-                                        (void)gpu.execute(span, Stream{st});
-                                    } else {
-                                        (void)gpu.execute(
-                                            span,
-                                            std::span<const uint8_t>(masks[k]),
-                                            Stream{st});
-                                    }
-                                    append(dev, gpu.copy_result(Stream{st}));
-                                }
-                                gpu_utils::check_gpu_call(
-                                    cudaStreamSynchronize(st));
-                                append(dev, gpu.drain());
-                                compare_exact(dev, want);
+                                compare_exact(run_masked_on_stream(
+                                                  gpu, input, masks,
+                                                  EmptyMask::kOverloadFirst,
+                                                  gexec, st, true),
+                                              want);
                                 gpu_utils::check_gpu_call(
                                     cudaStreamDestroy(st));
                             }
@@ -689,29 +471,21 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks equal the CPU",
 TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
           "keep-brightest, wide boxes and 16-bit",
           "[gpu][parity][boxcar][kill][mask][packed]") {
-    const auto ctor = gpu_random_mask(32, 99, 0.25);
+    const Exec gexec = test::gpu_exec();
+    const auto ctor  = random_mask(32, 99, 0.25);
     SECTION("blocks shorter than a window, 1-8 bits") {
-        const auto long_plan = gpu_mask_plan(0);
+        const auto long_plan = mask_plan(0);
         const auto stream    = waterfalls(long_plan, 1, 2);
-        struct Depth {
-            unsigned nbits;
-            uint32_t mean;
-            float scale;
-        };
         // The mean code of each depth (1-bit: 0), as the CPU test.
         for (const Depth d : {Depth{1, 0, 1.0F}, Depth{2, 1, 1.0F},
                               Depth{4, 8, 2.0F}, Depth{8, 128, 10.0F}}) {
             for (const SizeType ns : {SizeType{7}, SizeType{64}}) {
                 DYNAMIC_SECTION("nbits " << d.nbits << " block " << ns) {
-                    const plans::FDMTPlan plan(
-                        700, 1200, 32, ns, 0.001F,
-                        std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120},
-                        "valid", 0);
-                    const auto blocks = gpu_reblock(stream, 32, 400, ns);
-                    const auto input =
-                        gpu_pack(blocks, 32, ns, d.nbits, d.mean, d.scale);
+                    const auto plan   = mask_plan(0, ns);
+                    const auto blocks = reblock(stream, 32, 400, ns);
+                    const auto input  = pack_stream(blocks, 32, ns, d).packed;
                     Masks masks;
-                    const auto pool = gpu_masks();
+                    const auto pool = mask_list();
                     for (SizeType k = 0; k < input.size(); ++k) {
                         masks.push_back(pool[(k / 5) % pool.size()]);
                     }
@@ -720,7 +494,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
                     cfg.input_mean  = static_cast<float>(d.mean);
                     cfg.noise_sigma = d.scale;
                     auto cpu        = make_packed(plan, cfg, Exec::cpu(), ctor);
-                    auto gpu        = make_packed(plan, cfg, kGpu, ctor);
+                    auto gpu        = make_packed(plan, cfg, gexec, ctor);
                     REQUIRE(gpu.get_search_latency() == 0);
                     const auto want = host_run(cpu, input, masks);
                     REQUIRE(want.size() > 20);
@@ -730,8 +504,8 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
         }
     }
     SECTION("kKeepBrightest, max_boxcar over 4096, 16-bit (uint64 rows)") {
-        const auto plan   = gpu_mask_plan(2);
-        const auto masks  = packed_masks();
+        const auto plan   = mask_plan(2);
+        const auto masks  = mask_list(true);
         const auto stream = waterfalls(plan, 1, masks.size());
         struct Case {
             const char* name;
@@ -750,9 +524,8 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
               Case{"wide kadane", 8, 4200, false, kK},
               Case{"16-bit kadane", 16, 37, false, kK}}) {
             DYNAMIC_SECTION(c.name) {
-                const auto input = gpu_pack(stream, 32, 400, c.nbits,
-                                            c.nbits == 16 ? 30000 : 128,
-                                            c.nbits == 16 ? 3000.0F : 10.0F);
+                const Depth d    = c.nbits == 16 ? kDepth16 : kDepth8;
+                const auto input = pack_stream(stream, 32, 400, d).packed;
                 auto cfg = packed_cfg(PeakFindingMode::kContiguousPeakPerWidth,
                                       c.nbits, c.width);
                 cfg.screen_mode = c.screen;
@@ -764,7 +537,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
                     cfg.max_cands_per_dm = 3;
                 }
                 auto cpu = make_packed(plan, cfg, Exec::cpu(), ctor);
-                auto gpu = make_packed(plan, cfg, kGpu, ctor);
+                auto gpu = make_packed(plan, cfg, gexec, ctor);
                 std::vector<bool> cpu_flags;
                 std::vector<bool> gpu_flags;
                 const auto want =
@@ -785,13 +558,13 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
         const plans::FDMTPlan plan(700, 1200, 32, 2048, 0.001F,
                                    std::vector<IndexType>{0, 4100, 8200});
         REQUIRE_FALSE(algorithms::detail::int_search_fits_u32(plan, true, 16));
-        const auto masks  = packed_masks();
+        const auto masks  = mask_list(true);
         const auto stream = waterfalls(plan, 1, masks.size());
-        const auto input  = gpu_pack(stream, 32, 2048, 16, 30000, 3000.0F);
+        const auto input  = pack_stream(stream, 32, 2048, kDepth16).packed;
         const auto cfg =
             packed_cfg(PeakFindingMode::kContiguousPeakPerWidth, 16);
         auto cpu        = make_packed(plan, cfg, Exec::cpu(), ctor);
-        auto gpu        = make_packed(plan, cfg, kGpu, ctor);
+        auto gpu        = make_packed(plan, cfg, gexec, ctor);
         const auto want = host_run(cpu, input, masks, true);
         REQUIRE(want.size() > 20);
         compare_exact(host_run(gpu, input, masks, true), want);
@@ -800,6 +573,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: short blocks at 1-8 bits, "
 
 TEST_CASE("GPU FDMTBoxcar packed per-call masks: the screens skip tiles",
           "[gpu][parity][boxcar][kill][mask][packed]") {
+    const Exec gexec = test::gpu_exec();
     // Quiet noise and a high threshold: runs close, so the prefix screen
     // (per-call tables' group bounds) and the Kadane gate (per-call cuts)
     // skip tiles; the dense tests above keep runs open, so every tile takes
@@ -874,9 +648,8 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the screens skip tiles",
                 }
             }
             input.push_back(std::move(p));
-            masks.push_back(
-                gpu_random_mask(nc, 60 + static_cast<unsigned>(b),
-                                0.1 + (0.12 * static_cast<double>(b))));
+            masks.push_back(random_mask(nc, 160 + static_cast<unsigned>(b),
+                                        0.1 + (0.12 * static_cast<double>(b))));
         }
         masks[0] = {};
         for (const auto screen :
@@ -898,7 +671,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the screens skip tiles",
                     cfg.max_candidates   = 1U << 20;
                     cfg.max_cands_per_dm = 0;
                     auto cpu             = make_packed(plan, cfg, Exec::cpu());
-                    auto gpu             = make_packed(plan, cfg, kGpu);
+                    auto gpu             = make_packed(plan, cfg, gexec);
                     const auto& widths = gpu.get_search_plans().front().widths;
                     REQUIRE_FALSE(
                         algorithms::detail::boxcar_screen_groups(widths, false)
@@ -914,6 +687,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the screens skip tiles",
 
 TEST_CASE("GPU FDMTBoxcar packed per-call masks: the catch-all",
           "[gpu][parity][boxcar][kill][mask][packed]") {
+    const Exec gexec = test::gpu_exec();
     // The windowed top waits over a block: entries older than the newest
     // share the catch-all (the CPU keeps more entries, so it is no oracle
     // here). Killed channels read the mean code, so without box smearing
@@ -981,7 +755,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the catch-all",
             const SizeType chunk = 256;
             const auto minimum   = [&](const BoxcarConfig& c, bool smear) {
                 return FDMTBoxcar::estimate_minimum_memory(
-                    plan, c, smear, kGpu, 1, algorithms::kFDMTAutoFuse, chunk);
+                    plan, c, smear, gexec, 1, algorithms::kFDMTAutoFuse, chunk);
             };
             const auto min  = minimum(pk, false);
             SizeType budget = 0;
@@ -991,19 +765,19 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the catch-all",
                   std::pair{pf, true}}) {
                 budget = std::max(budget, minimum(c, smear).max_memory_bytes);
             }
-            FDMTBoxcar a(plan, pk, false, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar a(plan, pk, false, gexec, 1, algorithms::kFDMTAutoFuse,
                          chunk, budget);
-            FDMTBoxcar b(plan, fl, false, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar b(plan, fl, false, gexec, 1, algorithms::kFDMTAutoFuse,
                          chunk, budget);
             // The Kadane gate's catch-all cuts: exact against the prefix
             // screen (both exact searches), with box smearing too.
-            FDMTBoxcar ka(plan, kd, false, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar ka(plan, kd, false, gexec, 1, algorithms::kFDMTAutoFuse,
                           chunk, budget);
-            FDMTBoxcar ks(plan, kd, true, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar ks(plan, kd, true, gexec, 1, algorithms::kFDMTAutoFuse,
                           chunk, budget);
-            FDMTBoxcar ps(plan, pf, true, kGpu, 1, algorithms::kFDMTAutoFuse,
+            FDMTBoxcar ps(plan, pf, true, gexec, 1, algorithms::kFDMTAutoFuse,
                           chunk, budget);
-            INFO(min.search_path);
+            INFO(min.selected_path);
             REQUIRE(a.get_search_latency() > ns);
             REQUIRE(b.get_search_latency() == a.get_search_latency());
             REQUIRE(ka.get_search_latency() == a.get_search_latency());
@@ -1048,10 +822,11 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: the catch-all",
 TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
           "limits",
           "[gpu][boxcar][kill][mask][packed]") {
-    const auto plan   = gpu_mask_plan(2);
-    const auto masks  = packed_masks();
+    const Exec gexec  = test::gpu_exec();
+    const auto plan   = mask_plan(2);
+    const auto masks  = mask_list(true);
     const auto stream = waterfalls(plan, 1, masks.size());
-    const auto input  = gpu_pack(stream, 32, 400, 8, 128, 10.0F);
+    const auto input  = pack_stream(stream, 32, 400, kDepth8).packed;
     const auto cfg    = packed_cfg(PeakFindingMode::kContiguousPeakPerWidth);
 
     SECTION("calls queued without host sync") {
@@ -1059,7 +834,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
         // first per-call mask arrives right after an unmasked queued call.
         auto cpu        = make_packed(plan, cfg, Exec::cpu());
         const auto want = host_run(cpu, input, masks);
-        auto gpu        = make_packed(plan, cfg, kGpu);
+        auto gpu        = make_packed(plan, cfg, gexec);
         cudaStream_t st;
         gpu_utils::check_gpu_call(cudaStreamCreate(&st));
         std::vector<thrust::device_vector<uint8_t>> bufs;
@@ -1071,7 +846,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
         for (SizeType k = 0; k < input.size(); ++k) {
             const DeviceSpan<const uint8_t> span(
                 thrust::raw_pointer_cast(bufs[k].data()), bufs[k].size(),
-                {kGpu.backend, 0});
+                {gexec.backend, 0});
             const auto view =
                 k == 0 ? gpu.execute(span, Stream{st})
                        : gpu.execute(span, std::span<const uint8_t>(masks[k]),
@@ -1085,7 +860,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
     }
 
     SECTION("memory is accounted; declared masks keep the estimate") {
-        auto gpu          = make_packed(plan, cfg, kGpu);
+        auto gpu          = make_packed(plan, cfg, gexec);
         const auto before = gpu.get_memory_usage();
         (void)gpu.execute(std::span<const uint8_t>(input[1]),
                           std::span<const uint8_t>(masks[1]));
@@ -1099,7 +874,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
               std::pair{true, BoxcarScreenMode::kKadane},
               std::pair{false, BoxcarScreenMode::kKadane}}) {
             INFO("gpu " << on_gpu << " screen " << static_cast<int>(screen));
-            const Exec ex           = on_gpu ? kGpu : Exec::cpu();
+            const Exec ex           = on_gpu ? gexec : Exec::cpu();
             auto base               = cfg;
             base.screen_mode        = screen;
             auto declared           = base;
@@ -1120,7 +895,7 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
                     thrust::copy(input[k].begin(), input[k].end(), buf.begin());
                     const DeviceSpan<const uint8_t> span(
                         thrust::raw_pointer_cast(buf.data()), buf.size(),
-                        {kGpu.backend, 0});
+                        {gexec.backend, 0});
                     (void)search.execute(span, mask);
                     gpu_utils::check_gpu_call(cudaDeviceSynchronize());
                     append(got, search.copy_result());
@@ -1144,8 +919,9 @@ TEST_CASE("GPU FDMTBoxcar packed per-call masks: queued calls, memory and "
 TEST_CASE("GPU FDMTBoxcar 1-bit and 4-bit kill-mask, screen-mode, subband "
           "and tail parity",
           "[gpu][boxcar][kill][mask][packed]") {
-    const auto plan   = gpu_mask_plan(2);
-    const auto masks  = packed_masks();
+    const Exec gexec  = test::gpu_exec();
+    const auto plan   = mask_plan(2);
+    const auto masks  = mask_list(true);
     const auto stream = waterfalls(plan, 1, masks.size());
     std::vector<uint8_t> ctor_m(32, 1);
     ctor_m[2]               = 0;
@@ -1159,31 +935,17 @@ TEST_CASE("GPU FDMTBoxcar 1-bit and 4-bit kill-mask, screen-mode, subband "
         // Pack stream deterministically into [0, maxv] integer codes.
         std::vector<std::vector<uint8_t>> packed;
         packed.reserve(stream.size());
-        const SizeType rb =
-            bit_pack_utils::packed_row_bytes(plan.get_nsamps(), nbits);
         for (const auto& blk : stream) {
-            std::vector<uint8_t> dst(plan.get_nchans() * rb, 0);
-            for (SizeType c = 0; c < plan.get_nchans(); ++c) {
-                uint8_t* row = dst.data() + (c * rb);
-                for (SizeType t = 0; t < plan.get_nsamps(); ++t) {
-                    const float x = blk[(c * plan.get_nsamps()) + t];
-                    uint32_t code = 0;
-                    if (nbits == 1) {
-                        code = x > 0.0F ? 1U : 0U;
-                    } else {
-                        const int v =
-                            static_cast<int>(std::lround(mean + (x * 1.5F)));
-                        code = static_cast<uint32_t>(
-                            std::clamp(v, 0, static_cast<int>(maxv)));
-                    }
-                    if (nbits == 1) {
-                        bit_pack_utils::write_packed_sample<1>(row, t, code);
-                    } else {
-                        bit_pack_utils::write_packed_sample<4>(row, t, code);
-                    }
-                }
+            std::vector<uint32_t> codes(blk.size());
+            for (SizeType i = 0; i < codes.size(); ++i) {
+                codes[i] = nbits == 1 ? (blk[i] > 0.0F ? 1U : 0U)
+                                      : static_cast<uint32_t>(std::clamp(
+                                            static_cast<int>(std::lround(
+                                                mean + (blk[i] * 1.5F))),
+                                            0, static_cast<int>(maxv)));
             }
-            packed.push_back(std::move(dst));
+            packed.push_back(test::pack_rows(codes, plan.get_nchans(),
+                                             plan.get_nsamps(), nbits));
         }
         for (const BoxcarScreenMode screen :
              {BoxcarScreenMode::kPrefix, BoxcarScreenMode::kKadane}) {
@@ -1199,7 +961,7 @@ TEST_CASE("GPU FDMTBoxcar 1-bit and 4-bit kill-mask, screen-mode, subband "
                 FDMTBoxcar cpu(plan, cfg, true, Exec::cpu(1), 1,
                                algorithms::kFDMTAutoFuse, 0,
                                algorithms::kFDMTDefaultMaxMemory, ctor_m);
-                FDMTBoxcar gpu(plan, cfg, true, kGpu, 1,
+                FDMTBoxcar gpu(plan, cfg, true, gexec, 1,
                                algorithms::kFDMTAutoFuse, 0,
                                algorithms::kFDMTDefaultMaxMemory, ctor_m);
                 CHECK_FALSE(cpu.selected_path().empty());

@@ -17,7 +17,19 @@
 
 </div>
 
-**`dmt`** is a high-performance C++20 library with Python bindings for dedispersing radio data. It provides the fast tree transforms **FDMT** and **FDMT-FFT**, direct dedispersion with **DDMT**, **SDMT** and **DDMT-FFT**, and **CohFDMT**, a coherent search of baseband voltages. Every engine runs on CPUs and on NVIDIA and AMD GPUs, streams block by block, and reports the exact noise of every DM trial.
+**`dmt`** is a C++20 library with Python bindings for dedispersing radio data
+on CPUs and on NVIDIA and AMD GPUs.
+
+- **FDMT**, **FDMT-FFT**: the fast tree transform, in the time or Fourier
+  domain.
+- **DDMT**, **SDMT**, **DDMT-FFT**: direct dedispersion, by brute force, with
+  partial sums shared between DMs, or in the Fourier domain.
+- **CohFDMT**: a coherent search of baseband voltages.
+- **FDMTBoxcar**, **FDMTFFTBoxcar**, **CohFDMTBoxcar**: the same transforms
+  with a boxcar search, returning candidates.
+
+[Which engine](https://dmt.readthedocs.io/en/latest/getting_started/index.html#which-engine)
+says which one to use.
 
 **[Documentation](https://dmt.readthedocs.io)** ·
 [Getting started](https://dmt.readthedocs.io/en/latest/getting_started/index.html) ·
@@ -26,25 +38,21 @@
 
 | Dispersed waterfall $I(\nu, t)$ | DM–time plane after FDMT |
 | :---: | :---: |
-| ![Waterfall image](docs/_static/waterfall.png) | ![DMT transform](docs/_static/dmt.png) |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/_static/waterfall_dark.png"><img alt="Waterfall of a simulated dispersed pulse" src="docs/_static/waterfall.png"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/_static/dmt_dark.png"><img alt="DM-time plane with the pulse as one bright point" src="docs/_static/dmt.png"></picture> |
 
-## ✨ Highlights
+## Highlights
 
-- **One interface, many engines.** Tree, direct and Fourier-domain
-  dedispersion share the same plans, DM grids and conventions, so you can
-  swap engines and compare them on the same data.
-- **CPU and GPU.** OpenMP and SIMD (AVX2, AVX-512, NEON) on the CPU; CUDA and
-  HIP on the GPU, with the same results to float rounding.
-- **Built for streaming.** Blocks join exactly through an internal history,
-  and several beams can share one plan per call.
-- **Low-bit input.** Packed 1–16 bit samples are read directly, without
-  converting to float first.
-- **Calibrated noise.** Every plan gives the exact sigma of each DM trial,
-  so S/N needs no calibration run.
-- **Plain time series too.** `dmtlib.dedisperse` returns white-noise
-  dedispersed time series for periodicity searches.
+- **One interface.** All engines share DM grids and conventions, so you
+  can swap engines and compare them on the same data.
+- **Streaming.** Consecutive blocks join without a seam. One engine can serve
+  many beams.
+- **Low-bit input.** Packed 1–16 bit samples are read directly.
+- **Known noise.** The plan gives the exact sigma of every DM trial, so S/N
+  needs no calibration run.
+- **Time series.** `dmtlib.dedisperse` returns white-noise time series for
+  periodicity searches.
 
-## ⚡ Quickstart
+## Quickstart
 
 ### Python
 
@@ -65,8 +73,7 @@ dmt, plan = compute_fdmt(
     tsamp=1e-3, dt_max=256, mode="valid",
 )
 
-dmt_plane = dmt.reshape(plan.dmt_ndms, plan.dmt_nsamps)
-i_dm, t = np.unravel_index(np.argmax(dmt_plane), dmt_plane.shape)
+i_dm, t = np.unravel_index(np.argmax(dmt), dmt.shape)  # dmt: (n_dm, n_times)
 print(f"Burst at DM {plan.dm_grid_final[i_dm]:.1f} pc cm^-3, sample {t}")
 ```
 
@@ -114,7 +121,7 @@ int main() {
 }
 ```
 
-## 📦 Installation
+## Installation
 
 ```bash
 git clone https://github.com/pravirkr/dmt.git
@@ -123,11 +130,9 @@ pip install .          # or: uv pip install .
 ```
 
 The build picks up a GPU toolchain if it finds one (CUDA first, then ROCm).
-To require one, pass `CMAKE_ARGS="-DDMT_GPU=CUDA"` (or `HIP`). It targets
-the build machine (`-march=native`, its GPU); on a login node or in a
-container, name the targets instead, for example
-`CMAKE_ARGS="-DDMT_ENABLE_NATIVE_ARCH=OFF -DDMT_CPU_ARCH=x86-64-v3 -DDMT_GPU=CUDA -DDMT_GPU_CHECK_DEVICE=OFF -DDMT_CUDA_ARCHITECTURES='80;89;90'"`
-(see the installation guide).
+To require one, pass `CMAKE_ARGS="-DDMT_GPU=CUDA"` (or `HIP`). It targets the
+build machine; for login nodes and containers see the
+[installation guide](https://dmt.readthedocs.io/en/latest/getting_started/installation.html).
 
 As a C++ library:
 
@@ -145,29 +150,25 @@ target_link_libraries(my_pipeline PRIVATE dmt::dmt)
 Requirements, CMake options and development installs are in the
 [installation guide](https://dmt.readthedocs.io/en/latest/getting_started/installation.html).
 
-## 📊 Benchmarks
+## Benchmarks
 
-Measured on one node: an AMD EPYC 9654 (8 threads, one per
-CCD) and an NVIDIA RTX 6000 Ada (device-resident data). The `meerkat_lband`
-preset is a typical L-band survey setup: 4096 channels at 856–1712 MHz and
-612.48 µs, processed as a stream of 20.1 s blocks, with 9158 DM trials from
-0 to 3000 pc cm⁻³ (5% max S/N loss).
+Measured on one node: an AMD EPYC 9654 (8 threads, one per CCD) and an NVIDIA
+RTX 6000 Ada (device-resident data). Each preset is a survey setup, searched
+from DM 0 to 3000 pc cm⁻³ (5% max S/N loss) on a stream of 32 768-sample blocks.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="bench/results/meerkat_lband/plots/dark/readme_highlight.png">
-  <img alt="Time per block vs number of DM trials for FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT, and FDMT real-time factor vs input bit width" src="bench/results/meerkat_lband/plots/light/readme_highlight.png">
+  <source media="(prefers-color-scheme: dark)" srcset="bench/results/plots/dark/reference_rtf.png">
+  <img alt="Real-time factor of FDMT, FDMT-FFT, DDMT, SDMT and DDMT-FFT on four presets, on 8 CPU threads and on the GPU" src="bench/results/plots/light/reference_rtf.png">
 </picture>
 
-Every engine runs faster than real time on both backends. On float32 input,
-FDMT is the fastest on both backends, at 68× real time on 8 CPU threads
-(23× faster than brute-force DDMT) and 417× on the RTX 6000 Ada (6.9× faster
-than DDMT). Sweeps over DM range,
-block length and input width, the other presets (including the 6656-channel
-Parkes UWL search within a 10 GiB memory budget), and CohFDMT are on the
-[Benchmarks](https://dmt.readthedocs.io/en/latest/benchmarks.html) page;
+On `meerkat_lband` (4096 channels) FDMT is the fastest engine: 69× real time
+on 8 CPU threads (23× faster than brute-force DDMT) and 410× on the GPU (7×
+faster than DDMT). With fewer channels the order changes. The
+[Benchmarks](https://dmt.readthedocs.io/en/latest/benchmarks.html) page has
+the other presets, input widths, the Parkes UWL search and CohFDMT;
 [`bench/README.md`](bench/README.md) shows how to reproduce them.
 
-## 📜 Citing
+## Citing
 
 If you use `dmt` in your research, please cite the library and the FDMT paper:
 
@@ -208,6 +209,6 @@ The algorithms build on:
   dedispersion); NUFFT kernel from Barnett, Magland & af Klinteberg (2019),
   *SIAM J. Sci. Comput.*, 41, C479
 
-## 📄 License
+## License
 
 MIT. See [LICENSE](LICENSE).

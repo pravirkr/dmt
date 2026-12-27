@@ -1,4 +1,4 @@
-#include "dmt/kadane_simd.hpp"
+#include "lib/internal/kadane_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +8,6 @@
 #include <limits>
 #include <random>
 #include <span>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -17,7 +16,7 @@
 #include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/common/types.hpp"
 
-#include "dmt/kadane_plan.hpp"
+#include "lib/internal/kadane_plan.hpp"
 
 #include "kadane_test_tables.hpp"
 
@@ -26,12 +25,8 @@ namespace {
 
 using kadane::NativeBackend;
 using kadane::ScalarBackend;
-using kadane_test::exact_tile_has_hit_f32;
-using kadane_test::exact_tile_has_hit_int;
+using kadane_test::exact_tile_has_hit;
 using kadane_test::make_synthetic_tables;
-using kadane_test::SyntheticPlaneTables;
-
-std::mt19937 make_seeded_rng(uint32_t seed) { return std::mt19937(seed); }
 
 template <typename Backend> void verify_transpose_backend() {
     constexpr SizeType kLanes = Backend::kSimdLanes;
@@ -63,13 +58,23 @@ template <typename Backend> void verify_transpose_backend() {
 
         std::array<float, kLanes * kLanes> f_dst{};
         f_dst.fill(-999.0F);
-        kadane::transpose_block_f32<Backend>(f_ptrs.data(), t_offset,
-                                             valid_cols, f_dst.data());
+        const auto f_cols =
+            valid_cols == kLanes
+                ? Backend::load_transpose_f32(f_ptrs.data(), t_offset)
+                : Backend::load_transpose_tail_f32(f_ptrs.data(), t_offset,
+                                                   valid_cols);
 
         std::array<int32_t, kLanes * kLanes> i_dst{};
         i_dst.fill(-777777);
-        kadane::transpose_block_i32<Backend>(i_ptrs.data(), t_offset,
-                                             valid_cols, i_dst.data());
+        const auto i_cols =
+            valid_cols == kLanes
+                ? Backend::load_transpose_i32(i_ptrs.data(), t_offset)
+                : Backend::load_transpose_tail_i32(i_ptrs.data(), t_offset,
+                                                   valid_cols);
+        for (SizeType s = 0; s < kLanes; ++s) {
+            Backend::storeu_f32(f_dst.data() + (s * kLanes), f_cols[s]);
+            Backend::storeu_i32(i_dst.data() + (s * kLanes), i_cols[s]);
+        }
 
         for (SizeType s = 0; s < kLanes; ++s) {
             for (SizeType r = 0; r < kLanes; ++r) {
@@ -85,28 +90,23 @@ template <typename Backend> void verify_transpose_backend() {
     }
 }
 
+/// Scalar reference of scan_gate_tile_f32(); every [bucket][row] table has the
+/// same `stride`.
 uint32_t reference_gate_tile_f32(SizeType num_buckets,
                                  SizeType n_rows,
                                  SizeType tile_len,
                                  const float* const* row_ptrs,
                                  const float* bias,
-                                 SizeType bias_stride,
                                  const float* cut,
-                                 SizeType cut_stride,
                                  float* state_c,
-                                 SizeType state_stride,
                                  const SizeType* first_valid_t,
                                  const float* lag_max_in,
-                                 SizeType lag_stride,
                                  float* tile_max_out,
-                                 SizeType max_out_stride) {
-    const SizeType eff_lag = lag_stride != 0 ? lag_stride : state_stride;
-    const SizeType eff_max =
-        max_out_stride != 0 ? max_out_stride : state_stride;
+                                 SizeType stride) {
     if (n_rows == 0 || tile_len == 0) {
         if (tile_max_out != nullptr && n_rows > 0) {
             for (SizeType k = 0; k < num_buckets; ++k) {
-                std::fill_n(tile_max_out + (k * eff_max), n_rows, 0.0F);
+                std::fill_n(tile_max_out + (k * stride), n_rows, 0.0F);
             }
         }
         return 0U;
@@ -117,10 +117,10 @@ uint32_t reference_gate_tile_f32(SizeType num_buckets,
         const SizeType fv = first_valid_t != nullptr ? first_valid_t[r] : 0;
         bool hit          = false;
         for (SizeType k = 0; k < num_buckets; ++k) {
-            const float b  = bias[(k * bias_stride) + r];
-            const float th = cut[(k * cut_stride) + r];
-            float c        = ScalarBackend::vmax_nonneg_f32(
-                0.0F, state_c[(k * state_stride) + r]);
+            const float b  = bias[(k * stride) + r];
+            const float th = cut[(k * stride) + r];
+            float c =
+                ScalarBackend::vmax_nonneg_f32(0.0F, state_c[(k * stride) + r]);
             float m = 0.0F;
             for (SizeType t = 0; t < tile_len; ++t) {
                 if (t < fv) {
@@ -132,13 +132,13 @@ uint32_t reference_gate_tile_f32(SizeType num_buckets,
                 }
                 m = ScalarBackend::vmax_nonneg_f32(m, c);
             }
-            state_c[(k * state_stride) + r] = c;
+            state_c[(k * stride) + r] = c;
             if (tile_max_out != nullptr) {
-                tile_max_out[(k * eff_max) + r] = m;
+                tile_max_out[(k * stride) + r] = m;
             }
             const float eff_m = lag_max_in != nullptr
                                     ? ScalarBackend::vmax_nonneg_f32(
-                                          m, lag_max_in[(k * eff_lag) + r])
+                                          m, lag_max_in[(k * stride) + r])
                                     : m;
             if (eff_m >= th) {
                 hit = true;
@@ -151,29 +151,23 @@ uint32_t reference_gate_tile_f32(SizeType num_buckets,
     return mask;
 }
 
+/// reference_gate_tile_f32() for the int32 gate.
 uint32_t reference_gate_tile_i32(SizeType num_buckets,
                                  SizeType n_rows,
                                  SizeType tile_len,
                                  const uint32_t* const* row_ptrs,
                                  uint8_t int_shift,
                                  const int32_t* ibias,
-                                 SizeType ibias_stride,
                                  const int32_t* icut,
-                                 SizeType icut_stride,
                                  int32_t* state_c,
-                                 SizeType state_stride,
                                  const SizeType* first_valid_t,
                                  const int32_t* lag_max_in,
-                                 SizeType lag_stride,
                                  int32_t* tile_max_out,
-                                 SizeType max_out_stride) {
-    const SizeType eff_lag = lag_stride != 0 ? lag_stride : state_stride;
-    const SizeType eff_max =
-        max_out_stride != 0 ? max_out_stride : state_stride;
+                                 SizeType stride) {
     if (n_rows == 0 || tile_len == 0) {
         if (tile_max_out != nullptr && n_rows > 0) {
             for (SizeType k = 0; k < num_buckets; ++k) {
-                std::fill_n(tile_max_out + (k * eff_max), n_rows, int32_t{0});
+                std::fill_n(tile_max_out + (k * stride), n_rows, int32_t{0});
             }
         }
         return 0U;
@@ -184,10 +178,10 @@ uint32_t reference_gate_tile_i32(SizeType num_buckets,
         const SizeType fv = first_valid_t != nullptr ? first_valid_t[r] : 0;
         bool hit          = false;
         for (SizeType k = 0; k < num_buckets; ++k) {
-            const int32_t b  = ibias[(k * ibias_stride) + r];
-            const int32_t th = icut[(k * icut_stride) + r];
-            int32_t c = std::max(int32_t{0}, state_c[(k * state_stride) + r]);
-            int32_t m = 0;
+            const int32_t b  = ibias[(k * stride) + r];
+            const int32_t th = icut[(k * stride) + r];
+            int32_t c        = std::max(int32_t{0}, state_c[(k * stride) + r]);
+            int32_t m        = 0;
             for (SizeType t = 0; t < tile_len; ++t) {
                 if (t < fv) {
                     c = 0;
@@ -205,13 +199,13 @@ uint32_t reference_gate_tile_i32(SizeType num_buckets,
                 }
                 m = std::max(m, c);
             }
-            state_c[(k * state_stride) + r] = c;
+            state_c[(k * stride) + r] = c;
             if (tile_max_out != nullptr) {
-                tile_max_out[(k * eff_max) + r] = m;
+                tile_max_out[(k * stride) + r] = m;
             }
             const int32_t eff_m =
                 lag_max_in != nullptr
-                    ? std::max(m, lag_max_in[(k * eff_lag) + r])
+                    ? std::max(m, lag_max_in[(k * stride) + r])
                     : m;
             if (eff_m >= th) {
                 hit = true;
@@ -227,10 +221,10 @@ uint32_t reference_gate_tile_i32(SizeType num_buckets,
 } // namespace
 
 // ============================================================================
-// 1. ISA Dispatch, Bit Primitives & Unsigned Conversion
+// 1. ISA Dispatch & Bit Primitives
 // ============================================================================
 
-TEST_CASE("kadane_simd - bitmasks, vmax_nonneg_f32 and u32->f32",
+TEST_CASE("kadane_simd - bitmasks and vmax_nonneg_f32",
           "[kadane_simd][kadane][boxcar][cpu]") {
     CHECK(kadane::active_row_mask(0) == 0U);
     CHECK(kadane::active_row_mask(1) == 0x1U);
@@ -269,7 +263,7 @@ TEST_CASE("kadane_simd - transpose_LxL_f32 and transpose_LxL_i32 with tails",
 TEST_CASE(
     "kadane_simd - scan_gate_tile_f32 bit-for-bit parity (Native vs Scalar)",
     "[kadane_simd][kadane][boxcar][cpu]") {
-    auto rng = make_seeded_rng(20261113U);
+    std::mt19937 rng(20261113U);
     std::normal_distribution<float> noise_dist(120.0F, 2.5F);
     const std::array<SizeType, 10> tile_lens = {0,  1,  3,   7,   15,
                                                 16, 17, 255, 256, 513};
@@ -305,7 +299,7 @@ TEST_CASE(
                 }
 
                 // Tight non-16-aligned stride == n_rows tests OOB safety of
-                // `load_batch_param` / `store_batch_param`!
+                // `load_batch_param` / `store_batch_param`.
                 const SizeType stride = n_rows;
                 std::vector<float> bias(k_buckets * stride);
                 std::vector<float> cut(k_buckets * stride);
@@ -357,8 +351,8 @@ TEST_CASE(
                             m_sca.data(), stride);
                     const uint32_t hm_ref = reference_gate_tile_f32(
                         k_buckets, n_rows, tile_len, ptrs.data(), bias.data(),
-                        stride, cut.data(), stride, c_ref.data(), stride,
-                        fv_ptr, lag_ptr, stride, m_ref.data(), stride);
+                        cut.data(), c_ref.data(), fv_ptr, lag_ptr, m_ref.data(),
+                        stride);
 
                     REQUIRE(hm_nat == hm_ref);
                     REQUIRE(hm_sca == hm_ref);
@@ -384,7 +378,7 @@ TEST_CASE(
 
 TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
           "[kadane_simd][kadane][boxcar][cpu]") {
-    auto rng = make_seeded_rng(9876543U);
+    std::mt19937 rng(9876543U);
     std::uniform_int_distribution<uint32_t> sample_dist(80U, 180U);
     const std::array<SizeType, 10> tile_lens = {0,  1,  3,   7,   15,
                                                 16, 17, 255, 256, 513};
@@ -468,8 +462,8 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
                             m_sca.data(), stride);
                     const uint32_t hm_ref = reference_gate_tile_i32(
                         k_buckets, n_rows, tile_len, ptrs.data(), shift,
-                        ibias.data(), stride, icut.data(), stride, c_ref.data(),
-                        stride, fv_ptr, lag_ptr, stride, m_ref.data(), stride);
+                        ibias.data(), icut.data(), c_ref.data(), fv_ptr,
+                        lag_ptr, m_ref.data(), stride);
 
                     REQUIRE(hm_nat == hm_ref);
                     REQUIRE(hm_sca == hm_ref);
@@ -483,7 +477,7 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
     }
 
     // Sustained bright saturation test around `kKadaneInt32Cap`:
-    // `(x << int_shift) == kKadaneInt32Cap` for 600 samples followed by 600
+    // `(x << int_shift)` at `kKadaneInt32Cap` for 771 samples followed by 15420
     // quiet samples must never overflow signed int32 and must match reference.
     {
         constexpr SizeType kRows = 19;
@@ -508,9 +502,8 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
                     kRows, kLen, b_ptrs.data(), kShift, ibias.data(), kRows,
                     icut.data(), kRows, c_nat.data(), kRows);
             const uint32_t hm_ref = reference_gate_tile_i32(
-                3, kRows, kLen, b_ptrs.data(), kShift, ibias.data(), kRows,
-                icut.data(), kRows, c_ref.data(), kRows, nullptr, nullptr, 0,
-                nullptr, 0);
+                3, kRows, kLen, b_ptrs.data(), kShift, ibias.data(),
+                icut.data(), c_ref.data(), nullptr, nullptr, nullptr, kRows);
             REQUIRE(hm_nat == kadane::active_row_mask(kRows));
             REQUIRE(hm_nat == hm_ref);
             REQUIRE(c_nat == c_ref);
@@ -526,9 +519,8 @@ TEST_CASE("kadane_simd - scan_gate_tile_i32 bit-for-bit parity and saturation",
                     kRows, kLen, q_ptrs.data(), kShift, ibias.data(), kRows,
                     icut.data(), kRows, c_nat.data(), kRows);
             const uint32_t hm_ref = reference_gate_tile_i32(
-                3, kRows, kLen, q_ptrs.data(), kShift, ibias.data(), kRows,
-                icut.data(), kRows, c_ref.data(), kRows, nullptr, nullptr, 0,
-                nullptr, 0);
+                3, kRows, kLen, q_ptrs.data(), kShift, ibias.data(),
+                icut.data(), c_ref.data(), nullptr, nullptr, nullptr, kRows);
             REQUIRE(hm_nat == hm_ref);
             REQUIRE(c_nat == c_ref);
         }
@@ -558,7 +550,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
         {
             const auto tables = make_synthetic_tables(
                 widths, use_trapezoid, 6.0F, 1.0F, row_specs, false);
-            const auto plan = kadane::make_kadane_gate_plan(
+            const auto plan = kadane::KadaneGatePlan(
                 widths, use_trapezoid, tables.n_rows, tables.raw_thresh);
             REQUIRE(plan.num_buckets >= 2);
 
@@ -566,26 +558,21 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
             constexpr SizeType kTileLen   = 64;
             const SizeType n_tiles = (kStreamLen + kTileLen - 1) / kTileLen;
 
-            for (uint32_t w : {uint32_t{1}, uint32_t{5}, uint32_t{16},
-                               uint32_t{48}, uint32_t{64}}) {
-                const uint32_t eff_w =
-                    std::find(widths.begin(), widths.end(), w) != widths.end()
-                        ? w
-                        : uint32_t{4};
+            for (const uint32_t w : {1U, 4U, 16U, 48U, 64U}) {
                 // Place pulse straddling tile boundary `t = 192` so trapezoid
-                // right taper also exercises cross-tile `lag_max_in`!
-                const SizeType pulse_start = 192 - (eff_w / 2);
+                // right taper also exercises cross-tile `lag_max_in`.
+                const SizeType pulse_start = 192 - (w / 2);
 
                 std::vector<std::vector<float>> streams(
                     tables.n_rows, std::vector<float>(kStreamLen, 0.0F));
                 const SizeType target_row = 7;
                 const SizeType f_idx      = static_cast<SizeType>(
-                    std::find(widths.begin(), widths.end(), eff_w) -
+                    std::find(widths.begin(), widths.end(), w) -
                     widths.begin());
                 const float thr =
                     tables.raw_thresh[(target_row * widths.size()) + f_idx];
-                const float amp = (thr * 1.02F) / static_cast<float>(eff_w);
-                for (SizeType t = pulse_start; t < pulse_start + eff_w; ++t) {
+                const float amp = (thr * 1.02F) / static_cast<float>(w);
+                for (SizeType t = pulse_start; t < pulse_start + w; ++t) {
                     streams[target_row][t] = amp;
                 }
 
@@ -606,13 +593,13 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                     const float* lag_ptr =
                         (use_trapezoid && ti > 0) ? prev_max.data() : nullptr;
 
-                    // Scan in batches of 16 rows via `KadaneGatePlan` overload.
+                    // Scan in batches of 16 rows with the plan's tables.
                     uint32_t all_hits = 0U;
                     for (SizeType r0 = 0; r0 < tables.n_rows; r0 += 16) {
                         const SizeType sub_n =
                             std::min<SizeType>(16, tables.n_rows - r0);
                         const uint32_t sub_hm =
-                            kadane::scan_gate_tile_f32<NativeBackend>(
+                            kadane_test::scan_plan_f32<NativeBackend>(
                                 plan, r0, sub_n, tl, ptrs.data() + r0,
                                 state_c.data() + r0, plan.row_stride, nullptr,
                                 lag_ptr != nullptr ? lag_ptr + r0 : nullptr,
@@ -629,8 +616,8 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                         tables.raw_thresh.data() + (target_row * widths.size()),
                         widths.size());
                     const bool exact_hit =
-                        exact_tile_has_hit_f32(streams[target_row], t0, tl,
-                                               widths, use_trapezoid, row_thr);
+                        exact_tile_has_hit(streams[target_row], t0, tl, widths,
+                                           use_trapezoid, row_thr);
                     const bool gate_hit =
                         ((all_hits >> static_cast<uint32_t>(target_row)) &
                          1U) != 0U;
@@ -660,7 +647,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
         {
             const auto tables = make_synthetic_tables(
                 widths, use_trapezoid, 6.0F, 2.0F, row_specs, true, 64.0, 0);
-            const auto plan = kadane::make_kadane_gate_plan(
+            const auto plan = kadane::KadaneGatePlan(
                 widths, use_trapezoid, tables.n_rows, tables.raw_thresh,
                 tables.int_mean, tables.int_thresh, true, 4096ULL);
             REQUIRE(plan.has_int32);
@@ -704,7 +691,7 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                         (use_trapezoid && ti > 0) ? prev_max.data() : nullptr;
 
                     const uint32_t hm =
-                        kadane::scan_gate_tile_i32<NativeBackend>(
+                        kadane_test::scan_plan_i32<NativeBackend>(
                             plan, 0, tables.n_rows, tl, ptrs.data(),
                             state_c.data(), plan.row_stride, nullptr, lag_ptr,
                             plan.row_stride, cur_max.data(), plan.row_stride);
@@ -714,9 +701,8 @@ TEST_CASE("kadane_simd - KadaneGatePlan lossless f32 & i32 pulse detection",
                     const std::span<const uint64_t> row_int_thr(
                         tables.int_thresh.data() + (target_row * widths.size()),
                         widths.size());
-                    if (exact_tile_has_hit_int(streams[target_row], t0, tl,
-                                               widths, use_trapezoid,
-                                               row_int_thr)) {
+                    if (exact_tile_has_hit(streams[target_row], t0, tl, widths,
+                                           use_trapezoid, row_int_thr)) {
                         CHECK(((hm >> static_cast<uint32_t>(target_row)) &
                                1U) != 0U);
                     }
@@ -730,10 +716,10 @@ TEST_CASE("kadane_simd - multi-tile streaming state_c carry",
           "[kadane_simd][kadane][boxcar][cpu]") {
     // Multi-tile streaming `state_c` carry: splitting 513 samples into
     // unaligned tiles `[1, 3, 7, 15, 16, 17, 64, ...]` must yield bit-for-bit
-    // identical final `state_c` and overall max to a single 513-sample tile!
+    // identical final `state_c` and overall max to a single 513-sample tile.
     constexpr SizeType kRows = 23;
     constexpr SizeType kLen  = 513;
-    auto rng                 = make_seeded_rng(13579246U);
+    std::mt19937 rng(13579246U);
     std::normal_distribution<float> f_dist(50.0F, 3.0F);
     std::uniform_int_distribution<uint32_t> u_dist(40U, 110U);
 

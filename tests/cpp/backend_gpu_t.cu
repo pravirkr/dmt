@@ -31,6 +31,7 @@ __global__ void copy_flag(const int* flag, int* out) { *out = *flag; }
 
 #if !defined(DMT_ENABLE_HIP)
 TEST_CASE("pointer_device finds the device of CUDA memory", "[backend][gpu]") {
+    (void)test::gpu_exec(); // skips without a device
     int device = 0;
     check_gpu_call(cudaGetDevice(&device));
     void* dev_ptr = nullptr;
@@ -87,6 +88,7 @@ TEST_CASE("GPU backends ignore nthreads", "[backend][gpu]") {
 
 TEST_CASE("stream_wait orders a consumer stream after a producer",
           "[backend][gpu]") {
+    (void)test::gpu_exec(); // skips without a device
     int device = 0;
     check_gpu_call(cudaGetDevice(&device));
     int* d_flag = nullptr;

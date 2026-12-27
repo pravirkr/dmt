@@ -61,13 +61,11 @@ FDMTBoxcarMemoryEstimate check_minimum(const plans::FDMTPlan& plan,
     CHECK(e.usage.budgeted() == m.usage.budgeted());
     CHECK(e.usage.total() == m.usage.total());
     CHECK(e.chunk_nsamps == m.chunk_nsamps);
-    CHECK(e.search_path == m.search_path);
+    CHECK(e.selected_path == m.selected_path);
     CHECK(e.max_memory_bytes == m.max_memory_bytes);
     if (chunk != 0) {
         CHECK(m.chunk_nsamps == chunk);
     }
-    CHECK_THROWS_AS(estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk),
-                    MemoryBudgetError);
     try {
         static_cast<void>(
             estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk));
@@ -237,7 +235,7 @@ void check_minimum_equals_default(Exec exec) {
 } // namespace
 
 TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
-          "[boxcar][memory][cpu]") {
+          "[boxcar][memory][cpu][long]") {
     check_backend(Exec::cpu());
     SECTION("an instance built at the minimum stays within it") {
         const auto plan = grid_plan(256, 4096, 600, 1);
@@ -252,7 +250,7 @@ TEST_CASE("FDMTBoxcar minimum memory and monotone budgets (CPU)",
 
 TEST_CASE("FDMTBoxcar candidates at estimate_minimum_memory match default "
           "budget (CPU)",
-          "[boxcar][memory][cpu]") {
+          "[boxcar][memory][cpu][long]") {
     check_minimum_equals_default(Exec::cpu());
 }
 
