@@ -97,7 +97,7 @@ SizeType check_ddmt_batch(const Engine& eng,
     const auto& plan  = eng.get_plan();
     const auto nchans = plan.get_nchans();
     if constexpr (K == DDMTInput::kFloat) {
-        check_batch_shape(what, name, shape, n, nchans, 0);
+        check_batch_shape(what, name, shape, n, nchans, std::nullopt);
         return static_cast<SizeType>(shape.back());
     } else if constexpr (K == DDMTInput::kPacked) {
         check_batch_shape(what, name, shape, n, nchans,

@@ -5,8 +5,6 @@
 
 #include <benchmark/benchmark.h>
 #include <thrust/device_vector.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/random.h>
 
 #include "dmt/algorithms/fdmt.hpp"
 
@@ -14,22 +12,6 @@
 #include "dmt/gpu_compat.cuh"
 
 #include "bench_gpu_utils.cuh"
-
-namespace {
-template <typename T>
-thrust::device_vector<T> generate_vector_device(size_t size) {
-    thrust::default_random_engine rng;
-    thrust::uniform_real_distribution<T> dist(0.0, 1.0);
-
-    thrust::device_vector<T> vec(size);
-    thrust::transform(
-        thrust::counting_iterator<size_t>(0),
-        thrust::counting_iterator<size_t>(size), vec.begin(),
-        [=] __device__(size_t /*idx*/) mutable { return dist(rng); });
-
-    return vec;
-}
-} // namespace
 
 namespace dmt {
 using algorithms::FDMT;
@@ -46,7 +28,7 @@ public:
         tsamp       = 0.00008192F;
         dt_max      = 2048;
         nsamps      = state.range(0);
-        waterfall_d = generate_vector_device<float>(nchans * nsamps);
+        waterfall_d = thrust::device_vector<float>(nchans * nsamps, 0.5F);
     }
 
     void TearDown(const ::benchmark::State& /*unused*/) override {
@@ -79,11 +61,9 @@ BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed)
     state.counters["fuse"] = static_cast<double>(fdmt_cuda.get_fuse_levels());
     thrust::device_vector<float> dmt_d(fdmt_cuda.get_plan().get_buffer_size(),
                                        0.0F);
-    const DeviceSpan<float> dmt_span(thrust::raw_pointer_cast(dmt_d.data()),
-                                     dmt_d.size());
+    const auto dmt_span = dspan(dmt_d);
     if (nbits == 32) {
-        const DeviceSpan<const float> wf_span(
-            thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
+        const auto wf_span = dspan_c(waterfall_d);
         fdmt_cuda.execute(wf_span, dmt_span); // history fill, untimed
         BENCH_GPU_TRY(cudaDeviceSynchronize());
         gpu_timed_loop(state, [&] { fdmt_cuda.execute(wf_span, dmt_span); });
@@ -96,8 +76,7 @@ BENCHMARK_DEFINE_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed)
         b = static_cast<uint8_t>(gen() & 0xFFU);
     }
     thrust::device_vector<uint8_t> packed_d(packed_h.begin(), packed_h.end());
-    const DeviceSpan<const uint8_t> packed_span(
-        thrust::raw_pointer_cast(packed_d.data()), packed_d.size());
+    const auto packed_span = dspan_c(packed_d);
     fdmt_cuda.execute(packed_span, nbits, dmt_span); // history fill, untimed
     BENCH_GPU_TRY(cudaDeviceSynchronize());
     gpu_timed_loop(state,
@@ -111,6 +90,4 @@ BENCHMARK_REGISTER_F(FDMTCUDAFixture, BM_fdmt_execute_cuda_packed) // NOLINT
     ->ArgsProduct({{1 << 14, 1 << 15}, {1}, {1}, {0, 1, 2, 3, 4, 5, -1}})
     ->ArgsProduct({{1 << 14, 1 << 15}, {2, 4, 8, 16}, {0, 1}, {0, -1}})
     ->UseManualTime();
-
-// BENCHMARK_MAIN();
 } // namespace dmt

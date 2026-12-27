@@ -4,15 +4,21 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <ranges>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
+
+#include <catch2/catch_test_macros.hpp>
 
 #include "dmt/common/types.hpp"
 
 #include "dmt/fdmt_variance.hpp"
 #include "dmt/kadane_plan.hpp"
 #include "dmt/kadane_simd.hpp"
+
+#include "test_helpers.hpp"
 
 namespace dmt::kadane_test {
 
@@ -96,61 +102,37 @@ make_synthetic_tables(std::span<const uint32_t> widths,
     return out;
 }
 
-inline bool exact_tile_has_hit_f32(std::span<const float> stream,
-                                   SizeType t0,
-                                   SizeType tile_len,
-                                   std::span<const uint32_t> widths,
-                                   bool use_trapezoid,
-                                   std::span<const float> row_thr,
-                                   SizeType warmup = 0) {
-    std::vector<double> prefix(stream.size() + 1, 0.0);
+/// Whether some width, summed exactly (double for float samples, uint64_t for
+/// integer ones), reaches its threshold at a time in [t0, t0 + tile_len).
+template <class Stream, class Thresholds>
+bool exact_tile_has_hit(const Stream& stream,
+                        SizeType t0,
+                        SizeType tile_len,
+                        std::span<const uint32_t> widths,
+                        bool use_trapezoid,
+                        const Thresholds& row_thr,
+                        SizeType warmup = 0) {
+    constexpr bool kFloat =
+        std::is_floating_point_v<std::ranges::range_value_t<Stream>>;
+    static_assert(
+        kFloat ==
+        std::is_floating_point_v<std::ranges::range_value_t<Thresholds>>);
+    using Sum = std::conditional_t<kFloat, double, uint64_t>;
+    std::vector<Sum> prefix(stream.size() + 1, Sum{0});
     for (SizeType i = 0; i < stream.size(); ++i) {
-        prefix[i + 1] = prefix[i] + static_cast<double>(stream[i]);
+        prefix[i + 1] = prefix[i] + static_cast<Sum>(stream[i]);
     }
-    const SizeType t_end = std::min(stream.size(), t0 + tile_len);
+    const SizeType t_end = std::min<SizeType>(stream.size(), t0 + tile_len);
     for (SizeType f = 0; f < widths.size(); ++f) {
         const uint32_t w = widths[f];
         const uint32_t we =
             use_trapezoid ? kadane::trapezoid_edge_width(w) : 0U;
-        const auto th = static_cast<double>(row_thr[f]);
+        const auto thr = static_cast<Sum>(row_thr[f]);
         for (SizeType t = t0; t < t_end; ++t) {
             if (t + 1 < static_cast<SizeType>(w) || t < warmup + w - 1) {
                 continue;
             }
-            double sum = prefix[t + 1] - prefix[t + 1 - w];
-            if (we > 0U) {
-                sum += prefix[t + 1 - we] - prefix[t + 1 - w + we];
-            }
-            if (sum >= th) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-inline bool exact_tile_has_hit_int(std::span<const uint32_t> stream,
-                                   SizeType t0,
-                                   SizeType tile_len,
-                                   std::span<const uint32_t> widths,
-                                   bool use_trapezoid,
-                                   std::span<const uint64_t> row_int_thr,
-                                   SizeType warmup = 0) {
-    std::vector<uint64_t> prefix(stream.size() + 1, 0ULL);
-    for (SizeType i = 0; i < stream.size(); ++i) {
-        prefix[i + 1] = prefix[i] + static_cast<uint64_t>(stream[i]);
-    }
-    const SizeType t_end = std::min(stream.size(), t0 + tile_len);
-    for (SizeType f = 0; f < widths.size(); ++f) {
-        const uint32_t w = widths[f];
-        const uint32_t we =
-            use_trapezoid ? kadane::trapezoid_edge_width(w) : 0U;
-        const uint64_t thr = row_int_thr[f];
-        for (SizeType t = t0; t < t_end; ++t) {
-            if (t + 1 < static_cast<SizeType>(w) || t < warmup + w - 1) {
-                continue;
-            }
-            uint64_t sum = prefix[t + 1] - prefix[t + 1 - w];
+            Sum sum = prefix[t + 1] - prefix[t + 1 - w];
             if (we > 0U) {
                 sum += prefix[t + 1 - we] - prefix[t + 1 - w + we];
             }
@@ -160,6 +142,42 @@ inline bool exact_tile_has_hit_int(std::span<const uint32_t> stream,
         }
     }
     return false;
+}
+
+/// Requires the bias of `row` to be positive and `cuts` (one per bucket) to be
+/// lossless for `row_thr`: finite, non-negative and below the exact bound of
+/// every width in the bucket. With `may_clamp`, a bucket with a bound <= 0 (its
+/// thresholds fell too far below the ones the bias is for) must have cut 0,
+/// which always triggers.
+inline void check_cut_bounds(const kadane::KadaneGatePlan& plan,
+                             SizeType row,
+                             std::span<const uint32_t> widths,
+                             bool use_trapezoid,
+                             std::span<const float> row_thr,
+                             std::span<const float> cuts,
+                             bool may_clamp = false) {
+    for (SizeType k = 0; k < plan.num_buckets; ++k) {
+        const float b = plan.row_bias(k, row);
+        REQUIRE(test::finite_bits(b));
+        REQUIRE(b > 0.0F);
+        REQUIRE(test::finite_bits(cuts[k]));
+        REQUIRE(cuts[k] >= 0.0F);
+        for (uint32_t f = plan.buckets[k].f_lo; f < plan.buckets[k].f_hi; ++f) {
+            const uint32_t w = widths[f];
+            const uint32_t we =
+                use_trapezoid ? kadane::trapezoid_edge_width(w) : 0U;
+            const double thr = row_thr[f];
+            const double exact_bound =
+                we == 0U ? (thr - (static_cast<double>(b) * w))
+                         : (0.5 *
+                            (thr - (static_cast<double>(b) * (2U * (w - we)))));
+            if (may_clamp && exact_bound <= 0.0) {
+                REQUIRE(cuts[k] == 0.0F);
+            } else {
+                REQUIRE(static_cast<double>(cuts[k]) < exact_bound);
+            }
+        }
+    }
 }
 
 /// kadane::scan_gate_tile_f32() of rows from `row_offset` on with the tables of

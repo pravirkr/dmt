@@ -28,6 +28,8 @@ namespace {
 using namespace dmt; // NOLINT(google-build-using-namespace)
 using algorithms::FDMTBoxcar;
 using algorithms::FDMTFFTBoxcar;
+using boxcar_test::random_packed_blocks;
+using boxcar_test::set_uniform_codes;
 
 struct StreamRun {
     std::vector<RawCandidate> candidates;
@@ -178,6 +180,19 @@ StreamRun run_packed(const plans::FDMTPlan& plan,
     return run;
 }
 
+// run(screen) under the Kadane gate and unscreened equals the prefix screen,
+// which must detect something. Returns the prefix run.
+template <typename Run> StreamRun check_screens(const Run& run) {
+    const StreamRun ref = run(BoxcarScreenMode::kPrefix);
+    REQUIRE(ref.counts.total_detected > 0);
+    for (const auto screen :
+         {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
+        INFO("screen " << static_cast<int>(screen));
+        require_bit_exact(run(screen), ref);
+    }
+    return ref;
+}
+
 } // namespace
 
 TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
@@ -199,53 +214,32 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
                    PeakFindingMode::kContiguousPeakAcrossWidths}}}) {
             auto cfg      = make_cfg(max_w, wtsp, 3.0F, trap);
             cfg.peak_mode = pm;
-            const auto ref =
-                run_float(plan, cfg, BoxcarScreenMode::kPrefix, blocks, 2);
-            REQUIRE(ref.counts.total_detected > 0);
-            for (const auto screen :
-                 {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-                require_bit_exact(run_float(plan, cfg, screen, blocks, 2), ref);
-            }
+            check_screens([&](BoxcarScreenMode screen) {
+                return run_float(plan, cfg, screen, blocks, 2);
+            });
         }
     }
 
     SECTION("packed 8-bit and 16-bit streaming") {
         for (const SizeType nbits : {SizeType{8}, SizeType{16}}) {
-            const uint32_t max_code = (1U << nbits) - 1U;
-            auto cfg                = make_cfg(64, 1.0F, 3.0F);
-            cfg.input_nbits         = nbits;
-            cfg.input_mean          = static_cast<float>(max_code) * 0.5F;
-            cfg.noise_sigma         = std::sqrt(static_cast<float>(max_code) *
-                                                (max_code + 2.0F) / 12.0F);
+            auto cfg = make_cfg(64, 1.0F, 3.0F);
+            set_uniform_codes(cfg, nbits);
             const auto blocks =
                 make_packed_blocks(plan, 1, 3, nbits, 200 + nbits);
-            const auto ref =
-                run_packed(plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
-            REQUIRE(ref.counts.total_detected > 0);
-            for (const auto screen :
-                 {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-                require_bit_exact(run_packed(plan, cfg, screen, blocks, 1),
-                                  ref);
-            }
+            check_screens([&](BoxcarScreenMode screen) {
+                return run_packed(plan, cfg, screen, blocks, 1);
+            });
         }
     }
 
     SECTION("16-bit wide boxcar (!has_int32 centered-float gate fallback)") {
         const plans::FDMTPlan wide_plan(700.0F, 1200.0F, 16, 256, 0.001F, 48);
-        const float maxf  = 65535.0F;
-        auto cfg          = make_cfg(600, 2.0F, 2.7F, true);
-        cfg.input_nbits   = 16;
-        cfg.input_mean    = maxf * 0.5F;
-        cfg.noise_sigma   = std::sqrt(maxf * (maxf + 2.0F) / 12.0F);
+        auto cfg = make_cfg(600, 2.0F, 2.7F, true);
+        set_uniform_codes(cfg, 16);
         const auto blocks = make_packed_blocks(wide_plan, 1, 4, 16, 616U);
-        const auto ref =
-            run_packed(wide_plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
-        REQUIRE(ref.counts.total_detected > 0);
-        for (const auto screen :
-             {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-            require_bit_exact(run_packed(wide_plan, cfg, screen, blocks, 1),
-                              ref);
-        }
+        check_screens([&](BoxcarScreenMode screen) {
+            return run_packed(wide_plan, cfg, screen, blocks, 1);
+        });
     }
 
     SECTION("16-bit smearing plan exceeding uint32 (!m_carry32 uint64 carry)") {
@@ -261,20 +255,12 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
             std::vector<IndexType>{0, 32, 16384});
         REQUIRE_FALSE(
             algorithms::detail::int_search_fits_u32(overflow_plan, true, 16));
-        const float maxf  = 65535.0F;
-        auto cfg          = make_cfg(32, 1.5F, 2.65F, true);
-        cfg.input_nbits   = 16;
-        cfg.input_mean    = maxf * 0.5F;
-        cfg.noise_sigma   = std::sqrt(maxf * (maxf + 2.0F) / 12.0F);
+        auto cfg = make_cfg(32, 1.5F, 2.65F, true);
+        set_uniform_codes(cfg, 16);
         const auto blocks = make_packed_blocks(u64_plan, 1, 4, 16, 632U);
-        const auto ref =
-            run_packed(u64_plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
-        REQUIRE(ref.counts.total_detected > 0);
-        for (const auto screen :
-             {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-            require_bit_exact(run_packed(u64_plan, cfg, screen, blocks, 1),
-                              ref);
-        }
+        check_screens([&](BoxcarScreenMode screen) {
+            return run_packed(u64_plan, cfg, screen, blocks, 1);
+        });
     }
 
     SECTION("constructor and per-call kill masks") {
@@ -288,14 +274,9 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
             {1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1},
         };
         const auto cfg = make_cfg(64, 1.25F, 2.8F, true);
-        const auto ref = run_float(plan, cfg, BoxcarScreenMode::kPrefix, blocks,
-                                   1, ctor_mask, masks);
-        REQUIRE(ref.counts.total_detected > 0);
-        for (const auto screen :
-             {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-            require_bit_exact(
-                run_float(plan, cfg, screen, blocks, 1, ctor_mask, masks), ref);
-        }
+        check_screens([&](BoxcarScreenMode screen) {
+            return run_float(plan, cfg, screen, blocks, 1, ctor_mask, masks);
+        });
     }
 
     SECTION("kKeepBrightest overflow policy") {
@@ -304,20 +285,17 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
         cfg.overflow_policy  = OverflowPolicy::kKeepBrightest;
         cfg.max_candidates   = 32;
         cfg.max_cands_per_dm = 4;
-        const auto ref =
-            run_float(plan, cfg, BoxcarScreenMode::kPrefix, blocks, 1);
+        const auto ref       = check_screens([&](BoxcarScreenMode screen) {
+            return run_float(plan, cfg, screen, blocks, 1);
+        });
         REQUIRE(ref.counts.dropped_global + ref.counts.dropped_per_dm > 0);
-        for (const auto screen :
-             {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-            require_bit_exact(run_float(plan, cfg, screen, blocks, 1), ref);
-        }
     }
 
     SECTION("FDMTFFTBoxcar") {
         const plans::FDMTPlan fft_plan(700.0F, 1200.0F, 8, 512, 0.001F,
                                        std::vector<IndexType>{0, 5, 19, 43});
-        const auto blocks  = make_float_blocks(fft_plan, 1, 3, 505);
-        const auto run_fft = [&](BoxcarScreenMode screen) {
+        const auto blocks = make_float_blocks(fft_plan, 1, 3, 505);
+        check_screens([&](BoxcarScreenMode screen) {
             auto cfg        = make_cfg(48, 1.25F, 2.8F);
             cfg.screen_mode = screen;
             FDMTFFTBoxcar search(fft_plan, cfg, true, Exec::cpu(), 1, true);
@@ -327,36 +305,11 @@ TEST_CASE("FDMTBoxcar CPU screen modes match bit-for-bit",
             }
             append_view(run, search.flush());
             return run;
-        };
-        const auto ref = run_fft(BoxcarScreenMode::kPrefix);
-        REQUIRE(ref.counts.total_detected > 0);
-        for (const auto screen :
-             {BoxcarScreenMode::kKadane, BoxcarScreenMode::kNone}) {
-            require_bit_exact(run_fft(screen), ref);
-        }
+        });
     }
 }
 
 namespace {
-
-std::vector<std::vector<uint8_t>>
-make_random_packed(const plans::FDMTPlan& plan,
-                   SizeType beams,
-                   SizeType blocks,
-                   SizeType nbits,
-                   uint32_t seed) {
-    std::mt19937 rng(seed);
-    const SizeType bytes =
-        beams * plan.get_nchans() *
-        bit_pack_utils::packed_row_bytes(plan.get_nsamps(), nbits);
-    std::vector<std::vector<uint8_t>> out(blocks, std::vector<uint8_t>(bytes));
-    for (auto& block : out) {
-        for (auto& byte : block) {
-            byte = static_cast<uint8_t>(rng() & 0xFFU);
-        }
-    }
-    return out;
-}
 
 // Packed search with an explicit fusion depth and chunk, blocks then drain.
 StreamRun run_packed_fused(const plans::FDMTPlan& plan,
@@ -366,6 +319,8 @@ StreamRun run_packed_fused(const plans::FDMTPlan& plan,
                            SizeType fuse,
                            SizeType chunk,
                            SizeType* fuse_out = nullptr) {
+    // Two threads: with two beams each thread fuses its own beam, with its own
+    // tiles and ring positions.
     FDMTBoxcar search(plan, cfg, true, Exec::cpu(2), beams, fuse, chunk);
     if (fuse_out != nullptr) {
         *fuse_out = search.get_fuse_levels();
@@ -380,20 +335,34 @@ StreamRun run_packed_fused(const plans::FDMTPlan& plan,
     return run;
 }
 
+// The search at fusion depth `fuse` equals the unfused one, candidates
+// included. Returns the resolved depth, which must not be 0.
+SizeType check_fused(const plans::FDMTPlan& plan,
+                     const BoxcarConfig& cfg,
+                     const std::vector<std::vector<uint8_t>>& blocks,
+                     SizeType beams,
+                     SizeType fuse  = algorithms::kFDMTAutoFuse,
+                     SizeType chunk = 1024) {
+    SizeType resolved = 0;
+    const auto fused =
+        run_packed_fused(plan, cfg, blocks, beams, fuse, chunk, &resolved);
+    REQUIRE(resolved > 0);
+    REQUIRE_FALSE(fused.candidates.empty());
+    require_bit_exact(fused,
+                      run_packed_fused(plan, cfg, blocks, beams, 0, chunk));
+    return resolved;
+}
+
 BoxcarConfig packed_cfg(SizeType nbits, float thresh) {
-    BoxcarConfig cfg    = make_cfg(32, 1.5F, thresh);
-    cfg.input_nbits     = nbits;
-    const double levels = std::ldexp(1.0, static_cast<int>(nbits));
-    cfg.input_mean      = static_cast<float>((levels - 1.0) / 2.0);
-    cfg.noise_sigma =
-        static_cast<float>(std::sqrt(((levels * levels) - 1.0) / 12.0));
+    BoxcarConfig cfg = make_cfg(32, 1.5F, thresh);
+    set_uniform_codes(cfg, nbits);
     return cfg;
 }
 
 } // namespace
 
 TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
-          "[fdmt_boxcar][packed][fusion][cpu]") {
+          "[fdmt_boxcar][packed][fusion][cpu][threads]") {
     // Tree path (explicit chunk; two beams never take the skewed window):
     // delays up to 900 samples exceed the 512-sample fusion tile, and 2000
     // samples in chunks of 1024 leave a partial tile.
@@ -402,16 +371,9 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
         for (const SizeType beams : {1, 2}) {
             DYNAMIC_SECTION("nbits=" << nbits << " beams=" << beams) {
                 const auto cfg    = packed_cfg(nbits, 4.5F);
-                const auto blocks = make_random_packed(plan, beams, 3, nbits,
-                                                       700U + nbits + beams);
-                SizeType fuse     = 0;
-                const auto fused =
-                    run_packed_fused(plan, cfg, blocks, beams,
-                                     algorithms::kFDMTAutoFuse, 1024, &fuse);
-                REQUIRE(fuse > 0);
-                REQUIRE_FALSE(fused.candidates.empty());
-                require_bit_exact(
-                    fused, run_packed_fused(plan, cfg, blocks, beams, 0, 1024));
+                const auto blocks = random_packed_blocks(plan, beams, 3, nbits,
+                                                         700U + nbits + beams);
+                check_fused(plan, cfg, blocks, beams);
             }
         }
     }
@@ -422,21 +384,13 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
         for (const SizeType nbits : {1, 2, 4, 8, 16}) {
             DYNAMIC_SECTION("nbits=" << nbits) {
                 auto blocks =
-                    make_random_packed(plan, 1, 3, nbits, 800U + nbits);
+                    random_packed_blocks(plan, 1, 3, nbits, 800U + nbits);
                 for (auto& block : blocks) {
                     for (auto& byte : block) {
                         byte = (byte < 8U) ? uint8_t{0} : uint8_t{0xFF};
                     }
                 }
-                const auto cfg = packed_cfg(nbits, 4.5F);
-                SizeType fuse  = 0;
-                const auto fused =
-                    run_packed_fused(plan, cfg, blocks, 1,
-                                     algorithms::kFDMTAutoFuse, 1024, &fuse);
-                REQUIRE(fuse > 0);
-                REQUIRE_FALSE(fused.candidates.empty());
-                require_bit_exact(
-                    fused, run_packed_fused(plan, cfg, blocks, 1, 0, 1024));
+                check_fused(plan, packed_cfg(nbits, 4.5F), blocks, 1);
             }
         }
     }
@@ -450,7 +404,7 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
                 DYNAMIC_SECTION("nbits=" << nbits
                                          << " saturated=" << saturated) {
                     auto blocks =
-                        make_random_packed(cd, 1, 3, nbits, 900U + nbits);
+                        random_packed_blocks(cd, 1, 3, nbits, 900U + nbits);
                     if (saturated) {
                         for (auto& block : blocks) {
                             for (auto& byte : block) {
@@ -458,15 +412,7 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
                             }
                         }
                     }
-                    const auto cfg   = packed_cfg(nbits, 4.5F);
-                    SizeType fuse    = 0;
-                    const auto fused = run_packed_fused(
-                        cd, cfg, blocks, 1, algorithms::kFDMTAutoFuse, 1024,
-                        &fuse);
-                    REQUIRE(fuse > 0);
-                    REQUIRE_FALSE(fused.candidates.empty());
-                    require_bit_exact(
-                        fused, run_packed_fused(cd, cfg, blocks, 1, 0, 1024));
+                    check_fused(cd, packed_cfg(nbits, 4.5F), blocks, 1);
                 }
             }
         }
@@ -474,31 +420,19 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
     SECTION("subband search, fusion at its cap") {
         const plans::FDMTPlan sub(1200.0F, 1600.0F, 64, 2000, 0.001F, 900, 0, 1,
                                   "valid", 1);
-        const auto cfg    = packed_cfg(4, 4.5F);
-        const auto blocks = make_random_packed(sub, 1, 3, 4, 731U);
-        SizeType fuse     = 0;
-        const auto fused  = run_packed_fused(sub, cfg, blocks, 1,
-                                             sub.get_niters(), 1024, &fuse);
+        const auto blocks = random_packed_blocks(sub, 1, 3, 4, 731U);
         // The engine's cap (below the searched subbands) or the plan's.
-        CHECK(fuse == std::min(sub.get_niters() - sub.get_subband_depth(),
-                               sub.get_max_fuse_levels()));
-        REQUIRE(fuse > 0);
-        require_bit_exact(fused,
-                          run_packed_fused(sub, cfg, blocks, 1, 0, 1024));
+        CHECK(check_fused(sub, packed_cfg(4, 4.5F), blocks, 1,
+                          sub.get_niters()) ==
+              std::min(sub.get_niters() - sub.get_subband_depth(),
+                       sub.get_max_fuse_levels()));
     }
     SECTION("subband depth 2, two beams") {
         const plans::FDMTPlan sub(1200.0F, 1600.0F, 64, 2000, 0.001F, 900, 0, 1,
                                   "valid", 2);
         for (const SizeType nbits : {2, 8}) {
-            const auto cfg    = packed_cfg(nbits, 4.5F);
-            const auto blocks = make_random_packed(sub, 2, 3, nbits, 741U);
-            SizeType fuse     = 0;
-            const auto fused  = run_packed_fused(
-                sub, cfg, blocks, 2, algorithms::kFDMTAutoFuse, 1024, &fuse);
-            REQUIRE(fuse > 0);
-            REQUIRE_FALSE(fused.candidates.empty());
-            require_bit_exact(fused,
-                              run_packed_fused(sub, cfg, blocks, 2, 0, 1024));
+            check_fused(sub, packed_cfg(nbits, 4.5F),
+                        random_packed_blocks(sub, 2, 3, nbits, 741U), 2);
         }
     }
     SECTION("uint64 search state") {
@@ -507,17 +441,10 @@ TEST_CASE("FDMTBoxcar CPU fused integer search equals the unfused search",
                                        "valid", 1);
         REQUIRE_FALSE(
             algorithms::detail::int_search_fits_u32(u64_plan, true, 16));
-        const auto cfg    = packed_cfg(16, 2.5F);
-        const auto blocks = make_random_packed(u64_plan, 1, 20, 16, 733U);
-        SizeType fuse     = 0;
         // Explicit depth: the automatic one stays 0 here (16384-sample
         // rings exceed the tile budget).
-        const auto fused =
-            run_packed_fused(u64_plan, cfg, blocks, 1, 2, 0, &fuse);
-        REQUIRE(fuse > 0);
-        REQUIRE_FALSE(fused.candidates.empty());
-        require_bit_exact(fused,
-                          run_packed_fused(u64_plan, cfg, blocks, 1, 0, 0));
+        check_fused(u64_plan, packed_cfg(16, 2.5F),
+                    random_packed_blocks(u64_plan, 1, 20, 16, 733U), 1, 2, 0);
     }
 }
 

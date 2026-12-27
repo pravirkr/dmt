@@ -27,24 +27,7 @@
 
 namespace boxcar_test {
 
-/// Rows [0, n) of each channel of `whole` (nchans x total) starting at t0, as
-/// a (nchans, nsamps) block padded with `pad`.
-template <typename T>
-std::vector<T> slice_block(const std::vector<T>& whole,
-                           SizeType nchans,
-                           SizeType total,
-                           SizeType t0,
-                           SizeType n,
-                           SizeType nsamps,
-                           T pad) {
-    std::vector<T> block(nchans * nsamps, pad);
-    for (SizeType c = 0; c < nchans; ++c) {
-        for (SizeType t = 0; t < n; ++t) {
-            block[(c * nsamps) + t] = whole[(c * total) + t0 + t];
-        }
-    }
-    return block;
-}
+using dmt::test::slice_block;
 
 template <typename T>
 void append_block(std::vector<T>& to, const std::vector<T>& block) {

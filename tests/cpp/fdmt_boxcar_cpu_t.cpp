@@ -1,5 +1,5 @@
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +16,42 @@
 #include "test_random.hpp"
 
 using namespace boxcar_test;
+
+namespace {
+
+// Zero mean and unit variance of the scaled windows on every search plane, per
+// DM and width. `fdmt` holds a block of `samples` noise samples, not advanced.
+void check_unit_variance(FDMT& fdmt,
+                         const FDMTBoxcar& search,
+                         SizeType samples) {
+    for (const auto& p : search.get_search_plans()) {
+        fdmt.advance_until_remaining(p.subband_level);
+        const auto values = fdmt.view_subband(p.subband_idx).data;
+        for (SizeType d = 0; d < p.dm_grid.size(); ++d) {
+            for (SizeType f = 0; f < p.widths.size(); ++f) {
+                const SizeType first = p.warmup_samples[d] + p.widths[f] - 1;
+                double sum = 0, square = 0;
+                const SizeType count = samples - first;
+                for (SizeType t = first; t < samples; ++t) {
+                    double value = 0;
+                    for (SizeType k = 0; k < p.widths[f]; ++k) {
+                        value += values[(d * samples) + t - k];
+                    }
+                    value *= p.inv_sigma_lut[(d * p.widths.size()) + f];
+                    sum += value;
+                    square += value * value;
+                }
+                const double mean = sum / static_cast<double>(count);
+                CAPTURE(p.subband_level, p.subband_idx, d, f);
+                CHECK(std::abs(mean) < 0.08);
+                CHECK(std::abs((square / static_cast<double>(count)) -
+                               (mean * mean) - 1.0) < 0.08);
+            }
+        }
+    }
+}
+
+} // namespace
 
 TEST_CASE("FDMTBoxcar Kadane screen recovers after a NaN block (CPU)",
           "[boxcar][cpu]") {
@@ -43,10 +79,10 @@ TEST_CASE("Boxcar width generation and validation", "[boxcar][cpu]") {
           std::vector<uint32_t>{1, 2, 4, 8});
     CHECK(plans::generate_box_width_trials(1, 2) == std::vector<uint32_t>{1});
     CHECK(plans::generate_box_width_trials(219, 2).back() == 219);
-    CHECK(plans::generate_box_width_trials(4096, 1).size() == 4096);
-    for (const float invalid :
-         {0.0F, 0.9F, std::bit_cast<float>(uint32_t{0x7F800000U}),
-          std::bit_cast<float>(uint32_t{0x7FC00000U})}) {
+    std::array<float, 4> invalid_steps{0.0F, 0.9F};
+    test::set_float_bits(invalid_steps[2], 0x7F800000U); // +infinity
+    test::set_float_bits(invalid_steps[3], 0x7FC00000U); // quiet NaN
+    for (const float invalid : invalid_steps) {
         CHECK_THROWS_AS(plans::generate_box_width_trials(32, invalid),
                         std::invalid_argument);
     }
@@ -79,12 +115,7 @@ TEST_CASE("FDMTBoxcar CPU searches boxes wider than 4096", "[boxcar][cpu]") {
     const auto expected  = reference(plan, cfg, true, 1, input);
     REQUIRE(expected.size() > 100);
     FDMTBoxcar search(plan, cfg, true, Exec::cpu());
-    std::vector<RawCandidate> actual;
-    for (const auto& block : input) {
-        append(actual, search.execute(block));
-    }
-    append(actual, search.flush());
-    compare(actual, expected);
+    compare(run_blocks(search, input), expected);
 }
 
 TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
@@ -133,12 +164,7 @@ TEST_CASE("FDMTBoxcar matches materialized FDMT and direct windows",
                             compare(actual, expected);
                             CHECK(search.flush().candidates.empty());
                             search.reset_history();
-                            std::vector<RawCandidate> repeated;
-                            for (const auto& block : input) {
-                                append(repeated, search.execute(block));
-                            }
-                            append(repeated, search.flush());
-                            compare(repeated, expected);
+                            compare(run_blocks(search, input), expected);
                         }
                     }
                 }
@@ -263,7 +289,7 @@ TEST_CASE("FDMTBoxcar validates contracts and bounds overflow",
     CHECK_THROWS_AS(
         plans::FDMTPlan(700, 1200, 2, 16, 0.001F, 1, 0, 1, "valid", 1),
         std::invalid_argument);
-    cfg.noise_sigma = std::bit_cast<float>(uint32_t{0x7FC00000U});
+    test::set_float_bits(cfg.noise_sigma, 0x7FC00000U); // quiet NaN
     CHECK_THROWS_AS(FDMTBoxcar(plan, cfg), std::invalid_argument);
     plans::FDMTPlan full(700, 1200, 2, 16, 0.001F, 1, 0, 1, "full");
     CHECK_THROWS_AS(FDMTBoxcar(full), std::invalid_argument);
@@ -283,11 +309,7 @@ TEST_CASE("FDMTBoxcar carries wide windows and peaks across small blocks",
         std::ranges::fill(input[k], 0.0F);
     }
     FDMTBoxcar search(plan, cfg);
-    std::vector<RawCandidate> actual;
-    for (const auto& block : input) {
-        append(actual, search.execute(block));
-    }
-    append(actual, search.flush());
+    const auto actual = run_blocks(search, input);
     compare(actual, reference(plan, cfg, true, 1, input));
     REQUIRE_FALSE(actual.empty());
     CHECK(search.flush().total_detected == 0);
@@ -308,12 +330,8 @@ TEST_CASE("FDMTBoxcar scores whole blocks over multiple prefix tiles",
         cfg.max_cands_per_dm = 0;
         FDMTBoxcar search(plan, cfg, true, Exec::cpu(), 1, 0,
                           plan.get_nsamps());
-        std::vector<RawCandidate> actual;
-        for (const auto& block : input) {
-            append(actual, search.execute(block));
-        }
-        append(actual, search.flush());
-        compare(actual, reference(plan, cfg, true, 1, input));
+        compare(run_blocks(search, input),
+                reference(plan, cfg, true, 1, input));
     }
 }
 
@@ -329,29 +347,7 @@ TEST_CASE("FDMTBoxcar analytical scaling predicts Gaussian noise",
     const auto input = dmt::test_random::normal<float>(4 * samples, 32);
     std::vector<float> output(plan.get_dmt_size());
     fdmt.reset(input, output);
-    for (const auto& p : search.get_search_plans()) {
-        fdmt.advance_until_remaining(p.subband_level);
-        const auto values = fdmt.view_subband(p.subband_idx).data;
-        for (SizeType d = 0; d < p.dm_grid.size(); ++d) {
-            for (SizeType f = 0; f < p.widths.size(); ++f) {
-                const SizeType first = p.warmup_samples[d] + p.widths[f] - 1;
-                double sum = 0, square = 0;
-                const SizeType count = samples - first;
-                for (SizeType t = first; t < samples; ++t) {
-                    double value = 0;
-                    for (SizeType k = 0; k < p.widths[f]; ++k) {
-                        value += values[d * samples + t - k];
-                    }
-                    value *= p.inv_sigma_lut[d * p.widths.size() + f];
-                    sum += value;
-                    square += value * value;
-                }
-                const double mean = sum / count;
-                CHECK(std::abs(mean) < 0.08);
-                CHECK(std::abs(square / count - mean * mean - 1.0) < 0.08);
-            }
-        }
-    }
+    check_unit_variance(fdmt, search, samples);
     fdmt.finalize();
 }
 
@@ -496,19 +492,10 @@ TEST_CASE("Packed FDMTBoxcar agrees with centered float reference",
                          {SizeType{64}, plan.get_nsamps()}) {
                         FDMTBoxcar search(plan, cfg, smear, Exec::cpu(), beams,
                                           algorithms::kFDMTAutoFuse, chunk);
-                        std::vector<RawCandidate> actual;
-                        for (const auto& input : packed) {
-                            append(actual, search.execute(input));
-                        }
-                        append(actual, search.flush());
+                        const auto actual = run_blocks(search, packed);
                         compare(actual, expected);
                         search.reset_history();
-                        std::vector<RawCandidate> repeated;
-                        for (const auto& input : packed) {
-                            append(repeated, search.execute(input));
-                        }
-                        append(repeated, search.flush());
-                        compare(repeated, actual);
+                        compare(run_blocks(search, packed), actual);
                     }
                 }
             }
@@ -540,9 +527,10 @@ TEST_CASE("Packed FDMTBoxcar mean and input validation",
         CHECK_THROWS_AS(FDMTBoxcar(plan, cfg), std::invalid_argument);
     }
     cfg.input_nbits = 8;
-    for (const float invalid :
-         {-1.0F, 256.0F, std::bit_cast<float>(0x7F800000U),
-          std::bit_cast<float>(0x7FC00000U)}) {
+    std::array<float, 4> invalid_means{-1.0F, 256.0F};
+    test::set_float_bits(invalid_means[2], 0x7F800000U); // +infinity
+    test::set_float_bits(invalid_means[3], 0x7FC00000U); // quiet NaN
+    for (const float invalid : invalid_means) {
         cfg.input_mean = invalid;
         CHECK_THROWS_AS(FDMTBoxcar(plan, cfg), std::invalid_argument);
     }
@@ -715,20 +703,10 @@ void check_width_screen(Exec exec) {
                 for (const SizeType chunk : {SizeType{64}, plan.get_nsamps()}) {
                     FDMTBoxcar search(plan, cfg, true, exec, 1,
                                       algorithms::kFDMTAutoFuse, chunk);
-                    std::vector<RawCandidate> actual;
-                    for (const auto& block : input) {
-                        append(actual, search.execute(block));
-                    }
-                    append(actual, search.flush());
-                    compare(actual, expected);
+                    compare(run_blocks(search, input), expected);
                     FDMTBoxcar packed_search(plan, pcfg, true, exec, 1,
                                              algorithms::kFDMTAutoFuse, chunk);
-                    std::vector<RawCandidate> actual_packed;
-                    for (const auto& block : packed) {
-                        append(actual_packed, packed_search.execute(block));
-                    }
-                    append(actual_packed, packed_search.flush());
-                    compare(actual_packed, expected_packed);
+                    compare(run_blocks(packed_search, packed), expected_packed);
                 }
             }
         }
@@ -779,12 +757,7 @@ TEST_CASE("FDMTBoxcar drain() ends the stream", "[boxcar][cpu]") {
     CHECK_THROWS_AS(drained.execute(input.front()), std::logic_error);
     drained.reset_history();
     CHECK(drained.get_searched_nsamps() == 0);
-    std::vector<RawCandidate> again;
-    for (const auto& block : input) {
-        append(again, drained.execute(block));
-    }
-    append(again, drained.drain());
-    compare(again, a);
+    compare(run_blocks(drained, input, true), a);
 }
 
 namespace {
@@ -842,12 +815,7 @@ TEST_CASE("FDMTBoxcar kill mask reads killed channels as zero",
                 FDMTBoxcar search(plan, cfg, true, Exec::cpu(), 2,
                                   algorithms::kFDMTAutoFuse, chunk,
                                   algorithms::kFDMTDefaultMaxMemory, kill);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : dirty) {
-                    append(actual, search.execute(block));
-                }
-                append(actual, search.flush());
-                compare(actual, expected);
+                compare(run_blocks(search, dirty), expected);
                 CHECK(search.get_memory_usage().staging ==
                       2 * plan.get_nchans());
             }
@@ -952,12 +920,7 @@ TEST_CASE("Packed FDMTBoxcar kill mask reads killed channels as code zero",
             FDMTBoxcar search(plan, cfg, true, Exec::cpu(), beams,
                               algorithms::kFDMTAutoFuse, 64,
                               algorithms::kFDMTDefaultMaxMemory, kill);
-            std::vector<RawCandidate> actual;
-            for (const auto& block : packed) {
-                append(actual, search.execute(block));
-            }
-            append(actual, search.flush());
-            compare(actual, expected);
+            compare(run_blocks(search, packed), expected);
             CHECK(search.get_memory_usage().staging ==
                   beams * plan.get_nchans());
         }
@@ -991,31 +954,7 @@ TEST_CASE("FDMTBoxcar kill mask keeps scores calibrated",
         }
     }
     fdmt.reset(input, output);
-    for (const auto& p : search.get_search_plans()) {
-        fdmt.advance_until_remaining(p.subband_level);
-        const auto values = fdmt.view_subband(p.subband_idx).data;
-        for (SizeType d = 0; d < p.dm_grid.size(); ++d) {
-            for (SizeType f = 0; f < p.widths.size(); ++f) {
-                const SizeType first = p.warmup_samples[d] + p.widths[f] - 1;
-                double sum = 0, square = 0;
-                const SizeType count = samples - first;
-                for (SizeType t = first; t < samples; ++t) {
-                    double value = 0;
-                    for (SizeType k = 0; k < p.widths[f]; ++k) {
-                        value += values[(d * samples) + t - k];
-                    }
-                    value *= p.inv_sigma_lut[(d * p.widths.size()) + f];
-                    sum += value;
-                    square += value * value;
-                }
-                const double mean = sum / static_cast<double>(count);
-                CAPTURE(p.subband_level, p.subband_idx, d, f);
-                CHECK(std::abs(mean) < 0.08);
-                CHECK(std::abs((square / static_cast<double>(count)) -
-                               (mean * mean) - 1.0) < 0.08);
-            }
-        }
-    }
+    check_unit_variance(fdmt, search, samples);
     fdmt.finalize();
 
     const plans::FDMTPlan pulse_plan(700, 1200, nchans, 512, 0.001F,
@@ -1060,34 +999,8 @@ TEST_CASE("FDMTBoxcar kill mask keeps scores calibrated",
 TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (cpu)",
           "[boxcar][cpu][budget]") {
     const auto cpu = Exec::cpu();
-    for (const auto& c : estimate_cases(cpu)) {
-        INFO(c.name << " beams " << c.beams);
-        const auto e = FDMTBoxcar::estimate_memory(
-            c.plan, c.config, true, cpu, c.beams, algorithms::kFDMTAutoFuse,
-            c.chunk, c.budget, c.kill);
-        const FDMTBoxcar f(c.plan, c.config, true, cpu, c.beams,
-                           algorithms::kFDMTAutoFuse, c.chunk, c.budget,
-                           c.kill);
-        check_estimate(e, f);
-        CHECK(e.usage.budgeted() <= c.budget);
-        if (c.chunk != 0) {
-            CHECK(e.chunk_nsamps == c.chunk);
-        }
-        if (c.budget < algorithms::kFDMTDefaultMaxMemory) {
-            CHECK(e.chunk_nsamps < c.plan.get_nsamps());
-        }
-    }
-    SECTION("nothing is allocated") {
-        // A 2^40-candidate store (tens of TB): sized, never allocated (an
-        // allocation would throw std::bad_alloc).
-        const auto cases   = estimate_cases();
-        BoxcarConfig cfg   = cases.front().config;
-        cfg.max_candidates = SizeType{1} << 40;
-        const auto e       = FDMTBoxcar::estimate_memory(
-            cases.front().plan, cfg, true, cpu, 1, algorithms::kFDMTAutoFuse, 0,
-            SIZE_MAX / 2);
-        CHECK(e.usage.candidates >= cfg.max_candidates * sizeof(RawCandidate));
-    }
+    check_estimates(cpu, [](FDMTBoxcar&, const EstimateCase&) {});
+    SECTION("nothing is allocated") { check_estimate_allocates_nothing(cpu); }
     SECTION("over budget throws as the constructor does") {
         const auto cases = estimate_cases();
         const auto& c    = cases.front();

@@ -230,8 +230,8 @@ TEST_CASE("CohFDMT engine steps equal execute", "[cfdmt][cpu][step]") {
 
 TEST_CASE("CohFDMT double-precision notch bins, delay ramps and dechirp top",
           "[cfdmt][cpu][plan]") {
-    // CB-03: f_min in double avoids 32-bin float32 truncation error at 1400
-    // MHz, bw_sub = 0.1 MHz, nsub = 64, nbin = 65536.
+    // f_min in double: in float32 its rounding is 32 bins here (1400 MHz,
+    // bw_sub = 0.1 MHz, nsub = 64, nbin = 65536).
     const CohFDMTConfig cfg{.f_center     = 1400.0F,
                             .bw_sub       = 0.1F,
                             .nsub         = 64,
@@ -255,7 +255,7 @@ TEST_CASE("CohFDMT double-precision notch bins, delay ramps and dechirp top",
     CHECK(ivs[0].lo == expected_unshifted);
     CHECK(ivs[0].hi == expected_unshifted + 1);
 
-    // CB-09 (CohFDMT): skewed_input with n_p = 1 and ncoh = 1 computes exact
+    // CohFDMT: skewed_input with n_p = 1 and ncoh = 1 computes exact
     // subband skew from read_offsets (no half-integer nearbyint bias).
     const double f_min_sk = 1400.0 - (0.5 * 4.0 * 4.0);
     const double f_c1_sk  = f_min_sk + (1.5 * 4.0);
@@ -283,7 +283,7 @@ TEST_CASE("CohFDMT double-precision notch bins, delay ramps and dechirp top",
               (0.5 / static_cast<double>(sp.get_mbin())) + 1.0E-7);
     }
 
-    // CB-09 (BasebandDechirp): top subband read_offset is always 0 even when
+    // BasebandDechirp: top subband read_offset is always 0 even when
     // d_top_d is an exact half-integer (N + 0.5).
     const double f_min_dc = 1400.0 - (0.5 * 4.0 * 4.0);
     const double f_top_c  = f_min_dc + (3.5 * 4.0);

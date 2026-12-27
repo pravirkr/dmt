@@ -5,65 +5,59 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "cfdmt_boxcar_behaviour.hpp"
+#include "test_helpers.hpp"
 
 namespace dmt {
 
 using namespace test::cfdmt_boxcar; // NOLINT(google-build-using-namespace)
 
-TEST_CASE("CohFDMTBoxcar finds each pulse of a stream once",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_stream(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar finds each pulse of a stream once",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_stream)
 
-TEST_CASE("CohFDMTBoxcar complex float input equals int8 input",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_complex_input(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar complex float input equals int8 input",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_complex_input)
 
-TEST_CASE("CohFDMTBoxcar per-call masks equal constructor masks",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_masks(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar per-call masks equal constructor masks",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_masks)
 
-TEST_CASE("CohFDMTBoxcar estimate_memory equals the instance",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_memory(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar estimate_memory equals the instance",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_memory)
 
-TEST_CASE("CohFDMTBoxcar execute_tail ends a stream",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_tail(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar execute_tail ends a stream",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_tail)
 
-TEST_CASE("CohFDMTBoxcar execute_tail with skewed input",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_tail_skewed(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar execute_tail with skewed input",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_tail_skewed)
 
-TEST_CASE("CohFDMTBoxcar suppresses cold partial windows on later blocks",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_block_cold_prefix(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMTBoxcar suppresses cold partial windows on later blocks",
+    "[cfdmt][cfdmt_boxcar]",
+    check_block_cold_prefix)
 
-TEST_CASE("CohFDMTBoxcar refuses unsupported settings",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_refusals(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMTBoxcar refuses unsupported settings",
+                 "[cfdmt][cfdmt_boxcar]",
+                 check_refusals)
 
-TEST_CASE("CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_keep_by_width(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split",
+    "[cfdmt][cfdmt_boxcar]",
+    check_keep_by_width)
 
-TEST_CASE("CohFDMTBoxcar fused flush, lead-in quota and finite-block variance",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_fused_flush_and_lead_quota(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMTBoxcar fused flush, lead-in quota and finite-block variance",
+    "[cfdmt][cfdmt_boxcar]",
+    check_fused_flush_and_lead_quota)
 
-TEST_CASE("CohFDMTBoxcar tight-budget shrink matches explicit block noise LUTs",
-          "[cfdmt][cpu][cfdmt_boxcar]") {
-    check_tight_budget_noise_tables(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMTBoxcar tight-budget shrink matches explicit block noise LUTs",
+    "[cfdmt][cfdmt_boxcar]",
+    check_tight_budget_noise_tables)
 
 TEST_CASE("CohFDMTBoxcar on the CPU refuses device memory",
           "[cfdmt][cpu][cfdmt_boxcar]") {

@@ -111,27 +111,10 @@ void bench_multibeam_cpu(benchmark::State& state,
         run_once();
     }
 
-    const auto usage = search->get_memory_usage();
-    const SizeType state_bytes =
-        use_beam_state ? search->beam_state_bytes() : 0;
-    const double block_seconds = static_cast<double>(kNsampsRef) * cfg.tsamp;
-    set_counters(state, search->get_plan(), point, threads);
-    state.counters["nbeams"]           = static_cast<double>(nbeams);
-    state.counters["subband_depth"]    = static_cast<double>(subband_depth);
-    state.counters["input_nbits"]      = static_cast<double>(input_nbits);
-    state.counters["engine_bytes"]     = static_cast<double>(usage.total());
-    state.counters["beam_state_bytes"] = static_cast<double>(state_bytes);
-    state.counters["total_state_bytes"] =
-        static_cast<double>(state_bytes * nbeams);
-    state.counters["chunk_nsamps"] =
-        static_cast<double>(search->get_chunk_nsamps());
-    state.counters["realtime_factor"] =
-        benchmark::Counter(block_seconds * static_cast<double>(nbeams),
-                           benchmark::Counter::kIsIterationInvariantRate);
+    set_multibeam_counters(state, *search, point, nbeams,
+                           use_beam_state ? search->beam_state_bytes() : 0,
+                           threads);
     mem.report(state);
-    state.SetItemsProcessed(
-        state.iterations() *
-        static_cast<int64_t>(nbeams * cfg.nchans * kNsampsRef));
 }
 
 [[maybe_unused]] const bool kMultibeamCpuRegistered = [] {
@@ -140,12 +123,8 @@ void bench_multibeam_cpu(benchmark::State& state,
     }
     const auto cfg       = suite_config().name;
     const int threads    = cpu_threads();
-    const SizeType nbits = multibeam_nbits();
-    std::vector<SizeType> depths{0};
-    if (suite_config().subband_depth != 0) {
-        depths.push_back(suite_config().subband_depth);
-    }
-    for (const auto sb : depths) {
+    const SizeType nbits = kMultibeamNbits;
+    for (const auto sb : band_depths()) {
         for (const bool use_state : {false, true}) {
             const std::string_view mode = use_state ? "host_state" : "inline";
             for (const SizeType nbeams :

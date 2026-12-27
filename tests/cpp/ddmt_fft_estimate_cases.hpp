@@ -14,9 +14,10 @@
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
 #include "dmt/ddmt_fft_common.hpp"
 #include "dmt/engines.hpp"
+
+#include "ddmt_call_cases.hpp"
 
 namespace dmt::ddmt_fft_estimate {
 
@@ -25,6 +26,8 @@ using algorithms::DDMTFFTMemoryEstimate;
 using algorithms::DDMTFFTMemoryUsage;
 using algorithms::DDMTFFTMethod;
 using algorithms::DDMTFFTOptions;
+using ddmt_call::HostCall;
+using ddmt_call::plan_of;
 
 struct Case {
     std::string name;
@@ -62,11 +65,6 @@ inline DDMTFFTMemoryUsage usage_of(const DDMTFFT& eng) {
 inline DDMTFFTMemoryUsage
 usage_of(const algorithms::detail::DDMTFFTEngine& eng) {
     return eng.memory_usage();
-}
-
-inline plans::DDMTPlan
-plan_of(float dm_max, SizeType nbits, std::vector<uint8_t> mask = {}) {
-    return {1200.0F, 1600.0F, 16, 1.0E-3F, dm_max, 0.5F, 0.0F, nbits, mask};
 }
 
 inline DDMTFFTOptions with(DDMTFFTMethod m) {
@@ -129,73 +127,45 @@ void check_stream(Engine& eng,
     check_usage(e.usage, staging, pinned, usage_of(eng));
 }
 
-enum class HostCall : std::uint8_t { kChannelMajor, kTimeMajor };
-
-/// A host-memory call of `nsamps` zero samples (float or packed, as the
-/// plan; time-major packed when asked).
-template <typename Engine>
-void host_call(Engine& eng,
-               const plans::DDMTPlan& plan,
-               SizeType nbeams,
-               SizeType nsamps,
-               SizeType out,
-               HostCall kind) {
-    const auto nbits  = plan.get_nbits();
-    const auto nchans = plan.get_nchans();
-    const auto rows   = nbeams * nchans;
-    std::vector<float> dmt(nbeams * plan.get_dm_arr().size() * out);
-    if (nbits == 32) {
-        const std::vector<float> wf(rows * nsamps, 0.0F);
-        eng.execute(wf, dmt);
-    } else if (kind == HostCall::kChannelMajor) {
-        const std::vector<uint8_t> wf(
-            rows * bit_pack_utils::packed_row_bytes(nsamps, nbits), 0);
-        eng.execute(wf, nsamps, dmt);
+/// Calls `f(estimate, make_engine)` with the public class, or with the engine
+/// of a capped case.
+template <typename F>
+void with_engine(const Case& c, const Exec& exec, const F& f) {
+    if (c.cap == 0) {
+        f(DDMTFFT::estimate_memory(c.plan, c.nsamps, exec, c.nbeams, c.options),
+          [&] {
+              return std::make_unique<DDMTFFT>(c.plan, exec, c.nbeams,
+                                               c.options);
+          });
     } else {
-        const std::vector<uint8_t> wf(
-            nbeams * nsamps * bit_pack_utils::packed_row_bytes(nchans, nbits),
-            0);
-        eng.execute_time_major(wf, nsamps, dmt);
+        f(make_capped_engine(c, exec, true)->estimate(c.nsamps),
+          [&] { return make_capped_engine(c, exec, false); });
     }
 }
 
 /// Every case through host-memory calls: channel-major (staging
-/// `host_staging`) and, for packed plans, time-major.
+/// `host_staging`) and, for packed plans, time-major (each on a fresh
+/// instance).
 inline void check_host(const Case& c, const Exec& exec) {
     INFO(c.name);
-    const auto run = [&](auto& eng, const DDMTFFTMemoryEstimate& e,
-                         HostCall kind, SizeType staging) {
-        check_stream(eng, c.nsamps, e, staging, e.host_pinned,
-                     [&](SizeType out) {
-                         host_call(eng, c.plan, c.nbeams, c.nsamps, out, kind);
-                     });
-    };
-    if (c.cap == 0) {
-        const auto e = DDMTFFT::estimate_memory(c.plan, c.nsamps, exec,
-                                                c.nbeams, c.options);
-        {
-            DDMTFFT eng(c.plan, exec, c.nbeams, c.options);
-            run(eng, e, HostCall::kChannelMajor, e.host_staging);
-        }
-        if (c.plan.get_nbits() != 32) {
-            DDMTFFT eng(c.plan, exec, c.nbeams, c.options);
-            run(eng, e, HostCall::kTimeMajor, e.time_major_staging);
-        } else {
-            CHECK(e.time_major_staging == 0);
-        }
-        return;
-    }
-    const auto e = make_capped_engine(c, exec, true)->estimate(c.nsamps);
-    {
-        auto eng = make_capped_engine(c, exec, false);
-        run(*eng, e, HostCall::kChannelMajor, e.host_staging);
-    }
-    if (c.plan.get_nbits() != 32) {
-        auto eng = make_capped_engine(c, exec, false);
-        run(*eng, e, HostCall::kTimeMajor, e.time_major_staging);
-    } else {
-        CHECK(e.time_major_staging == 0);
-    }
+    with_engine(
+        c, exec, [&](const DDMTFFTMemoryEstimate& e, const auto& make_eng) {
+            const auto run = [&](HostCall kind, SizeType staging) {
+                auto eng = make_eng();
+                check_stream(*eng, c.nsamps, e, staging, e.host_pinned,
+                             [&](SizeType out) {
+                                 ddmt_call::host_call<float>(*eng, c.plan,
+                                                             c.nbeams, c.nsamps,
+                                                             out, kind);
+                             });
+            };
+            run(HostCall::kChannelMajor, e.host_staging);
+            if (c.plan.get_nbits() != 32) {
+                run(HostCall::kTimeMajor, e.time_major_staging);
+            } else {
+                CHECK(e.time_major_staging == 0);
+            }
+        });
 }
 
 /// Call lengths around the warm-up span (the max delay): 1, a divisor of

@@ -24,6 +24,7 @@
 
 #include "fdmt_boxcar_nan_cases.hpp"
 #include "fdmt_boxcar_reference.hpp"
+#include "fdmt_boxcar_stream_run.cuh"
 #include "fdmt_tail_cases.hpp"
 #include "test_helpers.hpp"
 
@@ -170,11 +171,7 @@ TEST_CASE("FDMTBoxcar GPU host and device APIs match direct reference",
                 const Exec exec = test::gpu_exec();
                 FDMTBoxcar search(plan, cfg, smear, exec, 2,
                                   algorithms::kFDMTAutoFuse, chunk);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : input) {
-                    append(actual, search.execute(block));
-                }
-                append(actual, search.flush());
+                auto actual = run_blocks(search, input);
                 compare(actual, expected);
 
                 cudaStream_t stream;
@@ -227,12 +224,7 @@ TEST_CASE("FDMTBoxcar GPU supports width 4096 and bounded overflow",
     const auto expected  = reference(plan, cfg, true, 1, input);
     FDMTBoxcar search(plan, cfg, true, test::gpu_exec(), 1,
                       algorithms::kFDMTAutoFuse, 128);
-    std::vector<RawCandidate> actual;
-    for (const auto& block : input) {
-        append(actual, search.execute(block));
-    }
-    append(actual, search.flush());
-    compare(actual, expected);
+    compare(run_blocks(search, input), expected);
 
     cfg.max_boxcar       = 9;
     cfg.wtsp             = 1;
@@ -260,12 +252,13 @@ TEST_CASE("FDMTBoxcar GPU searches plans whose root plane exceeds 32 bits",
     // 1024 delay trials x 2,101,248 samples: the root plane has more than
     // INT32_MAX elements. Standalone FDMT on the GPU rejects it (it writes
     // that plane); FDMTBoxcar never materialises it and must match the CPU.
+    const Exec gexec           = test::gpu_exec();
     constexpr SizeType kNsamps = (SizeType{1} << 21) + 4096;
     constexpr IndexType kDtMax = 1023;
     static_assert(SizeType{kDtMax + 1} * kNsamps >
                   SizeType{std::numeric_limits<int32_t>::max()});
     CHECK_THROWS_AS(FDMT(1200.0F, 1500.0F, 4, kNsamps, 0.001F, kDtMax, 0, 1,
-                         true, "valid", test::gpu_exec()),
+                         true, "valid", gexec),
                     std::invalid_argument);
 
     const plans::FDMTPlan plan(1200.0F, 1500.0F, 4, kNsamps, 0.001F, kDtMax);
@@ -291,7 +284,7 @@ TEST_CASE("FDMTBoxcar GPU searches plans whose root plane exceeds 32 bits",
     cfg.max_candidates   = SizeType{1} << 16;
     cfg.max_cands_per_dm = 0;
     FDMTBoxcar cpu(plan, cfg, true, Exec::cpu());
-    FDMTBoxcar gpu(plan, cfg, true, test::gpu_exec());
+    FDMTBoxcar gpu(plan, cfg, true, gexec);
     std::vector<RawCandidate> expected;
     std::vector<RawCandidate> actual;
     append(expected, cpu.execute(block));
@@ -325,17 +318,9 @@ TEST_CASE("Packed FDMTBoxcar GPU searches boxes far wider than 4096",
     // device memory, and the rows run in batches of 256 blocks that reuse
     // the rings. Exact against the CPU, across blocks shorter than the box.
     const plans::FDMTPlan plan(700, 1200, 16, 1024, 0.001F, 300);
-    std::mt19937 random(11);
-    std::vector<std::vector<uint8_t>> input(3, std::vector<uint8_t>(16 * 1024));
-    for (auto& block : input) {
-        for (auto& x : block) {
-            x = static_cast<uint8_t>(random());
-        }
-    }
+    const auto input = random_packed_blocks(plan, 1, 3, 8, 11);
     BoxcarConfig cfg;
-    cfg.input_nbits      = 8;
-    cfg.input_mean       = 127.5F;
-    cfg.noise_sigma      = std::sqrt(255.0F * 257.0F / 12.0F);
+    set_uniform_codes(cfg, 8);
     cfg.max_boxcar       = 65536;
     cfg.wtsp             = 2;
     cfg.detect_thresh    = 2.5F;
@@ -343,12 +328,7 @@ TEST_CASE("Packed FDMTBoxcar GPU searches boxes far wider than 4096",
     cfg.max_candidates   = 1U << 20;
     const auto run       = [&](const Exec& exec) {
         FDMTBoxcar search(plan, cfg, true, exec);
-        std::vector<RawCandidate> out;
-        for (const auto& block : input) {
-            append(out, search.execute(std::span<const uint8_t>(block)));
-        }
-        append(out, search.flush());
-        return out;
+        return run_blocks(search, input);
     };
     const auto expected = run(Exec::cpu());
     REQUIRE(expected.size() > 100);
@@ -363,17 +343,9 @@ TEST_CASE("Packed FDMTBoxcar GPU fits max_boxcar 4096 with dense widths",
     const plans::FDMTPlan plan(700, 1200, 7, 2048, 0.001F,
                                std::vector<IndexType>{-5, 0, 7, 40}, "valid",
                                1);
-    std::mt19937 random(7);
-    std::vector<std::vector<uint8_t>> input(4, std::vector<uint8_t>(7 * 2048));
-    for (auto& block : input) {
-        for (auto& x : block) {
-            x = static_cast<uint8_t>(random());
-        }
-    }
+    const auto input = random_packed_blocks(plan, 1, 4, 8, 7);
     BoxcarConfig cfg;
-    cfg.input_nbits      = 8;
-    cfg.input_mean       = 127.5F;
-    cfg.noise_sigma      = std::sqrt(255.0F * 257.0F / 12.0F);
+    set_uniform_codes(cfg, 8);
     cfg.max_boxcar       = 4096;
     cfg.wtsp             = 1.02F;
     cfg.detect_thresh    = 2.5F;
@@ -381,12 +353,7 @@ TEST_CASE("Packed FDMTBoxcar GPU fits max_boxcar 4096 with dense widths",
     cfg.max_candidates   = 1U << 20;
     const auto run       = [&](const Exec& exec) {
         FDMTBoxcar search(plan, cfg, true, exec);
-        std::vector<RawCandidate> out;
-        for (const auto& block : input) {
-            append(out, search.execute(std::span<const uint8_t>(block)));
-        }
-        append(out, search.flush());
-        return out;
+        return run_blocks(search, input);
     };
     const auto expected = run(Exec::cpu());
     REQUIRE(expected.size() > 100);
@@ -401,12 +368,7 @@ TEST_CASE("Packed FDMTBoxcar GPU fits max_boxcar 4096 with dense widths",
     fcfg.noise_sigma     = 1.0F;
     const auto run_float = [&](const Exec& exec) {
         FDMTBoxcar search(plan, fcfg, true, exec);
-        std::vector<RawCandidate> out;
-        for (const auto& block : floats) {
-            append(out, search.execute(block));
-        }
-        append(out, search.flush());
-        return out;
+        return run_blocks(search, floats);
     };
     const auto expected_f = run_float(Exec::cpu());
     REQUIRE(expected_f.size() > 100);
@@ -420,15 +382,7 @@ TEST_CASE("Packed FDMTBoxcar GPU matches CPU on host and nondefault stream",
                                "valid", 2);
     constexpr SizeType beams = 2;
     for (const SizeType bits : {1, 2, 4, 8, 16}) {
-        const SizeType bytes = (plan.get_nsamps() * bits + 7) / 8;
-        std::mt19937 random(121);
-        std::vector<std::vector<uint8_t>> input(
-            7, std::vector<uint8_t>(beams * 7 * bytes));
-        for (auto& block : input) {
-            for (auto& x : block) {
-                x = static_cast<uint8_t>(random());
-            }
-        }
+        const auto input = random_packed_blocks(plan, beams, 7, bits, 121);
         for (const bool smear : {true, false}) {
             for (const auto mode :
                  {PeakFindingMode::kContiguousPeakPerWidth,
@@ -437,51 +391,21 @@ TEST_CASE("Packed FDMTBoxcar GPU matches CPU on host and nondefault stream",
                 DYNAMIC_SECTION("bits=" << bits << " smear=" << smear
                                         << " mode=" << static_cast<int>(mode)) {
                     BoxcarConfig cfg;
-                    cfg.input_nbits       = bits;
-                    const uint32_t maxval = (1U << bits) - 1;
-                    cfg.input_mean        = maxval * 0.5F;
-                    cfg.noise_sigma    = std::sqrt(static_cast<float>(maxval) *
-                                                   (maxval + 2.0F) / 12.0F);
-                    cfg.max_boxcar     = 4096;
-                    cfg.detect_thresh  = 2.713F;
-                    cfg.peak_mode      = mode;
-                    cfg.max_candidates = 500000;
+                    set_uniform_codes(cfg, bits);
+                    cfg.max_boxcar       = 4096;
+                    cfg.detect_thresh    = 2.713F;
+                    cfg.peak_mode        = mode;
+                    cfg.max_candidates   = 500000;
                     cfg.max_cands_per_dm = 0;
                     FDMTBoxcar cpu(plan, cfg, smear, Exec::cpu(), beams, 0, 64);
-                    std::vector<RawCandidate> expected;
-                    for (const auto& block : input) {
-                        append(expected, cpu.execute(block));
-                    }
-                    append(expected, cpu.flush());
-                    const Exec exec = test::gpu_exec();
+                    const auto expected = run_blocks(cpu, input);
+                    const Exec exec     = test::gpu_exec();
                     FDMTBoxcar gpu(plan, cfg, smear, exec, beams,
                                    algorithms::kFDMTAutoFuse, 128);
-                    std::vector<RawCandidate> actual;
-                    for (const auto& block : input) {
-                        append(actual, gpu.execute(block));
-                    }
-                    append(actual, gpu.flush());
-                    compare(actual, expected);
+                    compare(run_blocks(gpu, input), expected);
                     cudaStream_t stream;
                     gpu_utils::check_gpu_call(cudaStreamCreate(&stream));
-                    gpu.reset_history(Stream{stream});
-                    thrust::device_vector<uint8_t> device_input(
-                        input.front().size());
-                    auto* ptr = thrust::raw_pointer_cast(device_input.data());
-                    actual.clear();
-                    for (const auto& block : input) {
-                        gpu_utils::check_gpu_call(
-                            cudaMemcpyAsync(ptr, block.data(), block.size(),
-                                            cudaMemcpyHostToDevice, stream));
-                        (void)gpu.execute(
-                            DeviceSpan<const uint8_t>(ptr, block.size(),
-                                                      {exec.backend, 0}),
-                            Stream{stream});
-                        append(actual, gpu.copy_result(Stream{stream}));
-                    }
-                    (void)gpu.flush_device(Stream{stream});
-                    append(actual, gpu.copy_result(Stream{stream}));
-                    compare(actual, expected);
+                    compare(run_on_stream(gpu, input, exec, stream), expected);
                     gpu_utils::check_gpu_call(cudaStreamDestroy(stream));
                 }
             }
@@ -547,10 +471,7 @@ TEST_CASE("GPU FDMTBoxcar kill mask agrees with the CPU",
             cfg.max_candidates   = 4000000;
             cfg.max_cands_per_dm = 0;
             if (bits != 32) {
-                cfg.input_nbits = bits;
-                cfg.input_mean  = static_cast<float>(maximum) * 0.5F;
-                cfg.noise_sigma = std::sqrt(static_cast<float>(maximum) *
-                                            (maximum + 2.0F) / 12.0F);
+                set_uniform_codes(cfg, bits);
             }
             FDMTBoxcar cpu_s(plan, cfg, true, Exec::cpu(), kBeams,
                              algorithms::kFDMTAutoFuse, 64,
@@ -663,11 +584,7 @@ TEST_CASE("FDMTBoxcar GPU screen modes match bit-for-bit",
 
             FDMTBoxcar ref_gpu(plan, base_cfg, true, gpu_exec, 2,
                                algorithms::kFDMTAutoFuse, 64);
-            std::vector<RawCandidate> expected;
-            for (const auto& block : input) {
-                append(expected, ref_gpu.execute(block));
-            }
-            append(expected, ref_gpu.drain());
+            const auto expected = run_blocks(ref_gpu, input, true);
             REQUIRE_FALSE(expected.empty());
 
             for (const auto screen :
@@ -676,32 +593,12 @@ TEST_CASE("FDMTBoxcar GPU screen modes match bit-for-bit",
                 cfg.screen_mode  = screen;
                 FDMTBoxcar search(plan, cfg, true, gpu_exec, 2,
                                   algorithms::kFDMTAutoFuse, 64);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : input) {
-                    append(actual, search.execute(block));
-                }
-                append(actual, search.drain());
-                compare(actual, expected);
+                compare(run_blocks(search, input, true), expected);
 
                 cudaStream_t stream;
                 gpu_utils::check_gpu_call(cudaStreamCreate(&stream));
-                search.reset_history(Stream{stream});
-                thrust::device_vector<float> dev_in(input.front().size());
-                auto* ptr = thrust::raw_pointer_cast(dev_in.data());
-                actual.clear();
-                for (const auto& block : input) {
-                    gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                        ptr, block.data(), block.size() * sizeof(float),
-                        cudaMemcpyHostToDevice, stream));
-                    (void)search.execute(
-                        DeviceSpan<const float>(ptr, block.size(),
-                                                {gpu_exec.backend, 0}),
-                        Stream{stream});
-                    append(actual, search.copy_result(Stream{stream}));
-                }
-                gpu_utils::check_gpu_call(cudaStreamSynchronize(stream));
-                append(actual, search.drain());
-                compare(actual, expected);
+                compare(run_on_stream(search, input, gpu_exec, stream, true),
+                        expected);
                 gpu_utils::check_gpu_call(cudaStreamDestroy(stream));
             }
         }
@@ -710,32 +607,17 @@ TEST_CASE("FDMTBoxcar GPU screen modes match bit-for-bit",
     SECTION("packed 8-bit and 16-bit streaming match CPU") {
         constexpr SizeType kBeams = 2;
         for (const SizeType bits : {SizeType{8}, SizeType{16}}) {
-            const SizeType bytes = (plan.get_nsamps() * bits + 7) / 8;
-            std::mt19937 random(static_cast<uint32_t>(331 + bits));
-            std::vector<std::vector<uint8_t>> input(
-                3, std::vector<uint8_t>(kBeams * 7 * bytes));
-            for (auto& block : input) {
-                for (auto& x : block) {
-                    x = static_cast<uint8_t>(random());
-                }
-            }
+            const auto input =
+                random_packed_blocks(plan, kBeams, 3, bits, 331 + bits);
             BoxcarConfig cfg;
-            cfg.input_nbits     = bits;
-            const uint32_t maxv = (1U << bits) - 1U;
-            cfg.input_mean      = static_cast<float>(maxv) * 0.5F;
-            cfg.noise_sigma =
-                std::sqrt(static_cast<float>(maxv) * (maxv + 2.0F) / 12.0F);
+            set_uniform_codes(cfg, bits);
             cfg.max_boxcar       = 128;
             cfg.detect_thresh    = 2.75F;
             cfg.max_candidates   = 500000;
             cfg.max_cands_per_dm = 0;
 
             FDMTBoxcar cpu(plan, cfg, true, Exec::cpu(), kBeams, 0, 64);
-            std::vector<RawCandidate> expected;
-            for (const auto& block : input) {
-                append(expected, cpu.execute(block));
-            }
-            append(expected, cpu.flush());
+            const auto expected = run_blocks(cpu, input);
             REQUIRE_FALSE(expected.empty());
 
             for (const auto screen :
@@ -744,12 +626,7 @@ TEST_CASE("FDMTBoxcar GPU screen modes match bit-for-bit",
                 cfg.screen_mode = screen;
                 FDMTBoxcar gpu(plan, cfg, true, gpu_exec, kBeams,
                                algorithms::kFDMTAutoFuse, 128);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : input) {
-                    append(actual, gpu.execute(block));
-                }
-                append(actual, gpu.flush());
-                compare(actual, expected);
+                compare(run_blocks(gpu, input), expected);
             }
         }
     }
@@ -810,12 +687,7 @@ TEST_CASE("FDMTBoxcar GPU screen modes match bit-for-bit",
                 REQUIRE_FALSE(expected.empty());
                 FDMTBoxcar gpu(wide_plan, cfg, true, gpu_exec, 1,
                                algorithms::kFDMTAutoFuse, 128);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : input) {
-                    append(actual, gpu.execute(block));
-                }
-                append(actual, gpu.flush());
-                compare(actual, expected);
+                compare(run_blocks(gpu, input), expected);
             }
         }
     }
@@ -1034,45 +906,20 @@ TEST_CASE("FDMTBoxcar estimate_memory equals the constructed instance (gpu)",
           "[boxcar][gpu][budget]") {
     const Exec gpu = test::gpu_exec();
     const std::string name(to_string(gpu.backend));
-    const SizeType big = algorithms::kFDMTDefaultMaxMemory;
-    for (const auto& c : estimate_cases(gpu)) {
-        INFO(c.name << " beams " << c.beams);
-        const auto e = FDMTBoxcar::estimate_memory(
-            c.plan, c.config, true, gpu, c.beams, algorithms::kFDMTAutoFuse,
-            c.chunk, c.budget, c.kill);
-        FDMTBoxcar f(c.plan, c.config, true, gpu, c.beams,
-                     algorithms::kFDMTAutoFuse, c.chunk, c.budget, c.kill);
-        check_estimate(e, f);
-        CHECK(e.usage.budgeted() <= c.budget);
-        if (c.chunk != 0) {
-            CHECK(e.chunk_nsamps == c.chunk);
-        }
-        if (c.budget < big) {
-            CHECK(e.chunk_nsamps < c.plan.get_nsamps());
-        }
-        // Host calls stage inside the estimate: they add nothing.
-        const SizeType rows = c.beams * c.plan.get_nchans();
-        const auto total    = f.get_memory_usage().total();
+    // Host calls stage inside the estimate: they add nothing.
+    check_estimates(gpu, [](FDMTBoxcar& f, const EstimateCase& c) {
+        const SizeType n = c.beams * c.plan.get_nchans() * c.plan.get_nsamps();
+        const auto total = f.get_memory_usage().total();
         if (c.config.input_nbits == 32) {
-            std::vector<float> in(rows * c.plan.get_nsamps());
+            const std::vector<float> in(n);
             (void)f.execute(std::span<const float>(in));
         } else {
-            std::vector<uint8_t> in(rows * c.plan.get_nsamps(), 127);
+            const std::vector<uint8_t> in(n, 127);
             (void)f.execute(std::span<const uint8_t>(in));
         }
         CHECK(f.get_memory_usage().total() == total);
-    }
-    SECTION("nothing is allocated") {
-        // A 2^40-candidate store (tens of TB) on the device and host: sized,
-        // never allocated (an allocation would throw).
-        const auto cases   = estimate_cases();
-        BoxcarConfig cfg   = cases.front().config;
-        cfg.max_candidates = SizeType{1} << 40;
-        const auto e       = FDMTBoxcar::estimate_memory(
-            cases.front().plan, cfg, true, gpu, 1, algorithms::kFDMTAutoFuse, 0,
-            SIZE_MAX / 2);
-        CHECK(e.usage.candidates >= cfg.max_candidates * sizeof(RawCandidate));
-    }
+    });
+    SECTION("nothing is allocated") { check_estimate_allocates_nothing(gpu); }
     SECTION("a transform the device cannot hold fails with the boxcar's need") {
         // The FDMT allocates first; its failure reports FDMTBoxcar's total,
         // not the FDMT's own message.
@@ -1285,15 +1132,6 @@ TEST_CASE("GPU engines with different shared-memory needs coexist",
         return out;
     };
     const Exec gpu = test::gpu_exec();
-    const auto run = [](FDMTBoxcar& s,
-                        const std::vector<std::vector<uint8_t>>& in) {
-        std::vector<RawCandidate> out;
-        for (const auto& b : in) {
-            append(out, s.execute(std::span<const uint8_t>(b)));
-        }
-        append(out, s.drain());
-        return out;
-    };
     SECTION("FDMT direct levels: box smearing, then none") {
         // The skewed direct levels of the smeared transform need more
         // shared memory than the unsmeared one's.
@@ -1322,13 +1160,13 @@ TEST_CASE("GPU engines with different shared-memory needs coexist",
                          budget);
             FDMTBoxcar b(plan, cfg, false, gpu, 1, algorithms::kFDMTAutoFuse, 0,
                          budget);
-            first = run(a, in);
-            (void)run(b, in);
+            first = run_blocks(a, in, true);
+            (void)run_blocks(b, in, true);
         }
         FDMTBoxcar alone(plan, cfg, true, gpu, 1, algorithms::kFDMTAutoFuse, 0,
                          budget);
         REQUIRE(first.size() > 20);
-        compare(first, run(alone, in));
+        compare(first, run_blocks(alone, in, true));
     }
     SECTION("FDMTBoxcar kernels: a wide boxcar, then a narrow one") {
         // 8-bit rows keep a uint64 prefix ring of the boxcar's width in
@@ -1349,12 +1187,12 @@ TEST_CASE("GPU engines with different shared-memory needs coexist",
         {
             FDMTBoxcar a(plan, wide, true, gpu);
             FDMTBoxcar b(plan, narrow, true, gpu);
-            first = run(a, in);
-            (void)run(b, in);
+            first = run_blocks(a, in, true);
+            (void)run_blocks(b, in, true);
         }
         FDMTBoxcar alone(plan, wide, true, gpu);
         REQUIRE(first.size() > 20);
-        compare(first, run(alone, in));
+        compare(first, run_blocks(alone, in, true));
     }
 }
 
@@ -1395,30 +1233,9 @@ TEST_CASE("GPU subband searches skip paths beyond the 32-bit index range",
 
 namespace {
 
-// Uniform random `bits`-bit codes: `nblocks` packed blocks of `beams` beams.
-std::vector<std::vector<uint8_t>>
-random_packed_blocks(const plans::FDMTPlan& plan,
-                     SizeType bits,
-                     SizeType beams,
-                     SizeType nblocks) {
-    const SizeType bytes = ((plan.get_nsamps() * bits) + 7) / 8;
-    std::mt19937 random(static_cast<uint32_t>(97 + bits));
-    std::vector<std::vector<uint8_t>> out(
-        nblocks, std::vector<uint8_t>(beams * plan.get_nchans() * bytes));
-    for (auto& block : out) {
-        for (auto& x : block) {
-            x = static_cast<uint8_t>(random());
-        }
-    }
-    return out;
-}
-
 BoxcarConfig packed_search_cfg(SizeType bits) {
     BoxcarConfig cfg;
-    cfg.input_nbits      = bits;
-    const auto maxval    = static_cast<float>((1U << bits) - 1);
-    cfg.input_mean       = maxval * 0.5F;
-    cfg.noise_sigma      = std::sqrt(maxval * (maxval + 2.0F) / 12.0F);
+    set_uniform_codes(cfg, bits);
     cfg.max_boxcar       = 64;
     cfg.detect_thresh    = 2.713F;
     cfg.peak_mode        = PeakFindingMode::kContiguousPeakPerWidth;
@@ -1426,17 +1243,6 @@ BoxcarConfig packed_search_cfg(SizeType bits) {
     cfg.max_cands_per_dm = 0;
     cfg.skip_cold_prefix = false;
     return cfg;
-}
-
-std::vector<RawCandidate>
-run_packed_blocks(FDMTBoxcar& search,
-                  const std::vector<std::vector<uint8_t>>& blocks) {
-    std::vector<RawCandidate> out;
-    for (const auto& block : blocks) {
-        append(out, search.execute(std::span<const uint8_t>(block)));
-    }
-    append(out, search.flush());
-    return out;
 }
 
 // The fused integer search (explicit depth `fuse`) against fuse_levels = 0
@@ -1450,12 +1256,13 @@ void check_fused_integer_search(const plans::FDMTPlan& plan,
                                 SizeType fuse,
                                 SizeType chunk,
                                 SizeType nblocks) {
-    const auto cfg    = packed_search_cfg(bits);
-    const auto blocks = random_packed_blocks(plan, bits, beams, nblocks);
-    const Exec gpu    = test::gpu_exec();
+    const auto cfg = packed_search_cfg(bits);
+    const auto blocks =
+        random_packed_blocks(plan, beams, nblocks, bits, 97 + bits);
+    const Exec gpu = test::gpu_exec();
     FDMTBoxcar unfused(plan, cfg, smear, gpu, beams, 0, chunk);
     REQUIRE(unfused.get_fuse_levels() == 0);
-    const auto want = run_packed_blocks(unfused, blocks);
+    const auto want = run_blocks(unfused, blocks);
     REQUIRE(want.size() > 20);
     FDMTBoxcar fused(plan, cfg, smear, gpu, beams, fuse, chunk);
     INFO(fused.summary());
@@ -1463,9 +1270,9 @@ void check_fused_integer_search(const plans::FDMTPlan& plan,
     REQUIRE(fused.get_chunk_nsamps() == unfused.get_chunk_nsamps());
     // The tree path: no direct levels or direct top.
     REQUIRE(fused.summary().find("Transform:") == std::string::npos);
-    compare_exact(run_packed_blocks(fused, blocks), want);
+    compare_exact(run_blocks(fused, blocks), want);
     fused.reset_history();
-    compare_exact(run_packed_blocks(fused, blocks), want);
+    compare_exact(run_blocks(fused, blocks), want);
 }
 
 } // namespace
@@ -1528,16 +1335,16 @@ TEST_CASE("Packed FDMTBoxcar GPU fused integer search with uint64 state",
     }
     SECTION("automatic depth") {
         const auto cfg    = packed_search_cfg(16);
-        const auto blocks = random_packed_blocks(plan, 16, 1, 6);
+        const auto blocks = random_packed_blocks(plan, 1, 6, 16, 97 + 16);
         const Exec gpu    = test::gpu_exec();
         FDMTBoxcar unfused(plan, cfg, true, gpu, 1, 0, 64);
         FDMTBoxcar autod(plan, cfg, true, gpu, 1, algorithms::kFDMTAutoFuse,
                          64);
         INFO(autod.summary());
         REQUIRE(autod.get_fuse_levels() > 0);
-        const auto want = run_packed_blocks(unfused, blocks);
+        const auto want = run_blocks(unfused, blocks);
         REQUIRE(want.size() > 20);
-        compare_exact(run_packed_blocks(autod, blocks), want);
+        compare_exact(run_blocks(autod, blocks), want);
     }
 }
 
@@ -1562,7 +1369,7 @@ TEST_CASE("Packed FDMTBoxcar GPU fused integer search drains a short tail",
     for (const SizeType bits : {2, 8, 16}) {
         DYNAMIC_SECTION("bits=" << bits) {
             const auto cfg = packed_search_cfg(bits);
-            auto blocks    = random_packed_blocks(plan, bits, 1, 3);
+            auto blocks    = random_packed_blocks(plan, 1, 3, bits, 97 + bits);
             const SizeType row_bytes =
                 bit_pack_utils::packed_row_bytes(plan.get_nsamps(), bits);
             const SizeType tail_bytes = ((kTail * bits) + 7) / 8;
@@ -1645,16 +1452,16 @@ TEST_CASE("Packed FDMTBoxcar GPU tree search equals the CPU on long boxes",
     // 2^24, which the uint32_t search state keeps exact on both backends.
     const plans::FDMTPlan plan(1200.0F, 1500.0F, 16, 2048, 0.001F, 1000);
     const auto cfg    = packed_search_cfg(16);
-    const auto blocks = random_packed_blocks(plan, 16, 1, 4);
+    const auto blocks = random_packed_blocks(plan, 1, 4, 16, 97 + 16);
     for (const bool smear : {true, false}) {
         INFO("smear " << smear);
         FDMTBoxcar cpu(plan, cfg, smear, Exec::cpu(), 1, 0);
-        const auto want = run_packed_blocks(cpu, blocks);
+        const auto want = run_blocks(cpu, blocks);
         REQUIRE(want.size() > 20);
         for (const SizeType fuse : {SizeType{0}, algorithms::kFDMTAutoFuse}) {
             FDMTBoxcar gpu(plan, cfg, smear, test::gpu_exec(), 1, fuse);
             INFO(gpu.summary());
-            compare_exact(run_packed_blocks(gpu, blocks), want);
+            compare_exact(run_blocks(gpu, blocks), want);
         }
     }
 }

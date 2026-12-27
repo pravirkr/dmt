@@ -14,12 +14,16 @@
 
 #include "dmt/algorithms/fdmt_fft.hpp"
 
+#include "test_helpers.hpp"
 #include "test_random.hpp"
 
 namespace dmt::fft_estimate {
 
 using algorithms::FDMTFFT;
 using algorithms::FDMTMemoryEstimate;
+using test::kFMax;
+using test::kFMin;
+using test::kTsamp;
 
 struct Case {
     std::string mode;
@@ -47,14 +51,13 @@ inline void check(const FDMTMemoryEstimate& e, const FDMTFFT& f) {
     CHECK(e.usage.history == got.history);
     CHECK(e.usage.workspace == got.workspace);
     CHECK(e.usage.output == got.output);
+    CHECK(got.output ==
+          f.get_nbeams() * f.get_plan().get_dmt_size() * sizeof(float));
     CHECK(e.chunk_nsamps > 0);
 }
 
 /// Every overload and case on `exec` equals the built instance.
 inline void check_all(const Exec& exec) {
-    constexpr float kFMin  = 1000.0F;
-    constexpr float kFMax  = 1500.0F;
-    constexpr float kTsamp = 0.001F;
     for (const auto& c : cases()) {
         INFO(c.mode << " beams " << c.beams << " frac " << c.frac);
         const auto e = FDMTFFT::estimate_memory(
@@ -89,9 +92,6 @@ inline void check_all(const Exec& exec) {
 /// shortens the segments (estimate == instance, under the budget), and one
 /// below the shortest segment, or any for an over-budget "roll", throws.
 inline void check_budget(const Exec& exec) {
-    constexpr float kFMin     = 1000.0F;
-    constexpr float kFMax     = 1500.0F;
-    constexpr float kTsamp    = 0.001F;
     constexpr SizeType kNs    = 4096;
     constexpr SizeType kNoCap = std::numeric_limits<SizeType>::max();
     const auto estimate = [&](const char* mode, bool frac, SizeType budget) {

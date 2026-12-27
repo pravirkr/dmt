@@ -141,14 +141,19 @@ std::vector<T> extract_grid(const py::object& obj, std::string_view name) {
     return result;
 }
 
-/// `obj.__dlpack_device__()` as (DLDeviceType, device id), if it has one.
+/// `obj.__dlpack_device__()` as (DLDeviceType, device id), if it has one;
+/// id -1 if it reports a type only.
 inline std::optional<std::pair<int, int>> dlpack_device_of(py::handle obj) {
     if (!py::hasattr(obj, "__dlpack_device__")) {
         return std::nullopt;
     }
     try {
         const auto dev = py::tuple(obj.attr("__dlpack_device__")());
-        return std::pair{dev[0].cast<int>(), dev[1].cast<int>()};
+        if (dev.empty()) {
+            return std::nullopt;
+        }
+        return std::pair{dev[0].cast<int>(),
+                         dev.size() > 1 ? dev[1].cast<int>() : -1};
     } catch (const py::error_already_set&) {
         return std::nullopt;
     } catch (const py::cast_error&) {
@@ -360,22 +365,22 @@ shaped_output(const std::vector<py::ssize_t>& shape,
         shape, static_cast<T*>(target.mutable_data()), target);
 }
 
-/// The shape of a batch, (n, rows, cols); `cols` 0 accepts any length.
+/// The shape of a batch, (n, rows, cols); without `cols`, any length.
 template <typename Extent>
 void check_batch_shape(std::string_view what,
                        std::string_view name,
                        std::span<const Extent> shape,
                        SizeType n,
                        SizeType rows,
-                       SizeType cols) {
+                       std::optional<SizeType> cols) {
     if (shape.size() == 3 && std::cmp_equal(shape[0], n) &&
         std::cmp_equal(shape[1], rows) &&
-        (cols == 0 || std::cmp_equal(shape[2], cols))) {
+        (!cols || std::cmp_equal(shape[2], *cols))) {
         return;
     }
     throw std::invalid_argument(
         fmt::format("{}: {} must have shape ({}, {}, {})", what, name, n, rows,
-                    cols == 0 ? std::string("nsamps") : fmt::to_string(cols)));
+                    cols ? fmt::to_string(*cols) : std::string("nsamps")));
 }
 
 // Exec from the Python constructor keywords; an unknown backend name raises

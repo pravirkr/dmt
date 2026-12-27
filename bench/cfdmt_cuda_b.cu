@@ -72,10 +72,8 @@ void BM_cfdmt_cuda_execute(benchmark::State& state) {
          .kill_mask     = {}});
     const thrust::device_vector<uint8_t> d_in(plan.get_input_size(0), 3);
     thrust::device_vector<float> d_out(plan.get_dmt_size());
-    const DeviceSpan<const uint8_t> din(thrust::raw_pointer_cast(d_in.data()),
-                                        d_in.size());
-    const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_out.data()),
-                                 d_out.size());
+    const auto din  = dspan_c(d_in);
+    const auto dout = dspan(d_out);
     gpu_timed_loop(state, [&] {
         engine->execute(std::span(&din, 1), dout, CohFDMTMask{}, {}, Stream{});
     });
@@ -247,10 +245,8 @@ void BM_cfdmt_cuda_stage_fdmt_per_trial(benchmark::State& state) {
     const thrust::device_vector<float> wf(
         plan.get_nchans() * plan.get_fdmt_nsamps(), 0.5F);
     thrust::device_vector<float> out(fdmt.get_plan().get_buffer_size());
-    const DeviceSpan<const float> din(thrust::raw_pointer_cast(wf.data()),
-                                      wf.size());
-    const DeviceSpan<float> dout(thrust::raw_pointer_cast(out.data()),
-                                 out.size());
+    const auto din  = dspan_c(wf);
+    const auto dout = dspan(out);
     gpu_timed_loop(state, [&] { fdmt.execute(din, dout, Stream{}); });
     state.counters["ndm_coh"] = static_cast<double>(plan.get_ndm_coh());
 }

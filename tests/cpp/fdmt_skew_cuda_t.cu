@@ -17,6 +17,7 @@
 #include "dmt/engines.hpp"
 #include "dmt/gpu_compat.cuh"
 
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 // Skewed-window GPU path (fdmt_cuda_direct.cu: skewed direct levels, batched
@@ -170,9 +171,7 @@ TEST_CASE("FDMT (gpu) skewed path: packed input, history and input types",
         test::require_exact(rig.run(*a, b2, false), ref);
         // Device-memory round trip gives the same buffer back.
         thrust::device_vector<float> dh(hist.begin(), hist.end());
-        c->load_history(DeviceSpan<const float>(
-                            thrust::raw_pointer_cast(dh.data()), dh.size()),
-                        Stream{});
+        c->load_history(test::dcspan(dh), Stream{});
         thrust::device_vector<float> back(hsize, 0.0F);
         c->save_history(
             DeviceSpan<float>(thrust::raw_pointer_cast(back.data()), hsize),

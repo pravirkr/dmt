@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <random>
 #include <vector>
 
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -58,21 +57,12 @@ TEST_CASE("FDMTFFTBoxcar matches materialized FDMTFFT and direct windows",
                                   std::max(geom.skip, geom.support) +
                                   geom.guard;
                     }
-                    std::vector<RawCandidate> actual;
-                    for (const auto& block : input) {
-                        append(actual, search.execute(block));
-                    }
-                    append(actual, search.flush());
+                    const auto actual = run_blocks(search, input);
                     compare(actual, fft_reference(plan, cfg, smear, frac, {},
                                                   Exec::cpu(), input, ref_cap));
                     // A reset stream reproduces the same candidates.
                     search.reset_history();
-                    std::vector<RawCandidate> again;
-                    for (const auto& block : input) {
-                        append(again, search.execute(block));
-                    }
-                    append(again, search.flush());
-                    compare(again, actual);
+                    compare(run_blocks(search, input), actual);
                 }
             }
         }
@@ -92,26 +82,8 @@ TEST_CASE("FDMTFFTBoxcar beams and kill mask match per-beam references",
     cfg.max_cands_per_dm = 0;
     FDMTFFTBoxcar search(plan, cfg, true, Exec::cpu(), 2, true,
                          algorithms::kFDMTDefaultMaxMemory, kill);
-    std::vector<RawCandidate> actual;
-    for (const auto& block : input) {
-        append(actual, search.execute(block));
-    }
-    append(actual, search.flush());
-    std::vector<RawCandidate> expected;
-    const SizeType size = plan.get_nchans() * plan.get_nsamps();
-    for (SizeType b = 0; b < 2; ++b) {
-        auto beam = input;
-        for (SizeType k = 0; k < input.size(); ++k) {
-            beam[k].assign(input[k].begin() + b * size,
-                           input[k].begin() + (b + 1) * size);
-        }
-        auto c = fft_reference(plan, cfg, true, true, kill, Exec::cpu(), beam);
-        for (auto& x : c) {
-            x.beam_idx = static_cast<uint32_t>(b);
-        }
-        expected.insert(expected.end(), c.begin(), c.end());
-    }
-    compare(actual, expected);
+    compare(run_blocks(search, input),
+            fft_reference_beams(plan, cfg, true, true, kill, 2, input));
 }
 
 TEST_CASE("FDMTFFTBoxcar analytical scaling predicts Gaussian noise",
@@ -367,17 +339,14 @@ TEST_CASE("FDMTFFTBoxcar drain() searches the last latency samples",
         // reset_history() starts a new stream that reproduces the first.
         search.reset_history();
         CHECK(search.get_searched_nsamps() == 0);
-        std::vector<RawCandidate> again;
-        for (const auto& block : input) {
-            append(again, search.execute(block));
-        }
-        append(again, search.drain());
-        compare(again, drained);
+        compare(run_blocks(search, input, true), drained);
     }
 }
 
 TEST_CASE("FDMTFFTBoxcar packed input equals float code - mean",
-          "[boxcar][cpu]") {
+          "[boxcar][cpu][threads]") {
+    // Two threads: the only search that runs the FFT engine's per-thread
+    // workspaces.
     check_packed(Exec::cpu(2));
 }
 
@@ -463,17 +432,5 @@ TEST_CASE("FDMTFFTBoxcar estimate_memory equals the constructed instance (cpu)",
 
 TEST_CASE("FDMTFFTBoxcar drain() allocates no extra memory (cpu)",
           "[boxcar][cpu][budget]") {
-    const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 512, 0.001F, 64);
-    BoxcarConfig cfg;
-    cfg.max_boxcar  = 8;
-    cfg.input_nbits = 8;
-    cfg.input_mean  = 127.5F;
-    FDMTFFTBoxcar search(plan, cfg, true, Exec::cpu(1));
-    const std::vector<uint8_t> block(32 * 512, 128);
-    (void)search.execute(std::span<const uint8_t>(block));
-    const auto before = search.get_memory_usage();
-    (void)search.drain();
-    const auto after = search.get_memory_usage();
-    CHECK(after.total() == before.total());
-    CHECK(after.budgeted() == before.budgeted());
+    check_drain_memory(Exec::cpu(1));
 }

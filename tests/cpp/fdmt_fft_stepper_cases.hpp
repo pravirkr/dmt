@@ -5,8 +5,6 @@
 // right after reset(), and an unfinished block rejects execute()/reset()
 // until it is finalized or abandoned with reset_history().
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -17,21 +15,10 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/common/backend.hpp"
 
+#include "test_helpers.hpp"
 #include "test_random.hpp"
 
 namespace dmt::test {
-
-/// max |a - b| over max |b|.
-inline double stepper_rel_error(const std::vector<float>& a,
-                                const std::vector<float>& b) {
-    double num = 0.0;
-    double den = 0.0;
-    for (SizeType i = 0; i < b.size(); ++i) {
-        num = std::max(num, static_cast<double>(std::abs(a[i] - b[i])));
-        den = std::max(den, static_cast<double>(std::abs(b[i])));
-    }
-    return den > 0.0 ? num / den : num;
-}
 
 inline void check_fdmt_fft_valid_stepper(const Exec& exec) {
     using algorithms::FDMTFFT;
@@ -58,7 +45,7 @@ inline void check_fdmt_fft_valid_stepper(const Exec& exec) {
             std::vector<float>(wf.size(), 1.0e6F).swap(wf);
             step.advance(1);
             step.finalize();
-            CHECK(stepper_rel_error(b, a) < 1e-5);
+            CHECK(max_rel(b, a) < 1e-5);
         }
     }
 
@@ -76,7 +63,7 @@ inline void check_fdmt_fft_valid_stepper(const Exec& exec) {
             step.reset(std::span<const uint8_t>(packed), 8, b);
             std::vector<uint8_t>(packed.size(), 255).swap(packed);
             step.finalize();
-            CHECK(stepper_rel_error(b, a) < 1e-5);
+            CHECK(max_rel(b, a) < 1e-5);
         }
     }
 
@@ -117,7 +104,7 @@ inline void check_fdmt_fft_valid_stepper(const Exec& exec) {
         ref.load_history(hist);
         ref.execute(wf2, expected);
         step.execute(wf2, out);
-        CHECK(stepper_rel_error(out, expected) < 1e-5);
+        CHECK(max_rel(out, expected) < 1e-5);
     }
 }
 

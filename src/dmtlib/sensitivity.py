@@ -17,12 +17,14 @@ dispersion curve is tested:
   the exact intra-channel smearing.
 
 Every pulse sits exactly on a trial of the search grid (the piecewise-uniform
-Levin grid of the configuration), and every engine is built with only that
-trial. For FDMT this is
-bit-identical to the same trial of the full grid (the plan computes exactly
-the tree nodes each trial needs); DDMT, SDMT and DDMT-FFT compute each trial
-independently anyway; FDMT-FFT's segmentation depends on the plan, which
-changes its output by ~1 per cent of the noise.
+Levin grid of the configuration), and every engine is built with that trial
+and one neighbour (two-trial plan). For FDMT this is bit-identical to the
+same trial of the full grid (the plan computes exactly the tree nodes each
+trial needs); DDMT and SDMT compute each trial independently anyway;
+DDMT-FFT evaluates direct phase rotations rather than a Type-1 NUFFT on a
+two-trial run; and FDMT-FFT's overlap-save segmentation depends on the plan,
+shifting its output by 1.1 per cent of the noise rms at low DM, falling to
+1.6e-4 at mid DM and 2.6e-7 at high DM.
 
 The engines are linear, so the noise-free response divided by the analytic
 noise of the trial gives the expected S/N exactly. Two references normalise
@@ -311,7 +313,9 @@ def box_smearing_variance(
     Parameters
     ----------
     smearing : numpy.ndarray
-        ``(ndm, nchans)`` per-channel level-0 smearing (``smearing_grid_final``).
+        ``(ndm, nchans)`` per-channel level-0 smearing (``smearing_grid_final``),
+        i.e. raw extra-sample span ``L - 1`` (not box length ``L``, because
+        this function adds ``+ 1`` internally).
     widths : sequence of int
         Boxcar widths in samples.
     weights : numpy.ndarray, optional
@@ -422,6 +426,9 @@ class SearchConfig:
     @cached_property
     def dm_trials(self) -> np.ndarray:
         """The trial DMs of the search (float32, ascending)."""
+        if not self.levin_tol > 1:  # the library reads 0 as its default
+            msg = f"need levin_tol > 1, got {self.levin_tol}"
+            raise ValueError(msg)
         dms = libdmt.generate_levin_dm_grid(
             self.f_min,
             self.f_max,
@@ -913,9 +920,10 @@ def tail_fit(
     correlated discrete sequence lies in between. The best boxcar over a
     ladder of widths is the maximum of a field in time and log-width, whose
     excursions grow as ``u * phi(u)`` (``beta = +1``, Siegmund & Worsley
-    1995). The fitted ``beta`` of the search statistic, and how well the fit
-    extrapolates to detection thresholds, are measured by the long
-    simulations of the sensitivity study.
+    1995). Long synthetic tail checks (``validate_tail_threshold.py`` and the
+    v0.9.5 sensitivity campaign) show that fitting over 2.0-4.5 sigma has a
+    small positive threshold bias (+0.036 sigma white, +0.006 sigma high-DM
+    FDMT on CryoPAF-low) relative to 3.0-6.5 sigma high-tail fits.
     Weighted least squares on ``log`` counts (weights: the counts, i.e. Poisson); levels
     with fewer than ``min_count`` crossings are left out. Returns ``(c, beta)`` with
     the rate per sample; ``phi`` includes its ``1 / sqrt(2 pi)``.

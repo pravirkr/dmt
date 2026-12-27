@@ -1,3 +1,6 @@
+#include <string>
+
+#include <catch2/generators/catch_generators.hpp>
 #include <thrust/device_vector.h>
 
 #include "dmt/engines.hpp"
@@ -5,6 +8,7 @@
 #include "dmt/gpu_utils.cuh"
 
 #include "fdmt_boxcar_reference.hpp"
+#include "fdmt_boxcar_stream_run.cuh"
 #include "fdmt_fft_boxcar_cases.hpp"
 #include "fdmt_fft_boxcar_estimates.hpp"
 #include "fdmt_fft_boxcar_reference.hpp"
@@ -12,39 +16,6 @@
 
 using namespace boxcar_test;
 using algorithms::FDMTFFTBoxcar;
-
-namespace {
-
-// Per-beam references from the CPU FDMTFFT.
-std::vector<RawCandidate>
-cpu_reference(const plans::FDMTPlan& plan,
-              const BoxcarConfig& cfg,
-              bool smear,
-              bool frac,
-              std::span<const uint8_t> kill,
-              SizeType beams,
-              const std::vector<std::vector<float>>& input,
-              SizeType max_segment = 0) {
-    const Exec exec = Exec::cpu();
-    std::vector<RawCandidate> expected;
-    const SizeType size = plan.get_nchans() * plan.get_nsamps();
-    for (SizeType b = 0; b < beams; ++b) {
-        auto beam = input;
-        for (SizeType k = 0; k < input.size(); ++k) {
-            beam[k].assign(input[k].begin() + b * size,
-                           input[k].begin() + (b + 1) * size);
-        }
-        auto c = fft_reference(plan, cfg, smear, frac, kill, exec, beam,
-                               max_segment);
-        for (auto& x : c) {
-            x.beam_idx = static_cast<uint32_t>(b);
-        }
-        expected.insert(expected.end(), c.begin(), c.end());
-    }
-    return expected;
-}
-
-} // namespace
 
 TEST_CASE("FDMTFFTBoxcar GPU host and device APIs match direct reference",
           "[gpu][parity][boxcar]") {
@@ -81,34 +52,16 @@ TEST_CASE("FDMTFFTBoxcar GPU host and device APIs match direct reference",
                     ref_cap = search.get_chunk_nsamps() +
                               std::max(geom.skip, geom.support) + geom.guard;
                 }
-                const auto expected =
-                    cpu_reference(plan, cfg, true, frac, {}, 2, input, ref_cap);
-                std::vector<RawCandidate> actual;
-                for (const auto& block : input) {
-                    append(actual, search.execute(block));
-                }
-                append(actual, search.flush());
-                compare_near_threshold(actual, expected, cfg.detect_thresh);
+                const auto expected = fft_reference_beams(
+                    plan, cfg, true, frac, {}, 2, input, ref_cap);
+                compare_near_threshold(run_blocks(search, input), expected,
+                                       cfg.detect_thresh);
 
                 cudaStream_t stream;
                 gpu_utils::check_gpu_call(cudaStreamCreate(&stream));
-                search.reset_history(Stream{stream});
-                thrust::device_vector<float> device_input(input.front().size());
-                auto* ptr = thrust::raw_pointer_cast(device_input.data());
-                actual.clear();
-                for (const auto& block : input) {
-                    gpu_utils::check_gpu_call(cudaMemcpyAsync(
-                        ptr, block.data(), block.size() * sizeof(float),
-                        cudaMemcpyHostToDevice, stream));
-                    (void)search.execute(
-                        DeviceSpan<const float>(ptr, block.size(),
-                                                {exec.backend, 0}),
-                        Stream{stream});
-                    append(actual, search.copy_result(Stream{stream}));
-                }
-                (void)search.flush_device(Stream{stream});
-                append(actual, search.copy_result(Stream{stream}));
-                compare_near_threshold(actual, expected, cfg.detect_thresh);
+                compare_near_threshold(
+                    run_on_stream(search, input, exec, stream), expected,
+                    cfg.detect_thresh);
                 gpu_utils::check_gpu_call(cudaStreamDestroy(stream));
             }
         }
@@ -130,54 +83,67 @@ TEST_CASE("FDMTFFTBoxcar GPU kill mask and wide windows match the reference",
     cfg.max_cands_per_dm = 0;
     FDMTFFTBoxcar search(plan, cfg, true, exec, 1, true,
                          algorithms::kFDMTDefaultMaxMemory, kill);
-    std::vector<RawCandidate> actual;
-    for (const auto& block : input) {
-        append(actual, search.execute(block));
-    }
-    append(actual, search.flush());
-    compare_near_threshold(actual,
-                           cpu_reference(plan, cfg, true, true, kill, 1, input),
-                           cfg.detect_thresh);
+    compare_near_threshold(
+        run_blocks(search, input),
+        fft_reference_beams(plan, cfg, true, true, kill, 1, input),
+        cfg.detect_thresh);
 }
 
 TEST_CASE("FDMTFFTBoxcar GPU memory budget shortens the segments",
           "[gpu][boxcar][budget]") {
-    // MeerKAT L-band sized (4096 channels at 612.48 us): half the
-    // unconstrained memory forces shorter segments; the candidates agree
-    // with the unconstrained run within the fractional kernel's truncation
-    // (0.5% of each row's peak; compare_clusters).
-    // An impossible budget throws.
-    const plans::FDMTPlan plan(856.0F, 1712.0F, 4096, 16384, 612.48e-6F, 800);
+    // The CPU test's plan at half the unconstrained memory, then one of over
+    // 512 trials at three budgets: only there the search also runs in batches
+    // of trials, which come before shorter segments. The candidates agree with
+    // the unconstrained run within the fractional kernel's truncation (0.5% of
+    // each row's peak; compare_clusters), and exactly while the segments
+    // stay. An impossible budget throws.
+    const bool many = GENERATE(false, true);
+    const auto plan =
+        many ? plans::FDMTPlan(1100, 1500, 256, 8192, 0.001F, 600)
+             : plans::FDMTPlan(1100, 1500, 256, 8192, 0.001F,
+                               std::vector<IndexType>{0, 9, 33, 71, 120});
     const auto input = waterfalls(plan, 1, 2);
     BoxcarConfig cfg;
-    cfg.max_boxcar       = 64;
+    cfg.max_boxcar       = 16;
     cfg.wtsp             = 1.5F;
-    cfg.detect_thresh    = 6.0F;
-    cfg.max_candidates   = 200000;
+    cfg.detect_thresh    = many ? 6.0F : 3.5F;
+    cfg.max_candidates   = 20000;
     cfg.max_cands_per_dm = 0;
     const Exec exec      = test::gpu_exec();
     FDMTFFTBoxcar open(plan, cfg, true, exec);
-    // Half of what the segments take: the input block reserved for host
-    // calls (staging) does not shrink with them.
-    const auto open_usage = open.get_memory_usage();
-    const SizeType budget =
-        open_usage.staging + ((open_usage.budgeted() - open_usage.staging) / 2);
-    FDMTFFTBoxcar capped(plan, cfg, true, exec, 1, true, budget);
-    INFO(open.summary() << capped.summary());
-    // On a GPU the budget bounds device memory; host storage is reported.
-    CHECK(capped.get_memory_usage().budgeted() <= budget);
-    CHECK(capped.get_memory_usage().host > 0);
-    CHECK(capped.get_chunk_nsamps() < open.get_chunk_nsamps());
-    std::vector<RawCandidate> a;
-    std::vector<RawCandidate> b;
-    for (const auto& block : input) {
-        append(a, open.execute(block));
-        append(b, capped.execute(block));
+    const auto want  = run_blocks(open, input, true);
+    const auto usage = open.get_memory_usage();
+    REQUIRE(want.size() > 20);
+    // What the segments take: the input block reserved for host calls
+    // (staging) does not shrink with them.
+    const SizeType part = usage.budgeted() - usage.staging;
+    struct Budget {
+        SizeType bytes;
+        bool same_segments;
+    };
+    const auto budgets = many ? std::vector<Budget>{{part - 1, true},
+                                                    {part / 2, true},
+                                                    {part / 3, false}}
+                              : std::vector<Budget>{{part / 2, false}};
+    for (const auto& c : budgets) {
+        const SizeType budget = usage.staging + c.bytes;
+        FDMTFFTBoxcar capped(plan, cfg, true, exec, 1, true, budget);
+        INFO(open.summary() << capped.summary());
+        // On a GPU the budget bounds device memory; host storage is reported.
+        CHECK(capped.get_memory_usage().budgeted() <= budget);
+        CHECK(capped.get_memory_usage().host > 0);
+        const bool batches =
+            capped.selected_path().find("dm_batch=") != std::string::npos;
+        CHECK(batches == many);
+        const auto got = run_blocks(capped, input, true);
+        if (c.same_segments) {
+            CHECK(capped.get_chunk_nsamps() == open.get_chunk_nsamps());
+            compare(got, want);
+        } else {
+            CHECK(capped.get_chunk_nsamps() < open.get_chunk_nsamps());
+            compare_clusters(got, want, cfg.detect_thresh, 5e-3, 0.05);
+        }
     }
-    append(a, open.drain());
-    append(b, capped.drain());
-    REQUIRE(a.size() > 20);
-    compare_clusters(b, a, cfg.detect_thresh, 5e-3, 0.05);
     CHECK_THROWS_AS(
         FDMTFFTBoxcar(plan, cfg, true, exec, 1, true, SizeType{1} << 20),
         std::invalid_argument);
@@ -289,18 +255,5 @@ TEST_CASE("FDMTFFTBoxcar GPU device packed blocks and tails match host ones",
 
 TEST_CASE("FDMTFFTBoxcar GPU drain() allocates no extra memory",
           "[boxcar][gpu][budget]") {
-    const auto gpu = test::gpu_exec();
-    const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 512, 0.001F, 64);
-    BoxcarConfig cfg;
-    cfg.max_boxcar  = 8;
-    cfg.input_nbits = 8;
-    cfg.input_mean  = 127.5F;
-    FDMTFFTBoxcar search(plan, cfg, true, gpu);
-    const std::vector<uint8_t> block(32 * 512, 128);
-    (void)search.execute(std::span<const uint8_t>(block));
-    const auto before = search.get_memory_usage();
-    (void)search.drain();
-    const auto after = search.get_memory_usage();
-    CHECK(after.total() == before.total());
-    CHECK(after.budgeted() == before.budgeted());
+    check_drain_memory(test::gpu_exec());
 }

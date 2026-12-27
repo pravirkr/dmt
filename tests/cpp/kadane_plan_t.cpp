@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <random>
@@ -29,10 +30,39 @@ namespace {
 
 using algorithms::FDMTBoxcar;
 using kadane::KadaneGatePlan;
-using kadane_test::exact_tile_has_hit_f32;
-using kadane_test::exact_tile_has_hit_int;
+using kadane_test::exact_tile_has_hit;
 using kadane_test::make_synthetic_tables;
 using kadane_test::SyntheticPlaneTables;
+
+SizeType tile_count(SizeType n_samples, SizeType tile_len) {
+    return (n_samples + tile_len - 1) / tile_len;
+}
+
+/// Per-tile trigger flags of the Kadane states `c_hist[bucket][sample]`: a tile
+/// triggers when some bucket's maximum over the tile and its preceding edge lag
+/// reaches `cut_of(bucket)`.
+template <class T, class CutOf>
+std::vector<bool> tiles_over_cut(const KadaneGatePlan& plan,
+                                 const std::vector<std::vector<T>>& c_hist,
+                                 SizeType tile_len,
+                                 const CutOf& cut_of) {
+    const SizeType n_samples = c_hist.front().size();
+    std::vector<bool> hits(tile_count(n_samples, tile_len), false);
+    for (SizeType ti = 0; ti < hits.size(); ++ti) {
+        const SizeType t0 = ti * tile_len;
+        const SizeType t1 = std::min(n_samples, t0 + tile_len);
+        for (SizeType k = 0; k < plan.num_buckets && !hits[ti]; ++k) {
+            const uint32_t lag  = plan.buckets[k].max_edge_lag;
+            const SizeType u_lo = t0 > lag ? t0 - lag : 0;
+            T max_c{0};
+            for (SizeType u = u_lo; u < t1; ++u) {
+                max_c = std::max(max_c, c_hist[k][u]);
+            }
+            hits[ti] = max_c >= cut_of(k);
+        }
+    }
+    return hits;
+}
 
 /// Simulate float32 Kadane gate over tiles of `tile_len` samples, returning
 /// per-tile trigger flags. Holds `c = 0` for `t < warmup`.
@@ -41,10 +71,8 @@ std::vector<bool> run_kadane_gate_tiles_f32(const KadaneGatePlan& plan,
                                             std::span<const float> stream,
                                             SizeType tile_len,
                                             SizeType warmup = 0) {
-    const SizeType n_tiles = (stream.size() + tile_len - 1) / tile_len;
-    std::vector<bool> hits(n_tiles, false);
     if (plan.disabled_row[row] != 0U) {
-        return hits;
+        return std::vector<bool>(tile_count(stream.size(), tile_len), false);
     }
 
     const SizeType nb = plan.num_buckets;
@@ -63,24 +91,8 @@ std::vector<bool> run_kadane_gate_tiles_f32(const KadaneGatePlan& plan,
         }
     }
 
-    for (SizeType ti = 0; ti < n_tiles; ++ti) {
-        const SizeType t0 = ti * tile_len;
-        const SizeType t1 = std::min(stream.size(), t0 + tile_len);
-        bool triggered    = false;
-        for (SizeType k = 0; k < nb && !triggered; ++k) {
-            const uint32_t lag  = plan.buckets[k].max_edge_lag;
-            const SizeType u_lo = t0 > lag ? t0 - lag : 0;
-            float max_c         = 0.0F;
-            for (SizeType u = u_lo; u < t1; ++u) {
-                max_c = std::max(max_c, c_hist[k][u]);
-            }
-            if (max_c >= plan.row_cut(k, row)) {
-                triggered = true;
-            }
-        }
-        hits[ti] = triggered;
-    }
-    return hits;
+    return tiles_over_cut(plan, c_hist, tile_len,
+                          [&](SizeType k) { return plan.row_cut(k, row); });
 }
 
 /// Simulate exact int32_t Kadane gate over tiles of `tile_len` samples.
@@ -88,10 +100,8 @@ std::vector<bool> run_kadane_gate_tiles_i32(const KadaneGatePlan& plan,
                                             SizeType row,
                                             std::span<const uint32_t> stream,
                                             SizeType tile_len) {
-    const SizeType n_tiles = (stream.size() + tile_len - 1) / tile_len;
-    std::vector<bool> hits(n_tiles, false);
     if (!plan.has_int32 || plan.disabled_row[row] != 0U) {
-        return hits;
+        return std::vector<bool>(tile_count(stream.size(), tile_len), false);
     }
     const SizeType nb = plan.num_buckets;
     std::vector<std::vector<int32_t>> c_hist(
@@ -114,29 +124,116 @@ std::vector<bool> run_kadane_gate_tiles_i32(const KadaneGatePlan& plan,
             c_hist[k][t] = c;
         }
     }
-    for (SizeType ti = 0; ti < n_tiles; ++ti) {
-        const SizeType t0 = ti * tile_len;
-        const SizeType t1 = std::min(stream.size(), t0 + tile_len);
-        bool triggered    = false;
-        for (SizeType k = 0; k < nb && !triggered; ++k) {
-            const uint32_t lag  = plan.buckets[k].max_edge_lag;
-            const SizeType u_lo = t0 > lag ? t0 - lag : 0;
-            int32_t max_c       = 0;
-            for (SizeType u = u_lo; u < t1; ++u) {
-                max_c = std::max(max_c, c_hist[k][u]);
-            }
-            if (max_c >= plan.row_icut(k, row)) {
-                triggered = true;
-            }
-        }
-        hits[ti] = triggered;
-    }
-    return hits;
+    return tiles_over_cut(plan, c_hist, tile_len,
+                          [&](SizeType k) { return plan.row_icut(k, row); });
 }
 
 std::mt19937 make_seeded_rng(uint32_t seed) {
     std::seed_seq seq{seed, seed ^ 0x9E3779B9U};
     return std::mt19937(seq);
+}
+
+/// check_cut_bounds() of the plan's own cuts, for every row of `tables`.
+void check_plan_cuts(const KadaneGatePlan& plan,
+                     const SyntheticPlaneTables& tables,
+                     bool use_trap) {
+    const SizeType nf = tables.widths.size();
+    for (SizeType r = 0; r < tables.n_rows; ++r) {
+        REQUIRE(plan.disabled_row[r] == 0U);
+        std::array<float, kadane::kMaxGateBuckets> cuts{};
+        for (SizeType k = 0; k < plan.num_buckets; ++k) {
+            cuts[k] = plan.row_cut(k, r);
+        }
+        kadane_test::check_cut_bounds(
+            plan, r, tables.widths, use_trap,
+            std::span<const float>(tables.raw_thresh).subspan(r * nf, nf),
+            cuts);
+    }
+}
+
+/// Requires a gate hit on every tile with an exact hit. Returns whether any
+/// tile had one.
+template <class Stream, class Thresholds>
+bool check_no_misses(const std::vector<bool>& gate_hits,
+                     const Stream& stream,
+                     SizeType tile_len,
+                     std::span<const uint32_t> widths,
+                     bool use_trap,
+                     const Thresholds& row_thr,
+                     SizeType warmup = 0) {
+    bool any_exact = false;
+    for (SizeType ti = 0; ti < gate_hits.size(); ++ti) {
+        if (exact_tile_has_hit(stream, ti * tile_len, tile_len, widths,
+                               use_trap, row_thr, warmup)) {
+            any_exact = true;
+            REQUIRE(gate_hits[ti]);
+        }
+    }
+    return any_exact;
+}
+
+/// Edge width of a width-w filter, 0 for a plain boxcar.
+uint32_t edge_width(uint32_t w, bool use_trap) {
+    return use_trap ? kadane::trapezoid_edge_width(w) : 0U;
+}
+
+/// Sum of the filter's weights: 1 per sample, 2 inside the trapezoid's edges.
+uint64_t weight_sum(uint32_t w, uint32_t we) {
+    return we == 0U ? w : 2ULL * (w - we);
+}
+
+/// Adds a constant to the `w` samples from `beg` on so that the filter over
+/// them sums to `target`.
+void top_up_pulse(std::vector<float>& stream,
+                  SizeType beg,
+                  uint32_t w,
+                  uint32_t we,
+                  double target) {
+    const SizeType end = beg + w;
+    double cur         = 0.0;
+    for (SizeType t = beg; t < end; ++t) {
+        cur += static_cast<double>(stream[t]);
+    }
+    if (we > 0U) {
+        for (SizeType t = beg + we; t < end - we; ++t) {
+            cur += static_cast<double>(stream[t]);
+        }
+    }
+    const auto delta = static_cast<float>(
+        (target - cur) / static_cast<double>(weight_sum(w, we)));
+    for (SizeType t = beg; t < end; ++t) {
+        stream[t] += delta;
+    }
+}
+
+/// Raises the `w` samples from `beg` on, all equal to `base`, by the smallest
+/// integer step that brings the filter over them to `target` or above.
+void add_integer_pulse(std::vector<uint32_t>& stream,
+                       SizeType beg,
+                       uint32_t w,
+                       uint32_t we,
+                       uint64_t target,
+                       uint32_t base) {
+    const uint64_t fw      = weight_sum(w, we);
+    const uint64_t cur_sum = base * fw;
+    if (target > cur_sum) {
+        const uint64_t step = (target - cur_sum + fw - 1ULL) / fw;
+        for (SizeType t = beg; t < beg + w; ++t) {
+            stream[t] += static_cast<uint32_t>(step);
+        }
+    }
+}
+
+/// Zeros but for the `w` samples from `beg` on, which sit 2 ULPs above
+/// `thr` / weight sum: the worst case for float32 rounding over w steps.
+std::vector<float> constant_pulse_stream(
+    SizeType n_samples, SizeType beg, uint32_t w, uint32_t we, float thr) {
+    const auto amp = static_cast<float>(static_cast<double>(thr) /
+                                        static_cast<double>(weight_sum(w, we)));
+    std::vector<float> stream(n_samples, 0.0F);
+    std::fill_n(stream.begin() + static_cast<std::ptrdiff_t>(beg), w,
+                std::bit_cast<float>(std::bit_cast<uint32_t>(amp) + 2U));
+    return stream;
 }
 
 } // namespace
@@ -149,14 +246,14 @@ TEST_CASE("BoxcarConfig screen_mode defaults to kAuto and coexists with "
     static_assert(kadane::trapezoid_edge_width(3) == 1U);
     static_assert(kadane::trapezoid_edge_width(4096) == 1024U);
     static_assert(kadane::trapezoid_edge_width(1048576) == 262144U);
-    for (uint32_t w = 1U; w <= 4096U; ++w) {
-        REQUIRE(kadane::trapezoid_edge_width(w) ==
-                algorithms::detail::trapezoid_edge_width(w));
-    }
 
     const BoxcarConfig default_cfg{};
     CHECK(default_cfg.overflow_policy == OverflowPolicy::kDropNew);
     CHECK(default_cfg.screen_mode == BoxcarScreenMode::kAuto);
+    CHECK(default_cfg.wtsp == 2.0F);
+    CHECK(default_cfg.max_candidates_per_plane == 0);
+    CHECK_FALSE(default_cfg.per_call_masks);
+    static_assert(std::is_aggregate_v<BoxcarConfig>);
     static_assert(algorithms::detail::resolve_screen_mode(
                       BoxcarScreenMode::kAuto, false) ==
                   BoxcarScreenMode::kKadane);
@@ -169,37 +266,6 @@ TEST_CASE("BoxcarConfig screen_mode defaults to kAuto and coexists with "
     static_assert(algorithms::detail::resolve_screen_mode(
                       BoxcarScreenMode::kKadane, true) ==
                   BoxcarScreenMode::kKadane);
-
-    // 11-argument construction stays 100% source-compatible with kDropNew +
-    // the default screen mode (kAuto).
-    const BoxcarConfig compat11_cfg(
-        128, 1.5F, 6.0F, 1.0F, PeakFindingMode::kContiguousPeakAcrossWidths,
-        8192, 256, true, 32, 0.0F, true);
-    CHECK(compat11_cfg.overflow_policy == OverflowPolicy::kDropNew);
-    CHECK(compat11_cfg.screen_mode == BoxcarScreenMode::kAuto);
-    CHECK(compat11_cfg.use_trapezoid);
-
-    // BoxcarConfig is an aggregate: designated initializers set any subset
-    // of fields by name and leave the rest at their defaults.
-    static_assert(std::is_aggregate_v<BoxcarConfig>);
-    for (const auto policy :
-         {OverflowPolicy::kDropNew, OverflowPolicy::kKeepBrightest}) {
-        for (const auto mode :
-             {BoxcarScreenMode::kPrefix, BoxcarScreenMode::kKadane,
-              BoxcarScreenMode::kNone, BoxcarScreenMode::kAuto}) {
-            const BoxcarConfig cfg{.max_boxcar      = 256,
-                                   .detect_thresh   = 6.5F,
-                                   .overflow_policy = policy,
-                                   .screen_mode     = mode};
-            CHECK(cfg.overflow_policy == policy);
-            CHECK(cfg.screen_mode == mode);
-            CHECK(cfg.max_boxcar == 256);
-            CHECK(cfg.detect_thresh == 6.5F);
-            CHECK(cfg.wtsp == 2.0F);
-            CHECK(cfg.max_candidates_per_plane == 0);
-            CHECK_FALSE(cfg.per_call_masks);
-        }
-    }
 
     // Plan / FDMTBoxcar validation:
     // - Rejects invalid screen_mode enumerator.
@@ -272,32 +338,7 @@ TEST_CASE("KadaneGatePlan algebraic soundness across widths, thresholds, and "
                         CHECK(plan.buckets[0].max_edge_lag == 0U);
                     }
 
-                    const SizeType nf = widths.size();
-                    for (SizeType r = 0; r < tables.n_rows; ++r) {
-                        REQUIRE(plan.disabled_row[r] == 0U);
-                        for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                            const float b   = plan.row_bias(k, r);
-                            const float cut = plan.row_cut(k, r);
-                            REQUIRE(b > 0.0F);
-                            REQUIRE(cut >= 0.0F);
-                            for (uint32_t f = plan.buckets[k].f_lo;
-                                 f < plan.buckets[k].f_hi; ++f) {
-                                const uint32_t w = widths[f];
-                                const uint32_t we =
-                                    use_trap ? kadane::trapezoid_edge_width(w)
-                                             : 0U;
-                                const double thr =
-                                    tables.raw_thresh[(r * nf) + f];
-                                const double exact_bound =
-                                    we == 0U
-                                        ? (thr - (static_cast<double>(b) * w))
-                                        : (0.5 *
-                                           (thr - (static_cast<double>(b) *
-                                                   (2U * (w - we)))));
-                                REQUIRE(static_cast<double>(cut) < exact_bound);
-                            }
-                        }
-                    }
+                    check_plan_cuts(plan, tables, use_trap);
                 }
             }
         }
@@ -328,7 +369,7 @@ TEST_CASE("KadaneGatePlan 0-false-negative pulse & Monte Carlo soundness",
             const KadaneGatePlan gate(plane.widths, use_trap, nr,
                                       plane.raw_thresh_lut);
 
-            // Pick low, mid, and high DM rows and inject pulses at 1.0002x
+            // Pick low, mid, and high DM rows and inject pulses at 1.0005x
             // threshold across all widths in the bank, straddling tile edges.
             const std::array<SizeType, 3> test_rows{0, nr / 2, nr - 1};
             for (const SizeType r : test_rows) {
@@ -338,9 +379,7 @@ TEST_CASE("KadaneGatePlan 0-false-negative pulse & Monte Carlo soundness",
                     1.0F / plane.inv_sigma_lut[r * nf]; // w=1 sigma
 
                 for (SizeType f = 0; f < nf; ++f) {
-                    const uint32_t w = plane.widths[f];
-                    const uint32_t we =
-                        use_trap ? kadane::trapezoid_edge_width(w) : 0U;
+                    const uint32_t w          = plane.widths[f];
                     const SizeType stream_len = 3 * kTileLen;
                     std::vector<float> stream(stream_len, 0.0F);
                     for (float& x : stream) {
@@ -352,38 +391,14 @@ TEST_CASE("KadaneGatePlan 0-false-negative pulse & Monte Carlo soundness",
                     const SizeType end_t = (2 * kTileLen) + (f % 17);
                     const SizeType beg_t = end_t + 1 - w;
 
-                    // Compute current filter sum and top up to 1.0005 * thr.
-                    double cur_sum = 0.0;
-                    for (SizeType t = beg_t; t <= end_t; ++t) {
-                        cur_sum += static_cast<double>(stream[t]);
-                    }
-                    if (we > 0U) {
-                        for (SizeType t = beg_t + we; t <= end_t - we; ++t) {
-                            cur_sum += static_cast<double>(stream[t]);
-                        }
-                    }
-                    const double weight_sum =
-                        we == 0U ? static_cast<double>(w)
-                                 : static_cast<double>(2U * (w - we));
-                    const double target =
-                        static_cast<double>(row_thr[f]) * 1.0005;
-                    const auto delta =
-                        static_cast<float>((target - cur_sum) / weight_sum);
-                    for (SizeType t = beg_t; t <= end_t; ++t) {
-                        stream[t] += delta;
-                    }
+                    top_up_pulse(stream, beg_t, w, edge_width(w, use_trap),
+                                 static_cast<double>(row_thr[f]) * 1.0005);
 
                     const SizeType warmup = 12;
                     const auto gate_hits  = run_kadane_gate_tiles_f32(
                         gate, r, stream, kTileLen, warmup);
-                    for (SizeType ti = 0; ti < gate_hits.size(); ++ti) {
-                        const bool exact_hit = exact_tile_has_hit_f32(
-                            stream, ti * kTileLen, kTileLen, plane.widths,
-                            use_trap, row_thr, warmup);
-                        if (exact_hit) {
-                            REQUIRE(gate_hits[ti]);
-                        }
-                    }
+                    check_no_misses(gate_hits, stream, kTileLen, plane.widths,
+                                    use_trap, row_thr, warmup);
                 }
             }
         }
@@ -397,33 +412,14 @@ TEST_CASE("KadaneGatePlan 0-false-negative pulse & Monte Carlo soundness",
                                                1.0F, white_spec);
         const KadaneGatePlan gate(widths_4096, use_trap, 1, tab.raw_thresh);
         const SizeType stream_len = 4096 + (2 * kTileLen);
-        std::vector<float> stream(stream_len, 0.0F);
-        const SizeType end_t = stream_len - 37;
-        const SizeType beg_t = end_t + 1 - 4096;
-        const uint32_t we = use_trap ? kadane::trapezoid_edge_width(4096) : 0U;
-        const double denom =
-            we == 0U ? 4096.0 : static_cast<double>(2U * (4096U - we));
-        const float thr_max = tab.raw_thresh.back();
-        const float amp =
-            std::bit_cast<float>(std::bit_cast<uint32_t>(static_cast<float>(
-                                     static_cast<double>(thr_max) / denom)) +
-                                 2U);
-        for (SizeType t = beg_t; t <= end_t; ++t) {
-            stream[t] = amp;
-        }
+        const SizeType beg_t      = stream_len - 37 + 1 - 4096;
+        const auto stream = constant_pulse_stream(stream_len, beg_t, 4096U,
+                                                  edge_width(4096U, use_trap),
+                                                  tab.raw_thresh.back());
         const auto gate_hits =
             run_kadane_gate_tiles_f32(gate, 0, stream, kTileLen);
-        bool any_exact = false;
-        for (SizeType ti = 0; ti < gate_hits.size(); ++ti) {
-            const bool exact_hit =
-                exact_tile_has_hit_f32(stream, ti * kTileLen, kTileLen,
-                                       widths_4096, use_trap, tab.raw_thresh);
-            if (exact_hit) {
-                any_exact = true;
-                REQUIRE(gate_hits[ti]);
-            }
-        }
-        REQUIRE(any_exact);
+        REQUIRE(check_no_misses(gate_hits, stream, kTileLen, widths_4096,
+                                use_trap, tab.raw_thresh));
     }
 }
 
@@ -485,30 +481,15 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
                         static_cast<uint32_t>(std::llround(mu_1));
                     for (SizeType f = 0; f < nf; ++f) {
                         const uint32_t w = widths[f];
-                        const uint32_t we =
-                            use_trap ? kadane::trapezoid_edge_width(w) : 0U;
                         std::vector<uint32_t> istream(3 * kTileLen, base_val);
-                        const SizeType end_t   = (2 * kTileLen) + 11;
-                        const SizeType beg_t   = end_t + 1 - w;
-                        const uint64_t fw      = we == 0U ? w : (2U * (w - we));
-                        const uint64_t cur_sum = base_val * fw;
-                        const uint64_t target  = row_ithr[f];
-                        if (target > cur_sum) {
-                            const uint64_t need = target - cur_sum;
-                            const uint64_t step = (need + fw - 1ULL) / fw;
-                            for (SizeType t = beg_t; t <= end_t; ++t) {
-                                istream[t] += static_cast<uint32_t>(step);
-                            }
-                        }
+                        const SizeType end_t = (2 * kTileLen) + 11;
+                        add_integer_pulse(istream, end_t + 1 - w, w,
+                                          edge_width(w, use_trap), row_ithr[f],
+                                          base_val);
                         const auto ihits = run_kadane_gate_tiles_i32(
                             plan, r, istream, kTileLen);
-                        for (SizeType ti = 0; ti < ihits.size(); ++ti) {
-                            if (exact_tile_has_hit_int(istream, ti * kTileLen,
-                                                       kTileLen, widths,
-                                                       use_trap, row_ithr)) {
-                                REQUIRE(ihits[ti]);
-                            }
-                        }
+                        check_no_misses(ihits, istream, kTileLen, widths,
+                                        use_trap, row_ithr);
                     }
                 }
             }
@@ -566,8 +547,6 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
             REQUIRE(plan2048.has_int32);
             CHECK(plan2048.memory_bytes() > 0);
 
-            const SizeType nf   = widths.size();
-            const auto row_ithr = std::span<const uint64_t>(tab2048.int_thresh);
             const uint32_t base_val = 24U * 2048U;
             // Stream: 8 tiles of saturated kMax2048 (forces c to clamp at
             // kKadaneInt32Cap), then quiet baseline, then a w=4096 threshold
@@ -578,28 +557,16 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
             for (SizeType t = 0; t < 8 * kTileLen; ++t) {
                 istream[t] = kMax2048;
             }
-            const uint32_t w_last = widths[nf - 1];
-            const uint32_t we_last =
-                use_trap ? kadane::trapezoid_edge_width(w_last) : 0U;
-            const uint64_t fw_last =
-                we_last == 0U ? w_last : (2U * (w_last - we_last));
-            const uint64_t need =
-                row_ithr[nf - 1] - (static_cast<uint64_t>(base_val) * fw_last);
-            const uint64_t step  = (need + fw_last - 1ULL) / fw_last;
-            const SizeType end_t = (30 * kTileLen) + 19;
-            const SizeType beg_t = end_t + 1 - w_last;
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                istream[t] += static_cast<uint32_t>(step);
-            }
+            const uint32_t w_last = widths.back();
+            const SizeType end_t  = (30 * kTileLen) + 19;
+            add_integer_pulse(istream, end_t + 1 - w_last, w_last,
+                              edge_width(w_last, use_trap),
+                              tab2048.int_thresh.back(), base_val);
 
             const auto ihits =
                 run_kadane_gate_tiles_i32(plan2048, 0, istream, kTileLen);
-            for (SizeType ti = 0; ti < ihits.size(); ++ti) {
-                if (exact_tile_has_hit_int(istream, ti * kTileLen, kTileLen,
-                                           widths, use_trap, row_ithr)) {
-                    REQUIRE(ihits[ti]);
-                }
-            }
+            check_no_misses(ihits, istream, kTileLen, widths, use_trap,
+                            tab2048.int_thresh);
         }
     }
 
@@ -665,31 +632,14 @@ TEST_CASE("KadaneGatePlan packed 1/2/4/8/16-bit int32 gate, dead rows, and "
                 stream[t] = 0.1F * sigma1_half * norm(rng);
             }
             const uint32_t w     = widths[f];
-            const uint32_t we    = kadane::trapezoid_edge_width(w);
             const SizeType end_t = kTileLen + 60;
-            const SizeType beg_t = end_t + 1 - w;
-            double cur           = 0.0;
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                cur += static_cast<double>(stream[t]);
-            }
-            if (we > 0U) {
-                for (SizeType t = beg_t + we; t <= end_t - we; ++t) {
-                    cur += static_cast<double>(stream[t]);
-                }
-            }
-            const double wt = we == 0U ? static_cast<double>(w)
-                                       : static_cast<double>(2U * (w - we));
-            const auto add  = static_cast<float>(
-                ((static_cast<double>(half_tab.raw_thresh[f]) * 1.001) - cur) /
-                wt);
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                stream[t] += add;
-            }
+            top_up_pulse(stream, end_t + 1 - w, w, edge_width(w, true),
+                         static_cast<double>(half_tab.raw_thresh[f]) * 1.001);
 
             const auto hits =
                 run_kadane_gate_tiles_f32(mixed_plan, 0, stream, kTileLen);
-            REQUIRE(exact_tile_has_hit_f32(stream, kTileLen, kTileLen, widths,
-                                           true, min_thr));
+            REQUIRE(exact_tile_has_hit(stream, kTileLen, kTileLen, widths, true,
+                                       min_thr));
             REQUIRE(hits[1]);
         }
     }
@@ -844,35 +794,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
                     CHECK(plan.buckets[2].max_edge_lag == 0U);
                 }
 
-                const auto finite_f32 = [](float x) noexcept {
-                    const volatile uint32_t bits = std::bit_cast<uint32_t>(x);
-                    return (bits & 0x7F800000U) != 0x7F800000U;
-                };
-                const SizeType nf = widths.size();
-                for (SizeType r = 0; r < tab.n_rows; ++r) {
-                    REQUIRE(plan.disabled_row[r] == 0U);
-                    for (SizeType k = 0; k < plan.num_buckets; ++k) {
-                        const float b   = plan.row_bias(k, r);
-                        const float cut = plan.row_cut(k, r);
-                        REQUIRE(finite_f32(b));
-                        REQUIRE(b > 0.0F);
-                        REQUIRE(finite_f32(cut));
-                        REQUIRE(cut >= 0.0F);
-                        for (uint32_t f = plan.buckets[k].f_lo;
-                             f < plan.buckets[k].f_hi; ++f) {
-                            const uint32_t w = widths[f];
-                            const uint32_t we =
-                                use_trap ? kadane::trapezoid_edge_width(w) : 0U;
-                            const double thr = tab.raw_thresh[(r * nf) + f];
-                            const double exact_bound =
-                                we == 0U
-                                    ? (thr - (static_cast<double>(b) * w))
-                                    : (0.5 * (thr - (static_cast<double>(b) *
-                                                     (2U * (w - we)))));
-                            REQUIRE(static_cast<double>(cut) < exact_bound);
-                        }
-                    }
-                }
+                check_plan_cuts(plan, tab, use_trap);
             }
         }
     }
@@ -903,43 +825,17 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
                 x = 0.15F * gauss(rng);
             }
             const SizeType end_t = stream_len - kTileLen + 23;
-            const SizeType beg_t = end_t + 1 - target_w;
-            const uint32_t we =
-                use_trap ? kadane::trapezoid_edge_width(target_w) : 0U;
-            double cur = 0.0;
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                cur += static_cast<double>(stream[t]);
-            }
-            if (we > 0U) {
-                for (SizeType t = beg_t + we; t <= end_t - we; ++t) {
-                    cur += static_cast<double>(stream[t]);
-                }
-            }
-            const double wt  = we == 0U
-                                   ? static_cast<double>(target_w)
-                                   : static_cast<double>(2U * (target_w - we));
-            const auto delta = static_cast<float>(
-                ((static_cast<double>(tab_16k.raw_thresh[f_idx]) * 1.0005) -
-                 cur) /
-                wt);
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                stream[t] += delta;
-            }
+            top_up_pulse(stream, end_t + 1 - target_w, target_w,
+                         edge_width(target_w, use_trap),
+                         static_cast<double>(tab_16k.raw_thresh[f_idx]) *
+                             1.0005);
             const auto gate_hits =
                 run_kadane_gate_tiles_f32(gate_16k, 0, stream, kTileLen);
-            bool any_exact = false;
-            for (SizeType ti = 0; ti < gate_hits.size(); ++ti) {
-                if (exact_tile_has_hit_f32(stream, ti * kTileLen, kTileLen,
-                                           widths_16k, use_trap,
-                                           tab_16k.raw_thresh)) {
-                    any_exact = true;
-                    REQUIRE(gate_hits[ti]);
-                }
-            }
-            REQUIRE(any_exact);
+            REQUIRE(check_no_misses(gate_hits, stream, kTileLen, widths_16k,
+                                    use_trap, tab_16k.raw_thresh));
         }
 
-        // 3b. W = 1048576 (2^20 steps!) worst-case constant-pulse float32
+        // 3b. W = 1048576 (2^20 steps) worst-case constant-pulse float32
         // accumulation test (2 ULPs above threshold per sample).
         constexpr uint32_t kWMax20 = 1U << 20;
         const auto widths_1m = plans::generate_box_width_trials(kWMax20, 2.0F);
@@ -948,22 +844,10 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         const KadaneGatePlan gate_1m(widths_1m, use_trap, 1, tab_1m.raw_thresh);
 
         const SizeType stream_len = kWMax20 + (2 * kTileLen);
-        std::vector<float> stream(stream_len, 0.0F);
-        const SizeType end_t = stream_len - 29;
-        const SizeType beg_t = end_t + 1 - kWMax20;
-        const uint32_t we =
-            use_trap ? kadane::trapezoid_edge_width(kWMax20) : 0U;
-        const double denom  = we == 0U
-                                  ? static_cast<double>(kWMax20)
-                                  : static_cast<double>(2U * (kWMax20 - we));
-        const float thr_max = tab_1m.raw_thresh.back();
-        const float amp =
-            std::bit_cast<float>(std::bit_cast<uint32_t>(static_cast<float>(
-                                     static_cast<double>(thr_max) / denom)) +
-                                 2U);
-        for (SizeType t = beg_t; t <= end_t; ++t) {
-            stream[t] = amp;
-        }
+        const SizeType end_t      = stream_len - 29;
+        const auto stream         = constant_pulse_stream(
+            stream_len, end_t + 1 - kWMax20, kWMax20,
+            edge_width(kWMax20, use_trap), tab_1m.raw_thresh.back());
 
         // Verify the endpoint tile in O(kWMax20) without scanning all 4098
         // tiles by quadratic reference prefix loops: check exact endpoint sum
@@ -972,8 +856,8 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         const auto gate_hits =
             run_kadane_gate_tiles_f32(gate_1m, 0, stream, kTileLen);
         const SizeType hit_tile = end_t / kTileLen;
-        REQUIRE(exact_tile_has_hit_f32(stream, hit_tile * kTileLen, kTileLen,
-                                       widths_1m, use_trap, tab_1m.raw_thresh));
+        REQUIRE(exact_tile_has_hit(stream, hit_tile * kTileLen, kTileLen,
+                                   widths_1m, use_trap, tab_1m.raw_thresh));
         REQUIRE(gate_hits[hit_tile]);
     }
 
@@ -985,7 +869,7 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
         // 4a. At w_max = 1048576, b_cap = (INT32_MAX / 4) / 1048576 = 511.
         // With nchans = 64, 8-bit mean = 64 -> mu_1 = 4096 > 511, while
         // max_int_sample = 255 * 64 = 16320 <= kKadaneInt32Cap: w_max * ibias
-        // exceeds INT32_MAX / 4, so has_int32 MUST cleanly fall back to false!
+        // exceeds INT32_MAX / 4, so has_int32 must cleanly fall back to false.
         const std::array<std::pair<SizeType, SizeType>, 1> ch64_spec{{{1, 64}}};
         const auto tab_over_bcap = make_synthetic_tables(
             widths_1m, false, 6.0F, 12.0F, ch64_spec, true, 64.0, 0);
@@ -1033,29 +917,21 @@ TEST_CASE("KadaneGatePlan wide boxcars up to 2^20: soundness, int32 bounds, "
                 CHECK(ic <= (std::numeric_limits<int32_t>::max() / 4));
             }
 
-            const SizeType nf = w_16k.size();
-            const auto row_ithr =
-                std::span<const uint64_t>(tab_16k_1bit.int_thresh);
             const SizeType total_len = 80 * kTileLen;
             std::vector<uint32_t> istream(total_len, 32U);
             for (SizeType t = 0; t < 4 * kTileLen; ++t) {
                 istream[t] = 64U;
             }
-            const uint32_t w_last  = w_16k[nf - 1];
-            const uint32_t we_last = kadane::trapezoid_edge_width(w_last);
-            const uint64_t fw_last = 2ULL * (w_last - we_last);
-            const uint64_t need    = row_ithr[nf - 1] - (32ULL * fw_last);
-            const uint64_t step    = (need + fw_last - 1ULL) / fw_last;
-            const SizeType end_t   = total_len - 31;
-            const SizeType beg_t   = end_t + 1 - w_last;
-            for (SizeType t = beg_t; t <= end_t; ++t) {
-                istream[t] += static_cast<uint32_t>(step);
-            }
+            const uint32_t w_last = w_16k.back();
+            const SizeType end_t  = total_len - 31;
+            add_integer_pulse(istream, end_t + 1 - w_last, w_last,
+                              edge_width(w_last, true),
+                              tab_16k_1bit.int_thresh.back(), 32U);
             const auto ihits =
                 run_kadane_gate_tiles_i32(plan_16k_1bit, 0, istream, kTileLen);
             const SizeType hit_tile = end_t / kTileLen;
-            REQUIRE(exact_tile_has_hit_int(istream, hit_tile * kTileLen,
-                                           kTileLen, w_16k, true, row_ithr));
+            REQUIRE(exact_tile_has_hit(istream, hit_tile * kTileLen, kTileLen,
+                                       w_16k, true, tab_16k_1bit.int_thresh));
             REQUIRE(ihits[hit_tile]);
 
             // At W = 1048576, 1-bit 64-chan has chosen_c < 1 under b_cap = 511,

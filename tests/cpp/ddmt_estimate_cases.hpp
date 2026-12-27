@@ -10,14 +10,16 @@
 #include <string>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/plans.hpp"
 
-#include "dmt/bit_pack_utils.hpp"
 #include "dmt/engines.hpp"
+
+#include "ddmt_call_cases.hpp"
 
 namespace dmt::ddmt_estimate {
 
@@ -25,6 +27,8 @@ using algorithms::DDMT;
 using algorithms::DDMTMemoryEstimate;
 using algorithms::DDMTMemoryUsage;
 using algorithms::SDMT;
+using ddmt_call::HostCall;
+using ddmt_call::plan_of;
 
 struct Case {
     std::string name;
@@ -35,11 +39,6 @@ struct Case {
 };
 
 inline constexpr const char* kBitSliceCase = "1-bit 128 channels";
-
-inline plans::DDMTPlan
-plan_of(float dm_max, SizeType nbits, std::vector<uint8_t> mask = {}) {
-    return {1200.0F, 1600.0F, 16, 1.0E-3F, dm_max, 0.5F, 0.0F, nbits, mask};
-}
 
 /// Formats, beams, kill mask, and the host path's chunking: an explicit
 /// gulp below the call (not a multiple of 8), above it, and the default
@@ -146,59 +145,22 @@ void check_stream(Engine& eng,
     REQUIRE(warm);
 }
 
-enum class HostCall : std::uint8_t { kChannelMajor, kTimeMajor };
-
-/// A host-memory call of `nsamps` zero samples.
-template <typename Engine>
-void host_call(Engine& eng,
-               const plans::DDMTPlan& plan,
-               SizeType nbeams,
-               SizeType nsamps,
-               SizeType out,
-               HostCall kind) {
-    const auto nbits  = plan.get_nbits();
-    const auto nchans = plan.get_nchans();
-    const auto rows   = nbeams * nchans;
-    const auto nout   = nbeams * plan.get_dm_arr().size() * out;
-    if (nbits == 32) {
-        const std::vector<float> wf(rows * nsamps, 0.0F);
-        std::vector<float> dmt(nout);
-        eng.execute(wf, dmt);
-        return;
-    }
-    std::vector<int32_t> dmt(nout);
-    if (kind == HostCall::kChannelMajor) {
-        const std::vector<uint8_t> wf(
-            rows * bit_pack_utils::packed_row_bytes(nsamps, nbits), 0);
-        eng.execute(wf, nsamps, dmt);
-    } else {
-        const std::vector<uint8_t> wf(
-            nbeams * nsamps * bit_pack_utils::packed_row_bytes(nchans, nbits),
-            0);
-        eng.execute_time_major(wf, nsamps, dmt);
-    }
-}
-
 /// Every case, DDMT and SDMT, through host-memory calls: channel-major and,
 /// for packed plans, time-major (each on a fresh instance).
 inline void check_host(const Exec& exec) {
-    const auto check_one = [&](const Case& c, const DDMTMemoryEstimate& e,
-                               auto make_eng) {
-        {
+    const auto check_one = [](const Case& c, const DDMTMemoryEstimate& e,
+                              const auto& make_eng) {
+        const auto run = [&](HostCall kind, SizeType staging, SizeType pinned) {
             auto eng = make_eng();
-            check_stream(*eng, c.nsamps, e, e.host_staging, e.host_pinned,
-                         [&](SizeType out) {
-                             host_call(*eng, c.plan, c.nbeams, c.nsamps, out,
-                                       HostCall::kChannelMajor);
-                         });
-        }
+            check_stream(*eng, c.nsamps, e, staging, pinned, [&](SizeType out) {
+                ddmt_call::host_call<int32_t>(*eng, c.plan, c.nbeams, c.nsamps,
+                                              out, kind);
+            });
+        };
+        run(HostCall::kChannelMajor, e.host_staging, e.host_pinned);
         if (c.plan.get_nbits() != 32) {
-            auto eng = make_eng();
-            check_stream(*eng, c.nsamps, e, e.time_major_staging,
-                         e.time_major_pinned, [&](SizeType out) {
-                             host_call(*eng, c.plan, c.nbeams, c.nsamps, out,
-                                       HostCall::kTimeMajor);
-                         });
+            run(HostCall::kTimeMajor, e.time_major_staging,
+                e.time_major_pinned);
         } else {
             CHECK(e.time_major_staging == 0);
             CHECK(e.time_major_pinned == 0);
@@ -232,6 +194,78 @@ inline void check_sdmt_differs(const Exec& exec) {
             : make_forced_sdmt_gpu(c, exec, true)->estimate(c.nsamps);
     CHECK(d.usage.plan != s.usage.plan);
     CHECK(d.usage.history == s.usage.history);
+}
+
+/// Zero delay, one channel, no live channel and an empty call.
+inline void check_edge_geometries(const Exec& exec) {
+    SECTION("max_delay == 0 streaming and history") {
+        const std::vector<float> zero_dm = {0.0F};
+        const plans::DDMTPlan plan(1000.0F, 1500.0F, 8, 0.001F, zero_dm);
+        REQUIRE(plan.get_max_delay() == 0);
+        DDMT ddmt(plan, exec);
+        SDMT sdmt(plan, exec);
+        CHECK(ddmt.get_max_delay() == 0);
+        CHECK(sdmt.get_max_delay() == 0);
+        if (exec.backend == Backend::kCPU) {
+            CHECK(ddmt.selected_path() == "direct");
+            CHECK(ddmt.get_max_memory_bytes() ==
+                  algorithms::kDDMTDefaultMaxMemory);
+        }
+
+        const std::vector<float> wf(8 * 16, 1.0F);
+        std::vector<float> out_d(16);
+        std::vector<float> out_s(16);
+        ddmt.execute(wf, out_d);
+        sdmt.execute(wf, out_s);
+        for (SizeType i = 0; i < 16; ++i) {
+            CHECK(out_d[i] == Catch::Approx(8.0F));
+            CHECK(out_s[i] == Catch::Approx(8.0F));
+        }
+        std::vector<float> snap(ddmt.history_state_size());
+        CHECK_NOTHROW(ddmt.save_history(snap));
+        CHECK_NOTHROW(sdmt.load_history(snap));
+    }
+
+    SECTION("nchans == 1, all-masked kill_mask, and nsamps == 0") {
+        const std::vector<float> dms = {0.0F, 10.0F};
+        DDMT one_ch(1000.0F, 1500.0F, 1, 0.001F, dms, exec);
+        const SizeType ns1 = one_ch.get_max_delay() + 4;
+        std::vector<float> wf1(ns1);
+        for (SizeType i = 0; i < ns1; ++i) {
+            wf1[i] = static_cast<float>(i + 1);
+        }
+        std::vector<float> out1(dms.size() * 4);
+        one_ch.execute(wf1, out1);
+        const int32_t d0 = one_ch.get_plan().delay(0, 0);
+        const int32_t d1 = one_ch.get_plan().delay(1, 0);
+        for (SizeType i = 0; i < 4; ++i) {
+            CHECK(out1[i] == Catch::Approx(wf1[i + static_cast<SizeType>(d0)]));
+            CHECK(out1[4 + i] ==
+                  Catch::Approx(wf1[i + static_cast<SizeType>(d1)]));
+        }
+
+        const std::vector<uint8_t> all_zero_mask(8, 0);
+        const plans::DDMTPlan masked(1000.0F, 1500.0F, 8, 0.001F, dms, 32,
+                                     all_zero_mask);
+        const SizeType ns = masked.get_max_delay() + 8;
+        const std::vector<float> wf(8 * ns, 3.0F);
+        const auto check_masked = [&](DDMT& eng) {
+            std::vector<float> out(dms.size() * eng.get_output_nsamps(ns),
+                                   9.0F);
+            eng.execute(wf, out);
+            for (const float v : out) {
+                CHECK(v == 0.0F);
+            }
+            // nsamps == 0 is a no-op
+            const std::vector<float> empty_in;
+            std::vector<float> empty_out;
+            CHECK_NOTHROW(eng.execute(empty_in, empty_out));
+        };
+        DDMT dm_eng(masked, exec);
+        SDMT sm_eng(masked, exec);
+        check_masked(dm_eng);
+        check_masked(sm_eng);
+    }
 }
 
 /// A configuration whose history alone (two copies of nbeams x 16 channels

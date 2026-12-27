@@ -18,11 +18,13 @@
 //   "cfdmt_boxcar/dense_ref/<backend>/cfg:<name>"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <benchmark/benchmark.h>
@@ -92,29 +94,12 @@ struct DenseRefPoint {
     BasebandFormat format;
 };
 
-inline std::vector<MatrixPoint> single_points(bool gpu) {
-    const std::vector<SizeType> nps =
-        gpu ? std::vector<SizeType>{64, 32, 16, 8, 4}
-            : std::vector<SizeType>{64, 32, 16};
-    const std::array<SizeType, 3> dmws{20, 5, 2};
+/// Every DM width at each of `nps` samples per t_p.
+inline std::vector<MatrixPoint>
+matrix_points(std::initializer_list<SizeType> nps) {
     std::vector<MatrixPoint> pts;
-    pts.reserve(nps.size() * dmws.size());
     for (const auto n_p : nps) {
-        for (const auto dmw : dmws) {
-            pts.push_back({.n_p = n_p, .dm_width = dmw});
-        }
-    }
-    return pts;
-}
-
-inline std::vector<MatrixPoint> twostage_points(bool gpu) {
-    const std::vector<SizeType> nps =
-        gpu ? std::vector<SizeType>{16, 8, 4, 2} : std::vector<SizeType>{16, 8};
-    const std::array<SizeType, 3> dmws{20, 5, 2};
-    std::vector<MatrixPoint> pts;
-    pts.reserve(nps.size() * dmws.size());
-    for (const auto n_p : nps) {
-        for (const auto dmw : dmws) {
+        for (const auto dmw : {SizeType{20}, SizeType{5}, SizeType{2}}) {
             pts.push_back({.n_p = n_p, .dm_width = dmw});
         }
     }
@@ -299,6 +284,151 @@ inline void set_boxcar_counters(benchmark::State& state,
     state.counters["engine_mib"] =
         static_cast<double>(engine_bytes) / (1024.0 * 1024.0);
     state.counters["nthreads"] = static_cast<double>(nthreads);
+}
+
+/// Skips a single-stage point whose engine is estimated over the budget.
+inline bool skip_over_search_budget(benchmark::State& state,
+                                    SizeType engine_bytes,
+                                    SizeType budget) {
+    if (engine_bytes <= budget) {
+        return false;
+    }
+    state.SkipWithError(
+        fmt::format("skipped: needs {:.2f} GiB, over {:.1f} GiB budget",
+                    static_cast<double>(engine_bytes) / 1.073741824E9,
+                    static_cast<double>(budget) / 1.073741824E9));
+    return true;
+}
+
+/// Counters of a dense_ref point.
+inline void set_dense_counters(benchmark::State& state,
+                               const algorithms::CohFDMT& search,
+                               int nthreads) {
+    const auto& plan = search.get_plan();
+    const double data_s =
+        static_cast<double>(plan.get_stride_nsamps()) * plan.get_tbin();
+    state.counters["rtf"] = benchmark::Counter(
+        data_s, benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["data_s"] = data_s;
+    state.counters["block_s"] =
+        static_cast<double>(plan.get_block_nsamps()) * plan.get_tbin();
+    state.counters["efficiency"] =
+        static_cast<double>(plan.get_stride_nsamps()) /
+        static_cast<double>(plan.get_block_nsamps());
+    state.counters["nchans"]  = static_cast<double>(plan.get_nchans());
+    state.counters["ndm"]     = static_cast<double>(plan.get_ndm());
+    state.counters["ndm_coh"] = static_cast<double>(plan.get_ndm_coh());
+    state.counters["mbin"]    = static_cast<double>(plan.get_mbin());
+    state.counters["engine_mib"] =
+        static_cast<double>(search.get_memory_usage().total()) /
+        (1024.0 * 1024.0);
+    state.counters["nthreads"] = static_cast<double>(nthreads);
+}
+
+/// Counters of a filterbank point.
+inline void set_filterbank_counters(benchmark::State& state,
+                                    const algorithms::BasebandFilterbank& fb,
+                                    int nthreads) {
+    const double data_s =
+        static_cast<double>(fb.get_block_nsamps()) * fb.get_tbin();
+    state.counters["rtf"] = benchmark::Counter(
+        data_s, benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["data_s"]   = data_s;
+    state.counters["nchans"]   = static_cast<double>(fb.get_nchans());
+    state.counters["ntime"]    = static_cast<double>(fb.get_output_nsamps());
+    state.counters["n_v"]      = static_cast<double>(fb.get_n_v());
+    state.counters["tscrunch"] = static_cast<double>(fb.get_tscrunch());
+    state.counters["engine_mib"] =
+        static_cast<double>(fb.get_memory_usage().total()) / (1024.0 * 1024.0);
+    state.counters["output_mib"] =
+        static_cast<double>(fb.get_memory_usage().output) / (1024.0 * 1024.0);
+    state.counters["nthreads"] = static_cast<double>(nthreads);
+}
+
+/// The two engines of a two-stage point. The dechirp stage is sized to
+/// produce k_stage2 strides of the search per call, with k_stage2 >= 1 the
+/// smallest that fills one of its natural (auto-sized) steps.
+struct TwoStage {
+    algorithms::CohFDMTBoxcar search;
+    SizeType k_stage2;
+    algorithms::BasebandDechirp dechirp;
+
+    TwoStage(const CohFDMTBoxcarConfig& search_cfg,
+             const BasebandDechirpConfig& dechirp_auto,
+             Exec exec)
+        : search(search_cfg, exec),
+          k_stage2(calls_per_dechirp(search, dechirp_auto, exec)),
+          dechirp(make_dechirp_config(dechirp_nsamps()), exec) {}
+
+    /// Complex samples per subband that one dechirp call produces.
+    [[nodiscard]] SizeType dechirp_nsamps() const {
+        return k_stage2 * search.get_plan().get_stride_nsamps();
+    }
+
+private:
+    static SizeType calls_per_dechirp(const algorithms::CohFDMTBoxcar& search,
+                                      const BasebandDechirpConfig& dechirp_auto,
+                                      Exec exec) {
+        const SizeType stride = search.get_plan().get_stride_nsamps();
+        // A temporary: only the engines a pipeline holds count as peak memory.
+        const SizeType step =
+            algorithms::BasebandDechirp(dechirp_auto, exec).get_step_nsamps();
+        return std::max<SizeType>(1, (step + stride - 1) / stride);
+    }
+};
+
+/// The engines of a two-stage point, or nothing (the point is skipped) if
+/// they exceed the suite budget together.
+inline std::optional<TwoStage>
+make_twostage(benchmark::State& state, const MatrixPoint& p, Exec exec) {
+    const SizeType budget   = engine_budget();
+    const auto dechirp_auto = make_dechirp_config(0);
+    const auto dechirp_mem =
+        algorithms::BasebandDechirp::estimate_memory(dechirp_auto, exec)
+            .total();
+    if (dechirp_mem >= budget) {
+        state.SkipWithError("skipped: dechirp stage exceeds memory budget");
+        return std::nullopt;
+    }
+    const auto search_cfg = make_stage2_config(p, budget - dechirp_mem);
+    const auto est =
+        algorithms::CohFDMTBoxcar::estimate_memory(search_cfg, exec);
+    if (est.budgeted() + dechirp_mem > budget) {
+        state.SkipWithError("skipped: two-stage exceeds memory budget");
+        return std::nullopt;
+    }
+    return std::optional<TwoStage>(std::in_place, search_cfg, dechirp_auto,
+                                   exec);
+}
+
+/// Counters of a two-stage point; `search_bytes` is the search engine's
+/// memory.
+inline void set_twostage_counters(benchmark::State& state,
+                                  const TwoStage& stages,
+                                  const MatrixPoint& p,
+                                  SizeType search_bytes,
+                                  SizeType cands,
+                                  double stage1_ms,
+                                  double stage2_ms,
+                                  int nthreads,
+                                  bool fused = false) {
+    const auto& plan    = stages.search.get_plan();
+    const auto& dechirp = stages.dechirp;
+    const double data_s =
+        static_cast<double>(stages.dechirp_nsamps()) * plan.get_tbin();
+    const SizeType dechirp_bytes = dechirp.get_memory_usage().total();
+    set_boxcar_counters(state, plan, p.n_p, p.dm_width,
+                        dechirp_bytes + search_bytes, cands, data_s, nthreads,
+                        fused);
+    state.counters["stage1_ms"] = stage1_ms;
+    state.counters["stage2_ms"] = stage2_ms;
+    state.counters["k_stage2"]  = static_cast<double>(stages.k_stage2);
+    state.counters["dc_mib"] =
+        static_cast<double>(dechirp_bytes) / (1024.0 * 1024.0);
+    state.counters["s2_mib"] =
+        static_cast<double>(search_bytes) / (1024.0 * 1024.0);
+    state.counters["dc_nbin"]     = static_cast<double>(dechirp.get_nbin());
+    state.counters["dc_noverlap"] = static_cast<double>(dechirp.get_noverlap());
 }
 
 } // namespace dmt::bench_suite::cfdmt_boxcar

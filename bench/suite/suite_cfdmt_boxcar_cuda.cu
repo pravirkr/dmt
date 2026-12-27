@@ -30,15 +30,6 @@
 namespace dmt::bench_suite::cfdmt_boxcar {
 namespace {
 
-template <typename T> DeviceSpan<T> dspan(thrust::device_vector<T>& v) {
-    return {thrust::raw_pointer_cast(v.data()), v.size()};
-}
-
-template <typename T>
-DeviceSpan<const T> dspan_c(const thrust::device_vector<T>& v) {
-    return {thrust::raw_pointer_cast(v.data()), v.size()};
-}
-
 /// Whether the engine's default path runs the fused coherent kernel: a
 /// channel FFT length it is instantiated for.
 bool runs_fused(const plans::CohFDMTPlan& plan) {
@@ -74,13 +65,6 @@ thrust::device_vector<ComplexType> make_device_complex(SizeType n) {
     return v;
 }
 
-double usable_device_bytes() {
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    BENCH_GPU_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
-    return 0.9 * static_cast<double>(free_bytes);
-}
-
 void bench_single_gpu(benchmark::State& state, const MatrixPoint& p) {
     GpuPeakMemory mem;
     mem.begin();
@@ -88,17 +72,13 @@ void bench_single_gpu(benchmark::State& state, const MatrixPoint& p) {
     const auto cfg        = make_single_config(p, budget);
     const auto exec       = bench_gpu_exec();
     try {
-        const auto est = algorithms::CohFDMTBoxcar::estimate_memory(cfg, exec);
-        if (est.budgeted() > budget) {
-            state.SkipWithError(
-                fmt::format("skipped: needs {:.2f} GiB, over {:.1f} GiB budget",
-                            static_cast<double>(est.budgeted()) / 1.073741824E9,
-                            static_cast<double>(budget) / 1.073741824E9));
+        const auto est = algorithms::CohFDMTBoxcar::estimate_plan(cfg, exec);
+        const SizeType engine_bytes = est.memory.budgeted();
+        if (skip_over_search_budget(state, engine_bytes, budget)) {
             return;
         }
-        const plans::CohFDMTPlan probe(cfg.cfdmt);
-        const double need_dev = static_cast<double>(est.budgeted()) +
-                                static_cast<double>(probe.get_input_size(0));
+        const double need_dev = static_cast<double>(engine_bytes) +
+                                static_cast<double>(est.plan.get_input_size(0));
         const double usable   = usable_device_bytes();
         if (need_dev > usable) {
             state.SkipWithError(fmt::format(
@@ -135,36 +115,15 @@ void bench_single_gpu(benchmark::State& state, const MatrixPoint& p) {
 void bench_twostage_gpu(benchmark::State& state, const MatrixPoint& p) {
     GpuPeakMemory mem;
     mem.begin();
-    const SizeType budget = engine_budget();
-    const auto exec       = bench_gpu_exec();
+    const auto exec = bench_gpu_exec();
     try {
-        const auto dc_auto_cfg = make_dechirp_config(0);
-        const auto dc_auto_mem =
-            algorithms::BasebandDechirp::estimate_memory(dc_auto_cfg, exec);
-        if (dc_auto_mem.total() >= budget) {
-            state.SkipWithError("skipped: dechirp stage exceeds memory budget");
+        auto stages = make_twostage(state, p, exec);
+        if (!stages) {
             return;
         }
-        const SizeType s2_budget = budget - dc_auto_mem.total();
-        const auto s2_cfg        = make_stage2_config(p, s2_budget);
-        const auto s2_est =
-            algorithms::CohFDMTBoxcar::estimate_memory(s2_cfg, exec);
-        if (s2_est.budgeted() + dc_auto_mem.total() > budget) {
-            state.SkipWithError("skipped: two-stage exceeds memory budget");
-            return;
-        }
-
-        algorithms::CohFDMTBoxcar stage2(s2_cfg, exec);
-        const auto& plan         = stage2.get_plan();
-        const SizeType s2_stride = plan.get_stride_nsamps();
-        // A temporary: only the engines a pipeline holds count as peak memory.
-        const SizeType dc_step =
-            algorithms::BasebandDechirp(dc_auto_cfg, exec).get_step_nsamps();
-        const SizeType k_stage2 =
-            std::max<SizeType>(1, (dc_step + s2_stride - 1) / s2_stride);
-        const SizeType dc_out_nsamps = k_stage2 * s2_stride;
-        const auto dc_cfg            = make_dechirp_config(dc_out_nsamps);
-        const algorithms::BasebandDechirp dc(dc_cfg, exec);
+        auto& stage2            = stages->search;
+        const auto& dc          = stages->dechirp;
+        const SizeType k_stage2 = stages->k_stage2;
 
         const double array_bytes =
             static_cast<double>(dc.get_input_size()) +
@@ -227,21 +186,9 @@ void bench_twostage_gpu(benchmark::State& state, const MatrixPoint& p) {
             }
         });
 
-        const double data_s =
-            static_cast<double>(dc_out_nsamps) * plan.get_tbin();
-        const SizeType dc_bytes = dc.get_memory_usage().total();
-        const SizeType s2_bytes = stage2.get_memory_usage().budgeted();
-        set_boxcar_counters(state, plan, p.n_p, p.dm_width, dc_bytes + s2_bytes,
-                            cands, data_s, 0, runs_fused(plan));
-        state.counters["stage1_ms"] = stage1_ms;
-        state.counters["stage2_ms"] = stage2_ms;
-        state.counters["k_stage2"]  = static_cast<double>(k_stage2);
-        state.counters["dc_mib"] =
-            static_cast<double>(dc_bytes) / (1024.0 * 1024.0);
-        state.counters["s2_mib"] =
-            static_cast<double>(s2_bytes) / (1024.0 * 1024.0);
-        state.counters["dc_nbin"]     = static_cast<double>(dc.get_nbin());
-        state.counters["dc_noverlap"] = static_cast<double>(dc.get_noverlap());
+        set_twostage_counters(
+            state, *stages, p, stage2.get_memory_usage().budgeted(), cands,
+            stage1_ms, stage2_ms, 0, runs_fused(stage2.get_plan()));
         mem.report(state);
     } catch (const std::exception& e) {
         state.SkipWithError(fmt::format("skipped: {}", e.what()));
@@ -264,20 +211,7 @@ void bench_filterbank_gpu(benchmark::State& state, const FilterbankView& v) {
 
     gpu_timed_loop(state, [&] { fb.execute<uint8_t>(din, dout); });
 
-    const double data_s =
-        static_cast<double>(fb.get_block_nsamps()) * fb.get_tbin();
-    state.counters["rtf"] = benchmark::Counter(
-        data_s, benchmark::Counter::kIsIterationInvariantRate);
-    state.counters["data_s"]   = data_s;
-    state.counters["nchans"]   = static_cast<double>(fb.get_nchans());
-    state.counters["ntime"]    = static_cast<double>(fb.get_output_nsamps());
-    state.counters["n_v"]      = static_cast<double>(fb.get_n_v());
-    state.counters["tscrunch"] = static_cast<double>(fb.get_tscrunch());
-    state.counters["engine_mib"] =
-        static_cast<double>(fb.get_memory_usage().total()) / (1024.0 * 1024.0);
-    state.counters["output_mib"] =
-        static_cast<double>(fb.get_memory_usage().output) / (1024.0 * 1024.0);
-    state.counters["nthreads"] = 0;
+    set_filterbank_counters(state, fb, 0);
     mem.report(state);
 }
 
@@ -289,8 +223,7 @@ void bench_dense_ref_gpu(benchmark::State& state, const DenseRefPoint& p) {
     const auto exec       = bench_gpu_exec();
     try {
         const algorithms::CohFDMT search(cfg, exec);
-        const auto& plan = search.get_plan();
-        const auto d_in  = make_device_packed(search.get_input_size());
+        const auto d_in = make_device_packed(search.get_input_size());
         thrust::device_vector<float> d_dmt(search.get_dmt_size());
         const auto din  = dspan_c(d_in);
         const auto dout = dspan(d_dmt);
@@ -300,24 +233,7 @@ void bench_dense_ref_gpu(benchmark::State& state, const DenseRefPoint& p) {
 
         gpu_timed_loop(state, [&] { search.execute<uint8_t>(din, dout); });
 
-        const double data_s =
-            static_cast<double>(plan.get_stride_nsamps()) * plan.get_tbin();
-        state.counters["rtf"] = benchmark::Counter(
-            data_s, benchmark::Counter::kIsIterationInvariantRate);
-        state.counters["data_s"] = data_s;
-        state.counters["block_s"] =
-            static_cast<double>(plan.get_block_nsamps()) * plan.get_tbin();
-        state.counters["efficiency"] =
-            static_cast<double>(plan.get_stride_nsamps()) /
-            static_cast<double>(plan.get_block_nsamps());
-        state.counters["nchans"]  = static_cast<double>(plan.get_nchans());
-        state.counters["ndm"]     = static_cast<double>(plan.get_ndm());
-        state.counters["ndm_coh"] = static_cast<double>(plan.get_ndm_coh());
-        state.counters["mbin"]    = static_cast<double>(plan.get_mbin());
-        state.counters["engine_mib"] =
-            static_cast<double>(search.get_memory_usage().total()) /
-            (1024.0 * 1024.0);
-        state.counters["nthreads"] = 0;
+        set_dense_counters(state, search, 0);
         mem.report(state);
     } catch (const std::exception& e) {
         state.SkipWithError(fmt::format("skipped: {}", e.what()));
@@ -325,37 +241,26 @@ void bench_dense_ref_gpu(benchmark::State& state, const DenseRefPoint& p) {
 }
 
 void register_gpu() {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    if (!bench_gpu_available()) {
         return;
     }
-    for (const auto& p : single_points(/*gpu=*/true)) {
+    const auto add = [](const std::string& name, auto fn, const auto& point) {
         benchmark::RegisterBenchmark(
-            single_name(DMT_GPU_NAME, p),
-            [p](benchmark::State& s) { bench_single_gpu(s, p); })
+            name, [fn, point](benchmark::State& s) { fn(s, point); })
             ->UseManualTime()
             ->Unit(benchmark::kMillisecond);
+    };
+    for (const auto& p : matrix_points({64, 32, 16, 8, 4})) {
+        add(single_name(DMT_GPU_NAME, p), bench_single_gpu, p);
     }
-    for (const auto& p : twostage_points(/*gpu=*/true)) {
-        benchmark::RegisterBenchmark(
-            twostage_name(DMT_GPU_NAME, p),
-            [p](benchmark::State& s) { bench_twostage_gpu(s, p); })
-            ->UseManualTime()
-            ->Unit(benchmark::kMillisecond);
+    for (const auto& p : matrix_points({16, 8, 4, 2})) {
+        add(twostage_name(DMT_GPU_NAME, p), bench_twostage_gpu, p);
     }
     for (const auto& v : filterbank_views()) {
-        benchmark::RegisterBenchmark(
-            filterbank_name(DMT_GPU_NAME, v),
-            [v](benchmark::State& s) { bench_filterbank_gpu(s, v); })
-            ->UseManualTime()
-            ->Unit(benchmark::kMillisecond);
+        add(filterbank_name(DMT_GPU_NAME, v), bench_filterbank_gpu, v);
     }
     for (const auto& p : dense_ref_points()) {
-        benchmark::RegisterBenchmark(
-            dense_ref_name(DMT_GPU_NAME, p),
-            [p](benchmark::State& s) { bench_dense_ref_gpu(s, p); })
-            ->UseManualTime()
-            ->Unit(benchmark::kMillisecond);
+        add(dense_ref_name(DMT_GPU_NAME, p), bench_dense_ref_gpu, p);
     }
 }
 

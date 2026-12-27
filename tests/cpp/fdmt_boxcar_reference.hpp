@@ -8,7 +8,9 @@
 #include <map>
 #include <random>
 #include <span>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -19,6 +21,7 @@
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/fdmt_fft_boxcar.hpp"
 
+#include "test_helpers.hpp"
 #include "test_random.hpp"
 
 namespace boxcar_test {
@@ -66,29 +69,29 @@ inline void sort(std::vector<RawCandidate>& candidates) {
     std::sort(candidates.begin(), candidates.end(),
               [](const auto& a, const auto& b) { return key(a) < key(b); });
 }
-inline void compare(std::vector<RawCandidate> actual,
-                    std::vector<RawCandidate> expected) {
+/// Every field of a candidate; fmt prints floats with the digits that tell
+/// neighbouring values apart.
+inline std::string show(const RawCandidate& c) {
+    return fmt::format("beam {} level {} band {} dm {} ({}) filter {} width {} "
+                       "[{}, {}] peak {} snr {} channels [{}, {}) MHz [{}, {}] "
+                       "flags {}",
+                       c.beam_idx, c.subband_level, c.subband_idx, c.dm_idx,
+                       c.dm, c.filter_idx, c.width, c.begin_sample,
+                       c.end_sample, c.peak_sample, c.snr, c.chan_begin,
+                       c.chan_end, c.f_low_mhz, c.f_high_mhz, c.flags);
+}
+
+/// Requires equal sets of candidates under `same`. The loop runs without
+/// Catch2: these lists hold up to ~10^5 candidates, and an INFO plus nine
+/// assertions per candidate dominated the slow (Debug, coverage, sanitizer)
+/// CI jobs. Only the first few mismatches are printed.
+template <typename Same>
+void compare_with(std::vector<RawCandidate> actual,
+                  std::vector<RawCandidate> expected,
+                  const Same& same) {
     sort(actual);
     sort(expected);
     REQUIRE(actual.size() == expected.size());
-    const auto show = [](const RawCandidate& c) {
-        return fmt::format("beam {} level {} band {} dm {} filter {} [{}, {}] "
-                           "peak {} snr {}",
-                           c.beam_idx, c.subband_level, c.subband_idx, c.dm_idx,
-                           c.filter_idx, c.begin_sample, c.end_sample,
-                           c.peak_sample, c.snr);
-    };
-    // The checks below, without Catch2: these lists hold up to ~10^5
-    // candidates, and an INFO plus nine assertions per candidate dominated
-    // the slow (Debug, coverage, sanitizer) CI jobs. Only mismatching
-    // candidates (the first few) go through the assertions.
-    const auto same = [](const RawCandidate& a, const RawCandidate& e) {
-        return key(a) == key(e) && a.width == e.width &&
-               a.chan_begin == e.chan_begin && a.chan_end == e.chan_end &&
-               a.flags == e.flags && a.dm == e.dm &&
-               a.f_low_mhz == e.f_low_mhz && a.f_high_mhz == e.f_high_mhz &&
-               Catch::Matchers::WithinRel(e.snr, 2e-5F).match(a.snr);
-    };
     constexpr SizeType kMaxReported = 10;
     SizeType reported               = 0;
     for (SizeType i = 0; i < actual.size() && reported < kMaxReported; ++i) {
@@ -96,19 +99,24 @@ inline void compare(std::vector<RawCandidate> actual,
             continue;
         }
         ++reported;
-        INFO("candidate " << i << "\n  actual   " << show(actual[i])
-                          << "\n  expected " << show(expected[i]));
-        REQUIRE(key(actual[i]) == key(expected[i]));
-        CHECK(actual[i].width == expected[i].width);
-        CHECK(actual[i].chan_begin == expected[i].chan_begin);
-        CHECK(actual[i].chan_end == expected[i].chan_end);
-        CHECK(actual[i].flags == expected[i].flags);
-        CHECK(actual[i].dm == expected[i].dm);
-        CHECK(actual[i].f_low_mhz == expected[i].f_low_mhz);
-        CHECK(actual[i].f_high_mhz == expected[i].f_high_mhz);
-        CHECK_THAT(actual[i].snr,
-                   Catch::Matchers::WithinRel(expected[i].snr, 2e-5F));
+        FAIL_CHECK("candidate " << i << "\n  actual   " << show(actual[i])
+                                << "\n  expected " << show(expected[i]));
     }
+    REQUIRE(reported == 0);
+}
+
+/// Equal in every field, the S/N within 2e-5 (relative).
+inline void compare(std::vector<RawCandidate> actual,
+                    std::vector<RawCandidate> expected) {
+    compare_with(
+        std::move(actual), std::move(expected),
+        [](const RawCandidate& a, const RawCandidate& e) {
+            return key(a) == key(e) && a.width == e.width &&
+                   a.chan_begin == e.chan_begin && a.chan_end == e.chan_end &&
+                   a.flags == e.flags && a.dm == e.dm &&
+                   a.f_low_mhz == e.f_low_mhz && a.f_high_mhz == e.f_high_mhz &&
+                   Catch::Matchers::WithinRel(e.snr, 2e-5F).match(a.snr);
+        });
 }
 
 inline bool same_candidate_exact(const RawCandidate& a,
@@ -128,35 +136,9 @@ inline bool same_candidate_exact(const RawCandidate& a,
 // for bit).
 inline void compare_exact(std::vector<RawCandidate> actual,
                           std::vector<RawCandidate> expected) {
-    sort(actual);
-    sort(expected);
-    REQUIRE(actual.size() == expected.size());
-    constexpr SizeType kMaxReported = 10;
-    SizeType reported               = 0;
-    for (SizeType i = 0; i < actual.size() && reported < kMaxReported; ++i) {
-        if (same_candidate_exact(actual[i], expected[i])) {
-            continue;
-        }
-        ++reported;
-        INFO("candidate " << i << " peak " << actual[i].peak_sample << " / "
-                          << expected[i].peak_sample << " snr " << actual[i].snr
-                          << " / " << expected[i].snr);
-        REQUIRE(key(actual[i]) == key(expected[i]));
-        CHECK(actual[i].width == expected[i].width);
-        CHECK(actual[i].chan_begin == expected[i].chan_begin);
-        CHECK(actual[i].chan_end == expected[i].chan_end);
-        CHECK(actual[i].flags == expected[i].flags);
-        CHECK(std::bit_cast<uint32_t>(actual[i].dm) ==
-              std::bit_cast<uint32_t>(expected[i].dm));
-        CHECK(std::bit_cast<uint32_t>(actual[i].f_low_mhz) ==
-              std::bit_cast<uint32_t>(expected[i].f_low_mhz));
-        CHECK(std::bit_cast<uint32_t>(actual[i].f_high_mhz) ==
-              std::bit_cast<uint32_t>(expected[i].f_high_mhz));
-        CHECK(std::bit_cast<uint32_t>(actual[i].snr) ==
-              std::bit_cast<uint32_t>(expected[i].snr));
-    }
-    REQUIRE(reported == 0);
+    compare_with(std::move(actual), std::move(expected), same_candidate_exact);
 }
+
 // For rows that are not exact in float (FDMT-FFT): float rounding may move
 // a point across the threshold, so run edges may differ and whole runs may
 // appear or vanish, but only at S/N within `rtol` of the threshold; and
@@ -287,6 +269,48 @@ inline void append(std::vector<RawCandidate>& to, CandidateResultView view) {
     REQUIRE_FALSE(view.overflowed());
     REQUIRE(view.candidates.size() == view.emitted_count);
     to.insert(to.end(), view.candidates.begin(), view.candidates.end());
+}
+
+/// The candidates of host `blocks` through `search`, ended by flush() or, with
+/// `drain`, by drain().
+template <typename Search, typename T>
+std::vector<RawCandidate> run_blocks(Search& search,
+                                     const std::vector<std::vector<T>>& blocks,
+                                     bool drain = false) {
+    std::vector<RawCandidate> out;
+    for (const auto& block : blocks) {
+        append(out, search.execute(std::span<const T>(block)));
+    }
+    append(out, drain ? search.drain() : search.flush());
+    return out;
+}
+
+/// `nblocks` packed blocks of `beams` beams of uniform random `nbits`-wide
+/// codes: one mt19937(seed) draw per byte.
+inline std::vector<std::vector<uint8_t>>
+random_packed_blocks(const plans::FDMTPlan& plan,
+                     SizeType beams,
+                     SizeType nblocks,
+                     SizeType nbits,
+                     uint32_t seed) {
+    std::mt19937 random(seed);
+    const SizeType bytes = beams * plan.get_nchans() *
+                           test::packed_row_bytes(plan.get_nsamps(), nbits);
+    std::vector<std::vector<uint8_t>> out(nblocks, std::vector<uint8_t>(bytes));
+    for (auto& block : out) {
+        for (auto& x : block) {
+            x = static_cast<uint8_t>(random());
+        }
+    }
+    return out;
+}
+
+/// Packed input of uniform `nbits`-wide codes: its depth, mean and sigma.
+inline void set_uniform_codes(BoxcarConfig& cfg, SizeType nbits) {
+    const auto maximum = static_cast<float>(test::max_sample_value(nbits));
+    cfg.input_nbits    = nbits;
+    cfg.input_mean     = maximum * 0.5F;
+    cfg.noise_sigma    = std::sqrt(maximum * (maximum + 2.0F) / 12.0F);
 }
 
 inline std::vector<std::vector<float>>
@@ -461,10 +485,6 @@ direct_windows(std::span<const plans::BoxcarPlanePlan> planes,
         });
 }
 
-// Materialize existing FDMT's actual intermediate planes, then evaluate
-// windows by direct float64 summation. No new scorer/prefix helpers used.
-// With a kill mask the FDMT sees the killed channels as zero and the windows
-// use the masked search planes.
 // The rows of `planes` over the stream from the materialized FDMT (one
 // beam); block k's channels with block_kill[k][c] == 0 read as zero (an
 // empty entry: none).
@@ -529,6 +549,9 @@ inline std::vector<RawCandidate> to_arrival(const plans::FDMTPlan& plan,
     return cands;
 }
 
+// The expected candidates: windows summed directly in float64 over the FDMT's
+// own planes. With a kill mask the FDMT sees the killed channels as zero and
+// the windows use the masked search planes.
 inline std::vector<RawCandidate>
 reference(const plans::FDMTPlan& plan,
           const BoxcarConfig& config,
@@ -789,17 +812,58 @@ inline std::vector<EstimateCase> estimate_cases(Exec exec = Exec::cpu()) {
                      cfg, 1});
     return cases;
 }
-inline void check_estimate(const algorithms::FDMTBoxcarMemoryEstimate& e,
-                           const FDMTBoxcar& f) {
-    const auto got = f.get_memory_usage();
-    CHECK(e.usage.plan == got.plan);
-    CHECK(e.usage.state == got.state);
-    CHECK(e.usage.history == got.history);
-    CHECK(e.usage.peaks == got.peaks);
-    CHECK(e.usage.workspace == got.workspace);
-    CHECK(e.usage.candidates == got.candidates);
-    CHECK(e.usage.staging == got.staging);
-    CHECK(e.usage.host == got.host);
-    CHECK(e.chunk_nsamps == f.get_chunk_nsamps());
+/// Every field of two memory usages.
+inline void check_same_usage(const algorithms::FDMTBoxcarMemoryUsage& a,
+                             const algorithms::FDMTBoxcarMemoryUsage& b) {
+    CHECK(a.plan == b.plan);
+    CHECK(a.state == b.state);
+    CHECK(a.history == b.history);
+    CHECK(a.peaks == b.peaks);
+    CHECK(a.workspace == b.workspace);
+    CHECK(a.candidates == b.candidates);
+    CHECK(a.staging == b.staging);
+    CHECK(a.host == b.host);
+}
+
+/// The estimate of a built FDMTBoxcar or FDMTFFTBoxcar: its usage and chunk.
+template <typename Search>
+void check_estimate(const algorithms::FDMTBoxcarMemoryEstimate& e,
+                    const Search& search) {
+    check_same_usage(e.usage, search.get_memory_usage());
+    CHECK(e.chunk_nsamps == search.get_chunk_nsamps());
+}
+
+/// FDMTBoxcar::estimate_memory() equals the built instance in every
+/// estimate_cases() case; then per_case(instance, case).
+template <typename PerCase>
+void check_estimates(const Exec& exec, const PerCase& per_case) {
+    for (const auto& c : estimate_cases(exec)) {
+        INFO(c.name << " beams " << c.beams);
+        const auto e = FDMTBoxcar::estimate_memory(
+            c.plan, c.config, true, exec, c.beams, algorithms::kFDMTAutoFuse,
+            c.chunk, c.budget, c.kill);
+        FDMTBoxcar f(c.plan, c.config, true, exec, c.beams,
+                     algorithms::kFDMTAutoFuse, c.chunk, c.budget, c.kill);
+        check_estimate(e, f);
+        CHECK(e.usage.budgeted() <= c.budget);
+        if (c.chunk != 0) {
+            CHECK(e.chunk_nsamps == c.chunk);
+        }
+        if (c.budget < algorithms::kFDMTDefaultMaxMemory) {
+            CHECK(e.chunk_nsamps < c.plan.get_nsamps());
+        }
+        per_case(f, c);
+    }
+}
+
+/// A 2^40-candidate store (tens of TB, on the device and the host): sized,
+/// never allocated (an allocation would throw).
+inline void check_estimate_allocates_nothing(const Exec& exec) {
+    const auto c       = estimate_cases().front();
+    BoxcarConfig cfg   = c.config;
+    cfg.max_candidates = SizeType{1} << 40;
+    const auto e       = FDMTBoxcar::estimate_memory(
+        c.plan, cfg, true, exec, 1, algorithms::kFDMTAutoFuse, 0, SIZE_MAX / 2);
+    CHECK(e.usage.candidates >= cfg.max_candidates * sizeof(RawCandidate));
 }
 } // namespace boxcar_test

@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -39,6 +41,14 @@ inline void set_float_bits(float& x, std::uint32_t bits) noexcept {
     static_assert(sizeof(x) == sizeof(bits));
     const volatile std::uint32_t vbits = bits;
     const std::uint32_t raw            = vbits;
+    std::memcpy(&x, &raw, sizeof(x));
+}
+
+/// set_float_bits() for a double.
+inline void set_double_bits(double& x, std::uint64_t bits) noexcept {
+    static_assert(sizeof(x) == sizeof(bits));
+    const volatile std::uint64_t vbits = bits;
+    const std::uint64_t raw            = vbits;
     std::memcpy(&x, &raw, sizeof(x));
 }
 
@@ -243,6 +253,133 @@ inline void require_approx(const std::vector<float>& actual,
                  Catch::Matchers::Approx(prefix(expected, n)).margin(margin));
 }
 
+/// max |a - b| over max |b| (the plain difference when b is all zero); huge
+/// if any value is not finite.
+[[nodiscard]] inline double max_rel(std::span<const float> a,
+                                    std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    double diff = 0.0;
+    double ref  = 0.0;
+    for (SizeType i = 0; i < a.size(); ++i) {
+        if (!finite_bits(a[i]) || !finite_bits(b[i])) {
+            return std::numeric_limits<double>::max();
+        }
+        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
+        ref  = std::max(ref, static_cast<double>(std::abs(b[i])));
+    }
+    return ref > 0.0 ? diff / ref : diff;
+}
+
+/// |got - ref| <= rel * max(min_scale, max |ref|) + abs_tol everywhere, for
+/// float or complex values. A value that is not finite fails.
+template <typename T>
+void require_close(std::span<const T> got,
+                   std::span<const T> ref,
+                   double rel,
+                   double abs_tol   = 0.0,
+                   double min_scale = 1.0) {
+    REQUIRE(got.size() == ref.size());
+    const auto finite = [](const T& v) {
+        if constexpr (std::is_same_v<T, float>) {
+            return finite_bits(v);
+        } else {
+            return finite_bits(v.real()) && finite_bits(v.imag());
+        }
+    };
+    double scale = min_scale;
+    double worst = 0.0;
+    for (SizeType i = 0; i < ref.size(); ++i) {
+        if (!finite(got[i]) || !finite(ref[i])) {
+            worst = std::numeric_limits<double>::max();
+            break;
+        }
+        scale = std::max(scale, static_cast<double>(std::abs(ref[i])));
+        worst = std::max(worst, static_cast<double>(std::abs(got[i] - ref[i])));
+    }
+    const double bound = (rel * scale) + abs_tol;
+    INFO("max |got - ref| = " << worst << ", bound = " << bound
+                              << ", scale = " << scale);
+    CHECK(worst <= bound);
+}
+
+/// Packed complex64 bytes as complex values.
+[[nodiscard]] inline std::vector<ComplexType>
+as_complex(std::span<const uint8_t> bytes) {
+    REQUIRE(bytes.size() % sizeof(ComplexType) == 0);
+    std::vector<ComplexType> out(bytes.size() / sizeof(ComplexType));
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+    return out;
+}
+
+/// Samples [t0, t0 + n) of each channel of `whole` (nchans x total), as a
+/// (nchans, nsamps) block padded with `pad`.
+template <typename T>
+std::vector<T> slice_block(const std::vector<T>& whole,
+                           SizeType nchans,
+                           SizeType total,
+                           SizeType t0,
+                           SizeType n,
+                           SizeType nsamps,
+                           T pad) {
+    std::vector<T> block(nchans * nsamps, pad);
+    for (SizeType c = 0; c < nchans; ++c) {
+        for (SizeType t = 0; t < n; ++t) {
+            block[(c * nsamps) + t] = whole[(c * total) + t0 + t];
+        }
+    }
+    return block;
+}
+
+/// Beams of channel-major samples (beam, chan, t) as time-major ones
+/// (beam, t, chan).
+template <typename T>
+[[nodiscard]] std::vector<T> to_time_major(const std::vector<T>& values,
+                                           SizeType nbeams,
+                                           SizeType nchans,
+                                           SizeType nsamps) {
+    REQUIRE(values.size() == nbeams * nchans * nsamps);
+    std::vector<T> out(values.size());
+    for (SizeType b = 0; b < nbeams; ++b) {
+        for (SizeType c = 0; c < nchans; ++c) {
+            for (SizeType t = 0; t < nsamps; ++t) {
+                out[(((b * nsamps) + t) * nchans) + c] =
+                    values[(((b * nchans) + c) * nsamps) + t];
+            }
+        }
+    }
+    return out;
+}
+
+/// `n` trial DMs `step` apart, from 0.
+[[nodiscard]] inline std::vector<float> linear_dms(SizeType n, float step) {
+    std::vector<float> dms(n);
+    for (SizeType i = 0; i < n; ++i) {
+        dms[i] = step * static_cast<float>(i);
+    }
+    return dms;
+}
+
+/// One call of an FDMT engine on float input, or on `nbits`-wide packed
+/// input: the output of every beam, in a buffer of exactly that size filled
+/// with -777 before the call.
+template <typename Engine>
+[[nodiscard]] std::vector<float> run_fdmt(Engine& engine,
+                                          const std::vector<float>& wf) {
+    std::vector<float> dmt(
+        engine.get_nbeams() * engine.get_plan().get_dmt_size(), -777.0F);
+    engine.execute(std::span<const float>(wf), std::span<float>(dmt));
+    return dmt;
+}
+
+template <typename Engine>
+[[nodiscard]] std::vector<float>
+run_fdmt(Engine& engine, const std::vector<uint8_t>& wf, SizeType nbits) {
+    std::vector<float> dmt(
+        engine.get_nbeams() * engine.get_plan().get_dmt_size(), -777.0F);
+    engine.execute(std::span<const uint8_t>(wf), nbits, std::span<float>(dmt));
+    return dmt;
+}
+
 /// DMT_REQUIRE_GPU is set (to anything but "" or "0"): GPU tests must run,
 /// a missing GPU backend or device is a failure, not a skip.
 inline bool gpu_required() {
@@ -253,15 +390,6 @@ inline bool gpu_required() {
 }
 
 #ifdef DMT_ENABLE_GPU
-/// The GPU backend of this build (CUDA or HIP), on device `device`.
-inline Exec gpu_exec(int device = 0) {
-#ifdef DMT_ENABLE_HIP
-    return Exec::hip(device);
-#else
-    return Exec::cuda(device);
-#endif
-}
-
 /// Whether a GPU device is present. With DMT_REQUIRE_GPU set (to anything
 /// but "" or "0"), a missing device fails the calling test instead of
 /// letting it skip: GPU runners set it so that a broken driver or an
@@ -285,6 +413,38 @@ inline bool gpu_device_available() {
     }
     return ok;
 }
+
+/// The GPU backend of this build (CUDA or HIP), on device `device`. Without a
+/// usable device it skips the calling test (DMT_REQUIRE_GPU: fails it), so
+/// call it in the test body: not in a throw assertion, a worker thread or a
+/// namespace-scope initialiser.
+inline Exec gpu_exec(int device = 0) {
+    if (!gpu_device_available()) {
+        SKIP("no GPU device");
+    }
+#ifdef DMT_ENABLE_HIP
+    return Exec::hip(device);
+#else
+    return Exec::cuda(device);
+#endif
+}
 #endif
 
 } // namespace dmt::test
+
+/// One check on every backend of the build: TEST_CASE(title) tagged [cpu],
+/// which runs `call` (a function or a lambda taking an Exec) with
+/// Exec::cpu(), and in a GPU build TEST_CASE(title " (gpu)") tagged [gpu],
+/// which runs it with gpu_exec().
+#define DMT_CPU_TEST_(title, tags, ...)                                        \
+    TEST_CASE(title, "[cpu]" tags) { (__VA_ARGS__)(::dmt::Exec::cpu()); }
+#ifdef DMT_ENABLE_GPU
+#define DMT_BACKEND_TEST(title, tags, ...)                                     \
+    DMT_CPU_TEST_(title, tags, __VA_ARGS__)                                    \
+    TEST_CASE(title " (gpu)", "[gpu]" tags) {                                  \
+        (__VA_ARGS__)(::dmt::test::gpu_exec());                                \
+    }
+#else
+#define DMT_BACKEND_TEST(title, tags, ...)                                     \
+    DMT_CPU_TEST_(title, tags, __VA_ARGS__)
+#endif

@@ -26,8 +26,15 @@ namespace {
 
 using Pairs = std::vector<std::pair<SizeType, SizeType>>; // (q, K)
 
+// Runs `base` without caps, then under `policy` with each (q, K), and compares
+// every call with the reference selection from the full candidate set. Returns
+// the number of candidates of the uncapped run.
 template <typename Run>
-SizeType check_keep(Run run, const BoxcarConfig& base, const Pairs& pairs) {
+SizeType check_keep(Run run,
+                    const BoxcarConfig& base,
+                    const Pairs& pairs,
+                    OverflowPolicy policy = OverflowPolicy::kKeepBrightest) {
+    const bool by_width   = policy == OverflowPolicy::kKeepBrightestByWidth;
     auto open             = base;
     open.max_candidates   = SizeType{1} << 20;
     open.max_cands_per_dm = 0;
@@ -38,53 +45,21 @@ SizeType check_keep(Run run, const BoxcarConfig& base, const Pairs& pairs) {
     }
     for (const auto& [q, k] : pairs) {
         auto cfg             = base;
-        cfg.overflow_policy  = OverflowPolicy::kKeepBrightest;
+        cfg.overflow_policy  = policy;
         cfg.max_cands_per_dm = q;
         cfg.max_candidates   = k;
         std::vector<CandidateCounts> counts;
         const Calls kept = run(cfg, &counts);
         REQUIRE(kept.size() == all.size());
         for (SizeType i = 0; i < all.size(); ++i) {
-            INFO("q " << q << " K " << k << " call " << i);
+            INFO("by-width " << by_width << " q " << q << " K " << k << " call "
+                             << i);
             CandidateCounts want;
-            require_same(kept[i], keep_brightest(all[i], q, k, want));
-            CHECK(counts[i].total_detected == want.total_detected);
-            CHECK(counts[i].emitted_count == want.emitted_count);
-            CHECK(counts[i].dropped_per_dm == want.dropped_per_dm);
-            CHECK(counts[i].dropped_global == want.dropped_global);
-        }
-    }
-    return total;
-}
-
-template <typename Run>
-SizeType
-check_keep_by_width(Run run, const BoxcarConfig& base, const Pairs& pairs) {
-    auto open             = base;
-    open.max_candidates   = SizeType{1} << 20;
-    open.max_cands_per_dm = 0;
-    const Calls all       = run(open, nullptr);
-    SizeType total        = 0;
-    for (const auto& c : all) {
-        total += c.size();
-    }
-    for (const auto& [q, k] : pairs) {
-        auto cfg             = base;
-        cfg.overflow_policy  = OverflowPolicy::kKeepBrightestByWidth;
-        cfg.max_cands_per_dm = q;
-        cfg.max_candidates   = k;
-        std::vector<CandidateCounts> counts;
-        const Calls kept = run(cfg, &counts);
-        REQUIRE(kept.size() == all.size());
-        for (SizeType i = 0; i < all.size(); ++i) {
-            INFO("by-width q " << q << " K " << k << " call " << i);
-            CandidateCounts want;
-            require_same(kept[i], keep_brightest_by_width(
-                                      all[i], cfg.max_boxcar, q, k, want));
-            CHECK(counts[i].total_detected == want.total_detected);
-            CHECK(counts[i].emitted_count == want.emitted_count);
-            CHECK(counts[i].dropped_per_dm == want.dropped_per_dm);
-            CHECK(counts[i].dropped_global == want.dropped_global);
+            compare_exact(kept[i], by_width
+                                       ? keep_brightest_by_width(
+                                             all[i], cfg.max_boxcar, q, k, want)
+                                       : keep_brightest(all[i], q, k, want));
+            check_same_counts(counts[i], want);
         }
     }
     return total;
@@ -104,31 +79,34 @@ std::vector<std::vector<uint8_t>> to_codes(
     return out;
 }
 
-void check_overflow_core(Exec exec, bool is_gpu) {
-    const Pairs pairs     = {{3, 1U << 20}, {3, 150}, {1, 40}, {50, 300}};
+void check_policy_core(Exec exec, bool is_gpu, OverflowPolicy policy) {
+    const bool by_width = policy == OverflowPolicy::kKeepBrightestByWidth;
+    const Pairs pairs =
+        by_width ? Pairs{{1, 40}, {3, 150}, {6, 1U << 20}, {16, 200}}
+                 : Pairs{{3, 1U << 20}, {3, 150}, {1, 40}, {50, 300}};
     const SizeType nsamps = is_gpu ? 2048 : 512;
+    const std::vector<SizeType> chunks =
+        is_gpu && !by_width ? std::vector<SizeType>{64, 512, nsamps}
+                            : std::vector<SizeType>{0};
     for (const SizeType depth : {SizeType{0}, SizeType{1}}) {
         const plans::FDMTPlan plan(700, 1200, 16, nsamps, 0.001F,
                                    std::vector<IndexType>{0, 3, 9, 20, 41},
                                    "valid", depth);
         const auto input = waterfalls(plan, 2, 3);
         const auto codes = to_codes(input, 16.0F, 64.0F);
-        const std::vector<SizeType> chunks =
-            is_gpu ? std::vector<SizeType>{64, 512, plan.get_nsamps()}
-                   : std::vector<SizeType>{0};
         for (const bool packed : {false, true}) {
             for (const auto mode :
                  {PeakFindingMode::kContiguousPeakPerWidth,
                   PeakFindingMode::kContiguousPeakAcrossWidths,
                   PeakFindingMode::kAllAboveThreshold}) {
                 for (const SizeType chunk : chunks) {
-                    DYNAMIC_SECTION("depth "
-                                    << depth << " packed " << packed << " mode "
-                                    << static_cast<int>(mode) << " chunk "
-                                    << chunk) {
+                    DYNAMIC_SECTION((by_width ? "by-width " : "")
+                                    << "depth " << depth << " packed " << packed
+                                    << " mode " << static_cast<int>(mode)
+                                    << " chunk " << chunk) {
                         BoxcarConfig cfg;
-                        cfg.max_boxcar    = 9;
-                        cfg.wtsp          = 1.5F;
+                        cfg.max_boxcar    = by_width ? 16 : 9;
+                        cfg.wtsp          = by_width ? 2.0F : 1.5F;
                         cfg.detect_thresh = 2.0F;
                         cfg.peak_mode     = mode;
                         if (packed) {
@@ -136,26 +114,31 @@ void check_overflow_core(Exec exec, bool is_gpu) {
                             cfg.input_mean  = 64.0F;
                             cfg.noise_sigma = 16.0F;
                         }
+                        const auto run_on =
+                            [&](Exec on, SizeType chunk_nsamps,
+                                const BoxcarConfig& c,
+                                std::vector<CandidateCounts>* n) {
+                                FDMTBoxcar s(plan, c, true, on, 2,
+                                             algorithms::kFDMTAutoFuse,
+                                             chunk_nsamps);
+                                return packed ? run_calls(s, codes, n)
+                                              : run_calls(s, input, n);
+                            };
                         const auto run = [&](const BoxcarConfig& c,
                                              std::vector<CandidateCounts>* n) {
-                            FDMTBoxcar s(plan, c, true, exec, 2,
-                                         algorithms::kFDMTAutoFuse, chunk);
-                            return packed ? run_calls(s, codes, n)
-                                          : run_calls(s, input, n);
+                            return run_on(exec, chunk, c, n);
                         };
-                        CHECK(check_keep(run, cfg, pairs) > 400);
-                        if (is_gpu && packed) {
-                            auto keep = cfg;
-                            keep.overflow_policy =
-                                OverflowPolicy::kKeepBrightest;
-                            keep.max_cands_per_dm = 3;
+                        CHECK(check_keep(run, cfg, pairs, policy) > 400);
+                        // The CPU must select the same candidates; the
+                        // by-width policy is compared for float input too.
+                        if (is_gpu && (packed || by_width)) {
+                            auto keep             = cfg;
+                            keep.overflow_policy  = policy;
+                            keep.max_cands_per_dm = by_width ? 6 : 3;
                             keep.max_candidates   = 150;
-                            FDMTBoxcar cpu(plan, keep, true, Exec::cpu(), 2);
-                            const auto expected = run_calls(cpu, codes);
-                            const auto actual   = run(keep, nullptr);
-                            for (SizeType i = 0; i < actual.size(); ++i) {
-                                require_same(actual[i], expected[i]);
-                            }
+                            compare_calls(
+                                run(keep, nullptr),
+                                run_on(Exec::cpu(), 0, keep, nullptr));
                         }
                     }
                 }
@@ -179,14 +162,15 @@ void check_fft_overflow(Exec exec) {
         return run_calls(s, input, n);
     };
     CHECK(check_keep(run, cfg, {{4, 60}, {2, 10}}) > 400);
-    CHECK(check_keep_by_width(run, cfg, {{4, 60}, {2, 10}}) > 400);
+    CHECK(check_keep(run, cfg, {{4, 60}, {2, 10}},
+                     OverflowPolicy::kKeepBrightestByWidth) > 400);
 }
 
 } // namespace
 
 TEST_CASE("FDMTBoxcar kKeepBrightest keeps the brightest of each call (CPU)",
           "[boxcar][overflow][cpu]") {
-    check_overflow_core(Exec::cpu(), false);
+    check_policy_core(Exec::cpu(), false, OverflowPolicy::kKeepBrightest);
 }
 
 TEST_CASE("FDMTBoxcar kKeepBrightest finds a late pulse after an early storm",
@@ -337,10 +321,8 @@ TEST_CASE("drain() keeps the call's quotas over its whole tail (CPU)",
         CandidateCounts counts;
         const auto got = drain(cfg, counts);
         CandidateCounts want;
-        require_same(got, keep_brightest(all, 1024, 20, want));
-        CHECK(counts.total_detected == want.total_detected);
-        CHECK(counts.emitted_count == want.emitted_count);
-        CHECK(counts.dropped_global == want.dropped_global);
+        compare_exact(got, keep_brightest(all, 1024, 20, want));
+        check_same_counts(counts, want);
     }
     SECTION("kKeepBrightest max_cands_per_dm") {
         auto cfg             = base;
@@ -364,9 +346,9 @@ TEST_CASE("drain() keeps the call's quotas over its whole tail (CPU)",
             CandidateCounts counts;
             const auto got = drain(cfg, counts);
             CandidateCounts want;
-            require_same(got, keep_brightest_by_width(
-                                  all, cfg.max_boxcar, cfg.max_cands_per_dm,
-                                  cfg.max_candidates, want, per_plane));
+            compare_exact(got, keep_brightest_by_width(
+                                   all, cfg.max_boxcar, cfg.max_cands_per_dm,
+                                   cfg.max_candidates, want, per_plane));
             CHECK(counts.total_detected == want.total_detected);
             CHECK(counts.emitted_count == want.emitted_count);
             CHECK(counts.dropped_per_dm + counts.dropped_global ==
@@ -381,61 +363,6 @@ TEST_CASE("FDMTFFTBoxcar kKeepBrightest keeps the brightest of each call (CPU)",
 }
 
 namespace {
-
-void check_by_width_core(Exec exec, bool is_gpu) {
-    const Pairs pairs     = {{1, 40}, {3, 150}, {6, 1U << 20}, {16, 200}};
-    const SizeType nsamps = is_gpu ? 2048 : 512;
-    for (const SizeType depth : {SizeType{0}, SizeType{1}}) {
-        const plans::FDMTPlan plan(700, 1200, 16, nsamps, 0.001F,
-                                   std::vector<IndexType>{0, 3, 9, 20, 41},
-                                   "valid", depth);
-        const auto input = waterfalls(plan, 2, 3);
-        const auto codes = to_codes(input, 16.0F, 64.0F);
-        for (const bool packed : {false, true}) {
-            for (const auto mode :
-                 {PeakFindingMode::kContiguousPeakPerWidth,
-                  PeakFindingMode::kContiguousPeakAcrossWidths,
-                  PeakFindingMode::kAllAboveThreshold}) {
-                DYNAMIC_SECTION("by-width depth " << depth << " packed "
-                                                  << packed << " mode "
-                                                  << static_cast<int>(mode)) {
-                    BoxcarConfig cfg;
-                    cfg.max_boxcar    = 16;
-                    cfg.wtsp          = 2.0F;
-                    cfg.detect_thresh = 2.0F;
-                    cfg.peak_mode     = mode;
-                    if (packed) {
-                        cfg.input_nbits = 8;
-                        cfg.input_mean  = 64.0F;
-                        cfg.noise_sigma = 16.0F;
-                    }
-                    const auto run = [&](const BoxcarConfig& c,
-                                         std::vector<CandidateCounts>* n) {
-                        FDMTBoxcar s(plan, c, true, exec, 2);
-                        return packed ? run_calls(s, codes, n)
-                                      : run_calls(s, input, n);
-                    };
-                    CHECK(check_keep_by_width(run, cfg, pairs) > 400);
-                    if (is_gpu) {
-                        auto keep = cfg;
-                        keep.overflow_policy =
-                            OverflowPolicy::kKeepBrightestByWidth;
-                        keep.max_cands_per_dm = 6;
-                        keep.max_candidates   = 150;
-                        FDMTBoxcar cpu(plan, keep, true, Exec::cpu(), 2);
-                        const auto expected = packed ? run_calls(cpu, codes)
-                                                     : run_calls(cpu, input);
-                        const auto actual   = run(keep, nullptr);
-                        REQUIRE(actual.size() == expected.size());
-                        for (SizeType i = 0; i < actual.size(); ++i) {
-                            require_same(actual[i], expected[i]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
 
 void check_by_width_red_noise_protection(Exec exec) {
     // One narrow pulse (w = 4, ~12 sigma) plus 24 wide red-noise bumps
@@ -612,11 +539,8 @@ void check_by_width_step2_global_and_plane(Exec exec, bool is_gpu) {
     const auto want =
         keep_brightest_by_width(all, split.max_boxcar, split.max_cands_per_dm,
                                 split.max_candidates, want_counts);
-    require_same({r_split.candidates.begin(), r_split.candidates.end()}, want);
-    CHECK(r_split.total_detected == want_counts.total_detected);
-    CHECK(r_split.emitted_count == want_counts.emitted_count);
-    CHECK(r_split.dropped_per_dm == want_counts.dropped_per_dm);
-    CHECK(r_split.dropped_global == want_counts.dropped_global);
+    compare_exact({r_split.candidates.begin(), r_split.candidates.end()}, want);
+    check_same_counts(r_split, want_counts);
 
     // Multi-plane Step-2 per-plane split (subband_depth = 2 -> 11 planes).
     const plans::FDMTPlan sub_plan(700, 1200, 16, 1024, 0.001F,
@@ -643,21 +567,15 @@ void check_by_width_step2_global_and_plane(Exec exec, bool is_gpu) {
     REQUIRE(got.size() == p_all.size());
     for (SizeType i = 0; i < p_all.size(); ++i) {
         CandidateCounts pwant;
-        require_same(got[i], keep_brightest_by_width(
-                                 p_all[i], pcfg.max_boxcar,
-                                 pcfg.max_cands_per_dm, pcfg.max_candidates,
-                                 pwant, pcfg.max_candidates_per_plane));
-        CHECK(p_counts[i].total_detected == pwant.total_detected);
-        CHECK(p_counts[i].emitted_count == pwant.emitted_count);
-        CHECK(p_counts[i].dropped_per_dm == pwant.dropped_per_dm);
-        CHECK(p_counts[i].dropped_global == pwant.dropped_global);
+        compare_exact(got[i], keep_brightest_by_width(
+                                  p_all[i], pcfg.max_boxcar,
+                                  pcfg.max_cands_per_dm, pcfg.max_candidates,
+                                  pwant, pcfg.max_candidates_per_plane));
+        check_same_counts(p_counts[i], pwant);
     }
     if (is_gpu) {
         FDMTBoxcar sp_cpu(sub_plan, pcfg, true, Exec::cpu(), 2);
-        const auto cpu_got = run_calls(sp_cpu, sub_in);
-        for (SizeType i = 0; i < got.size(); ++i) {
-            require_same(got[i], cpu_got[i]);
-        }
+        compare_calls(got, run_calls(sp_cpu, sub_in));
     }
 
     // Wide boxcar (max_boxcar = 6000 -> GPU kGlobalRing) with
@@ -674,7 +592,8 @@ void check_by_width_step2_global_and_plane(Exec exec, bool is_gpu) {
         FDMTBoxcar s(wide_plan, c, true, exec);
         return run_calls(s, wide_in, n);
     };
-    CHECK(check_keep_by_width(run_wide, wcfg, {{4, 24}}) > 100);
+    CHECK(check_keep(run_wide, wcfg, {{4, 24}},
+                     OverflowPolicy::kKeepBrightestByWidth) > 100);
 }
 
 void check_candidate_flags(Exec exec) {
@@ -802,9 +721,8 @@ void check_chan_dm_drain_and_flush_guard(Exec exec) {
     cfg.detect_thresh    = 8.0F;
     cfg.max_cands_per_dm = 0;
 
-    // 1. FDMTBoxcar
-    {
-        FDMTBoxcar search(plan, cfg, true, exec);
+    // Returns the drain's input_sample_begin.
+    const auto check_drain = [&](auto& search) {
         std::vector<RawCandidate> cands;
         for (const auto& blk : blocks) {
             const auto r = search.execute(std::span<const float>(blk));
@@ -814,8 +732,8 @@ void check_chan_dm_drain_and_flush_guard(Exec exec) {
         cands.insert(cands.end(), dr.candidates.begin(), dr.candidates.end());
         CHECK(search.get_searched_nsamps() == kTotal + lag);
         CHECK(search.get_candidate_frontier() == kTotal);
-        CHECK(dr.input_sample_begin == kTotal);
-        const auto best = std::ranges::max_element(
+        const uint64_t begin = dr.input_sample_begin;
+        const auto best      = std::ranges::max_element(
             cands, {}, [](const RawCandidate& c) { return c.snr; });
         REQUIRE(best != cands.end());
         CHECK(best->snr > 80.0F);
@@ -826,33 +744,15 @@ void check_chan_dm_drain_and_flush_guard(Exec exec) {
         if (exec.backend != Backend::kCPU) {
             CHECK_THROWS_AS(search.flush_device(), std::logic_error);
         }
-        search.reset_history();
-        CHECK(search.get_searched_nsamps() == 0);
-        CHECK(search.get_candidate_frontier() == 0);
-    }
-    // 2. FDMTFFTBoxcar
-    {
-        algorithms::FDMTFFTBoxcar search(plan, cfg, true, exec);
-        std::vector<RawCandidate> cands;
-        for (const auto& blk : blocks) {
-            const auto r = search.execute(std::span<const float>(blk));
-            cands.insert(cands.end(), r.candidates.begin(), r.candidates.end());
-        }
-        const auto dr = search.drain();
-        cands.insert(cands.end(), dr.candidates.begin(), dr.candidates.end());
-        CHECK(search.get_searched_nsamps() == kTotal + lag);
-        CHECK(search.get_candidate_frontier() == kTotal);
-        const auto best = std::ranges::max_element(
-            cands, {}, [](const RawCandidate& c) { return c.snr; });
-        REQUIRE(best != cands.end());
-        CHECK(best->snr > 80.0F);
-        CHECK(best->peak_sample >= t_pulse - 2);
-        CHECK(best->peak_sample <= t_pulse + 3);
-        CHECK_THROWS_AS(search.flush(), std::logic_error);
-        if (exec.backend != Backend::kCPU) {
-            CHECK_THROWS_AS(search.flush_device(), std::logic_error);
-        }
-    }
+        return begin;
+    };
+    FDMTBoxcar search(plan, cfg, true, exec);
+    CHECK(check_drain(search) == kTotal);
+    search.reset_history();
+    CHECK(search.get_searched_nsamps() == 0);
+    CHECK(search.get_candidate_frontier() == 0);
+    algorithms::FDMTFFTBoxcar fft_search(plan, cfg, true, exec);
+    static_cast<void>(check_drain(fft_search));
 }
 
 } // namespace
@@ -860,7 +760,8 @@ void check_chan_dm_drain_and_flush_guard(Exec exec) {
 TEST_CASE("FDMTBoxcar kKeepBrightestByWidth matches oracle and protects narrow "
           "pulses (CPU)",
           "[boxcar][overflow][cpu]") {
-    check_by_width_core(Exec::cpu(), false);
+    check_policy_core(Exec::cpu(), false,
+                      OverflowPolicy::kKeepBrightestByWidth);
     check_by_width_red_noise_protection(Exec::cpu());
     check_by_width_soft_floor_lends_unused_slots(Exec::cpu());
     check_by_width_step2_global_and_plane(Exec::cpu(), false);
@@ -955,7 +856,7 @@ TEST_CASE("Packed uint64 prefix overflow check scales with max_boxcar",
           "[boxcar][overflow][cpu]") {
     // 16-bit input, 4096 channels, steep low-frequency band (dt0_max > 8192,
     // leaf ~ 65536), max_boxcar = 2^20: worst-case prefix sum exceeds
-    // UINT64_MAX (missed by the old hardcoded / 8192 check).
+    // UINT64_MAX.
     const plans::FDMTPlan plan(100, 1000, 4096, 256, 0.001F,
                                std::vector<IndexType>{0, 3000000}, "valid", 0);
     BoxcarConfig cfg;
@@ -973,7 +874,7 @@ TEST_CASE("Packed uint64 prefix overflow check scales with max_boxcar",
 TEST_CASE("FDMTBoxcar kKeepBrightest keeps the brightest of each call (GPU)",
           "[gpu][boxcar][overflow]") {
     const Exec gpu = test::gpu_exec();
-    check_overflow_core(gpu, true);
+    check_policy_core(gpu, true, OverflowPolicy::kKeepBrightest);
 }
 
 TEST_CASE("GPU FDMTBoxcar kKeepBrightest: screen, masks, wide and 16-bit",
@@ -1019,10 +920,10 @@ TEST_CASE("GPU FDMTBoxcar kKeepBrightest: screen, masks, wide and 16-bit",
         };
         CHECK(check_keep(run, cfg, {{3, 100}, {1, 30}}) > 400);
     }
-    SECTION("16-bit packed input (uint64 carry)") {
-        const plans::FDMTPlan plan(700, 1200, 64, 2048, 0.001F,
-                                   std::vector<IndexType>{0, 5, 17});
-        std::mt19937 gen(4);
+    const auto check_16bit = [&](const plans::FDMTPlan& plan,
+                                 SizeType max_boxcar, SizeType chunk,
+                                 unsigned seed) {
+        std::mt19937 gen(seed);
         std::uniform_int_distribution<int> dist(0, 65535);
         std::vector<std::vector<uint8_t>> blocks;
         for (int k = 0; k < 3; ++k) {
@@ -1035,7 +936,7 @@ TEST_CASE("GPU FDMTBoxcar kKeepBrightest: screen, masks, wide and 16-bit",
             blocks.push_back(std::move(b));
         }
         BoxcarConfig cfg;
-        cfg.max_boxcar    = 1100;
+        cfg.max_boxcar    = max_boxcar;
         cfg.wtsp          = 2.0F;
         cfg.detect_thresh = 2.0F;
         cfg.input_nbits   = 16;
@@ -1043,43 +944,25 @@ TEST_CASE("GPU FDMTBoxcar kKeepBrightest: screen, masks, wide and 16-bit",
         cfg.noise_sigma   = 18918.0F;
         const auto run    = [&](const BoxcarConfig& c,
                                 std::vector<CandidateCounts>* n) {
-            FDMTBoxcar s(plan, c, true, gpu, 1, algorithms::kFDMTAutoFuse, 512);
+            FDMTBoxcar s(plan, c, true, gpu, 1, algorithms::kFDMTAutoFuse,
+                         chunk);
             return run_calls(s, blocks, n);
         };
         CHECK(check_keep(run, cfg, {{3, 60}, {1, 20}}) > 100);
+    };
+    SECTION("16-bit packed input (uint32 carry)") {
+        check_16bit(plans::FDMTPlan(700, 1200, 64, 2048, 0.001F,
+                                    std::vector<IndexType>{0, 5, 17}),
+                    1100, 512, 4);
     }
     SECTION("16-bit packed input beyond 2^32 (uint64 carry)") {
         // The plan above fits uint32_t (32-bit carry); this one's 16-bit
         // sums exceed 2^32 (smeared delays to 16384; dmt_internal_tests
         // checks int_search_fits_u32 is false for it), so the search runs
         // its uint64_t carry.
-        const plans::FDMTPlan plan(700, 1200, 8, 1024, 0.001F,
-                                   std::vector<IndexType>{0, 32, 16384});
-        std::mt19937 gen(5);
-        std::uniform_int_distribution<int> dist(0, 65535);
-        std::vector<std::vector<uint8_t>> blocks;
-        for (int k = 0; k < 3; ++k) {
-            std::vector<uint8_t> b(plan.get_nchans() * plan.get_nsamps() * 2);
-            for (SizeType i = 0; i < b.size(); i += 2) {
-                const auto v = static_cast<uint16_t>(dist(gen));
-                b[i]         = static_cast<uint8_t>(v & 0xFF);
-                b[i + 1]     = static_cast<uint8_t>(v >> 8);
-            }
-            blocks.push_back(std::move(b));
-        }
-        BoxcarConfig cfg;
-        cfg.max_boxcar    = 64;
-        cfg.wtsp          = 2.0F;
-        cfg.detect_thresh = 2.0F;
-        cfg.input_nbits   = 16;
-        cfg.input_mean    = 32767.5F;
-        cfg.noise_sigma   = 18918.0F;
-        const auto run    = [&](const BoxcarConfig& c,
-                                std::vector<CandidateCounts>* n) {
-            FDMTBoxcar s(plan, c, true, gpu);
-            return run_calls(s, blocks, n);
-        };
-        CHECK(check_keep(run, cfg, {{3, 60}, {1, 20}}) > 100);
+        check_16bit(plans::FDMTPlan(700, 1200, 8, 1024, 0.001F,
+                                    std::vector<IndexType>{0, 32, 16384}),
+                    64, 0, 5);
     }
 }
 
@@ -1119,11 +1002,7 @@ TEST_CASE("GPU FDMTBoxcar kKeepBrightest cuts ties across beams and rows",
         keep.max_cands_per_dm = q;
         keep.max_candidates   = k;
         FDMTBoxcar cpu(plan, keep, true, Exec::cpu(), 2);
-        const auto expected = run_calls(cpu, blocks);
-        const auto actual   = run(keep, nullptr);
-        for (SizeType i = 0; i < actual.size(); ++i) {
-            require_same(actual[i], expected[i]);
-        }
+        compare_calls(run(keep, nullptr), run_calls(cpu, blocks));
     }
 }
 
@@ -1136,7 +1015,7 @@ TEST_CASE("FDMTBoxcar kKeepBrightestByWidth matches oracle and protects narrow "
           "pulses (GPU)",
           "[gpu][boxcar][overflow]") {
     const Exec gpu = test::gpu_exec();
-    check_by_width_core(gpu, true);
+    check_policy_core(gpu, true, OverflowPolicy::kKeepBrightestByWidth);
     check_by_width_red_noise_protection(gpu);
     check_by_width_soft_floor_lends_unused_slots(gpu);
     check_by_width_step2_global_and_plane(gpu, true);
@@ -1159,12 +1038,7 @@ TEST_CASE("FDMTBoxcar kKeepBrightestByWidth matches oracle and protects narrow "
 
     const auto input = waterfalls(plan, 1, 2);
     FDMTBoxcar cpu_s(plan, cfg, true, Exec::cpu());
-    const auto expected = run_calls(cpu_s, input);
-    const auto actual   = run_calls(gpu_s, input);
-    REQUIRE(actual.size() == expected.size());
-    for (SizeType i = 0; i < actual.size(); ++i) {
-        require_same(actual[i], expected[i]);
-    }
+    compare_calls(run_calls(gpu_s, input), run_calls(cpu_s, input));
 }
 
 TEST_CASE("RawCandidate::flags tracks staggered, trapezoid and mask-transition "

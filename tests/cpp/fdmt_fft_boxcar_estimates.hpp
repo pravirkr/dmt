@@ -8,6 +8,8 @@
 
 #include "dmt/algorithms/fdmt_fft_boxcar.hpp"
 
+#include "fdmt_boxcar_reference.hpp"
+
 namespace boxcar_test {
 
 /// FDMTFFTBoxcar::estimate_memory() equals the built instance on `exec`.
@@ -36,19 +38,6 @@ inline void check_fft_boxcar_estimates(const dmt::Exec& exec) {
                                   {"keep brightest", keep, 2, {}},
                                   {"kill mask", cfg, 2, kill},
                                   {"packed", packed, 2, kill}};
-    const auto check = [](const algorithms::FDMTBoxcarMemoryEstimate& e,
-                          const FDMTFFTBoxcar& f) {
-        const auto got = f.get_memory_usage();
-        CHECK(e.usage.plan == got.plan);
-        CHECK(e.usage.state == got.state);
-        CHECK(e.usage.history == got.history);
-        CHECK(e.usage.peaks == got.peaks);
-        CHECK(e.usage.workspace == got.workspace);
-        CHECK(e.usage.candidates == got.candidates);
-        CHECK(e.usage.staging == got.staging);
-        CHECK(e.usage.host == got.host);
-        CHECK(e.chunk_nsamps == f.get_chunk_nsamps());
-    };
     for (const auto& c : cases) {
         INFO(c.name);
         const auto e = FDMTFFTBoxcar::estimate_memory(
@@ -56,7 +45,7 @@ inline void check_fft_boxcar_estimates(const dmt::Exec& exec) {
             algorithms::kFDMTDefaultMaxMemory, c.kill);
         const FDMTFFTBoxcar f(plan, c.config, true, exec, c.beams, true,
                               algorithms::kFDMTDefaultMaxMemory, c.kill);
-        check(e, f);
+        check_estimate(e, f);
     }
     const plans::FDMTPlan long_plan(1000.0F, 1500.0F, 256, 32768, 0.001F, 80);
     BoxcarConfig small   = cfg;
@@ -66,13 +55,15 @@ inline void check_fft_boxcar_estimates(const dmt::Exec& exec) {
     const SizeType budget = full.usage.budgeted() - 1;
     const auto e = FDMTFFTBoxcar::estimate_memory(long_plan, small, true, exec,
                                                   4, true, budget);
-    check(e, FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, budget));
+    check_estimate(
+        e, FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, budget));
     CHECK(e.usage.budgeted() <= budget);
     const SizeType tight =
         full.usage.staging + ((full.usage.budgeted() - full.usage.staging) / 2);
     const auto e_tight = FDMTFFTBoxcar::estimate_memory(long_plan, small, true,
                                                         exec, 4, true, tight);
-    check(e_tight, FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, tight));
+    check_estimate(e_tight,
+                   FDMTFFTBoxcar(long_plan, small, true, exec, 4, true, tight));
     CHECK(e_tight.chunk_nsamps < full.chunk_nsamps);
     CHECK(e_tight.usage.budgeted() <= tight);
     CHECK_THROWS_AS(

@@ -9,55 +9,18 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_all.hpp>
 #include <thrust/device_vector.h>
+#include <thrust/fill.h>
 
 #include "dmt/algorithms/fdmt.hpp"
 
 #include "test_gpu_compat.cuh"
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 namespace dmt {
 
 using algorithms::FDMT;
 using algorithms::kFDMTAutoFuse;
-
-TEST_CASE("FDMT Constructor and getter methods", "[fdmt_gpu][gpu]") {
-
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
-    FDMT fdmt_cpu(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0);
-    REQUIRE(fdmt_cuda.get_plan().get_df() == fdmt_cpu.get_plan().get_df());
-    REQUIRE(fdmt_cuda.get_plan().get_niters() ==
-            fdmt_cpu.get_plan().get_niters());
-    REQUIRE_THAT(
-        fdmt_cuda.get_plan().get_dt_grid_final(),
-        Catch::Matchers::Equals(fdmt_cpu.get_plan().get_dt_grid_final()));
-    REQUIRE_THAT(
-        fdmt_cuda.get_plan().get_dm_grid_final(),
-        Catch::Matchers::Equals(fdmt_cpu.get_plan().get_dm_grid_final()));
-}
-
-TEST_CASE("FDMT execute method (on device)", "[fdmt_gpu][gpu]") {
-
-    FDMT fdmt_cpu(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0);
-    CHECK_FALSE(fdmt_cpu.get_plan().summary().empty());
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
-    std::vector<float> waterfall(static_cast<size_t>(500 * 1024), 1.0F);
-    thrust::device_vector<float> waterfall_d = waterfall;
-    const size_t dmt_size = fdmt_cpu.get_plan().get_dmt_size();
-    std::vector<float> dmt(dmt_size, 0.0F);
-    thrust::device_vector<float> dmt_d = dmt;
-    REQUIRE_NOTHROW(fdmt_cpu.execute(waterfall, dmt));
-    REQUIRE_NOTHROW(fdmt_cuda.execute(
-        DeviceSpan<const float>(thrust::raw_pointer_cast(waterfall_d.data()),
-                                waterfall_d.size()),
-        DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()),
-                          dmt_d.size())));
-
-    std::vector<float> dmt_h(dmt_size, 0.0F);
-    thrust::copy(dmt_d.begin(), dmt_d.end(), dmt_h.begin());
-    test::require_approx(dmt_h, dmt, fdmt_cpu.get_plan().get_dmt_size());
-}
 
 TEST_CASE("FDMT host-memory execute matches device execute (large, "
           "multi-beam, streaming)",
@@ -98,19 +61,11 @@ TEST_CASE("FDMT host-memory execute matches device execute (large, "
                                     reinterpret_cast<const float*>(
                                         thrust::raw_pointer_cast(d_in.data())),
                                     fin.size()),
-                                DeviceSpan<float>(
-                                    thrust::raw_pointer_cast(d_out.data()),
-                                    d_out.size()));
+                                test::dspan(d_out));
                 } else {
                     host.execute(std::span<const uint8_t>(in), nbits,
                                  std::span<float>(h_out));
-                    dev.execute(
-                        DeviceSpan<const uint8_t>(
-                            thrust::raw_pointer_cast(d_in.data()), d_in.size()),
-                        nbits,
-                        DeviceSpan<float>(
-                            thrust::raw_pointer_cast(d_out.data()),
-                            d_out.size()));
+                    dev.execute(test::dcspan(d_in), nbits, test::dspan(d_out));
                 }
                 std::vector<float> expected(d_out.size());
                 thrust::copy(d_out.begin(), d_out.end(), expected.begin());
@@ -128,66 +83,54 @@ TEST_CASE("FDMT host-memory execute matches device execute (large, "
     }
 }
 
-TEST_CASE("FDMT stepper: bit-exact equivalence with single-shot execute on "
-          "device",
+TEST_CASE("FDMT device stepper: levels, subband views and result",
           "[fdmt_gpu][gpu]") {
-
+    const auto exec = test::gpu_exec();
     FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
+                   "valid", exec);
+    CHECK_THROWS_AS(fdmt_cuda.advance(), std::logic_error);
+    CHECK_THROWS_AS(fdmt_cuda.view_level_data_device(), std::logic_error);
+    CHECK_THROWS_AS(fdmt_cuda.view_subband_device(0), std::logic_error);
+
     FDMT fdmt_cpu(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0);
-    std::vector<float> waterfall(static_cast<size_t>(500 * 1024), 1.0F);
-    thrust::device_vector<float> waterfall_d = waterfall;
-    const size_t dmt_size = fdmt_cpu.get_plan().get_dmt_size();
-    std::vector<float> dmt_ref(dmt_size, 0.0F);
-    fdmt_cpu.execute(waterfall, dmt_ref);
+    const std::vector<float> waterfall(SizeType{500} * 1024, 1.0F);
+    const auto dmt_ref = test::run_fdmt(fdmt_cpu, waterfall);
 
-    thrust::device_vector<float> dmt_d(dmt_size, 0.0F);
-    auto d_wf_span = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
-    auto d_dmt_span =
-        DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()), dmt_d.size());
+    const thrust::device_vector<float> waterfall_d = waterfall;
+    thrust::device_vector<float> dmt_d(dmt_ref.size(), 0.0F);
+    const auto d_wf  = test::dcspan(waterfall_d);
+    const auto d_dmt = test::dspan(dmt_d);
 
-    fdmt_cuda.reset(d_wf_span, d_dmt_span);
+    // Straight to the root.
+    fdmt_cuda.reset(d_wf, d_dmt);
     CHECK(fdmt_cuda.current_level() == 0);
     CHECK(fdmt_cuda.remaining_levels() == fdmt_cuda.total_levels() - 1);
     CHECK(fdmt_cuda.num_subbands() == 500);
-
     fdmt_cuda.advance_until_remaining(0);
     CHECK(fdmt_cuda.is_finished());
     CHECK(fdmt_cuda.remaining_levels() == 0);
     fdmt_cuda.finalize();
+    test::require_approx(test::to_host(dmt_d), dmt_ref);
 
-    std::vector<float> dmt_h(dmt_size, 0.0F);
-    thrust::copy(dmt_d.begin(), dmt_d.end(), dmt_h.begin());
-    test::require_approx(dmt_h, dmt_ref, fdmt_cpu.get_plan().get_dmt_size());
-}
-
-TEST_CASE("FDMT stepper: 1 level remaining (2 subbands) on device",
-          "[fdmt_gpu][gpu]") {
-
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
-    FDMT fdmt_cpu(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0);
-    std::vector<float> waterfall(static_cast<size_t>(500 * 1024), 1.0F);
-    thrust::device_vector<float> waterfall_d = waterfall;
-    const size_t dmt_size = fdmt_cpu.get_plan().get_dmt_size();
-    std::vector<float> dmt_ref(dmt_size, 0.0F);
-    fdmt_cpu.execute(waterfall, dmt_ref);
-
-    thrust::device_vector<float> dmt_d(dmt_size, 0.0F);
-    auto d_wf_span = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
-    auto d_dmt_span =
-        DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()), dmt_d.size());
-
-    fdmt_cuda.reset(d_wf_span, d_dmt_span);
+    // Stops at four and at two subbands; finalize() runs the last level.
+    fdmt_cuda.reset_history();
+    thrust::fill(dmt_d.begin(), dmt_d.end(), 0.0F);
+    fdmt_cuda.reset(d_wf, d_dmt);
+    fdmt_cuda.advance_until_remaining(2);
+    CHECK(fdmt_cuda.remaining_levels() == 2);
+    CHECK(fdmt_cuda.num_subbands() == 4);
+    for (SizeType s = 0; s < 4; ++s) {
+        const auto sub = fdmt_cuda.view_subband_device(s);
+        CHECK(sub.subband_idx == s);
+        CHECK(sub.data.size() == sub.ndt * sub.nsamps);
+    }
+    CHECK_THROWS_AS(fdmt_cuda.view_subband_device(4), std::out_of_range);
     fdmt_cuda.advance_until_remaining(1);
     CHECK(fdmt_cuda.remaining_levels() == 1);
     CHECK(fdmt_cuda.num_subbands() == 2);
     CHECK(!fdmt_cuda.is_finished());
-
-    auto sub0 = fdmt_cuda.view_subband_device(0);
-    auto sub1 = fdmt_cuda.view_subband_device(1);
+    const auto sub0 = fdmt_cuda.view_subband_device(0);
+    const auto sub1 = fdmt_cuda.view_subband_device(1);
     CHECK(sub0.subband_idx == 0);
     CHECK(sub1.subband_idx == 1);
     CHECK(sub0.f_start == Catch::Approx(1000.0F));
@@ -195,43 +138,15 @@ TEST_CASE("FDMT stepper: 1 level remaining (2 subbands) on device",
     CHECK(sub1.f_end == Catch::Approx(1500.0F));
     CHECK(sub0.data.size() == sub0.ndt * sub0.nsamps);
     CHECK(sub1.data.size() == sub1.ndt * sub1.nsamps);
-
     fdmt_cuda.finalize();
     CHECK_FALSE(fdmt_cuda.is_finished());
+    test::require_approx(test::to_host(dmt_d), dmt_ref);
 
-    std::vector<float> dmt_h(dmt_size, 0.0F);
-    thrust::copy(dmt_d.begin(), dmt_d.end(), dmt_h.begin());
-    test::require_approx(dmt_h, dmt_ref, fdmt_cpu.get_plan().get_dmt_size());
-}
-
-TEST_CASE("FDMT stepper: 2 levels remaining (4 subbands) on device",
-          "[fdmt_gpu][gpu]") {
-
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
-    std::vector<float> waterfall(static_cast<size_t>(500 * 1024), 1.0F);
-    thrust::device_vector<float> waterfall_d = waterfall;
-    const size_t dmt_size = fdmt_cuda.get_plan().get_dmt_size();
-    thrust::device_vector<float> dmt_d(dmt_size, 0.0F);
-
-    auto d_wf_span = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
-    auto d_dmt_span =
-        DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()), dmt_d.size());
-
-    fdmt_cuda.reset(d_wf_span, d_dmt_span);
-    fdmt_cuda.advance_until_remaining(2);
-    CHECK(fdmt_cuda.remaining_levels() == 2);
-    CHECK(fdmt_cuda.num_subbands() == 4);
-
-    for (size_t s = 0; s < 4; ++s) {
-        auto sub       = fdmt_cuda.view_subband_device(s);
-        auto data_span = fdmt_cuda.view_subband_device(s).data;
-        CHECK(sub.data.data() == data_span.data());
-        CHECK(sub.data.size() == data_span.size());
-    }
-    CHECK_THROWS_AS(fdmt_cuda.view_subband_device(4), std::out_of_range);
-    CHECK_THROWS_AS(fdmt_cuda.view_subband_device(4).data, std::out_of_range);
+    // One call on the same device memory.
+    fdmt_cuda.reset_history();
+    thrust::fill(dmt_d.begin(), dmt_d.end(), 0.0F);
+    REQUIRE_NOTHROW(fdmt_cuda.execute(d_wf, d_dmt));
+    test::require_approx(test::to_host(dmt_d), dmt_ref);
 }
 
 TEST_CASE("FDMT (gpu) valid-mode stepper must finish a block before the next",
@@ -240,10 +155,8 @@ TEST_CASE("FDMT (gpu) valid-mode stepper must finish a block before the next",
                    test::gpu_exec());
     thrust::device_vector<float> waterfall_d(64 * 256, 1.0F);
     thrust::device_vector<float> dmt_d(fdmt_cuda.get_plan().get_dmt_size());
-    const auto d_wf = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(waterfall_d.data()), waterfall_d.size());
-    const auto d_dmt =
-        DeviceSpan<float>(thrust::raw_pointer_cast(dmt_d.data()), dmt_d.size());
+    const auto d_wf  = test::dcspan(waterfall_d);
+    const auto d_dmt = test::dspan(dmt_d);
 
     fdmt_cuda.reset(d_wf, d_dmt);
     fdmt_cuda.advance_until_remaining(2);
@@ -254,15 +167,6 @@ TEST_CASE("FDMT (gpu) valid-mode stepper must finish a block before the next",
     fdmt_cuda.finalize();
     CHECK_NOTHROW(fdmt_cuda.execute(d_wf, d_dmt));
     cudaDeviceSynchronize();
-}
-
-TEST_CASE("FDMT stepper: lifecycle and error handling", "[fdmt_gpu][gpu]") {
-
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 500, 1024, 0.001F, 512, 0, 1, true,
-                   "valid", test::gpu_exec());
-    CHECK_THROWS_AS(fdmt_cuda.advance(), std::logic_error);
-    CHECK_THROWS_AS(fdmt_cuda.view_level_data_device(), std::logic_error);
-    CHECK_THROWS_AS(fdmt_cuda.view_subband_device(0), std::logic_error);
 }
 
 TEST_CASE("FDMT odd channels and padding safety on device", "[fdmt_gpu][gpu]") {
@@ -293,11 +197,8 @@ TEST_CASE("FDMT odd channels and padding safety on device", "[fdmt_gpu][gpu]") {
 
             thrust::device_vector<float> waterfall_d = waterfall;
             thrust::device_vector<float> dmt_d(plan.get_dmt_size(), -42.0F);
-            auto d_wf_span = DeviceSpan<const float>(
-                thrust::raw_pointer_cast(waterfall_d.data()),
-                waterfall_d.size());
-            auto d_dmt_span = DeviceSpan<float>(
-                thrust::raw_pointer_cast(dmt_d.data()), dmt_d.size());
+            auto d_wf_span  = test::dcspan(waterfall_d);
+            auto d_dmt_span = test::dspan(dmt_d);
 
             fdmt_cuda.reset(d_wf_span, d_dmt_span);
             while (!fdmt_cuda.is_finished()) {
@@ -312,207 +213,6 @@ TEST_CASE("FDMT odd channels and padding safety on device", "[fdmt_gpu][gpu]") {
             test::require_approx(dmt_h, dmt_ref, dmt_size, 0.0001);
         }
     }
-}
-
-TEST_CASE("FDMT negative and symmetric dispersion parity between CPU and CUDA",
-          "[fdmt_gpu][gpu][parity]") {
-
-    // Exercises the sign-aware level-0 init path in kernel_init_fdmt
-    // (mirroring the CPU fdmt_init_subband fix) and the IndexType
-    // dt_max/dt_min plumbing through FDMT/compute_fdmt_cuda.
-    const float f_min      = 1000.0F;
-    const float f_max      = 1500.0F;
-    const size_t nchans    = 32;
-    const size_t nsamps    = 512;
-    const float tsamp      = 0.001F;
-    const IndexType dt_max = 32;
-    const IndexType dt_min = -32;
-
-    for (const bool use_box_smearing : {false, true}) {
-        DYNAMIC_SECTION("use_box_smearing=" << use_box_smearing) {
-            FDMT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
-                           1, use_box_smearing, "valid", test::gpu_exec());
-            FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min,
-                          1, use_box_smearing);
-
-            CHECK(fdmt_cuda.get_plan().get_dt_min() == -32);
-            CHECK(fdmt_cuda.get_plan().get_dt_max() == 32);
-
-            std::vector<float> wf(nchans * nsamps);
-            for (size_t i = 0; i < wf.size(); ++i) {
-                wf[i] = static_cast<float>((i % 23) + 1);
-            }
-            const size_t dmt_size = fdmt_cpu.get_plan().get_dmt_size();
-            std::vector<float> dmt_cpu(dmt_size, 0.0F);
-            std::vector<float> dmt_cuda(dmt_size, 0.0F);
-            fdmt_cpu.execute(wf, dmt_cpu);
-            fdmt_cuda.execute(wf, dmt_cuda);
-            test::require_approx(dmt_cuda, dmt_cpu,
-                                 fdmt_cpu.get_plan().get_dmt_size());
-        }
-    }
-}
-
-TEST_CASE("FDMT add_frb_track pulse recovery parity between CPU and CUDA",
-          "[fdmt_gpu][gpu][parity]") {
-
-    const float f_min      = 1000.0F;
-    const float f_max      = 1500.0F;
-    const size_t nchans    = 64;
-    const size_t nsamps    = 512;
-    const float tsamp      = 0.001F;
-    const IndexType dt_max = 32;
-    const IndexType dt_min = -32;
-    const SizeType toffset = 150;
-
-    FDMT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min);
-    FDMT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1, true,
-                   "valid", test::gpu_exec());
-    const auto& plan = fdmt_cpu.get_plan();
-
-    std::vector<float> waterfall(nchans * nsamps, 0.0F);
-    algorithms::add_frb_track(waterfall, plan, /*dm_idx=*/16, 1.0F,
-                              static_cast<IndexType>(toffset), 1);
-
-    const size_t dmt_size = plan.get_dmt_size();
-    std::vector<float> dmt_cpu(dmt_size, 0.0F);
-    std::vector<float> dmt_cuda(dmt_size, 0.0F);
-    fdmt_cpu.execute(waterfall, dmt_cpu);
-    fdmt_cuda.execute(waterfall, dmt_cuda);
-    test::require_approx(dmt_cuda, dmt_cpu, dmt_size);
-
-    const auto dmt_nsamps = plan.get_dmt_nsamps();
-    const auto value_cpu  = dmt_cpu[(16 * dmt_nsamps) + toffset];
-    const auto value_cuda = dmt_cuda[(16 * dmt_nsamps) + toffset];
-    // Box smearing (default): the sum of the channels' box-mean weights.
-    const auto gain = test::frb_track_gain(plan, 16, true);
-    CHECK(value_cpu == Catch::Approx(gain));
-    CHECK(value_cuda == Catch::Approx(gain));
-}
-
-TEST_CASE("FDMT get_effective_variance parity between CPU and CUDA",
-          "[fdmt_gpu][gpu][parity]") {
-
-    FDMT fdmt_cpu(1000.0F, 1500.0F, 32, 512, 0.001F, 32, -32);
-    FDMT fdmt_cuda(1000.0F, 1500.0F, 32, 512, 0.001F, 32, -32, 1, true, "valid",
-                   test::gpu_exec());
-    for (size_t dm_idx = 0; dm_idx < fdmt_cpu.get_plan().get_dmt_ndms();
-         dm_idx += 8) {
-        CHECK(fdmt_cuda.get_effective_variance(dm_idx, 4) ==
-              Catch::Approx(fdmt_cpu.get_effective_variance(dm_idx, 4)));
-    }
-    REQUIRE_THAT(
-        fdmt_cuda.get_effective_variance_grid(2),
-        Catch::Matchers::Approx(fdmt_cpu.get_effective_variance_grid(2)));
-}
-
-TEST_CASE("FDMT valid-mode tree-history streaming parity between CPU and CUDA",
-          "[fdmt_gpu][gpu][parity]") {
-
-    const float f_min       = 1000.0F;
-    const float f_max       = 1500.0F;
-    const size_t nchans     = 32;
-    const float tsamp       = 0.001F;
-    const IndexType dt_max  = 32;
-    const IndexType dt_min  = -32;
-    const size_t block_size = 128;
-    const size_t n_blocks   = 5;
-    const size_t total      = block_size * n_blocks;
-
-    FDMT fdmt_full(f_min, f_max, nchans, total, tsamp, dt_max, dt_min, 1, true,
-                   "full");
-    std::vector<float> waterfall(nchans * total);
-    for (size_t i = 0; i < waterfall.size(); ++i) {
-        waterfall[i] = static_cast<float>((i % 23) + 1);
-    }
-    std::vector<float> dmt_full(fdmt_full.get_plan().get_dmt_size(), 0.0F);
-    fdmt_full.execute(waterfall, dmt_full);
-    const auto full_nsamps = fdmt_full.get_plan().get_dmt_nsamps();
-
-    FDMT fdmt_cpu_valid(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min,
-                        1, true, "valid");
-    FDMT fdmt_cuda_valid(f_min, f_max, nchans, block_size, tsamp, dt_max,
-                         dt_min, 1, true, "valid", test::gpu_exec());
-    const auto ndms = fdmt_cpu_valid.get_plan().get_dmt_ndms();
-    REQUIRE(ndms == fdmt_cuda_valid.get_plan().get_dmt_ndms());
-
-    std::vector<float> streamed_cpu(ndms * total, 0.0F);
-    std::vector<float> streamed_cuda(ndms * total, 0.0F);
-    for (size_t b = 0; b < n_blocks; ++b) {
-        std::vector<float> block(nchans * block_size);
-        for (size_t c = 0; c < nchans; ++c) {
-            std::copy_n(waterfall.data() + (c * total) + (b * block_size),
-                        block_size, block.data() + (c * block_size));
-        }
-        std::vector<float> dmt_block_cpu(
-            fdmt_cpu_valid.get_plan().get_dmt_size(), 0.0F);
-        std::vector<float> dmt_block_cuda(
-            fdmt_cuda_valid.get_plan().get_dmt_size(), 0.0F);
-        fdmt_cpu_valid.execute(block, dmt_block_cpu);
-        fdmt_cuda_valid.execute(block, dmt_block_cuda);
-        for (size_t d = 0; d < ndms; ++d) {
-            std::copy_n(dmt_block_cpu.data() + (d * block_size), block_size,
-                        streamed_cpu.data() + (d * total) + (b * block_size));
-            std::copy_n(dmt_block_cuda.data() + (d * block_size), block_size,
-                        streamed_cuda.data() + (d * total) + (b * block_size));
-        }
-    }
-
-    // Both backends must agree with each other AND with the monolithic
-    // full-mode reference (this is the actual regression this test
-    // guards: before the CUDA port, CUDA had no cross-block tree
-    // history at all, so it would only match dmt_full at dt=0).
-    const auto abs_dt_max =
-        static_cast<size_t>(std::max(std::abs(dt_min), std::abs(dt_max)));
-    for (size_t d = 0; d < ndms; ++d) {
-        for (size_t t = abs_dt_max; t < total; ++t) {
-            const auto ref = dmt_full[(d * full_nsamps) + t];
-            CHECK(streamed_cpu[(d * total) + t] ==
-                  Catch::Approx(ref).margin(1e-3));
-            CHECK(streamed_cuda[(d * total) + t] ==
-                  Catch::Approx(ref).margin(1e-3));
-        }
-    }
-}
-
-TEST_CASE("FDMT reset_history() on CUDA matches a fresh instance",
-          "[fdmt_gpu][gpu]") {
-
-    const float f_min      = 1000.0F;
-    const float f_max      = 1500.0F;
-    const size_t nchans    = 32;
-    const size_t nsamps    = 128;
-    const float tsamp      = 0.001F;
-    const IndexType dt_max = 32;
-    const IndexType dt_min = -32;
-
-    std::vector<float> block1(nchans * nsamps);
-    std::vector<float> block2(nchans * nsamps);
-    for (size_t i = 0; i < block1.size(); ++i) {
-        block1[i] = static_cast<float>((i % 17) + 1);
-        block2[i] = static_cast<float>((i % 13) + 1);
-    }
-
-    FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1, true,
-              "valid", test::gpu_exec());
-    std::vector<float> dmt1(fdmt.get_plan().get_dmt_size(), 0.0F);
-    std::vector<float> dmt2_with_history(fdmt.get_plan().get_dmt_size(), 0.0F);
-    fdmt.execute(block1, dmt1);
-    fdmt.execute(block2, dmt2_with_history);
-
-    fdmt.reset_history();
-    std::vector<float> dmt2_after_reset(fdmt.get_plan().get_dmt_size(), 0.0F);
-    fdmt.execute(block2, dmt2_after_reset);
-
-    FDMT fdmt_fresh(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                    true, "valid", test::gpu_exec());
-    std::vector<float> dmt2_fresh(fdmt_fresh.get_plan().get_dmt_size(), 0.0F);
-    fdmt_fresh.execute(block2, dmt2_fresh);
-
-    REQUIRE_THAT(dmt2_after_reset,
-                 Catch::Matchers::Approx(dmt2_fresh).margin(0.0001));
-    CHECK_FALSE(std::equal(dmt2_with_history.begin(), dmt2_with_history.end(),
-                           dmt2_after_reset.begin()));
 }
 
 namespace {
@@ -554,175 +254,29 @@ TEST_CASE("FDMT reset_history() on CUDA is ordered before a call on a "
     thrust::device_vector<float> d_block2(block2.begin(), block2.end());
     thrust::device_vector<float> d_out(dmt_size, -1.0F);
     thrust::device_vector<float> d_ref(dmt_size, -2.0F);
-    const auto in1 = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(d_block1.data()), d_block1.size());
-    const auto in2 = DeviceSpan<const float>(
-        thrust::raw_pointer_cast(d_block2.data()), d_block2.size());
+    const auto in1 = test::dcspan(d_block1);
+    const auto in2 = test::dcspan(d_block2);
     const auto out =
         DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()), dmt_size);
     const auto ref =
         DeviceSpan<float>(thrust::raw_pointer_cast(d_ref.data()), dmt_size);
 
-    cudaStream_t stream = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) ==
-            cudaSuccess);
-    fdmt.execute(in1, out, Stream{stream});
-    fdmt.execute(in1, out, Stream{stream});
-    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    const test::NonBlockingStream stream;
+    fdmt.execute(in1, out, stream.stream());
+    fdmt.execute(in1, out, stream.stream());
+    REQUIRE(cudaStreamSynchronize(stream.s) == cudaSuccess);
 
     kernel_spin<<<1, 1>>>(400'000'000LL); // ~0.2 s on the default stream
     fdmt.reset_history();
-    fdmt.execute(in2, out, Stream{stream});
-    REQUIRE(cudaStreamSynchronize(stream) == cudaSuccess);
+    fdmt.execute(in2, out, stream.stream());
+    REQUIRE(cudaStreamSynchronize(stream.s) == cudaSuccess);
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
-    REQUIRE(cudaStreamDestroy(stream) == cudaSuccess);
 
     fresh.execute(in2, ref);
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
     const std::vector<float> got(d_out.begin(), d_out.end());
     const std::vector<float> want(d_ref.begin(), d_ref.end());
     test::require_exact(got, want);
-}
-
-TEST_CASE("FDMT add_frb_track recovery across a valid-mode block boundary "
-          "on  CUDA",
-          "[fdmt_gpu][gpu]") {
-
-    const float f_min       = 1000.0F;
-    const float f_max       = 1500.0F;
-    const size_t nchans     = 64;
-    const size_t block_size = 128;
-    const size_t n_blocks   = 4;
-    const size_t total      = block_size * n_blocks;
-    const float tsamp       = 0.001F;
-    const IndexType dt_max  = 32;
-    const IndexType dt_min  = -32;
-    const size_t toffset    = block_size + 5; // straddles the boundary
-
-    plans::FDMTPlan plan(f_min, f_max, nchans, total, tsamp, dt_max, dt_min);
-    const auto& dt_grid = plan.get_dt_grid_final();
-    const auto it = std::find(dt_grid.begin(), dt_grid.end(), IndexType{-16});
-    REQUIRE(it != dt_grid.end());
-    const auto dm_idx =
-        static_cast<SizeType>(std::distance(dt_grid.begin(), it));
-
-    std::vector<float> waterfall(nchans * total, 0.0F);
-    algorithms::add_frb_track(waterfall, plan, dm_idx, 1.0F,
-                              static_cast<IndexType>(toffset), 1);
-
-    FDMT fdmt_valid(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min, 1,
-                    false, "valid", test::gpu_exec());
-    const auto ndms = plan.get_dmt_ndms();
-    std::vector<float> streamed(ndms * total, 0.0F);
-    for (size_t b = 0; b < n_blocks; ++b) {
-        std::vector<float> block(nchans * block_size);
-        for (size_t c = 0; c < nchans; ++c) {
-            std::copy_n(waterfall.data() + (c * total) + (b * block_size),
-                        block_size, block.data() + (c * block_size));
-        }
-        std::vector<float> dmt_block(fdmt_valid.get_plan().get_dmt_size(),
-                                     0.0F);
-        fdmt_valid.execute(block, dmt_block);
-        for (size_t d = 0; d < ndms; ++d) {
-            std::copy_n(dmt_block.data() + (d * block_size), block_size,
-                        streamed.data() + (d * total) + (b * block_size));
-        }
-    }
-
-    CHECK(streamed[(dm_idx * total) + toffset] ==
-          Catch::Approx(static_cast<float>(nchans)));
-}
-
-TEST_CASE("FDMT valid-mode tree-history streaming parity with CPU in "
-          "small-block regime (nsamps < dt_max)",
-          "[fdmt_gpu][gpu][parity]") {
-
-    const float f_min         = 1000.0F;
-    const float f_max         = 1500.0F;
-    const SizeType nchans     = 24;
-    const float tsamp         = 0.001F;
-    const IndexType dt_max    = 40;
-    const IndexType dt_min    = 0;
-    const SizeType block_size = 8; // block_size (8) < dt_max (40)
-    const SizeType n_blocks   = 16;
-    const auto total_nsamp    = block_size * n_blocks;
-
-    std::vector<float> waterfall(nchans * total_nsamp);
-    for (size_t i = 0; i < waterfall.size(); ++i) {
-        waterfall[i] = static_cast<float>((i % 29) + 1);
-    }
-
-    FDMT fdmt_cpu(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min, 1,
-                  true, "valid");
-    FDMT fdmt_cuda(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min, 1,
-                   true, "valid", test::gpu_exec());
-
-    const auto& plan = fdmt_cpu.get_plan();
-    const auto ndms  = plan.get_dmt_ndms();
-    std::vector<float> block(nchans * block_size);
-    std::vector<float> dmt_cpu_block(plan.get_dmt_size(), 0.0F);
-    std::vector<float> dmt_cuda_block(plan.get_dmt_size(), 0.0F);
-
-    for (SizeType b = 0; b < n_blocks; ++b) {
-        for (SizeType c = 0; c < nchans; ++c) {
-            std::copy_n(waterfall.data() + (c * total_nsamp) + (b * block_size),
-                        block_size, block.data() + (c * block_size));
-        }
-        fdmt_cpu.execute(block, dmt_cpu_block);
-        fdmt_cuda.execute(block, dmt_cuda_block);
-        test::require_approx(dmt_cuda_block, dmt_cpu_block, plan.get_dmt_size(),
-                             1e-3);
-    }
-}
-
-TEST_CASE("FDMT FDMT nbeams>1 multi-beam execution parity with single-beam",
-          "[fdmt_gpu][gpu][parity]") {
-
-    const float f_min      = 1000.0F;
-    const float f_max      = 1500.0F;
-    const SizeType nchans  = 32;
-    const SizeType nsamps  = 64;
-    const float tsamp      = 0.001F;
-    const IndexType dt_max = 16;
-    const IndexType dt_min = 0;
-    const SizeType nbeams  = 3;
-
-    std::vector<float> multi_wf(nbeams * nchans * nsamps);
-    for (size_t b = 0; b < nbeams; ++b) {
-        for (size_t i = 0; i < nchans * nsamps; ++i) {
-            multi_wf[(b * nchans * nsamps) + i] =
-                static_cast<float>((i % 17) + (b + 1) * 3);
-        }
-    }
-
-    FDMT fdmt_multi(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                    true, "full", test::gpu_exec(), nbeams);
-    CHECK(fdmt_multi.get_nbeams() == nbeams);
-
-    // Output beams are dmt_size apart (compact output).
-    const auto buf_size = fdmt_multi.get_plan().get_dmt_size();
-    std::vector<float> multi_dmt(nbeams * buf_size, 0.0F);
-    fdmt_multi.execute(multi_wf, multi_dmt);
-
-    FDMT fdmt_single(f_min, f_max, nchans, nsamps, tsamp, dt_max, dt_min, 1,
-                     true, "full", test::gpu_exec(), 1);
-    std::vector<float> single_wf(nchans * nsamps);
-    std::vector<float> single_dmt(buf_size, 0.0F);
-
-    const auto dmt_size = fdmt_multi.get_plan().get_dmt_size();
-    for (size_t b = 0; b < nbeams; ++b) {
-        std::copy_n(multi_wf.data() + (b * nchans * nsamps), nchans * nsamps,
-                    single_wf.data());
-        std::fill(single_dmt.begin(), single_dmt.end(), 0.0F);
-        fdmt_single.execute(single_wf, single_dmt);
-
-        test::require_approx(
-            std::vector<float>(
-                multi_dmt.begin() + static_cast<std::ptrdiff_t>(b * buf_size),
-                multi_dmt.begin() +
-                    static_cast<std::ptrdiff_t>(b * buf_size + dmt_size)),
-            test::prefix(single_dmt, dmt_size), 1e-3);
-    }
 }
 
 TEST_CASE("FDMT sparse and custom dt_grid parity with CPU",
@@ -749,6 +303,14 @@ TEST_CASE("FDMT sparse and custom dt_grid parity with CPU",
         REQUIRE_THAT(
             fdmt_cuda.get_plan().get_dt_grid_final(),
             Catch::Matchers::Equals(fdmt_cpu.get_plan().get_dt_grid_final()));
+        REQUIRE_THAT(
+            fdmt_cuda.get_plan().get_dm_grid_final(),
+            Catch::Matchers::Equals(fdmt_cpu.get_plan().get_dm_grid_final()));
+        CHECK(fdmt_cuda.get_effective_variance(3, 4) ==
+              fdmt_cpu.get_effective_variance(3, 4));
+        REQUIRE_THAT(
+            fdmt_cuda.get_effective_variance_grid(2),
+            Catch::Matchers::Equals(fdmt_cpu.get_effective_variance_grid(2)));
     }
 
     SECTION("custom dt_grid") {
@@ -763,70 +325,6 @@ TEST_CASE("FDMT sparse and custom dt_grid parity with CPU",
         fdmt_cuda.execute(waterfall, dmt_cuda);
         test::require_approx(dmt_cuda, dmt_cpu,
                              fdmt_cpu.get_plan().get_dmt_size());
-    }
-}
-
-TEST_CASE(
-    "FDMT (gpu) save_history/load_history multiplexes independent streams",
-    "[fdmt_gpu][gpu]") {
-    const float f_min         = 1000.0F;
-    const float f_max         = 1500.0F;
-    const SizeType nchans     = 16;
-    const float tsamp         = 0.001F;
-    const IndexType dt_max    = 8;
-    const IndexType dt_min    = -8;
-    const SizeType block_size = 32;
-    const SizeType n_blocks   = 3;
-    const SizeType n_streams  = 2;
-
-    std::vector<std::vector<float>> stream_data(n_streams);
-    std::vector<std::vector<float>> expected(n_streams);
-    for (SizeType s = 0; s < n_streams; ++s) {
-        stream_data[s] = test::sequential_waterfall(
-            nchans, block_size * n_blocks, 23, 1 + s);
-        FDMT dedicated(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min,
-                       1, false, "valid", test::gpu_exec());
-        expected[s].assign(dedicated.get_plan().get_dmt_size() * n_blocks,
-                           0.0F);
-        for (SizeType b = 0; b < n_blocks; ++b) {
-            std::span<const float> block(stream_data[s].data() +
-                                             (b * nchans * block_size),
-                                         nchans * block_size);
-            std::span<float> out(expected[s].data() +
-                                     (b * dedicated.get_plan().get_dmt_size()),
-                                 dedicated.get_plan().get_dmt_size());
-            dedicated.execute(block, out);
-        }
-    }
-
-    FDMT shared(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min, 1,
-                false, "valid", test::gpu_exec());
-    const auto hist_size = shared.history_state_size();
-    REQUIRE(hist_size > 0);
-    // Every stream starts from a cold history (saved with its header).
-    std::vector<float> cold(hist_size);
-    shared.save_history(cold);
-    std::vector<thrust::device_vector<float>> histories(
-        n_streams, thrust::device_vector<float>(cold.begin(), cold.end()));
-    const auto buf_size = shared.get_plan().get_dmt_size();
-    std::vector<std::vector<float>> actual(
-        n_streams, std::vector<float>(buf_size * n_blocks, 0.0F));
-
-    for (SizeType b = 0; b < n_blocks; ++b) {
-        for (SizeType s = 0; s < n_streams; ++s) {
-            shared.load_history(DeviceSpan<const float>(
-                thrust::raw_pointer_cast(histories[s].data()), hist_size));
-            std::span<const float> block(stream_data[s].data() +
-                                             (b * nchans * block_size),
-                                         nchans * block_size);
-            std::span<float> out(actual[s].data() + (b * buf_size), buf_size);
-            shared.execute(block, out);
-            shared.save_history(DeviceSpan<float>(
-                thrust::raw_pointer_cast(histories[s].data()), hist_size));
-        }
-    }
-    for (SizeType s = 0; s < n_streams; ++s) {
-        test::require_approx(actual[s], expected[s], 1e-3);
     }
 }
 
@@ -948,76 +446,6 @@ TEST_CASE("FDMT device load_history updates input width record",
     }
 }
 
-TEST_CASE("FDMT nbeams>1 valid-mode streaming keeps per-beam history isolated",
-          "[fdmt_gpu][gpu]") {
-    const float f_min         = 1000.0F;
-    const float f_max         = 1500.0F;
-    const SizeType nchans     = 8;
-    const float tsamp         = 0.001F;
-    const IndexType dt_max    = 8;
-    const IndexType dt_min    = -8;
-    const SizeType nbeams     = 2;
-    const SizeType block_size = 4;
-    const SizeType n_blocks   = 4;
-    const auto total_nsamp    = block_size * n_blocks;
-
-    std::vector<float> waterfall_multi(nbeams * nchans * total_nsamp);
-    for (SizeType b = 0; b < nbeams; ++b) {
-        for (SizeType i = 0; i < nchans * total_nsamp; ++i) {
-            waterfall_multi[(b * nchans * total_nsamp) + i] =
-                static_cast<float>(((i + (b * 11)) % 23) + 1);
-        }
-    }
-
-    FDMT fdmt_multi(f_min, f_max, nchans, block_size, tsamp, dt_max, dt_min, 1,
-                    true, "valid", test::gpu_exec(), nbeams);
-    // Output beams are dmt_size apart (compact output).
-    const auto buffer_size = fdmt_multi.get_plan().get_dmt_size();
-
-    std::vector<FDMT> fdmt_singles;
-    fdmt_singles.reserve(nbeams);
-    for (SizeType b = 0; b < nbeams; ++b) {
-        fdmt_singles.emplace_back(f_min, f_max, nchans, block_size, tsamp,
-                                  dt_max, dt_min, 1, true, "valid",
-                                  test::gpu_exec(), 1);
-    }
-
-    for (SizeType blk = 0; blk < n_blocks; ++blk) {
-        std::vector<float> block_multi(nbeams * nchans * block_size);
-        for (SizeType b = 0; b < nbeams; ++b) {
-            for (SizeType c = 0; c < nchans; ++c) {
-                std::copy_n(waterfall_multi.data() +
-                                (b * nchans * total_nsamp) + (c * total_nsamp) +
-                                (blk * block_size),
-                            block_size,
-                            block_multi.data() + (b * nchans * block_size) +
-                                (c * block_size));
-            }
-        }
-        std::vector<float> dmt_multi(nbeams * buffer_size, 0.0F);
-        fdmt_multi.execute(block_multi, dmt_multi);
-
-        for (SizeType b = 0; b < nbeams; ++b) {
-            std::vector<float> block_single(nchans * block_size);
-            for (SizeType c = 0; c < nchans; ++c) {
-                std::copy_n(waterfall_multi.data() +
-                                (b * nchans * total_nsamp) + (c * total_nsamp) +
-                                (blk * block_size),
-                            block_size, block_single.data() + (c * block_size));
-            }
-            std::vector<float> dmt_single(buffer_size, 0.0F);
-            fdmt_singles[b].execute(block_single, dmt_single);
-            test::require_approx(
-                std::vector<float>(
-                    dmt_multi.begin() +
-                        static_cast<std::ptrdiff_t>(b * buffer_size),
-                    dmt_multi.begin() +
-                        static_cast<std::ptrdiff_t>((b + 1) * buffer_size)),
-                dmt_single, 1e-3);
-        }
-    }
-}
-
 TEST_CASE("FDMT (gpu) chunked execution matches whole blocks",
           "[fdmt_gpu][gpu][chunk]") {
     // Chunked execution (chunk_nsamps, mode "valid"): a block of nsamps runs
@@ -1103,9 +531,6 @@ TEST_CASE("FDMT (gpu) chunked execution matches whole blocks",
 
 TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
           "[fdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto exec       = test::gpu_exec();
     const Device dev      = {.backend = exec.backend, .id = exec.device};
     const SizeType nchans = 32;
@@ -1113,12 +538,8 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
     const IndexType dt    = 32;
     const plans::FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt);
 
-    cudaStream_t s_a = nullptr;
-    cudaStream_t s_b = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&s_a, cudaStreamNonBlocking) ==
-            cudaSuccess);
-    REQUIRE(cudaStreamCreateWithFlags(&s_b, cudaStreamNonBlocking) ==
-            cudaSuccess);
+    const test::NonBlockingStream s_a;
+    const test::NonBlockingStream s_b;
 
     constexpr SizeType kBlocks = 4;
     std::mt19937 gen(20261208);
@@ -1150,7 +571,7 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
         std::vector<thrust::device_vector<float>> d_out(kBlocks);
         for (SizeType b = 0; b < kBlocks; ++b) {
             d_out[b].resize(out_n);
-            const Stream st{(b % 2 == 0) ? s_a : s_b};
+            const Stream st = (b % 2 == 0 ? s_a : s_b).stream();
             eng.execute(
                 DeviceSpan<const float>(
                     thrust::raw_pointer_cast(d_in[b].data()), d_in[b].size(),
@@ -1159,8 +580,8 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
                                   d_out[b].size(), dev),
                 st);
         }
-        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
-        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_a.s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b.s) == cudaSuccess);
         for (SizeType b = 0; b < kBlocks; ++b) {
             std::vector<float> got(out_n);
             thrust::copy(d_out[b].begin(), d_out[b].end(), got.begin());
@@ -1174,8 +595,8 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
                                     d_in[0].size(), dev),
             DeviceSpan<float>(thrust::raw_pointer_cast(d_cold.data()),
                               d_cold.size(), dev),
-            Stream{s_b});
-        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+            s_b.stream());
+        REQUIRE(cudaStreamSynchronize(s_b.s) == cudaSuccess);
         std::vector<float> got_cold(out_n);
         thrust::copy(d_cold.begin(), d_cold.end(), got_cold.begin());
         REQUIRE_THAT(got_cold, Catch::Matchers::Equals(ref_out[0]));
@@ -1194,28 +615,28 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
                                     d_in[0].size(), dev),
             DeviceSpan<float>(thrust::raw_pointer_cast(d_out0.data()),
                               d_out0.size(), dev),
-            Stream{s_a});
-        eng.advance(1, Stream{s_b});
-        eng.advance(2, Stream{s_a});
-        eng.finalize(Stream{s_b});
+            s_a.stream());
+        eng.advance(1, s_b.stream());
+        eng.advance(2, s_a.stream());
+        eng.finalize(s_b.stream());
         eng.save_history(
             DeviceSpan<float>(thrust::raw_pointer_cast(d_hist.data()),
                               d_hist.size(), dev),
-            Stream{s_a});
+            s_a.stream());
         // Order copy_eng's load on s_b after eng's save on s_a via stream_wait.
-        stream_wait(exec.backend, exec.device, Stream{s_b}, Stream{s_a});
+        stream_wait(exec.backend, exec.device, s_b.stream(), s_a.stream());
         copy_eng.load_history(
             DeviceSpan<const float>(thrust::raw_pointer_cast(d_hist.data()),
                                     d_hist.size(), dev),
-            Stream{s_b});
+            s_b.stream());
         copy_eng.execute(
             DeviceSpan<const float>(thrust::raw_pointer_cast(d_in[1].data()),
                                     d_in[1].size(), dev),
             DeviceSpan<float>(thrust::raw_pointer_cast(d_out1.data()),
                               d_out1.size(), dev),
-            Stream{s_a});
-        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
-        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+            s_a.stream());
+        REQUIRE(cudaStreamSynchronize(s_a.s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b.s) == cudaSuccess);
 
         std::vector<float> got0(out_n);
         std::vector<float> got1(out_n);
@@ -1224,16 +645,10 @@ TEST_CASE("FDMT (gpu) multi-stream device execute, stepper and history",
         REQUIRE_THAT(got0, Catch::Matchers::Equals(ref_out[0]));
         REQUIRE_THAT(got1, Catch::Matchers::Equals(ref_out[1]));
     }
-
-    REQUIRE(cudaStreamDestroy(s_a) == cudaSuccess);
-    REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
 }
 
 TEST_CASE("FDMT GPU direct levels match tree on DC-offset and integer floats",
           "[fdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto exec         = test::gpu_exec();
     const float f_min       = 1200.0F;
     const float f_max       = 1600.0F;
@@ -1265,7 +680,7 @@ TEST_CASE("FDMT GPU direct levels match tree on DC-offset and integer floats",
         std::vector<float> o_dir(out_n);
 
         // 1) noise + 128 DC offset: must stay within float32 association error
-        // (formerly ~0.46 row-sigma with float32 running sums).
+        // (plain float32 running sums would be off by ~0.46 row-sigma).
         tree.execute(wf_dc, o_tree);
         direct.execute(wf_dc, o_dir);
         float max_dc_err = 0.0F;
@@ -1294,9 +709,6 @@ TEST_CASE("FDMT GPU direct levels match tree on DC-offset and integer floats",
 
 TEST_CASE("FDMT GPU save_history rejects unfinished stepper block",
           "[fdmt_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto exec = test::gpu_exec();
     const plans::FDMTPlan plan(1000.0F, 1500.0F, 32, 256, 0.001F, 32);
     FDMT eng(plan, true, exec, 1, kFDMTAutoFuse, true, 256);

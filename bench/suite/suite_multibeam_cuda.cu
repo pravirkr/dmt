@@ -211,30 +211,12 @@ void bench_multibeam_gpu(benchmark::State& state,
         state.SetIterationTime(secs[kGpuTimedCalls / 2]);
     }
 
-    const auto usage = search->get_memory_usage();
-    const SizeType state_bytes =
-        mode == MbMode::kInline ? SizeType{0} : search->beam_state_bytes();
-    const double block_seconds =
-        static_cast<double>(kNsampsRef) * static_cast<double>(kTsamp);
-    set_counters(state, search->get_plan(), pt, 0);
-    state.counters["nbeams"]           = static_cast<double>(nbeams);
-    state.counters["subband_depth"]    = static_cast<double>(subband_depth);
-    state.counters["input_nbits"]      = static_cast<double>(input_nbits);
-    state.counters["engine_bytes"]     = static_cast<double>(usage.total());
-    state.counters["beam_state_bytes"] = static_cast<double>(state_bytes);
+    set_multibeam_counters(
+        state, *search, pt, nbeams,
+        mode == MbMode::kInline ? SizeType{0} : search->beam_state_bytes(), 0);
     state.counters["beam_swap_slots_bytes"] =
         static_cast<double>(est.beam_swap_slots_bytes);
-    state.counters["total_state_bytes"] =
-        static_cast<double>(state_bytes * nbeams);
-    state.counters["chunk_nsamps"] =
-        static_cast<double>(search->get_chunk_nsamps());
-    state.counters["realtime_factor"] =
-        benchmark::Counter(block_seconds * static_cast<double>(nbeams),
-                           benchmark::Counter::kIsIterationInvariantRate);
     mem.report(state);
-    state.SetItemsProcessed(
-        state.iterations() *
-        static_cast<int64_t>(nbeams * kNchans * kNsampsRef));
 }
 
 [[maybe_unused]] const bool kMultibeamGpuRegistered = [] {
@@ -242,26 +224,11 @@ void bench_multibeam_gpu(benchmark::State& state,
         return false;
     }
     const auto cfg       = suite_config().name;
-    const SizeType nbits = multibeam_nbits();
-    std::vector<SizeType> depths{0};
-    if (suite_config().subband_depth != 0) {
-        depths.push_back(suite_config().subband_depth);
-    }
-    const auto reg = [](std::string name, auto fn) {
-        benchmark::RegisterBenchmark(name,
-                                     [fn](benchmark::State& s) {
-                                         try {
-                                             fn(s);
-                                         } catch (const std::exception& e) {
-                                             s.SkipWithError(e.what());
-                                         }
-                                     })
-            ->UseManualTime()
-            ->Unit(benchmark::kMillisecond);
-    };
-    for (const auto sb : depths) {
+    const SizeType nbits = kMultibeamNbits;
+    for (const auto sb : band_depths()) {
         for (const SizeType nbeams : {SizeType{1}, SizeType{8}, SizeType{32}}) {
-            reg(fmt::format("BM_multibeam/{}/{}/inline/uint{}/sb:{}/nbeams:{}",
+            register_gpu_bench(
+                fmt::format("BM_multibeam/{}/{}/inline/uint{}/sb:{}/nbeams:{}",
                             cfg, DMT_GPU_NAME, nbits, sb, nbeams),
                 [sb, nbeams, nbits](benchmark::State& s) {
                     bench_multibeam_gpu(s, MbMode::kInline, sb, nbeams, nbits);
@@ -272,7 +239,8 @@ void bench_multibeam_gpu(benchmark::State& state,
             for (const SizeType nbeams :
                  {SizeType{1}, SizeType{8}, SizeType{32}, SizeType{64},
                   SizeType{128}}) {
-                reg(fmt::format("BM_multibeam/{}/{}/{}/uint{}/sb:{}/nbeams:{}",
+                register_gpu_bench(
+                    fmt::format("BM_multibeam/{}/{}/{}/uint{}/sb:{}/nbeams:{}",
                                 cfg, DMT_GPU_NAME, mb_mode_name(mode), nbits,
                                 sb, nbeams),
                     [mode, sb, nbeams, nbits](benchmark::State& s) {

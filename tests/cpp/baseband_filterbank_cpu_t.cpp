@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "baseband_filterbank_behaviour.hpp"
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -32,8 +33,8 @@ TEST_CASE("BasebandFilterbank CPU signed 8-bit n_v=8 matches the reference",
         const algorithms::BasebandFilterbank fb(cfg, Exec::cpu(1));
         std::vector<float> got(fb.get_output_size());
         fb.execute<uint8_t>(raw, got);
-        test::filterbank::require_close(
-            got, test::filterbank::reference_filterbank(v, cfg));
+        test::require_close<float>(
+            got, test::filterbank::reference_filterbank(v, cfg), 1.0E-5);
     }
 }
 
@@ -56,7 +57,7 @@ TEST_CASE("BasebandFilterbank CPU splits one long row between threads",
     std::vector<float> got(two.get_output_size());
     one.execute<uint8_t>(raw, want);
     two.execute<uint8_t>(raw, got);
-    test::filterbank::require_close(got, want, 1.0E-6);
+    test::require_close<float>(got, want, 1.0E-6);
 }
 
 TEST_CASE("BasebandFilterbank CPU large n_v=4096 line view",

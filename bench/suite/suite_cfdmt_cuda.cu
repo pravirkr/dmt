@@ -22,10 +22,7 @@ namespace {
 
 bool over_device_budget(benchmark::State& state,
                         const plans::CohFDMTPlan& plan) {
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    BENCH_GPU_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
-    const double usable = 0.9 * static_cast<double>(free_bytes);
+    const double usable = usable_device_bytes();
     if (engine_bytes(plan) > memory_budget_bytes()) {
         state.SkipWithError(fmt::format(
             "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB budget",
@@ -52,10 +49,8 @@ void bench_gpu(benchmark::State& state, const Point& p) {
     const auto in = make_packed_input(search.get_input_size());
     const thrust::device_vector<uint8_t> d_in(in.begin(), in.end());
     thrust::device_vector<float> d_dmt(search.get_dmt_size());
-    const DeviceSpan<const uint8_t> din(thrust::raw_pointer_cast(d_in.data()),
-                                        d_in.size());
-    const DeviceSpan<float> dout(thrust::raw_pointer_cast(d_dmt.data()),
-                                 d_dmt.size());
+    const auto din  = dspan_c(d_in);
+    const auto dout = dspan(d_dmt);
     search.execute<uint8_t>(din, dout); // history
     BENCH_GPU_TRY(cudaDeviceSynchronize());
     mem.pause();
@@ -65,8 +60,7 @@ void bench_gpu(benchmark::State& state, const Point& p) {
 }
 
 void register_gpu() {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    if (!bench_gpu_available()) {
         return;
     }
     for (const auto& p : points()) {

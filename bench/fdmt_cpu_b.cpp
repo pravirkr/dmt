@@ -34,11 +34,43 @@ public:
         dt_max    = 2048;
         nsamps    = state.range(0);
         nthreads  = static_cast<int>(state.range(1));
-        gen       = std::mt19937(std::random_device()());
+        gen       = std::mt19937(42);
         waterfall = generate_vector<float>(nchans * nsamps, gen);
     }
 
-    void TearDown(const ::benchmark::State& /*unused*/) override {}
+    /// Valid mode with box smearing (the streaming default) on `nbits`-wide
+    /// input (32 = float); fuse_levels < 0 is kFDMTAutoFuse.
+    void run(benchmark::State& state,
+             SizeType nbits,
+             bool int_tree,
+             int64_t fuse_levels) {
+        const auto fuse = fuse_levels < 0 ? kFDMTAutoFuse
+                                          : static_cast<SizeType>(fuse_levels);
+        FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
+                  "valid", Exec::cpu(nthreads), 1, fuse, int_tree);
+        std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
+        if (nbits == 32) {
+            fdmt.execute(waterfall, dmt); // history fill, untimed
+            for (auto _ : state) {
+                fdmt.execute(waterfall, dmt);
+            }
+        } else {
+            const auto row_bytes =
+                bit_pack_utils::packed_row_bytes(nsamps, nbits);
+            std::vector<uint8_t> packed(nchans * row_bytes);
+            std::uniform_int_distribution<int> dis(0, 255);
+            std::generate(packed.begin(), packed.end(),
+                          [&]() { return static_cast<uint8_t>(dis(gen)); });
+            fdmt.execute(std::span<const uint8_t>(packed), nbits,
+                         dmt); // untimed
+            for (auto _ : state) {
+                fdmt.execute(std::span<const uint8_t>(packed), nbits, dmt);
+            }
+        }
+        state.counters["fuse"] = static_cast<double>(fdmt.get_fuse_levels());
+        state.SetItemsProcessed(state.iterations() *
+                                static_cast<int64_t>(nchans * nsamps));
+    }
 
     float f_min{}, f_max{}, tsamp{};
     size_t nchans{}, dt_max{}, nsamps{};
@@ -53,32 +85,8 @@ public:
 // 4096-channel band.
 BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_packed)
 (benchmark::State& state) {
-    const auto nbits = static_cast<SizeType>(state.range(2));
-    const auto fuse  = state.range(4) < 0
-                           ? kFDMTAutoFuse
-                           : static_cast<SizeType>(state.range(4));
-    FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true, "valid",
-              Exec::cpu(nthreads), 1, fuse, state.range(3) != 0);
-    std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
-    if (nbits == 32) {
-        fdmt.execute(waterfall, dmt); // history fill, untimed
-        for (auto _ : state) {
-            fdmt.execute(waterfall, dmt);
-        }
-    } else {
-        const auto row_bytes = bit_pack_utils::packed_row_bytes(nsamps, nbits);
-        std::vector<uint8_t> packed(nchans * row_bytes);
-        std::uniform_int_distribution<int> dis(0, 255);
-        std::generate(packed.begin(), packed.end(),
-                      [&]() { return static_cast<uint8_t>(dis(gen)); });
-        fdmt.execute(std::span<const uint8_t>(packed), nbits, dmt); // untimed
-        for (auto _ : state) {
-            fdmt.execute(std::span<const uint8_t>(packed), nbits, dmt);
-        }
-    }
-    state.counters["fuse"] = static_cast<double>(fdmt.get_fuse_levels());
-    state.SetItemsProcessed(state.iterations() *
-                            static_cast<int64_t>(nchans * nsamps));
+    run(state, static_cast<SizeType>(state.range(2)), state.range(3) != 0,
+        state.range(4));
 }
 
 // Level fusion. Args: (nsamps, nthreads, fuse_levels [-1 = kFDMTAutoFuse]).
@@ -86,21 +94,7 @@ BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_packed)
 // original level-by-level path. The fixed depths span the automatic choice
 // (8-9 at 8 threads), so the sweep shows how close it comes to the best.
 BENCHMARK_DEFINE_F(FDMTCPUFixture, BM_fdmt_fused)
-(benchmark::State& state) {
-    const auto fuse = state.range(2) < 0
-                          ? kFDMTAutoFuse
-                          : static_cast<SizeType>(state.range(2));
-    FDMT fdmt(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true, "valid",
-              Exec::cpu(nthreads), 1, fuse);
-    std::vector<float> dmt(fdmt.get_plan().get_buffer_size(), 0.0F);
-    fdmt.execute(waterfall, dmt); // history fill, untimed
-    for (auto _ : state) {
-        fdmt.execute(waterfall, dmt);
-    }
-    state.counters["fuse"] = static_cast<double>(fdmt.get_fuse_levels());
-    state.SetItemsProcessed(state.iterations() *
-                            static_cast<int64_t>(nchans * nsamps));
-}
+(benchmark::State& state) { run(state, 32, true, state.range(2)); }
 
 // CPU benchmarks run 8 threads (one per core complex), never fewer.
 constexpr int64_t kThreads = 8;
@@ -117,7 +111,5 @@ BENCHMARK_REGISTER_F(FDMTCPUFixture, BM_fdmt_packed) // NOLINT
     ->ArgsProduct({{1 << 14}, {kThreads}, {1, 2, 4, 8, 16}, {0, 1}, {0, -1}})
     ->MeasureProcessCPUTime()
     ->UseRealTime();
-
-// BENCHMARK_MAIN();
 
 } // namespace dmt

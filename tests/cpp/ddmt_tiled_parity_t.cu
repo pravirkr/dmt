@@ -23,7 +23,9 @@
 
 #include "dmt/bit_pack_utils.hpp"
 #include "dmt/engines.hpp"
+#include "dmt/gpu_compat.cuh"
 
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 namespace dmt {
@@ -42,28 +44,6 @@ make_gpu(bool sdmt, const DDMTPlan& plan, SizeType nbeams = 1) {
         .nbeams = nbeams, .exec = test::gpu_exec(), .force_shared_sums = sdmt};
     return sdmt ? algorithms::detail::make_sdmt_gpu(plan, cfg)
                 : algorithms::detail::make_ddmt_gpu(plan, cfg);
-}
-
-template <typename F> void with_nbits(SizeType nbits, F&& f) {
-    switch (nbits) {
-    case 1:
-        f.template operator()<1>();
-        break;
-    case 2:
-        f.template operator()<2>();
-        break;
-    case 4:
-        f.template operator()<4>();
-        break;
-    case 8:
-        f.template operator()<8>();
-        break;
-    case 16:
-        f.template operator()<16>();
-        break;
-    default:
-        FAIL("unsupported nbits");
-    }
 }
 
 /// Channel-major input of `rows` rows x `nsamps` samples at `nbits`
@@ -110,11 +90,13 @@ struct Input {
             return out;
         }
         out.p.assign(rows * out.row_bytes(), 0);
-        with_nbits(nbits, [&]<unsigned NBITS>() {
-            for (SizeType r = 0; r < rows; ++r) {
-                bit_pack_utils::copy_packed_samples<NBITS>(
-                    &p[r * row_bytes()], n0, &out.p[r * out.row_bytes()], 0,
-                    n1 - n0);
+        bit_pack_utils::dispatch_nbits(nbits, [&]<unsigned NBITS>() {
+            if constexpr (NBITS <= 16) {
+                for (SizeType r = 0; r < rows; ++r) {
+                    bit_pack_utils::copy_packed_samples<NBITS>(
+                        &p[r * row_bytes()], n0, &out.p[r * out.row_bytes()], 0,
+                        n1 - n0);
+                }
             }
         });
         return out;
@@ -125,14 +107,17 @@ struct Input {
         const auto nchans     = rows / nbeams;
         const auto samp_bytes = bit_pack_utils::packed_row_bytes(nchans, nbits);
         std::vector<uint8_t> tm(nbeams * nsamps * samp_bytes, 0);
-        with_nbits(nbits, [&]<unsigned NBITS>() {
-            for (SizeType b = 0; b < nbeams; ++b) {
-                for (SizeType c = 0; c < nchans; ++c) {
-                    const auto* row = &p[((b * nchans) + c) * row_bytes()];
-                    for (SizeType s = 0; s < nsamps; ++s) {
-                        bit_pack_utils::write_packed_sample<NBITS>(
-                            &tm[((b * nsamps) + s) * samp_bytes], c,
-                            bit_pack_utils::read_packed_sample<NBITS>(row, s));
+        bit_pack_utils::dispatch_nbits(nbits, [&]<unsigned NBITS>() {
+            if constexpr (NBITS <= 16) {
+                for (SizeType b = 0; b < nbeams; ++b) {
+                    for (SizeType c = 0; c < nchans; ++c) {
+                        const auto* row = &p[((b * nchans) + c) * row_bytes()];
+                        for (SizeType s = 0; s < nsamps; ++s) {
+                            bit_pack_utils::write_packed_sample<NBITS>(
+                                &tm[((b * nsamps) + s) * samp_bytes], c,
+                                bit_pack_utils::read_packed_sample<NBITS>(row,
+                                                                          s));
+                        }
                     }
                 }
             }
@@ -174,21 +159,13 @@ Output run_device(Engine& ddmt,
     if (in.nbits == 32) {
         const thrust::device_vector<float> d_in(in.f.begin(), in.f.end());
         thrust::device_vector<float> d_out(n);
-        ddmt.execute(DeviceSpan<const float>(
-                         thrust::raw_pointer_cast(d_in.data()), d_in.size()),
-                     DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                                       d_out.size()),
-                     Stream{});
+        ddmt.execute(test::dcspan(d_in), test::dspan(d_out), Stream{});
         out.f.resize(n);
         thrust::copy(d_out.begin(), d_out.end(), out.f.begin());
     } else {
         const thrust::device_vector<uint8_t> d_in(in.p.begin(), in.p.end());
         thrust::device_vector<int32_t> d_out(n);
-        ddmt.execute(DeviceSpan<const uint8_t>(
-                         thrust::raw_pointer_cast(d_in.data()), d_in.size()),
-                     in.nsamps,
-                     DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_out.data()),
-                                         d_out.size()),
+        ddmt.execute(test::dcspan(d_in), in.nsamps, test::dspan(d_out),
                      Stream{});
         out.i.resize(n);
         thrust::copy(d_out.begin(), d_out.end(), out.i.begin());
@@ -210,13 +187,8 @@ Output run_time_major(Engine& ddmt,
     if (on_device) {
         const thrust::device_vector<uint8_t> d_in(tm.begin(), tm.end());
         thrust::device_vector<int32_t> d_out(n);
-        ddmt.execute_time_major(
-            DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(d_in.data()),
-                                      d_in.size()),
-            in.nsamps,
-            DeviceSpan<int32_t>(thrust::raw_pointer_cast(d_out.data()),
-                                d_out.size()),
-            Stream{});
+        ddmt.execute_time_major(test::dcspan(d_in), in.nsamps,
+                                test::dspan(d_out), Stream{});
         thrust::copy(d_out.begin(), d_out.end(), out.i.begin());
     } else {
         ddmt.execute_time_major(tm, in.nsamps, out.i);
@@ -281,10 +253,7 @@ std::vector<Scenario> scenarios() {
     std::vector<float> sparse = {0.0F, 4000.0F}; // direct fallback
     // Dense grid over many channels: most partial sums are shared, so SDMT
     // runs its shared-sum kernel (DDMT its wide tiles).
-    std::vector<float> dense(300);
-    for (SizeType i = 0; i < dense.size(); ++i) {
-        dense[i] = 0.4F * static_cast<float>(i);
-    }
+    const auto dense = test::linear_dms(300, 0.4F);
     return {
         {"dense grid, masked, 2 beams", dense, 250, 2, true},
         {"dense grid", dense, 256, 1, false},
@@ -292,6 +261,7 @@ std::vector<Scenario> scenarios() {
         {"wide tiles, masked, 2 beams", many, 64, 2, true},
         {"narrow tiles", few, 40, 1, true},
         {"direct fallback", sparse, 8, 1, false},
+        {"few channels", {0.0F, 5.0F, 12.0F}, 16, 1, false},
     };
 }
 
@@ -374,10 +344,8 @@ TEST_CASE("parity: DDMT and SDMT (gpu) time-major streaming matches CPU "
           "[ddmt][sdmt][gpu][parity][streaming]") {
     for (const bool sdmt : {false, true}) {
         // SDMT: a dense grid so that its shared-sum kernel runs.
-        std::vector<float> dms(sdmt ? 200 : 70);
-        for (SizeType i = 0; i < dms.size(); ++i) {
-            dms[i] = (sdmt ? 0.4F : 1.0F) * static_cast<float>(i);
-        }
+        const auto dms =
+            sdmt ? test::linear_dms(200, 0.4F) : test::linear_dms(70, 1.0F);
         const SizeType nchans = sdmt ? 128 : 48;
         const SizeType nbeams = 2;
         for (const SizeType nbits : {16, 8, 4, 2, 1}) {

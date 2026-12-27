@@ -540,9 +540,6 @@ void FDMTCudaEngine::load_payload(uint64_t pos,
             copy_floats(b.data, src, b.size, kind, stream, kLoadHistory);
             src += b.size;
         }
-        reset_cursors(pos, direct_reach(), top_reach(),
-                      /*top_ring_empty=*/false);
-        m_width.note(32, pos + wide_reach());
         // Whether the window holds other values than integers in [0, 65535]
         // is read back by the first packed block that needs it.
         const auto& ring  = m_direct->win_ring;
@@ -552,6 +549,9 @@ void FDMTCudaEngine::load_payload(uint64_t pos,
             thrust::raw_pointer_cast(ring.data()), ring.size(),
             thrust::raw_pointer_cast(m_direct->nonpacked_flag.data()));
         gpu_utils::check_last_gpu_error(kLoadHistory);
+        reset_cursors(pos, direct_reach(), top_reach(),
+                      /*top_ring_empty=*/false);
+        m_width.note(32, pos + wide_reach());
         m_direct_f32_dirty = true;
         m_direct_f32_until = pos + direct_reach() + m_chunk;
         return;
@@ -624,9 +624,12 @@ void FDMTCudaEngine::save_history(std::span<float> out) const {
     const auto hdr     = history_header();
     const auto payload = out.subspan(hdr.size());
     std::ranges::copy(hdr, out.begin());
-    save_payload(payload.data(), cudaMemcpyDeviceToHost, m_host.stream());
-    gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              kSaveHistory);
+    const auto stream = m_host.stream();
+    // Also on a throw: no copy may outlive the caller's buffer.
+    const ScopeExit wait(
+        [stream]() noexcept { (void)cudaStreamSynchronize(stream); });
+    save_payload(payload.data(), cudaMemcpyDeviceToHost, stream);
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(stream), kSaveHistory);
     if (skew_history() || m_ring_size == 0) {
         return;
     }
@@ -659,10 +662,13 @@ void FDMTCudaEngine::load_history(std::span<const float> in) {
     const uint64_t pos = check_history_header(in);
     const gpu_utils::ScopedDevice dev(m_device_id);
     m_device_work.wait();
+    const auto stream = m_host.stream();
+    // Also on a throw: no copy may outlive the caller's buffer.
+    const ScopeExit wait(
+        [stream]() noexcept { (void)cudaStreamSynchronize(stream); });
     load_payload(pos, in.data() + detail::kFDMTHistHeader,
-                 cudaMemcpyHostToDevice, m_host.stream());
-    gpu_utils::check_gpu_call(cudaStreamSynchronize(m_host.stream()),
-                              kLoadHistory);
+                 cudaMemcpyHostToDevice, stream);
+    gpu_utils::check_gpu_call(cudaStreamSynchronize(stream), kLoadHistory);
 }
 
 const float* FDMTCudaEngine::host_level_snapshot() const {

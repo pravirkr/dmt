@@ -148,7 +148,8 @@ dmt_configure_test_target(${TARGET_ALLOC_TESTS} FALSE)
 # `cpu`; the CI test presets skip them. One label each:
 # catch_discover_tests does not pass a label list through. Every test runs
 # on one thread (OMP_NUM_THREADS=1): ctest runs tests in parallel, one per
-# core.
+# core. The exception is the few host tests tagged [threads]: they run on two
+# threads, and ctest counts them as two cores.
 function(dmt_discover target spec prefix label)
   # catch_discover_tests drops an empty prefix, which leaves the names plain.
   catch_discover_tests(
@@ -165,7 +166,7 @@ if(DMT_GPU_BACKEND)
   string(TOLOWER "${DMT_GPU_BACKEND}:" _dmt_gpu_prefix)
 endif()
 foreach(target IN ITEMS ${TARGET_TESTS} ${TARGET_INTERNAL_TESTS})
-  dmt_discover(${target} "~[gpu]~[slow]" "${_dmt_cpu_prefix}" cpu)
+  dmt_discover(${target} "~[gpu]~[slow]~[threads]" "${_dmt_cpu_prefix}" cpu)
   dmt_discover(${target} "[slow]~[gpu]" "${_dmt_cpu_prefix}" slow)
   if(DMT_GPU_BACKEND)
     dmt_discover(${target} "[gpu]~[oom]" "${_dmt_gpu_prefix}" gpu)
@@ -173,3 +174,15 @@ foreach(target IN ITEMS ${TARGET_TESTS} ${TARGET_INTERNAL_TESTS})
   endif()
 endforeach()
 dmt_discover(${TARGET_ALLOC_TESTS} "~[gpu]" "${_dmt_cpu_prefix}" cpu)
+# The test presets set OMP_THREAD_LIMIT=1, which would keep these on one
+# thread. Before CMake 3.22 the override is ignored and they still pass there.
+dmt_discover(
+  ${TARGET_INTERNAL_TESTS}
+  "[threads]"
+  "${_dmt_cpu_prefix}"
+  cpu
+  PROCESSORS
+  2
+  ENVIRONMENT_MODIFICATION
+  "OMP_THREAD_LIMIT=set:2"
+)

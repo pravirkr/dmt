@@ -27,10 +27,6 @@ inline void check_usage(const plans::CohFDMTMemoryUsage& e,
     CHECK(e.total() > 0);
 }
 
-inline void check(const plans::CohFDMTMemoryUsage& e, const CohFDMT& c) {
-    check_usage(e, c.get_memory_usage());
-}
-
 /// Configurations: formats, normalisation, coarse trials, block lengths.
 inline std::vector<CohFDMTConfig> cases() {
     std::vector<CohFDMTConfig> out;
@@ -60,7 +56,8 @@ inline void check_all(const Exec& exec) {
     for (const auto& cfg : cases()) {
         INFO("block " << cfg.block_nsamps << " nbits " << cfg.format.nbits
                       << " dm_max " << cfg.dm_max);
-        check(CohFDMT::estimate_memory(cfg, exec), CohFDMT(cfg, exec));
+        check_usage(CohFDMT::estimate_memory(cfg, exec),
+                    CohFDMT(cfg, exec).get_memory_usage());
     }
 }
 

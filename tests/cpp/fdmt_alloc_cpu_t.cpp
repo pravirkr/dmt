@@ -111,9 +111,6 @@ TEST_CASE("FDMT execute and stepper do not allocate", "[fdmt_cpu][cpu]") {
     }
 }
 
-} // namespace dmt
-
-namespace dmt {
 TEST_CASE("FDMTBoxcar warmed execution and flush do not allocate",
           "[boxcar][cpu]") {
     plans::FDMTPlan plan(700, 1200, 7, 256, 0.001F, 48, -32, 1, "valid", 2);
@@ -130,9 +127,7 @@ TEST_CASE("FDMTBoxcar warmed execution and flush do not allocate",
     CHECK(count_allocations([&] { (void)search.flush(); }) == 0);
     CHECK(count_allocations([&] { search.reset_history(); }) == 0);
 }
-} // namespace dmt
 
-namespace dmt {
 TEST_CASE("Packed FDMTBoxcar warmed execution does not allocate",
           "[boxcar][packed][cpu]") {
     plans::FDMTPlan plan(700, 1200, 7, 139, 0.001F, 97, -73, 1, "valid", 2);
@@ -149,4 +144,5 @@ TEST_CASE("Packed FDMTBoxcar warmed execution does not allocate",
     CHECK(count_allocations([&] { (void)search.flush(); }) == 0);
     CHECK(count_allocations([&] { search.reset_history(); }) == 0);
 }
+
 } // namespace dmt

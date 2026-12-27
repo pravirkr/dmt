@@ -1,7 +1,6 @@
 #include "dmt/utils/simulate.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <numeric>
 #include <ranges>
@@ -11,9 +10,12 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_all.hpp>
 
 #include "dmt/dmt.hpp"
+
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -21,7 +23,9 @@ static_assert(ByteDataType<char> && ByteDataType<int8_t> &&
               ByteDataType<uint8_t>);
 static_assert(!ByteDataType<const char> && !ByteDataType<const int8_t> &&
               !ByteDataType<const uint8_t> && !ByteDataType<volatile char> &&
-              !ByteDataType<const volatile uint8_t>);
+              !ByteDataType<const volatile uint8_t> && !ByteDataType<bool> &&
+              !ByteDataType<int16_t> && !ByteDataType<char8_t> &&
+              !ByteDataType<int32_t>);
 
 TEST_CASE("umbrella header dmt/dmt.hpp is self-contained", "[umbrella][cpu]") {
     CHECK(kDispConst > 0.0);
@@ -63,9 +67,8 @@ TEST_CASE("generate_pure_frb with positive dt smears across channels",
 
 TEST_CASE("generate_pure_frb keeps sweeps before sample 0 out of the block",
           "[simulate][cpu]") {
-    // The top channels sweep wholly before sample 0 (tstart in (-1, 0) for
-    // some): truncation toward zero used to write negative or spurious
-    // values into sample 0.
+    // Sweeps that end before sample 0 (tstart in (-1, 0) for some channels)
+    // must not write into sample 0.
     const SizeType nchans = 16;
     const SizeType nsamps = 64;
     for (const float toa : {-0.25F, 0.5F, 3.7F}) {
@@ -111,10 +114,6 @@ TEST_CASE("generate_pure_frb conserves each channel's fluence",
 TEST_CASE("generate_pure_frb rejects invalid band, negative dt, and non-finite "
           "inputs",
           "[simulate][cpu]") {
-    const float nan  = std::bit_cast<float>(uint32_t{0x7FC00000U});
-    const float pinf = std::bit_cast<float>(uint32_t{0x7F800000U});
-    const float ninf = std::bit_cast<float>(uint32_t{0xFF800000U});
-
     // Invalid frequency bounds.
     CHECK_THROWS_AS(utils::generate_pure_frb(8, 32, 0.0F, 1500.0F, 5.0F, 10.0F),
                     std::invalid_argument);
@@ -133,8 +132,10 @@ TEST_CASE("generate_pure_frb rejects invalid band, negative dt, and non-finite "
         utils::generate_pure_frb(8, 32, 1000.0F, 1500.0F, -1.0F, 10.0F),
         std::invalid_argument);
 
-    // Non-finite arguments (checked via bit patterns under -ffast-math).
-    for (const float bad : {nan, pinf, ninf}) {
+    // NaN and both infinities.
+    for (const auto bits : {0x7FC00000U, 0x7F800000U, 0xFF800000U}) {
+        float bad = 0.0F;
+        test::set_float_bits(bad, bits);
         CHECK_THROWS_AS(
             utils::generate_pure_frb(8, 32, bad, 1500.0F, 5.0F, 10.0F, 1.0F),
             std::invalid_argument);
@@ -170,12 +171,13 @@ TEST_CASE("simulate_baseband and pack_baseband reject non-finite and negative "
     };
     const BasebandPulse ok{.dm = 1.0, .t_arrival = 1.0e-5};
     for (const auto bits : {0x7FC00000U, 0x7F800000U, 0xFF800000U}) {
-        const auto bad = std::bit_cast<float>(uint32_t{bits});
-        const auto bad_d =
-            std::bit_cast<double>(uint64_t{bits == 0x7FC00000U   ? 0x7FF8U
-                                           : bits == 0x7F800000U ? 0x7FF0U
-                                                                 : 0xFFF0U}
-                                  << 48U);
+        float bad    = 0.0F;
+        double bad_d = 0.0;
+        test::set_float_bits(bad, bits);
+        test::set_double_bits(bad_d, uint64_t{bits == 0x7FC00000U   ? 0x7FF8U
+                                              : bits == 0x7F800000U ? 0x7FF0U
+                                                                    : 0xFFF0U}
+                                         << 48U);
         CHECK_THROWS_AS(run(bad, 1.0F, 0.0F, ok), std::invalid_argument);
         CHECK_THROWS_AS(run(400.0F, bad, 0.0F, ok), std::invalid_argument);
         CHECK_THROWS_AS(run(400.0F, 1.0F, bad, ok), std::invalid_argument);
@@ -198,6 +200,22 @@ TEST_CASE("simulate_baseband and pack_baseband reject non-finite and negative "
                     std::invalid_argument);
     // A negative DM or arrival time is valid.
     CHECK_NOTHROW(run(400.0F, 1.0F, 0.0F, {.dm = -1.0, .t_arrival = -1.0e-5}));
+}
+
+TEST_CASE("pack_baseband clips samples of any size", "[simulate][cpu]") {
+    const auto [x, code] = GENERATE(table<float, int>({{100.4F, 100},
+                                                       {127.6F, 127},
+                                                       {-129.0F, -128},
+                                                       {3.0e9F, 127},
+                                                       {-3.0e9F, -128},
+                                                       {1.0e30F, 127},
+                                                       {-1.0e30F, -128}}));
+    const std::vector<ComplexType> v(2, ComplexType{x, x});
+    CAPTURE(x);
+    for (const auto byte :
+         utils::pack_baseband(v, 1, 1, BasebandFormat{}, 1.0F)) {
+        CHECK(static_cast<int>(static_cast<int8_t>(byte)) == code);
+    }
 }
 
 } // namespace dmt

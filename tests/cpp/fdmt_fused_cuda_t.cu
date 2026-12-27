@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -10,17 +11,19 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_all.hpp>
 #include <thrust/device_vector.h>
 
 #include "dmt/algorithms/fdmt.hpp"
 
 #include "test_gpu_compat.cuh"
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 // FDMT level fusion (the fuse_levels constructor parameter). The fused
 // kernel does the same float additions as the level-by-level kernels, so fused
-// vs unfused on the GPU is bit-exact for any input; against FDMT the input
+// vs unfused on the GPU is bit-exact for any input; against the CPU the input
 // is integer-valued, which keeps every sum exact under fast-math. Packed
 // input with box smearing rounds the box means (fdmt_box_weights.hpp), so
 // its reference is the CPU engine on the same packed input.
@@ -29,12 +32,13 @@ namespace dmt {
 
 using algorithms::FDMT;
 using algorithms::kFDMTAutoFuse;
+using test::kFMax;
+using test::kFMin;
+using test::kTsamp;
+using test::run_fdmt;
 
 namespace {
 
-constexpr float kFMin  = 1000.0F;
-constexpr float kFMax  = 1500.0F;
-constexpr float kTsamp = 0.001F;
 // fuse_levels / int_tree of the original level-by-level float path.
 constexpr SizeType kUnfused = 0;
 constexpr bool kFloatTree   = false;
@@ -47,36 +51,6 @@ std::vector<float> random_floats(SizeType n, unsigned seed) {
         x = dis(gen);
     }
     return v;
-}
-
-template <typename Fdmt>
-std::vector<float> run(Fdmt& fdmt, const std::vector<float>& wf) {
-    std::vector<float> dmt(fdmt.get_nbeams() * fdmt.get_plan().get_dmt_size(),
-                           -777.0F);
-    fdmt.execute(std::span<const float>(wf), std::span<float>(dmt));
-    return dmt;
-}
-
-template <typename Fdmt>
-std::vector<float> run_2bit(Fdmt& fdmt, const std::vector<uint8_t>& wf) {
-    std::vector<float> dmt(fdmt.get_nbeams() * fdmt.get_plan().get_dmt_size(),
-                           -777.0F);
-    fdmt.execute(std::span<const uint8_t>(wf), 2, std::span<float>(dmt));
-    return dmt;
-}
-
-// Leading dmt_size values of every beam (dmt_size apart), concatenated.
-template <typename Fdmt>
-std::vector<float> beams(const Fdmt& fdmt, const std::vector<float>& dmt) {
-    const auto stride = fdmt.get_plan().get_dmt_size();
-    const auto n      = fdmt.get_plan().get_dmt_size();
-    std::vector<float> out;
-    for (SizeType b = 0; b < fdmt.get_nbeams(); ++b) {
-        out.insert(out.end(),
-                   dmt.begin() + static_cast<std::ptrdiff_t>(b * stride),
-                   dmt.begin() + static_cast<std::ptrdiff_t>((b * stride) + n));
-    }
-    return out;
 }
 
 } // namespace
@@ -111,7 +85,7 @@ TEST_CASE("FDMT fused levels are bit-exact with the unfused kernels",
                              c.dt_min, 1, smearing, mode, test::gpu_exec(), 2,
                              kUnfused);
                     REQUIRE(ref.get_fuse_levels() == 0);
-                    const auto expected = beams(ref, run(ref, wf));
+                    const auto expected = run_fdmt(ref, wf);
                     for (const SizeType fuse :
                          {SizeType{1}, SizeType{2}, SizeType{3}, SizeType{5},
                           kFDMTAutoFuse}) {
@@ -120,7 +94,7 @@ TEST_CASE("FDMT fused levels are bit-exact with the unfused kernels",
                                  test::gpu_exec(), 2, fuse);
                         INFO("fuse=" << fuse
                                      << " effective=" << gpu.get_fuse_levels());
-                        const auto got = beams(gpu, run(gpu, wf));
+                        const auto got = run_fdmt(gpu, wf);
                         if (fuse == kFDMTAutoFuse && mode == "valid") {
                             // Automatic fusion may compute the low levels
                             // directly from running sums (fdmt_direct.hpp):
@@ -143,165 +117,49 @@ TEST_CASE("FDMT fused levels are bit-exact with the unfused kernels",
     }
 }
 
-TEST_CASE("FDMT fused packed int tree matches FDMT", "[fdmt_gpu][gpu]") {
-    for (const std::string mode : {"full", "roll", "valid"}) {
-        for (const bool smearing : {true, false}) {
-            DYNAMIC_SECTION("mode=" << mode << " smearing=" << smearing) {
-                const SizeType nchans = 256;
-                const SizeType nsamps = 300;
-                const auto wf = test::random_packed(nchans, nsamps, 2, 5);
-                // Packed reference: the CPU float tree on the same packed
-                // input (bit-exact); float input within the rounding bound
-                // with box smearing, exactly without (separate engines: a
-                // valid-mode execute() continues the stream).
-                FDMT cpu(kFMin, kFMax, nchans, nsamps, kTsamp, 64, 0, 1,
-                         smearing, mode, Exec::cpu(1), 1, kUnfused, kFloatTree);
-                FDMT cpu_f32(kFMin, kFMax, nchans, nsamps, kTsamp, 64, 0, 1,
-                             smearing, mode, Exec::cpu(1), 1, kUnfused,
-                             kFloatTree);
-                const auto expected = beams(cpu, run_2bit(cpu, wf.packed));
-                const auto expected_f32 =
-                    beams(cpu_f32, run(cpu_f32, wf.values));
-                if (smearing) {
-                    test::require_packed_near(expected, expected_f32,
-                                              cpu.get_plan(), 1);
-                } else {
-                    REQUIRE_THAT(expected,
-                                 Catch::Matchers::Equals(expected_f32));
-                }
-                for (const SizeType fuse :
-                     {SizeType{2}, SizeType{4}, kFDMTAutoFuse}) {
-                    FDMT gpu(kFMin, kFMax, nchans, nsamps, kTsamp, 64, 0, 1,
-                             smearing, mode, test::gpu_exec(), 1, fuse, true);
-                    REQUIRE_THAT(beams(gpu, run_2bit(gpu, wf.packed)),
-                                 Catch::Matchers::Equals(expected));
-                }
-            }
-        }
-    }
-}
-
-TEST_CASE("FDMT fused valid-mode streaming matches FDMT", "[fdmt_gpu][gpu]") {
+TEST_CASE("FDMT fused valid-mode streaming matches the CPU",
+          "[fdmt_gpu][gpu]") {
     // Blocks shorter than the fused levels' delays exercise the history
-    // shift written by the first tile. One stream alternates between a fused
-    // and an unfused engine through save_history()/load_history().
+    // shift written by the first tile. Two streams take turns in one fused
+    // and one unfused engine through save_history()/load_history().
     const SizeType nchans = 32;
     const SizeType nbeams = 2;
     for (const SizeType block : {4, 16, 64, 700}) {
         for (const bool smearing : {true, false}) {
             DYNAMIC_SECTION("block=" << block << " smearing=" << smearing) {
-                FDMT cpu(kFMin, kFMax, nchans, block, kTsamp, 48, -8, 1,
-                         smearing, "valid", Exec::cpu(1), nbeams, kUnfused,
-                         kFloatTree);
+                const auto make_cpu = [&] {
+                    return FDMT(kFMin, kFMax, nchans, block, kTsamp, 48, -8, 1,
+                                smearing, "valid", Exec::cpu(1), nbeams,
+                                kUnfused, kFloatTree);
+                };
+                std::array<FDMT, 2> cpu{make_cpu(), make_cpu()};
                 FDMT fused(kFMin, kFMax, nchans, block, kTsamp, 48, -8, 1,
                            smearing, "valid", test::gpu_exec(), nbeams, 3);
                 FDMT unfused(kFMin, kFMax, nchans, block, kTsamp, 48, -8, 1,
                              smearing, "valid", test::gpu_exec(), nbeams,
                              kUnfused);
-                thrust::device_vector<float> hist(fused.history_state_size(),
-                                                  0.0F);
-                const DeviceSpan<float> hist_out(
-                    thrust::raw_pointer_cast(hist.data()), hist.size());
-                const DeviceSpan<const float> hist_in(
-                    thrust::raw_pointer_cast(hist.data()), hist.size());
+                thrust::device_vector<float> hist_a(fused.history_state_size(),
+                                                    0.0F);
+                thrust::device_vector<float> hist_b(hist_a.size(), 0.0F);
+                const std::array hist{&hist_a, &hist_b};
                 // A cold stream's history (with its header), for the first
                 // load; the fused and unfused engines share the layout.
-                fused.save_history(hist_out);
+                fused.save_history(test::dspan(hist_a));
+                fused.save_history(test::dspan(hist_b));
                 for (SizeType b = 0; b < 8; ++b) {
                     FDMT& gpu = (b % 3 == 2) ? unfused : fused;
-                    const auto wf =
-                        test::random_packed(nbeams * nchans, block, 2,
-                                            static_cast<unsigned>(80 + b));
-                    gpu.load_history(hist_in);
-                    const auto got = beams(gpu, run_2bit(gpu, wf.packed));
-                    gpu.save_history(hist_out);
-                    cudaDeviceSynchronize();
-                    REQUIRE_THAT(got, Catch::Matchers::Equals(beams(
-                                          cpu, run_2bit(cpu, wf.packed))));
-                }
-            }
-        }
-    }
-}
-
-TEST_CASE("FDMT direct low levels stream exactly like the tree",
-          "[fdmt_gpu][gpu]") {
-    // Many delays per channel: the tile fusion stops short of depth 3, so
-    // automatic fusion computes levels 0..3 from running sums
-    // (fdmt_direct.hpp). Integer-valued input keeps every sum exact, so the
-    // stream must equal the CPU tree bit for bit -- across direct chunks,
-    // tree chunks of an unfused engine and the stepper, handed over through
-    // save_history()/load_history() (which rebuilds the levels' histories,
-    // and after which the window refills).
-    const SizeType nchans  = 64;
-    const SizeType nbeams  = 2;
-    const IndexType dt_max = 1200;
-    for (const SizeType block : {SizeType{1500}, SizeType{300}}) {
-        for (const SizeType chunk : {SizeType{0}, SizeType{256}}) {
-            DYNAMIC_SECTION("block=" << block << " chunk=" << chunk) {
-                const auto make = [&](Exec exec, SizeType fuse, SizeType c) {
-                    return FDMT(kFMin, kFMax, nchans, block, kTsamp, dt_max, 0,
-                                1, true, "valid", exec, nbeams, fuse,
-                                kFloatTree, c);
-                };
-                FDMT cpu     = make(Exec::cpu(), kUnfused, 0);
-                FDMT direct  = make(test::gpu_exec(), kFDMTAutoFuse, chunk);
-                FDMT tree    = make(test::gpu_exec(), kUnfused, chunk);
-                FDMT stepper = make(test::gpu_exec(), kFDMTAutoFuse, block);
-                REQUIRE(make(test::gpu_exec(), 3, chunk).get_fuse_levels() < 3);
-                REQUIRE(direct.get_fuse_levels() == 3);
-                thrust::device_vector<float> hist(direct.history_state_size(),
-                                                  0.0F);
-                const DeviceSpan<float> hist_out(
-                    thrust::raw_pointer_cast(hist.data()), hist.size());
-                const DeviceSpan<const float> hist_in(
-                    thrust::raw_pointer_cast(hist.data()), hist.size());
-                direct.save_history(hist_out); // a cold stream's history
-                std::mt19937 gen(7 + static_cast<unsigned>(block + chunk));
-                std::uniform_int_distribution<int> dis(0, 7);
-                for (SizeType b = 0; b < 12; ++b) {
-                    INFO("block " << b);
-                    std::vector<float> wf(nbeams * nchans * block);
-                    for (auto& v : wf) {
-                        v = static_cast<float>(dis(gen));
+                    for (SizeType s = 0; s < 2; ++s) {
+                        INFO("block " << b << " stream " << s);
+                        const auto wf = test::random_packed(
+                            nbeams * nchans, block, 2,
+                            static_cast<unsigned>(80 + b + (100 * s)));
+                        gpu.load_history(test::dcspan(*hist[s]));
+                        const auto got = run_fdmt(gpu, wf.packed, 2);
+                        gpu.save_history(test::dspan(*hist[s]));
+                        cudaDeviceSynchronize();
+                        test::require_exact(got,
+                                            run_fdmt(cpu[s], wf.packed, 2));
                     }
-                    const auto expected = beams(cpu, run(cpu, wf));
-                    std::vector<float> got;
-                    if (b % 4 == 3) {
-                        tree.load_history(hist_in);
-                        got = beams(tree, run(tree, wf));
-                        tree.save_history(hist_out);
-                    } else if (b % 6 == 5) {
-                        // The stepper runs the tree on the direct engine's
-                        // own (rebuilt) histories.
-                        stepper.load_history(hist_in);
-                        thrust::device_vector<float> d_wf(wf.begin(), wf.end());
-                        thrust::device_vector<float> d_dmt(
-                            nbeams * stepper.get_plan().get_dmt_size());
-                        stepper.reset(
-                            DeviceSpan<const float>(
-                                thrust::raw_pointer_cast(d_wf.data()),
-                                d_wf.size()),
-                            DeviceSpan<float>(
-                                thrust::raw_pointer_cast(d_dmt.data()),
-                                d_dmt.size()));
-                        stepper.advance_until_remaining(0);
-                        stepper.finalize();
-                        std::vector<float> h(d_dmt.size());
-                        thrust::copy(d_dmt.begin(), d_dmt.end(), h.begin());
-                        got = beams(stepper, h);
-                        stepper.save_history(hist_out);
-                    } else {
-                        // Consecutive direct blocks run from the engine's
-                        // own state; reload only after another engine ran.
-                        if (b % 4 == 0 || b % 6 == 0) {
-                            direct.load_history(hist_in);
-                        }
-                        got = beams(direct, run(direct, wf));
-                        direct.save_history(hist_out);
-                    }
-                    cudaDeviceSynchronize();
-                    REQUIRE_THAT(got, Catch::Matchers::Equals(expected));
                 }
             }
         }
@@ -352,174 +210,140 @@ TEST_CASE("FDMT direct levels wrap 16-bit running sums exactly",
     }
 }
 
-TEST_CASE("FDMT direct low levels take packed input like the tree",
+TEST_CASE("FDMT direct low levels stream exactly like the tree",
           "[fdmt_gpu][gpu]") {
-    // The plan of the test above, with packed input on the default
+    // Many delays per channel: the tile fusion stops short of depth 3, so
+    // automatic fusion computes levels 0..3 from running sums
+    // (fdmt_direct.hpp). The stream must equal the CPU tree -- across direct
+    // chunks, tree chunks of an unfused engine and the stepper, handed over
+    // through save_history()/load_history() in device or host memory (which
+    // rebuilds the levels' histories, and after which the window refills) --
+    // and a GPU tree engine streaming alone. Packed input on the default
     // int_tree levels: level 3 is the exact integer sum of the leaves'
     // rounded box means (fdmt_box_weights.hpp), stored in level 3's type.
-    // Below 2^24 integer units every float sum of the tree is exact too, so
-    // 1/2/4-bit streams equal the tree bit for bit -- the CPU tree across
-    // direct chunks, tree chunks and the stepper (handed over through
-    // save_history()/load_history(), which rebuilds the levels' histories
-    // with the rounded box means), and a GPU tree engine streaming alone.
-    // 8/16-bit sums may exceed 2^24 units: equal within float rounding.
+    // Float input (nbits 32) holds 4-bit values: every sum is exact, as for
+    // 1/2/4-bit packed input (below 2^24 integer units), so these streams are
+    // equal bit for bit. 8/16-bit sums may exceed 2^24 units: equal within
+    // float rounding.
     const SizeType nchans  = 64;
     const SizeType nbeams  = 2;
     const IndexType dt_max = 1200;
-    for (const SizeType nbits : {1, 2, 4, 8, 16}) {
-        for (const SizeType block : {SizeType{1500}, SizeType{300}}) {
-            for (const SizeType chunk : {SizeType{0}, SizeType{256}}) {
-                for (const bool smearing : {true, false}) {
-                    DYNAMIC_SECTION("nbits=" << nbits << " block=" << block
-                                             << " chunk=" << chunk
-                                             << " smearing=" << smearing) {
-                        const auto make = [&](Exec exec, SizeType fuse,
-                                              SizeType c) {
-                            return FDMT(kFMin, kFMax, nchans, block, kTsamp,
-                                        dt_max, 0, 1, smearing, "valid", exec,
-                                        nbeams, fuse, true, c);
-                        };
-                        FDMT cpu = make(Exec::cpu(), kUnfused, 0);
-                        FDMT direct =
-                            make(test::gpu_exec(), kFDMTAutoFuse, chunk);
-                        FDMT tree     = make(test::gpu_exec(), kUnfused, chunk);
-                        FDMT gpu_tree = make(test::gpu_exec(), kUnfused, chunk);
-                        FDMT stepper =
-                            make(test::gpu_exec(), kFDMTAutoFuse, block);
-                        const bool exact = nbits <= 4;
-                        REQUIRE(direct.get_fuse_levels() == 3);
-                        thrust::device_vector<float> hist(
-                            direct.history_state_size(), 0.0F);
-                        const DeviceSpan<float> hist_out(
-                            thrust::raw_pointer_cast(hist.data()), hist.size());
-                        const DeviceSpan<const float> hist_in(
-                            thrust::raw_pointer_cast(hist.data()), hist.size());
-                        direct.save_history(hist_out); // a cold stream
-                        const auto run_packed =
-                            [&](FDMT& f, const std::vector<uint8_t>& wf) {
-                                std::vector<float> dmt(
-                                    nbeams * f.get_plan().get_dmt_size(),
-                                    -777.0F);
-                                f.execute(std::span<const uint8_t>(wf), nbits,
-                                          std::span<float>(dmt));
-                                return beams(f, dmt);
-                            };
-                        const auto check = [&](const std::vector<float>& got,
-                                               const std::vector<float>& ref) {
-                            if (exact) {
-                                REQUIRE_THAT(got, Catch::Matchers::Equals(ref));
-                                return;
-                            }
-                            float scale = 0.0F;
-                            for (const float v : ref) {
-                                scale = std::max(scale, std::abs(v));
-                            }
-                            REQUIRE_THAT(got,
-                                         Catch::Matchers::Approx(ref).margin(
-                                             1e-5 * scale));
-                        };
-                        for (SizeType b = 0; b < 12; ++b) {
-                            INFO("block " << b);
-                            const auto wf = test::random_packed(
-                                nbeams * nchans, block, nbits,
-                                static_cast<unsigned>(31 + b + block + chunk +
-                                                      nbits));
-                            const auto expected = run_packed(cpu, wf.packed);
-                            std::vector<float> got;
-                            if (b % 4 == 3) {
-                                tree.load_history(hist_in);
-                                got = run_packed(tree, wf.packed);
-                                tree.save_history(hist_out);
-                            } else if (b % 6 == 5) {
-                                // The stepper runs the tree on the direct
-                                // engine's own (rebuilt) histories.
-                                stepper.load_history(hist_in);
-                                thrust::device_vector<uint8_t> d_wf(
-                                    wf.packed.begin(), wf.packed.end());
-                                thrust::device_vector<float> d_dmt(
-                                    nbeams * stepper.get_plan().get_dmt_size());
-                                stepper.reset(
-                                    DeviceSpan<const uint8_t>(
-                                        thrust::raw_pointer_cast(d_wf.data()),
-                                        d_wf.size()),
-                                    nbits,
-                                    DeviceSpan<float>(
-                                        thrust::raw_pointer_cast(d_dmt.data()),
-                                        d_dmt.size()));
+    struct Case {
+        SizeType block;
+        SizeType chunk;
+        bool host_history;
+    };
+    const std::vector<Case> cases = {{1500, 0, false},   {300, 0, false},
+                                     {1500, 256, false}, {300, 256, false},
+                                     {1500, 0, true},    {300, 256, true}};
+    for (const SizeType nbits : {32, 1, 2, 4, 8, 16}) {
+        for (const auto& [block, chunk, host_history] : cases) {
+            for (const bool smearing : {true, false}) {
+                DYNAMIC_SECTION("nbits=" << nbits << " block=" << block
+                                         << " chunk=" << chunk
+                                         << " host_history=" << host_history
+                                         << " smearing=" << smearing) {
+                    const auto make = [&, block = block](Exec exec,
+                                                         SizeType fuse,
+                                                         SizeType c) {
+                        return FDMT(kFMin, kFMax, nchans, block, kTsamp, dt_max,
+                                    0, 1, smearing, "valid", exec, nbeams, fuse,
+                                    true, c);
+                    };
+                    const auto gpu = test::gpu_exec();
+                    FDMT cpu       = make(Exec::cpu(), kUnfused, 0);
+                    FDMT direct    = make(gpu, kFDMTAutoFuse, chunk);
+                    FDMT tree      = make(gpu, kUnfused, chunk);
+                    FDMT gpu_tree  = make(gpu, kUnfused, chunk);
+                    FDMT stepper   = make(gpu, kFDMTAutoFuse, block);
+                    REQUIRE(make(gpu, 3, chunk).get_fuse_levels() < 3);
+                    REQUIRE(direct.get_fuse_levels() == 3);
+                    const auto run = [&](FDMT& f,
+                                         const test::PackedWaterfall& wf) {
+                        return nbits == 32 ? run_fdmt(f, wf.values)
+                                           : run_fdmt(f, wf.packed, nbits);
+                    };
+                    const auto run_steps =
+                        [&](const test::PackedWaterfall& wf) {
+                            thrust::device_vector<float> d_dmt(
+                                nbeams * stepper.get_plan().get_dmt_size());
+                            const auto finish = [&] {
                                 stepper.advance_until_remaining(0);
                                 stepper.finalize();
-                                std::vector<float> h(d_dmt.size());
-                                thrust::copy(d_dmt.begin(), d_dmt.end(),
-                                             h.begin());
-                                got = beams(stepper, h);
-                                stepper.save_history(hist_out);
-                            } else {
-                                // Consecutive direct blocks run from the
-                                // engine's own state; reload only after
-                                // another engine ran.
-                                if (b % 4 == 0 || b % 6 == 0) {
-                                    direct.load_history(hist_in);
-                                }
-                                got = run_packed(direct, wf.packed);
-                                direct.save_history(hist_out);
+                                return test::to_host(d_dmt);
+                            };
+                            if (nbits == 32) {
+                                const thrust::device_vector<float> d_wf(
+                                    wf.values.begin(), wf.values.end());
+                                stepper.reset(test::dcspan(d_wf),
+                                              test::dspan(d_dmt));
+                                return finish();
                             }
-                            cudaDeviceSynchronize();
-                            check(got, expected);
-                            REQUIRE_THAT(run_packed(gpu_tree, wf.packed),
-                                         Catch::Matchers::Equals(expected));
+                            const thrust::device_vector<uint8_t> d_wf(
+                                wf.packed.begin(), wf.packed.end());
+                            stepper.reset(test::dcspan(d_wf), nbits,
+                                          test::dspan(d_dmt));
+                            return finish();
+                        };
+                    std::vector<float> h_hist(direct.history_state_size());
+                    thrust::device_vector<float> d_hist(h_hist.size(), 0.0F);
+                    const auto save = [&, host = host_history](const FDMT& f) {
+                        if (host) {
+                            f.save_history(std::span<float>(h_hist));
+                        } else {
+                            f.save_history(test::dspan(d_hist));
                         }
+                    };
+                    const auto load = [&, host = host_history](FDMT& f) {
+                        if (host) {
+                            f.load_history(std::span<const float>(h_hist));
+                        } else {
+                            f.load_history(test::dcspan(d_hist));
+                        }
+                    };
+                    save(direct); // a cold stream's history
+                    const bool exact = nbits <= 4 || nbits == 32;
+                    for (SizeType b = 0; b < 12; ++b) {
+                        INFO("block " << b);
+                        const auto wf = test::random_packed(
+                            nbeams * nchans, block, nbits == 32 ? 4 : nbits,
+                            static_cast<unsigned>(31 + b + block + chunk +
+                                                  nbits));
+                        const auto expected = run(cpu, wf);
+                        std::vector<float> got;
+                        if (b % 4 == 3) {
+                            load(tree);
+                            got = run(tree, wf);
+                            save(tree);
+                        } else if (b % 6 == 5) {
+                            // The stepper runs the tree on the direct
+                            // engine's own (rebuilt) histories.
+                            load(stepper);
+                            got = run_steps(wf);
+                            save(stepper);
+                        } else {
+                            // Consecutive direct blocks run from the
+                            // engine's own state; reload only after another
+                            // engine ran.
+                            if (b % 4 == 0 || b % 6 == 0) {
+                                load(direct);
+                            }
+                            got = run(direct, wf);
+                            save(direct);
+                        }
+                        cudaDeviceSynchronize();
+                        if (exact) {
+                            test::require_exact(got, expected);
+                        } else {
+                            float scale = 0.0F;
+                            for (const float v : expected) {
+                                scale = std::max(scale, std::abs(v));
+                            }
+                            test::require_approx(got, expected, 1e-5 * scale);
+                        }
+                        test::require_exact(run(gpu_tree, wf), expected);
                     }
                 }
-            }
-        }
-    }
-}
-
-TEST_CASE("FDMT direct low levels packed host history reload",
-          "[fdmt_gpu][gpu]") {
-    const SizeType nchans  = 64;
-    const SizeType nbeams  = 2;
-    const IndexType dt_max = 1200;
-    const SizeType block   = 1500;
-    for (const SizeType nbits : {SizeType{1}, SizeType{2}, SizeType{4}}) {
-        DYNAMIC_SECTION("nbits=" << nbits) {
-            const auto make = [&](Exec exec, SizeType fuse) {
-                return FDMT(kFMin, kFMax, nchans, block, kTsamp, dt_max, 0, 1,
-                            true, "valid", exec, nbeams, fuse, true, 0);
-            };
-            FDMT cpu    = make(Exec::cpu(), kUnfused);
-            FDMT direct = make(test::gpu_exec(), kFDMTAutoFuse);
-            FDMT tree   = make(test::gpu_exec(), kUnfused);
-            REQUIRE(direct.get_fuse_levels() == 3);
-            std::vector<float> hist(direct.history_state_size(), 0.0F);
-            direct.save_history(std::span<float>(hist));
-            const auto run_packed = [&](FDMT& f,
-                                        const std::vector<uint8_t>& wf) {
-                std::vector<float> dmt(nbeams * f.get_plan().get_dmt_size(),
-                                       -777.0F);
-                f.execute(std::span<const uint8_t>(wf), nbits,
-                          std::span<float>(dmt));
-                return beams(f, dmt);
-            };
-            for (SizeType b = 0; b < 8; ++b) {
-                INFO("block " << b);
-                const auto wf =
-                    test::random_packed(nbeams * nchans, block, nbits,
-                                        static_cast<unsigned>(91 + b + nbits));
-                const auto expected = run_packed(cpu, wf.packed);
-                std::vector<float> got;
-                if (b % 3 == 2) {
-                    tree.load_history(std::span<const float>(hist));
-                    got = run_packed(tree, wf.packed);
-                    tree.save_history(std::span<float>(hist));
-                } else {
-                    if (b % 3 == 0) {
-                        direct.load_history(std::span<const float>(hist));
-                    }
-                    got = run_packed(direct, wf.packed);
-                    direct.save_history(std::span<float>(hist));
-                }
-                REQUIRE_THAT(got, Catch::Matchers::Equals(expected));
             }
         }
     }
@@ -579,13 +403,11 @@ TEST_CASE("FDMT multi-beam unskewed direct path keeps per-beam history",
                             out_cpu);
                 tree.execute(std::span<const uint8_t>(wf_c.packed), nbits,
                              out_gpu);
-                const auto got = beams(tree, out_gpu);
-                const auto ref = beams(cpu, out_cpu);
-                REQUIRE(got.size() == ref.size());
                 const float margin = 0.5F * static_cast<float>(nchans);
-                for (SizeType i = 0; i < got.size(); ++i) {
-                    INFO("i=" << i << " got=" << got[i] << " ref=" << ref[i]);
-                    REQUIRE(std::abs(got[i] - ref[i]) <= margin);
+                for (SizeType i = 0; i < dsz; ++i) {
+                    INFO("i=" << i << " got=" << out_gpu[i]
+                              << " ref=" << out_cpu[i]);
+                    REQUIRE(std::abs(out_gpu[i] - out_cpu[i]) <= margin);
                 }
             }
         }
@@ -644,10 +466,7 @@ TEST_CASE("FDMT fusion depth resolution and memory usage", "[fdmt_gpu][gpu]") {
     const auto wf = random_floats(nchans * nsamps, 3);
     thrust::device_vector<float> d_wf(wf.begin(), wf.end());
     thrust::device_vector<float> d_dmt(small.get_plan().get_dmt_size());
-    small.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
-                                        d_wf.size()),
-                DeviceSpan<float>(thrust::raw_pointer_cast(d_dmt.data()),
-                                  d_dmt.size()));
+    small.reset(test::dcspan(d_wf), test::dspan(d_dmt));
     REQUIRE(small.current_level() == 0);
     REQUIRE_NOTHROW(small.view_level_data_device());
     small.finalize();
@@ -812,8 +631,8 @@ TEST_CASE("FDMT GPU DirectFloat2 TwoSum canary and DC-offset float32 parity",
         for (SizeType c = 0; c < plan.get_nchans(); ++c) {
             wf[c * plan.get_nsamps()] = 16777216.0F;
         }
-        const auto want = run(cpu, wf);
-        const auto got  = run(gpu, wf);
+        const auto want = run_fdmt(cpu, wf);
+        const auto got  = run_fdmt(gpu, wf);
         for (SizeType i = 0; i < want.size(); ++i) {
             REQUIRE(test::finite_bits(got[i]));
             CHECK_THAT(static_cast<double>(got[i]),
@@ -832,8 +651,8 @@ TEST_CASE("FDMT GPU DirectFloat2 TwoSum canary and DC-offset float32 parity",
         for (float& x : wf) {
             x = 1.0e6F + (0.25F * x);
         }
-        const auto want = run(cpu, wf);
-        const auto got  = run(gpu, wf);
+        const auto want = run_fdmt(cpu, wf);
+        const auto got  = run_fdmt(gpu, wf);
         for (SizeType i = 0; i < want.size(); ++i) {
             REQUIRE(test::finite_bits(got[i]));
             CHECK_THAT(
@@ -851,8 +670,8 @@ TEST_CASE("FDMT GPU DirectFloat2 TwoSum canary and DC-offset float32 parity",
                     static_cast<float>(c & 7U);
             }
         }
-        const auto want = run(cpu, wf);
-        const auto got  = run(gpu, wf);
+        const auto want = run_fdmt(cpu, wf);
+        const auto got  = run_fdmt(gpu, wf);
         for (SizeType i = 0; i < want.size(); ++i) {
             REQUIRE(test::finite_bits(got[i]));
             CHECK_THAT(static_cast<double>(got[i]),
@@ -869,11 +688,19 @@ TEST_CASE("FDMT GPU skewed execute_tail ignores NaN and Inf padding",
     const plans::FDMTPlan plan(700.0F, 1400.0F, 128, 512, 0.001F, 600, 0, 1,
                                "valid");
     const auto gpu_exec = test::gpu_exec();
-    const auto min_est  = FDMT::estimate_minimum_memory(plan, true, gpu_exec);
-    FDMT clean(plan, true, gpu_exec, 1, kFDMTAutoFuse, true, 0,
+    // The automatic chunk, then chunks of 128: the valid samples end in the
+    // second of four, and the last two hold padding only.
+    const SizeType chunk = GENERATE(SizeType{0}, SizeType{128});
+    CAPTURE(chunk);
+    const auto min_est = FDMT::estimate_minimum_memory(
+        plan, true, gpu_exec, 1, kFDMTAutoFuse, true, chunk);
+    FDMT clean(plan, true, gpu_exec, 1, kFDMTAutoFuse, true, chunk,
                min_est.max_memory_bytes);
-    FDMT dirty(plan, true, gpu_exec, 1, kFDMTAutoFuse, true, 0,
+    FDMT dirty(plan, true, gpu_exec, 1, kFDMTAutoFuse, true, chunk,
                min_est.max_memory_bytes);
+    if (chunk != 0) {
+        REQUIRE(clean.get_chunk_nsamps() == chunk);
+    }
     REQUIRE(clean.selected_path().find("skewed") != std::string::npos);
 
     const SizeType n      = plan.get_nchans() * plan.get_nsamps();
@@ -895,25 +722,25 @@ TEST_CASE("FDMT GPU skewed execute_tail ignores NaN and Inf padding",
             }
         }
     }
-    (void)run(clean, b0);
-    (void)run(clean, b1);
-    (void)run(dirty, b0);
-    (void)run(dirty, b1);
+    (void)run_fdmt(clean, b0);
+    (void)run_fdmt(clean, b1);
+    (void)run_fdmt(dirty, b0);
+    (void)run_fdmt(dirty, b1);
     std::vector<float> out_clean(plan.get_dmt_size(), -999.0F);
     std::vector<float> out_dirty(plan.get_dmt_size(), -999.0F);
     clean.execute_tail(std::span<const float>(tail_clean), n_tail,
                        std::span<float>(out_clean));
     dirty.execute_tail(std::span<const float>(tail_dirty), n_tail,
                        std::span<float>(out_dirty));
-    const SizeType stride = plan.get_dmt_nsamps();
-    for (SizeType d = 0; d < plan.get_dmt_ndms(); ++d) {
-        for (SizeType t = 0; t < n_tail; ++t) {
-            const float a = out_clean[(d * stride) + t];
-            const float b = out_dirty[(d * stride) + t];
-            REQUIRE(test::finite_bits(b));
-            REQUIRE(std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b));
-        }
+    // The whole block: samples from n_tail on are not meaningful, but the
+    // skewed path reads the padding as zero, so they show if it gets in.
+    SizeType same = 0; // samples before the first that differs
+    while (same < out_dirty.size() && test::finite_bits(out_dirty[same]) &&
+           std::bit_cast<uint32_t>(out_clean[same]) ==
+               std::bit_cast<uint32_t>(out_dirty[same])) {
+        ++same;
     }
+    REQUIRE(same == out_dirty.size());
 }
 
 TEST_CASE("FDMT GPU skewed load_history rejects different dm_grid with same "
@@ -935,7 +762,7 @@ TEST_CASE("FDMT GPU skewed load_history rejects different dm_grid with same "
     REQUIRE(fa.selected_path().find("skewed") != std::string::npos);
     REQUIRE(fb.selected_path().find("skewed") != std::string::npos);
     const auto wf = random_floats(plan_a.get_nchans() * plan_a.get_nsamps(), 5);
-    (void)run(fa, wf);
+    (void)run_fdmt(fa, wf);
     std::vector<float> hist(fa.history_state_size(), 0.0F);
     fa.save_history(std::span<float>(hist));
     CHECK_THROWS_AS(fb.load_history(std::span<const float>(hist)),
@@ -982,12 +809,11 @@ TEST_CASE("FDMT GPU load_history forgets earlier non-integer float input",
         REQUIRE(used.direct_levels() > 0);
         std::vector<float> hist(fresh.history_state_size(), 0.0F);
         fresh.save_history(std::span<float>(hist));
-        (void)run(used, random_floats(nchans * block, 5));
+        (void)run_fdmt(used, random_floats(nchans * block, 5));
         const thrust::device_vector<float> d_hist(hist.begin(), hist.end());
         for (FDMT* f : {&used, &fresh}) {
             if (device) {
-                f->load_history(DeviceSpan<const float>(
-                    thrust::raw_pointer_cast(d_hist.data()), d_hist.size()));
+                f->load_history(test::dcspan(d_hist));
             } else {
                 f->load_history(std::span<const float>(hist));
             }
@@ -996,10 +822,10 @@ TEST_CASE("FDMT GPU load_history forgets earlier non-integer float input",
             CAPTURE(b);
             const auto wf     = test::random_packed(nchans, block, 2, 300 + b);
             const bool packed = b >= 10;
-            const auto got =
-                packed ? run_2bit(used, wf.packed) : run(used, wf.values);
-            const auto want =
-                packed ? run_2bit(fresh, wf.packed) : run(fresh, wf.values);
+            const auto got    = packed ? run_fdmt(used, wf.packed, 2)
+                                       : run_fdmt(used, wf.values);
+            const auto want   = packed ? run_fdmt(fresh, wf.packed, 2)
+                                       : run_fdmt(fresh, wf.values);
             REQUIRE_THAT(got, Catch::Matchers::Equals(want));
         }
     }
@@ -1007,6 +833,7 @@ TEST_CASE("FDMT GPU load_history forgets earlier non-integer float input",
 
 TEST_CASE("FDMT GPU larger budgets build wherever a smaller one does",
           "[fdmt_gpu][gpu][budget]") {
+    const Exec exec = test::gpu_exec();
     // A sparse, long delay grid over few channels: the per-trial top ring is
     // between 2 and 4 GiB, and the engine that uses it needs over 10 GiB.
     std::vector<IndexType> dt_grid;
@@ -1021,9 +848,9 @@ TEST_CASE("FDMT GPU larger budgets build wherever a smaller one does",
         CAPTURE(gib);
         const SizeType budget = gib << 30;
         algorithms::FDMTMemoryEstimate est;
-        REQUIRE_NOTHROW(
-            est = FDMT::estimate_memory(plan, true, test::gpu_exec(), 8,
-                                        kFDMTAutoFuse, true, kNsamps, budget));
+        REQUIRE_NOTHROW(est = FDMT::estimate_memory(plan, true, exec, 8,
+                                                    kFDMTAutoFuse, true,
+                                                    kNsamps, budget));
         CHECK(est.usage.total() <= budget);
         CHECK(est.chunk_nsamps == kNsamps);
     }
@@ -1044,10 +871,7 @@ TEST_CASE("FDMT stepper_state matches total growth on multi-beam device reset",
     thrust::device_vector<float> d_wf(4 * plan.get_nchans() * plan.get_nsamps(),
                                       0.0F);
     thrust::device_vector<float> d_dmt(4 * plan.get_dmt_size(), 0.0F);
-    eng.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
-                                      d_wf.size()),
-              DeviceSpan<float>(thrust::raw_pointer_cast(d_dmt.data()),
-                                d_dmt.size()));
+    eng.reset(test::dcspan(d_wf), test::dspan(d_dmt));
     const SizeType after = eng.get_memory_usage().total();
     CHECK(after - before == est.stepper_state);
     eng.advance_until_remaining(0);

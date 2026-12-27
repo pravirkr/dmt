@@ -108,24 +108,6 @@ reference_filterbank(std::span<const ComplexType> voltages,
     return out;
 }
 
-inline void require_close(std::span<const float> got,
-                          std::span<const float> want,
-                          double rel = 1.0E-5) {
-    REQUIRE(got.size() == want.size());
-    double scale = 0.0;
-    for (const float x : want) {
-        scale = std::max(scale, static_cast<double>(std::abs(x)));
-    }
-    scale        = std::max(scale, 1.0);
-    double worst = 0.0;
-    for (SizeType i = 0; i < want.size(); ++i) {
-        worst =
-            std::max(worst, std::abs(static_cast<double>(got[i] - want[i])));
-    }
-    INFO("max |got - want| / scale = " << worst / scale);
-    CHECK(worst <= rel * scale);
-}
-
 inline BasebandFilterbankConfig small_config() {
     return {.f_center       = 1400.0F,
             .bw_sub         = 4.0F,
@@ -210,16 +192,14 @@ inline void run_shared_behaviour(Exec exec) {
                                              cfg.block_nsamps, {}, 3.0F, 19, 1);
                 const auto raw_bytes = utils::pack_baseband(
                     v, cfg.nsub, cfg.block_nsamps, cfg.format, 1.0F);
-                std::vector<ComplexType> cpx(raw_bytes.size() /
-                                             sizeof(ComplexType));
-                std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
+                const auto cpx = as_complex(raw_bytes);
 
                 const BasebandFilterbank fb(cfg, exec);
                 std::vector<float> got(fb.get_output_size());
                 fb.execute<ComplexType>(cpx, got);
 
                 const auto want = reference_filterbank(v, cfg);
-                require_close(got, want, 1.0E-5);
+                require_close<float>(got, want, 1.0E-5);
             }
         }
     }
@@ -268,10 +248,7 @@ inline void run_shared_behaviour(Exec exec) {
                             .subband_groups = {}};
                         const auto raw_bytes = utils::pack_baseband(
                             v, kNsub, kNsamps, cfg.format, 1.0F);
-                        std::vector<ComplexType> cpx(raw_bytes.size() /
-                                                     sizeof(ComplexType));
-                        std::memcpy(cpx.data(), raw_bytes.data(),
-                                    raw_bytes.size());
+                        const auto cpx = as_complex(raw_bytes);
 
                         const BasebandFilterbank fb(cfg, exec);
                         REQUIRE(fb.get_output_nsamps() == 1);
@@ -367,9 +344,7 @@ inline void run_shared_behaviour(Exec exec) {
             }
             const auto raw_bytes =
                 utils::pack_baseband(v, kNsub, nsamps, ccfg.format, 1.0F);
-            std::vector<ComplexType> cpx(raw_bytes.size() /
-                                         sizeof(ComplexType));
-            std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
+            const auto cpx = as_complex(raw_bytes);
 
             std::vector<float> fb_out(fb.get_output_size());
             fb.execute<ComplexType>(cpx, fb_out);
@@ -427,9 +402,7 @@ inline void run_shared_behaviour(Exec exec) {
             v[(1 * kNsamps) + 96 + off] = {static_cast<float>(kAmp), 0.0F};
             const auto raw_bytes =
                 utils::pack_baseband(v, kNsub, kNsamps, cfg.format, 1.0F);
-            std::vector<ComplexType> cpx(raw_bytes.size() /
-                                         sizeof(ComplexType));
-            std::memcpy(cpx.data(), raw_bytes.data(), raw_bytes.size());
+            const auto cpx = as_complex(raw_bytes);
             fb.execute<ComplexType>(cpx, got);
             double energy = 0.0;
             for (const float x : got) {
@@ -497,7 +470,7 @@ inline void run_shared_behaviour(Exec exec) {
             const std::array<std::span<const uint8_t>, 2> groups = {raw_g0,
                                                                     raw_g1};
             fb2.execute<uint8_t>(groups, out2);
-            require_close(out1, out2, 1.0E-6);
+            require_close<float>(out1, out2, 1.0E-6);
 
             // Non-zero finite power.
             double sum = 0.0;
@@ -553,7 +526,7 @@ inline void run_shared_behaviour(Exec exec) {
         std::vector<float> stitched;
         stitched.insert(stitched.end(), out_b0.begin(), out_b0.end());
         stitched.insert(stitched.end(), out_b1.begin(), out_b1.end());
-        require_close(stitched, out_all, 1.0E-6);
+        require_close<float>(stitched, out_all, 1.0E-6);
     }
 
     SECTION("invalid configurations and buffers are rejected") {

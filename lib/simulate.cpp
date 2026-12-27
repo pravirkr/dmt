@@ -296,8 +296,11 @@ std::vector<uint8_t> pack_baseband(std::span<const ComplexType> voltages,
             return best;
         }
         const int half = 1 << (nbits - 1U);
+        // Clipped before the conversion: a large sample overflows an int.
+        const float clipped = std::clamp(q, static_cast<float>(-half),
+                                         static_cast<float>(half - 1));
         const int vi =
-            std::clamp(static_cast<int>(std::lround(q)), -half, half - 1);
+            is_finite_bits(x) ? static_cast<int>(std::lround(clipped)) : 0;
         return format.is_signed ? static_cast<unsigned>(vi) & mask
                                 : static_cast<unsigned>(vi + half);
     };

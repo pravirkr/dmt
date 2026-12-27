@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +28,7 @@
 #include "test_helpers.hpp"
 #include "test_random.hpp"
 
-// Skewed-window streaming FDMT prototype (lib/dmt/fdmt_skew.hpp): on the
+// Skewed-window streaming FDMT path (lib/dmt/fdmt_skew.hpp): on the
 // benchmark presets' geometry it must reproduce the streaming tree engine
 // bit for bit across consecutive blocks, for float input holding integers
 // and for packed 8-bit input, at any chunk length and switch level.
@@ -74,37 +73,54 @@ struct Block {
     std::vector<uint8_t> packed;
 };
 
-Block random_block(SizeType nchans, SizeType nsamps, unsigned seed) {
+Block random_block(SizeType nchans,
+                   SizeType nsamps,
+                   unsigned seed,
+                   float offset = 0.0F) {
     Block b{.values = std::vector<float>(nchans * nsamps),
             .packed = dmt::test_random::uniform_int<uint8_t>(nchans * nsamps,
                                                              seed, 0, 255)};
     for (SizeType i = 0; i < b.values.size(); ++i) {
-        b.values[i] = static_cast<float>(b.packed[i]);
+        b.values[i] = static_cast<float>(b.packed[i]) + offset;
     }
     return b;
 }
 
-std::vector<float> run_tree(FDMT& fdmt, const Block& b, bool packed) {
-    std::vector<float> dmt(fdmt.get_plan().get_dmt_size(), -9.0F);
+// One block through a tree, skewed or make_fdmt_cpu() engine.
+template <typename Engine>
+std::vector<float> run_engine(Engine& e,
+                              const plans::FDMTPlan& plan,
+                              const Block& b,
+                              bool packed) {
+    std::vector<float> dmt(plan.get_dmt_size(), -9.0F);
     if (packed) {
-        fdmt.execute(std::span<const uint8_t>(b.packed), 8, dmt);
+        e.execute(std::span<const uint8_t>(b.packed), 8, dmt);
     } else {
-        fdmt.execute(b.values, dmt);
+        e.execute(b.values, dmt);
     }
     return dmt;
 }
 
-std::vector<float> run_skew(FDMTSkewCpu& skew,
-                            const plans::FDMTPlan& plan,
-                            const Block& b,
-                            bool packed) {
-    std::vector<float> dmt(plan.get_dmt_size(), -9.0F);
-    if (packed) {
-        skew.execute(std::span<const uint8_t>(b.packed), 8, dmt);
-    } else {
-        skew.execute(b.values, dmt);
+// Within float rounding of the largest expected value: each channel's box is
+// summed in a different order (float shifted adds against a double running
+// sum), a few 1e-7 of its own magnitude per channel, summed over nchans
+// channels.
+void require_close(const std::vector<float>& actual,
+                   const std::vector<float>& expected) {
+    float scale = 0.0F;
+    for (const auto v : expected) {
+        scale = std::max(scale, std::abs(v));
     }
-    return dmt;
+    const double tol = (1e-5 * static_cast<double>(scale)) + 1e-4;
+    double worst     = 0.0;
+    for (SizeType i = 0; i < expected.size(); ++i) {
+        worst = std::max(worst, std::abs(static_cast<double>(actual[i]) -
+                                         static_cast<double>(expected[i])) /
+                                    tol);
+    }
+    INFO("worst |skew - tree| / tol = " << worst << " (scale " << scale << ")");
+    REQUIRE(worst <= 1.0);
+    REQUIRE(scale > 0.0F);
 }
 
 // Non-integer float input (double running sums): within float rounding.
@@ -120,24 +136,8 @@ void require_streams_close(const plans::FDMTPlan& plan,
         std::vector<float> actual(plan.get_dmt_size(), -9.0F);
         tree.execute(wf, expected);
         skew.execute(wf, actual);
-        // Each channel's box is summed in a different order (float shifted
-        // adds against a double running sum): a few 1e-7 of its own
-        // magnitude per channel, summed over nchans channels.
-        float scale = 0.0F;
-        for (const auto v : expected) {
-            scale = std::max(scale, std::abs(v));
-        }
-        const double tol = (1e-5 * static_cast<double>(scale)) + 1e-4;
-        double worst     = 0.0;
-        for (SizeType i = 0; i < expected.size(); ++i) {
-            worst = std::max(worst, std::abs(static_cast<double>(actual[i]) -
-                                             static_cast<double>(expected[i])) /
-                                        tol);
-        }
-        INFO("block " << blk << " worst |skew - tree| / tol = " << worst
-                      << " (scale " << scale << ")");
-        REQUIRE(worst <= 1.0);
-        REQUIRE(scale > 0.0F);
+        INFO("block " << blk);
+        require_close(actual, expected);
     }
 }
 
@@ -160,8 +160,8 @@ void require_streams_equal(const plans::FDMTPlan& plan,
     for (unsigned blk = 0; blk < nblocks; ++blk) {
         const auto b =
             random_block(plan.get_nchans(), plan.get_nsamps(), 100 + blk);
-        const auto expected = run_tree(tree, b, packed);
-        const auto actual   = run_skew(skew, plan, b, packed);
+        const auto expected = run_engine(tree, plan, b, packed);
+        const auto actual   = run_engine(skew, plan, b, packed);
         INFO("block " << blk << " level " << level << " chunk " << chunk_skew
                       << " packed " << packed << " smear " << smear);
         // The tree wrote every sample (the fill is gone) and the sum is
@@ -351,39 +351,9 @@ make_cpu_engine(const plans::FDMTPlan& plan, bool skew, SizeType chunk) {
     return e;
 }
 
-std::vector<float> run_engine(algorithms::detail::FDMTEngine& e,
-                              const plans::FDMTPlan& plan,
-                              const Block& b,
-                              bool packed) {
-    std::vector<float> dmt(plan.get_dmt_size(), -9.0F);
-    if (packed) {
-        e.execute(std::span<const uint8_t>(b.packed), 8, dmt);
-    } else {
-        e.execute(b.values, dmt);
-    }
-    return dmt;
-}
-
 std::vector<float> random_floats(SizeType n, unsigned seed, float offset) {
     return dmt::test_random::uniform_real<float>(n, seed, offset - 1.0F,
                                                  offset + 1.0F);
-}
-
-void require_close(const std::vector<float>& actual,
-                   const std::vector<float>& expected) {
-    float scale = 0.0F;
-    for (const auto v : expected) {
-        scale = std::max(scale, std::abs(v));
-    }
-    const double tol = (1e-5 * static_cast<double>(scale)) + 1e-4;
-    double worst     = 0.0;
-    for (SizeType i = 0; i < expected.size(); ++i) {
-        worst = std::max(worst, std::abs(static_cast<double>(actual[i]) -
-                                         static_cast<double>(expected[i])) /
-                                    tol);
-    }
-    INFO("worst |skew - tree| / tol = " << worst << " (scale " << scale << ")");
-    REQUIRE(worst <= 1.0);
 }
 
 } // namespace
@@ -678,16 +648,14 @@ TEST_CASE("FDMT engine skewed path: wiring, history and input types",
         e.execute(pblk.packed, 8, out);
         std::vector<float> hist(e.history_state_size());
         e.save_history(hist);
-        const float nan_f = std::bit_cast<float>(0x7FC00000U);
-        const float inf_f = std::bit_cast<float>(0x7F800000U);
-        auto bad_nan      = hist;
-        bad_nan.back()    = nan_f;
-        // Corrupt a packed ring word (right after the header).
-        bad_nan[algorithms::detail::kFDMTHistHeader] = nan_f;
-        CHECK_THROWS_AS(e.load_history(bad_nan), std::invalid_argument);
-        auto bad_inf                                 = hist;
-        bad_inf[algorithms::detail::kFDMTHistHeader] = inf_f;
-        CHECK_THROWS_AS(e.load_history(bad_inf), std::invalid_argument);
+        // Quiet NaN and +infinity in a packed ring word (right after the
+        // header).
+        for (const uint32_t bits : {0x7FC00000U, 0x7F800000U}) {
+            auto bad = hist;
+            test::set_float_bits(bad[algorithms::detail::kFDMTHistHeader],
+                                 bits);
+            CHECK_THROWS_AS(e.load_history(bad), std::invalid_argument);
+        }
     }
 
     SECTION("a packed-only skew engine rejects float input") {
@@ -714,18 +682,8 @@ struct SearchRun {
     algorithms::FDMTBoxcarMemoryUsage usage_after{};
 };
 
-struct SearchBlock {
-    std::vector<float> values;
-    std::vector<uint8_t> packed;
-};
-
-SearchBlock search_block(SizeType n, unsigned seed) {
-    SearchBlock b{.values = std::vector<float>(n),
-                  .packed = test_random::uniform_int<uint8_t>(n, seed, 0, 255)};
-    for (SizeType i = 0; i < n; ++i) {
-        b.values[i] = static_cast<float>(b.packed[i]) - 128.0F;
-    }
-    return b;
+Block search_block(SizeType n, unsigned seed) {
+    return random_block(n, 1, seed, -128.0F);
 }
 
 BoxcarConfig search_config(bool packed, float wtsp = 1.5F) {
@@ -795,40 +753,47 @@ void require_same_before(std::vector<RawCandidate> actual,
     REQUIRE(sub < actual.size());
 }
 
+struct StreamOptions {
+    SizeType chunk = 1024;
+    bool drain     = false; ///< drain() at the end instead of flush().
+    /// Drain by feeding host zero blocks through execute().
+    bool manual_zero_drain                         = false;
+    const std::vector<std::vector<uint8_t>>* masks = nullptr;
+    float wtsp                                     = 1.5F;
+    const BoxcarConfig* box = nullptr; ///< Default: search_config().
+    std::vector<std::vector<RawCandidate>>* per_call = nullptr;
+    /// With `masks`: before that block (nblocks: before flush() or drain()), a
+    /// call with a different mask fails: rejected before the engine commits it
+    /// (a short waterfall), or with `after_commit`, thrown by the transform
+    /// after the commit (test::BoxcarDriverHook).
+    SizeType bad_call_at = SIZE_MAX;
+    bool after_commit    = false;
+    /// Host float input: each searched row's lag on the skewed path (0:
+    /// unlagged), in plane order.
+    std::vector<uint64_t>* row_lags = nullptr;
+};
+
 /// Runs public FDMTBoxcar over `nblocks` blocks, using
 /// estimate_minimum_memory() when `skew` is true (so the skewed/windowed path
 /// is chosen) and default budget when `skew` is false (so the tree path is
-/// chosen). `bad_call_at` (with `masks`): before that block (nblocks: before
-/// flush() or drain()), a call with a different mask fails: rejected before the
-/// engine commits it (a short waterfall), or with `after_commit`, thrown by
-/// the transform after the commit (test::BoxcarDriverHook). `row_lags`
-/// (host float input): each searched row's lag on the skewed path (0:
-/// unlagged), in plane order.
-SearchRun
-run_boxcar_stream(const plans::FDMTPlan& plan,
-                  Exec exec,
-                  bool skew,
-                  bool packed,
-                  SizeType nblocks,
-                  SizeType chunk                                   = 1024,
-                  bool drain                                       = false,
-                  const std::vector<std::vector<uint8_t>>* masks   = nullptr,
-                  float wtsp                                       = 1.5F,
-                  const BoxcarConfig* box_in                       = nullptr,
-                  std::vector<std::vector<RawCandidate>>* per_call = nullptr,
-                  bool manual_zero_drain                           = false,
-                  SizeType bad_call_at                             = SIZE_MAX,
-                  bool after_commit                                = false,
-                  std::vector<uint64_t>* row_lags                  = nullptr) {
+/// chosen).
+SearchRun run_boxcar_stream(const plans::FDMTPlan& plan,
+                            Exec exec,
+                            bool skew,
+                            bool packed,
+                            SizeType nblocks,
+                            const StreamOptions& opt) {
+    const auto* masks    = opt.masks;
+    auto* const row_lags = opt.row_lags;
     BoxcarConfig box =
-        box_in != nullptr ? *box_in : search_config(packed, wtsp);
+        opt.box != nullptr ? *opt.box : search_config(packed, opt.wtsp);
     if (masks != nullptr) {
         box.per_call_masks = true;
     }
     std::optional<test::BoxcarDriverHook> hook;
     std::vector<std::vector<uint64_t>> lags;
     std::vector<plans::BoxcarPlanePlan> planes;
-    if (after_commit || row_lags != nullptr) {
+    if (opt.after_commit || row_lags != nullptr) {
         hook.emplace();
     }
     if (row_lags != nullptr) {
@@ -839,25 +804,25 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
         }
         hook->lags = &lags;
     }
-    SizeType budget     = algorithms::kFDMTDefaultMaxMemory;
-    SizeType used_chunk = chunk;
+    SizeType budget = algorithms::kFDMTDefaultMaxMemory;
     std::string path_str;
     if (skew) {
         const auto min = algorithms::FDMTBoxcar::estimate_minimum_memory(
-            plan, box, true, exec, 1, kFDMTAutoFuse, used_chunk);
+            plan, box, true, exec, 1, kFDMTAutoFuse, opt.chunk);
         budget   = min.max_memory_bytes;
         path_str = min.selected_path;
     }
     algorithms::FDMTBoxcar search(plan, box, true, exec, 1, kFDMTAutoFuse,
-                                  used_chunk, budget);
+                                  opt.chunk, budget);
     SearchRun run;
     run.path          = std::move(path_str);
     run.latency       = search.get_search_latency();
     const SizeType n  = plan.get_nchans() * plan.get_nsamps();
     uint64_t frontier = 0;
     const auto add    = [&](const CandidateResultView& r) {
-        if (per_call != nullptr) {
-            per_call->emplace_back(r.candidates.begin(), r.candidates.end());
+        if (opt.per_call != nullptr) {
+            opt.per_call->emplace_back(r.candidates.begin(),
+                                       r.candidates.end());
         } else {
             REQUIRE_FALSE(r.overflowed());
         }
@@ -875,7 +840,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
         for (SizeType c = 0; c < bad_mask.size() / 2; ++c) {
             bad_mask[c] = 0;
         }
-        if (after_commit) {
+        if (opt.after_commit) {
             const auto bad = search_block(n, 7777);
             hook->armed    = true;
             REQUIRE_THROWS_AS(
@@ -892,7 +857,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
     };
     for (SizeType b = 0; b < nblocks; ++b) {
         const auto blk = search_block(n, 900 + static_cast<unsigned>(b));
-        if (masks != nullptr && b == bad_call_at) {
+        if (masks != nullptr && b == opt.bad_call_at) {
             bad_call();
         }
         if (masks != nullptr) {
@@ -904,7 +869,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
             add(search.execute(std::span<const float>(blk.values)));
         }
     }
-    if (masks != nullptr && bad_call_at == nblocks && nblocks > 0) {
+    if (masks != nullptr && opt.bad_call_at == nblocks && nblocks > 0) {
         bad_call();
     }
     if (row_lags != nullptr) {
@@ -917,7 +882,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
         }
     }
     run.usage_before = search.get_memory_usage();
-    if (drain && manual_zero_drain && run.latency > 0) {
+    if (opt.drain && opt.manual_zero_drain && run.latency > 0) {
         const uint64_t end = nblocks * plan.get_nsamps();
         const SizeType pad = static_cast<SizeType>(
             (run.latency + plan.get_nsamps() - 1) / plan.get_nsamps());
@@ -946,7 +911,7 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
         }
         add_clamped(search.flush());
         run.searched = end;
-    } else if (drain) {
+    } else if (opt.drain) {
         add(search.drain());
         run.searched = search.get_searched_nsamps();
     } else {
@@ -955,6 +920,47 @@ run_boxcar_stream(const plans::FDMTPlan& plan,
     }
     run.usage_after = search.get_memory_usage();
     return run;
+}
+
+struct SkewAndTree {
+    SearchRun skew;
+    SearchRun tree;
+};
+
+// The skewed (GPU: windowed) search on `exec` against the CPU tree search of
+// the same stream in chunks of `tree_chunk`: only the skewed one has a
+// latency. With opt.drain both search the whole stream and all candidates
+// agree; without, those that end before the lagged tail. `snr_rtol` 0: the
+// S/N is equal bit for bit.
+SkewAndTree check_against_tree(const plans::FDMTPlan& plan,
+                               Exec exec,
+                               bool packed,
+                               SizeType nblocks,
+                               const StreamOptions& opt,
+                               SizeType tree_chunk = 1024,
+                               float snr_rtol      = 0.0F) {
+    auto tree_opt  = opt;
+    tree_opt.chunk = tree_chunk;
+    SkewAndTree r{.skew =
+                      run_boxcar_stream(plan, exec, true, packed, nblocks, opt),
+                  .tree = run_boxcar_stream(plan, Exec::cpu(), false, packed,
+                                            nblocks, tree_opt)};
+    INFO("skewed path: " << r.skew.path);
+    REQUIRE(r.skew.latency > 0);
+    REQUIRE(r.tree.latency == 0);
+    const uint64_t n = nblocks * plan.get_nsamps();
+    uint64_t cutoff  = UINT64_MAX;
+    if (opt.drain) {
+        REQUIRE(r.skew.searched == n);
+        REQUIRE(r.tree.searched == n);
+        for (const auto& c : r.skew.candidates) {
+            REQUIRE(c.end_sample < n);
+        }
+    } else {
+        cutoff = n - static_cast<uint64_t>(plan.get_dt_max()) - 64;
+    }
+    require_same_before(r.skew.candidates, r.tree.candidates, cutoff, snr_rtol);
+    return r;
 }
 
 // Kill masks changing every block (a fifth to two fifths of the channels,
@@ -986,11 +992,10 @@ void check_zero_drain(const plans::FDMTPlan& plan,
                       bool packed,
                       const std::vector<std::vector<uint8_t>>* masks) {
     const SizeType blocks = masks != nullptr ? masks->size() : 3;
-    const auto fresh =
-        run_boxcar_stream(plan, exec, true, packed, blocks, 0, true, masks);
-    const auto ref =
-        run_boxcar_stream(plan, exec, true, packed, blocks, 0, true, masks,
-                          1.5F, nullptr, nullptr, /*manual_zero_drain=*/true);
+    StreamOptions opt{.chunk = 0, .drain = true, .masks = masks};
+    const auto fresh = run_boxcar_stream(plan, exec, true, packed, blocks, opt);
+    opt.manual_zero_drain = true;
+    const auto ref = run_boxcar_stream(plan, exec, true, packed, blocks, opt);
     REQUIRE(fresh.latency > 0);
     REQUIRE(fresh.searched == blocks * plan.get_nsamps());
     REQUIRE(ref.searched == fresh.searched);
@@ -1007,17 +1012,7 @@ TEST_CASE("FDMTBoxcar skewed path: subband search matches the tree",
         const auto plan = make_plan(kCryopafLband, 2048, 250.0F, depth);
         for (const bool packed : {false, true}) {
             DYNAMIC_SECTION("depth " << depth << " packed " << packed) {
-                constexpr SizeType kBlocks = 3;
-                const auto skew = run_boxcar_stream(plan, Exec::cpu(), true,
-                                                    packed, kBlocks, 0);
-                const auto tree = run_boxcar_stream(plan, Exec::cpu(), false,
-                                                    packed, kBlocks, 1024);
-                REQUIRE(skew.latency > 0);
-                REQUIRE(tree.latency == 0);
-                const uint64_t cutoff =
-                    (kBlocks * plan.get_nsamps()) -
-                    static_cast<uint64_t>(plan.get_dt_max()) - 64;
-                require_same_before(skew.candidates, tree.candidates, cutoff);
+                check_against_tree(plan, Exec::cpu(), packed, 3, {.chunk = 0});
             }
         }
     }
@@ -1031,21 +1026,12 @@ TEST_CASE("FDMTBoxcar skewed path: drain() searches the lagged tail",
         const uint64_t n = kBlocks * plan.get_nsamps();
         for (const bool packed : {false, true}) {
             DYNAMIC_SECTION("depth " << depth << " packed " << packed) {
-                const auto skew = run_boxcar_stream(plan, Exec::cpu(), true,
-                                                    packed, kBlocks, 0, true);
-                const auto tree = run_boxcar_stream(
-                    plan, Exec::cpu(), false, packed, kBlocks, 1024, true);
-                REQUIRE(skew.latency > 0);
-                REQUIRE(tree.latency == 0);
-                REQUIRE(skew.searched == n);
-                REQUIRE(tree.searched == n);
-                for (const auto& c : skew.candidates) {
-                    REQUIRE(c.end_sample < n);
-                }
-                require_same_before(skew.candidates, tree.candidates,
-                                    UINT64_MAX);
+                const auto skew =
+                    check_against_tree(plan, Exec::cpu(), packed, kBlocks,
+                                       {.chunk = 0, .drain = true})
+                        .skew;
                 const auto flushed = run_boxcar_stream(
-                    plan, Exec::cpu(), true, packed, kBlocks, 0, false);
+                    plan, Exec::cpu(), true, packed, kBlocks, {.chunk = 0});
                 REQUIRE(flushed.searched == n - skew.latency);
                 REQUIRE(flushed.candidates.size() < skew.candidates.size());
             }
@@ -1080,15 +1066,12 @@ TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
         DYNAMIC_SECTION("depth " << depth) {
             const auto plan  = make_plan(kCryopafLband, 2048, 250.0F, depth);
             const auto masks = changing_masks(plan.get_nchans(), kBlocks);
-            const auto skew  = run_boxcar_stream(plan, Exec::cpu(), true, false,
-                                                 kBlocks, 0, true, &masks);
-            const auto tree = run_boxcar_stream(plan, Exec::cpu(), false, false,
-                                                kBlocks, 1024, true, &masks);
-            REQUIRE(skew.latency > 0);
-            REQUIRE(tree.latency == 0);
-            require_same_before(skew.candidates, tree.candidates, UINT64_MAX);
+            const auto tree =
+                check_against_tree(plan, Exec::cpu(), false, kBlocks,
+                                   {.chunk = 0, .drain = true, .masks = &masks})
+                    .tree;
             const auto plain = run_boxcar_stream(
-                plan, Exec::cpu(), false, false, kBlocks, 1024, true, nullptr);
+                plan, Exec::cpu(), false, false, kBlocks, {.drain = true});
             REQUIRE(plain.candidates.size() != tree.candidates.size());
         }
     }
@@ -1132,9 +1115,12 @@ TEST_CASE("FDMTBoxcar skewed path: per-call masks on short blocks use the "
             box.detect_thresh = 3.5F;
             box.screen_mode   = BoxcarScreenMode::kAuto;
             std::vector<uint64_t> lags;
-            const auto kadane = run_boxcar_stream(
-                plan, Exec::cpu(), true, false, nb, 64, true, &masks, 1.5F,
-                &box, nullptr, false, SIZE_MAX, false, &lags);
+            const StreamOptions opt{
+                .chunk = 64, .drain = true, .masks = &masks, .box = &box};
+            auto lags_opt     = opt;
+            lags_opt.row_lags = &lags;
+            const auto kadane =
+                run_boxcar_stream(plan, Exec::cpu(), true, false, nb, lags_opt);
             REQUIRE(kadane.latency > ns);
             REQUIRE(kadane.searched == nb * ns);
             REQUIRE(
@@ -1169,27 +1155,31 @@ TEST_CASE("FDMTBoxcar skewed path: per-call masks on short blocks use the "
             // front entry), mid-stream or right before drain(), leaves the
             // stream unchanged.
             for (const SizeType fail_at : {nb / 2 + 1, nb}) {
-                const auto failed = run_boxcar_stream(
-                    plan, Exec::cpu(), true, false, nb, 64, true, &masks, 1.5F,
-                    &box, nullptr, false, fail_at, true);
+                auto fail_opt         = opt;
+                fail_opt.bad_call_at  = fail_at;
+                fail_opt.after_commit = true;
+                const auto failed = run_boxcar_stream(plan, Exec::cpu(), true,
+                                                      false, nb, fail_opt);
                 require_same_before(failed.candidates, kadane.candidates,
                                     UINT64_MAX, 0.0F);
             }
 
             auto box_prefix        = box;
             box_prefix.screen_mode = BoxcarScreenMode::kPrefix;
-            const auto prefix =
-                run_boxcar_stream(plan, Exec::cpu(), true, false, nb, 64, true,
-                                  &masks, 1.5F, &box_prefix);
+            auto prefix_opt        = opt;
+            prefix_opt.box         = &box_prefix;
+            const auto prefix      = run_boxcar_stream(plan, Exec::cpu(), true,
+                                                       false, nb, prefix_opt);
             REQUIRE(prefix.latency == kadane.latency);
             require_same_before(kadane.candidates, prefix.candidates,
                                 UINT64_MAX);
 
             auto box_none        = box;
             box_none.screen_mode = BoxcarScreenMode::kNone;
+            auto none_opt        = opt;
+            none_opt.box         = &box_none;
             const auto none =
-                run_boxcar_stream(plan, Exec::cpu(), true, false, nb, 64, true,
-                                  &masks, 1.5F, &box_none);
+                run_boxcar_stream(plan, Exec::cpu(), true, false, nb, none_opt);
             REQUIRE(none.latency == kadane.latency);
             require_same_before(kadane.candidates, none.candidates, UINT64_MAX);
         }
@@ -1297,16 +1287,18 @@ TEST_CASE("FDMTBoxcar skewed path: a rejected or failed masked call leaves the "
     constexpr SizeType kBlocks = 4;
     const auto plan            = make_plan(kCryopafLband, 2048, 250.0F, 1);
     const auto masks           = changing_masks(plan.get_nchans(), kBlocks);
-    const auto clean = run_boxcar_stream(plan, Exec::cpu(), true, false,
-                                         kBlocks, 0, true, &masks);
+    StreamOptions opt{.chunk = 0, .drain = true, .masks = &masks};
+    const auto clean =
+        run_boxcar_stream(plan, Exec::cpu(), true, false, kBlocks, opt);
     REQUIRE(clean.latency > 0);
     for (const bool after_commit : {false, true}) {
         for (const SizeType fail_at : {SizeType{1}, SizeType{3}}) {
             DYNAMIC_SECTION("fail before block " << fail_at << " after commit "
                                                  << after_commit) {
-                const auto failed = run_boxcar_stream(
-                    plan, Exec::cpu(), true, false, kBlocks, 0, true, &masks,
-                    1.5F, nullptr, nullptr, false, fail_at, after_commit);
+                opt.bad_call_at   = fail_at;
+                opt.after_commit  = after_commit;
+                const auto failed = run_boxcar_stream(plan, Exec::cpu(), true,
+                                                      false, kBlocks, opt);
                 require_same_before(failed.candidates, clean.candidates,
                                     UINT64_MAX, 0.0F);
             }
@@ -1334,15 +1326,14 @@ TEST_CASE("FDMTBoxcar skewed path: per-call masks with the width screen",
             const auto masks     = changing_masks(plan.get_nchans(), kBlocks);
             const SizeType chunk = depth == 1 ? 4096 : 0;
             const auto skew =
-                run_boxcar_stream(plan, Exec::cpu(), true, false, kBlocks,
-                                  chunk, true, &masks, kWtsp);
-            const auto tree =
-                run_boxcar_stream(plan, Exec::cpu(), false, false, kBlocks,
-                                  4096, true, &masks, kWtsp);
+                check_against_tree(plan, Exec::cpu(), false, kBlocks,
+                                   {.chunk = chunk,
+                                    .drain = true,
+                                    .masks = &masks,
+                                    .wtsp  = kWtsp},
+                                   4096)
+                    .skew;
             REQUIRE(skew.path.find("skewed") != std::string::npos);
-            REQUIRE(skew.latency > 0);
-            REQUIRE(tree.latency == 0);
-            require_same_before(skew.candidates, tree.candidates, UINT64_MAX);
         }
     }
 }
@@ -1371,19 +1362,8 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: subband search matches CPU tree",
         const auto plan = make_plan(kCryopafLband, 4096, 1000.0F, depth);
         for (const bool packed : {false, true}) {
             DYNAMIC_SECTION("depth " << depth << " packed " << packed) {
-                constexpr SizeType kBlocks = 4;
-                const auto gpu = run_boxcar_stream(plan, test::gpu_exec(), true,
-                                                   packed, kBlocks, 0);
-                const auto cpu = run_boxcar_stream(plan, Exec::cpu(), false,
-                                                   packed, kBlocks, 1024);
-                INFO("gpu path: " << gpu.path);
-                REQUIRE(gpu.latency > 0);
-                REQUIRE(cpu.latency == 0);
-                const uint64_t cutoff =
-                    (kBlocks * plan.get_nsamps()) -
-                    static_cast<uint64_t>(plan.get_dt_max()) - 64;
-                require_same_before(gpu.candidates, cpu.candidates, cutoff,
-                                    packed ? 0.0F : 2e-5F);
+                check_against_tree(plan, test::gpu_exec(), packed, 4,
+                                   {.chunk = 0}, 1024, packed ? 0.0F : 2e-5F);
             }
         }
     }
@@ -1396,15 +1376,9 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: per-call masks match the CPU tree",
         DYNAMIC_SECTION("depth " << depth) {
             const auto plan  = make_plan(kCryopafLband, 8192, 1000.0F, depth);
             const auto masks = changing_masks(plan.get_nchans(), kBlocks);
-            const auto gpu = run_boxcar_stream(plan, test::gpu_exec(), true,
-                                               false, kBlocks, 0, true, &masks);
-            const auto cpu = run_boxcar_stream(plan, Exec::cpu(), false, false,
-                                               kBlocks, 1024, true, &masks);
-            INFO("gpu path: " << gpu.path);
-            REQUIRE(gpu.latency > 0);
-            REQUIRE(cpu.latency == 0);
-            require_same_before(gpu.candidates, cpu.candidates, UINT64_MAX,
-                                2e-5F);
+            check_against_tree(plan, test::gpu_exec(), false, kBlocks,
+                               {.chunk = 0, .drain = true, .masks = &masks},
+                               1024, 2e-5F);
         }
     }
 }
@@ -1417,17 +1391,18 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: a rejected or failed masked call "
     constexpr SizeType kBlocks = 5;
     const auto plan            = make_plan(kCryopafLband, 4096, 1000.0F, 1);
     const auto masks           = changing_masks(plan.get_nchans(), kBlocks);
-    const auto clean = run_boxcar_stream(plan, test::gpu_exec(), true, false,
-                                         kBlocks, 0, true, &masks);
+    StreamOptions opt{.chunk = 0, .drain = true, .masks = &masks};
+    const auto clean =
+        run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks, opt);
     REQUIRE(clean.latency > 0);
     for (const bool after_commit : {false, true}) {
         for (const SizeType fail_at : {SizeType{1}, SizeType{3}, kBlocks}) {
             DYNAMIC_SECTION("fail before block " << fail_at << " after commit "
                                                  << after_commit) {
-                const auto failed =
-                    run_boxcar_stream(plan, test::gpu_exec(), true, false,
-                                      kBlocks, 0, true, &masks, 1.5F, nullptr,
-                                      nullptr, false, fail_at, after_commit);
+                opt.bad_call_at   = fail_at;
+                opt.after_commit  = after_commit;
+                const auto failed = run_boxcar_stream(
+                    plan, test::gpu_exec(), true, false, kBlocks, opt);
                 require_same_before(failed.candidates, clean.candidates,
                                     UINT64_MAX, 0.0F);
             }
@@ -1443,8 +1418,8 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: kKeepBrightest keeps the "
     const auto open            = search_config(false);
     std::vector<std::vector<RawCandidate>> all;
     const auto clean =
-        run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks, 0,
-                          false, nullptr, 1.5F, &open, &all);
+        run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks,
+                          {.chunk = 0, .box = &open, .per_call = &all});
     REQUIRE(clean.latency > 0);
     for (const auto& [q, k] :
          {std::pair<SizeType, SizeType>{2, 500}, {1, 100}}) {
@@ -1453,13 +1428,13 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: kKeepBrightest keeps the "
         cfg.max_cands_per_dm = q;
         cfg.max_candidates   = k;
         std::vector<std::vector<RawCandidate>> kept;
-        (void)run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks, 0,
-                                false, nullptr, 1.5F, &cfg, &kept);
+        (void)run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks,
+                                {.chunk = 0, .box = &cfg, .per_call = &kept});
         REQUIRE(kept.size() == all.size());
         SizeType dropped = 0;
         for (SizeType i = 0; i < all.size(); ++i) {
             CandidateCounts want;
-            boxcar_test::require_same(
+            boxcar_test::compare_exact(
                 kept[i], boxcar_test::keep_brightest(all[i], q, k, want));
             dropped += want.dropped_per_dm + want.dropped_global;
         }
@@ -1476,41 +1451,22 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: per-call masks with the width "
         DYNAMIC_SECTION("depth " << depth) {
             const auto plan  = make_plan(kCryopafLband, 8192, 1500.0F, depth);
             const auto masks = changing_masks(plan.get_nchans(), kBlocks);
-            const auto gpu =
-                run_boxcar_stream(plan, test::gpu_exec(), true, false, kBlocks,
-                                  0, true, &masks, kWtsp);
-            const auto cpu =
-                run_boxcar_stream(plan, Exec::cpu(), false, false, kBlocks,
-                                  4096, true, &masks, kWtsp);
-            INFO("gpu path: " << gpu.path);
-            REQUIRE(gpu.latency > 0);
-            REQUIRE(cpu.latency == 0);
-            require_same_before(gpu.candidates, cpu.candidates, UINT64_MAX,
-                                2e-5F);
+            check_against_tree(
+                plan, test::gpu_exec(), false, kBlocks,
+                {.chunk = 0, .drain = true, .masks = &masks, .wtsp = kWtsp},
+                4096, 2e-5F);
         }
     }
 }
 
 TEST_CASE("FDMTBoxcar (gpu) windowed top: drain() searches the lagged tail",
           "[fdmt_cuda][cuda][gpu][skew][boxcar]") {
-    constexpr SizeType kBlocks = 3;
-    const auto plan            = make_plan(kCryopafLband, 4096, 1000.0F, 3);
-    const uint64_t n           = kBlocks * plan.get_nsamps();
+    const auto plan = make_plan(kCryopafLband, 4096, 1000.0F, 3);
     for (const bool packed : {false, true}) {
         DYNAMIC_SECTION("packed " << packed) {
-            const auto gpu = run_boxcar_stream(plan, test::gpu_exec(), true,
-                                               packed, kBlocks, 0, true);
-            const auto cpu = run_boxcar_stream(plan, Exec::cpu(), false, packed,
-                                               kBlocks, 1024, true);
-            INFO("gpu path: " << gpu.path);
-            REQUIRE(gpu.latency > 0);
-            REQUIRE(cpu.latency == 0);
-            REQUIRE(gpu.searched == n);
-            for (const auto& c : gpu.candidates) {
-                REQUIRE(c.end_sample < n);
-            }
-            require_same_before(gpu.candidates, cpu.candidates, UINT64_MAX,
-                                packed ? 0.0F : 2e-5F);
+            check_against_tree(plan, test::gpu_exec(), packed, 3,
+                               {.chunk = 0, .drain = true}, 1024,
+                               packed ? 0.0F : 2e-5F);
         }
     }
 }
@@ -1562,8 +1518,8 @@ TEST_CASE("FDMT memory budget picks the path and rejects what cannot fit",
         CHECK(fdmt.get_chunk_nsamps() < plan.get_nsamps());
         // Same output as the tree, bit for bit (integer-valued input).
         const auto b = random_block(plan.get_nchans(), plan.get_nsamps(), 3);
-        REQUIRE_THAT(run_tree(fdmt, b, false),
-                     Catch::Matchers::Equals(run_tree(tree, b, false)));
+        REQUIRE_THAT(run_engine(fdmt, plan, b, false),
+                     Catch::Matchers::Equals(run_engine(tree, plan, b, false)));
     }
     SECTION("nothing fits: FDMT and FDMTBoxcar throw") {
         REQUIRE_THROWS_AS(FDMT(plan, true, Exec::cpu(), 1, kFDMTAutoFuse, true,
@@ -1580,10 +1536,11 @@ TEST_CASE("FDMT memory budget picks the path and rejects what cannot fit",
 #ifdef DMT_ENABLE_GPU
 TEST_CASE("FDMT GPU memory budget rejects what cannot fit",
           "[fdmt_cuda][cuda][gpu][skew][budget]") {
+    const Exec exec = test::gpu_exec();
     const auto plan = make_plan(kCryopafLband, 4096, 1000.0F);
-    REQUIRE_THROWS_AS(FDMT(plan, true, test::gpu_exec(), 1, kFDMTAutoFuse, true,
-                           0, SizeType{1} << 20),
-                      std::invalid_argument);
+    REQUIRE_THROWS_AS(
+        FDMT(plan, true, exec, 1, kFDMTAutoFuse, true, 0, SizeType{1} << 20),
+        std::invalid_argument);
 }
 #endif
 

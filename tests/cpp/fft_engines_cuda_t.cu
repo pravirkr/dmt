@@ -25,6 +25,7 @@
 #include "fdmt_fft_stepper_cases.hpp"
 #include "fft_estimate_cases.hpp"
 #include "summary_cases.hpp"
+#include "test_gpu_utils.cuh"
 #include "test_helpers.hpp"
 
 // Robustness and parity of the GPU Fourier engines against the CPU ones:
@@ -39,6 +40,11 @@ using algorithms::DDMTFFTMethod;
 using algorithms::DDMTFFTOptions;
 using algorithms::FDMT;
 using algorithms::FDMTFFT;
+using test::dcspan;
+using test::dspan;
+using test::max_rel;
+using test::NonBlockingStream;
+using test::to_host;
 
 namespace {
 
@@ -56,46 +62,6 @@ std::vector<float> noise(SizeType n, unsigned seed) {
     }
     return v;
 }
-
-double max_rel(const std::vector<float>& a, const std::vector<float>& b) {
-    REQUIRE(a.size() == b.size());
-    double diff = 0.0;
-    double ref  = 0.0;
-    for (SizeType i = 0; i < a.size(); ++i) {
-        diff = std::max(diff, static_cast<double>(std::abs(a[i] - b[i])));
-        ref  = std::max(ref, static_cast<double>(std::abs(b[i])));
-    }
-    return ref > 0.0 ? diff / ref : diff;
-}
-
-template <typename T>
-std::vector<T> to_host(const thrust::device_vector<T>& d) {
-    std::vector<T> h(d.size());
-    thrust::copy(d.begin(), d.end(), h.begin());
-    return h;
-}
-
-template <typename T> DeviceSpan<T> dspan(thrust::device_vector<T>& d) {
-    return {thrust::raw_pointer_cast(d.data()), d.size()};
-}
-template <typename T>
-DeviceSpan<const T> dcspan(const thrust::device_vector<T>& d) {
-    return {thrust::raw_pointer_cast(d.data()), d.size()};
-}
-
-// A non-blocking stream (no implicit ordering with the legacy stream).
-struct NonBlockingStream {
-    cudaStream_t s{nullptr};
-    NonBlockingStream() {
-        cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-    }
-    ~NonBlockingStream() { cudaStreamDestroy(s); }
-    NonBlockingStream(const NonBlockingStream&)            = delete;
-    NonBlockingStream& operator=(const NonBlockingStream&) = delete;
-    NonBlockingStream(NonBlockingStream&&)                 = delete;
-    NonBlockingStream& operator=(NonBlockingStream&&)      = delete;
-    [[nodiscard]] Stream stream() const { return Stream{s}; }
-};
 
 void CUDART_CB hold_stream_cb(void* /*user_data*/) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -183,18 +149,23 @@ TEST_CASE("FDMTFFT GPU matches CPU on varied grids and plans",
         IndexType dt_min;
         bool box;
         const char* mode;
+        SizeType ns{1024};
+        unsigned nblocks{2};
+        double min_scale{0.0}; // the limit's smallest output scale
     };
     // Odd channel counts (copy nodes), negative delays, no box smearing,
-    // and a plan big enough for several tree stages.
+    // a plan big enough for several tree stages, and blocks shorter than
+    // dt_max: the first outputs of its fractional stream are kernel tails
+    // far below the input's scale, until the stream passes the guard.
     const std::vector<Case> cases{
         {24, 40, 0, true, "valid"},   {48, 64, -16, true, "valid"},
         {64, 48, 0, false, "full"},   {37, 32, 0, true, "roll"},
-        {512, 256, 0, true, "valid"},
+        {512, 256, 0, true, "valid"}, {8, 12, 0, true, "valid", 4, 24, 1.0},
     };
     for (const auto& c : cases) {
         for (const bool frac : {true, false}) {
             CAPTURE(c.nchans, c.dt_max, c.dt_min, c.box, c.mode, frac);
-            const SizeType ns = 1024;
+            const SizeType ns = c.ns;
             FDMTFFT cpu(kFMin, kFMax, c.nchans, ns, kTsamp, c.dt_max, c.dt_min,
                         1, c.box, c.mode, Exec::cpu(), 1, frac);
             FDMTFFT gpu(kFMin, kFMax, c.nchans, ns, kTsamp, c.dt_max, c.dt_min,
@@ -202,11 +173,11 @@ TEST_CASE("FDMTFFT GPU matches CPU on varied grids and plans",
             const auto n = cpu.get_plan().get_dmt_size();
             std::vector<float> a(n);
             std::vector<float> b(n);
-            for (unsigned blk = 0; blk < 2; ++blk) {
+            for (unsigned blk = 0; blk < c.nblocks; ++blk) {
                 const auto wf = noise(c.nchans * ns, 60 + blk);
                 cpu.execute(wf, a);
                 gpu.execute(wf, b);
-                CHECK(max_rel(b, a) < 2e-5);
+                test::require_close<float>(b, a, 2e-5, 0.0, c.min_scale);
             }
         }
     }
@@ -248,8 +219,7 @@ TEST_CASE("FDMTFFT GPU stepper and level views match the CPU",
                     const auto va = cpu.view_level_data();
                     const auto vb = gpu.view_level_data();
                     REQUIRE(va.size() == vb.size());
-                    CHECK(max_rel({vb.begin(), vb.end()},
-                                  {va.begin(), va.end()}) < 2e-5);
+                    CHECK(max_rel(vb, va) < 2e-5);
                     const auto sa = cpu.view_subband(0);
                     const auto sb = gpu.view_subband(0);
                     CHECK(sa.ndt == sb.ndt);
@@ -313,6 +283,7 @@ TEST_CASE("FDMTFFT GPU streams like one long call",
 
 TEST_CASE("FDMTFFT GPU streams, history and stepper interleaving",
           "[fdmt_fft_gpu][gpu][parity]") {
+    (void)test::gpu_exec(); // skips without a device
     const SizeType nch = 32;
     const SizeType ns  = 512;
     const NonBlockingStream nb;
@@ -396,15 +367,7 @@ TEST_CASE("FDMTFFT GPU packed, time-major, kill mask and history",
         for (auto& v : vals) {
             v = val(rng);
         }
-        std::vector<uint32_t> tm(vals.size());
-        for (SizeType b = 0; b < 2; ++b) {
-            for (SizeType c = 0; c < nch; ++c) {
-                for (SizeType t = 0; t < ns; ++t) {
-                    tm[(((b * ns) + t) * nch) + c] =
-                        vals[(((b * nch) + c) * ns) + t];
-                }
-            }
-        }
+        const auto tm        = test::to_time_major(vals, 2, nch, ns);
         const auto packed    = test::pack_rows(vals, 2 * nch, ns, nbits);
         const auto tm_packed = test::pack_rows(tm, 2 * ns, nch, nbits);
         FDMTFFT cpu(kFMin, kFMax, nch, ns, kTsamp, 48, 0, 1, true, "valid",
@@ -609,6 +572,7 @@ TEST_CASE("DDMTFFT GPU large uniform run and forced segments",
 
 TEST_CASE("DDMTFFT GPU device input, device history and streams",
           "[ddmt_fft_gpu][gpu][parity]") {
+    (void)test::gpu_exec(); // skips without a device
     const SizeType nch = 32;
     const SizeType ns  = 1500;
     const NonBlockingStream nb;
@@ -643,76 +607,44 @@ TEST_CASE("DDMTFFT GPU device input, device history and streams",
     CHECK(x == y);
 }
 
-TEST_CASE("DDMTFFT GPU packed 1 and 4 bits, time-major with beams",
+TEST_CASE("DDMTFFT GPU packed widths, time-major with beams",
           "[ddmt_fft_gpu][gpu][parity]") {
     const SizeType nch = 32;
     const SizeType ns  = 1200;
-    for (const SizeType nbits : {1, 4}) {
-        CAPTURE(nbits);
-        std::mt19937 rng(static_cast<unsigned>(nbits) + 7);
-        std::uniform_int_distribution<uint32_t> val(0, (1U << nbits) - 1U);
-        std::vector<uint32_t> vals(2 * nch * ns);
-        for (auto& v : vals) {
-            v = val(rng);
-        }
-        std::vector<uint32_t> tm(vals.size());
-        for (SizeType b = 0; b < 2; ++b) {
-            for (SizeType c = 0; c < nch; ++c) {
-                for (SizeType t = 0; t < ns; ++t) {
-                    tm[(((b * ns) + t) * nch) + c] =
-                        vals[(((b * nch) + c) * ns) + t];
-                }
+    for (const SizeType nbits : {1, 2, 4, 8, 16}) {
+        for (const SizeType nbeams : {1, 2}) {
+            CAPTURE(nbits, nbeams);
+            std::mt19937 rng(static_cast<unsigned>(nbits) + 7);
+            std::uniform_int_distribution<uint32_t> val(0, (1U << nbits) - 1U);
+            std::vector<uint32_t> vals(nbeams * nch * ns);
+            for (auto& v : vals) {
+                v = val(rng);
             }
+            const auto tm     = test::to_time_major(vals, nbeams, nch, ns);
+            const auto packed = test::pack_rows(vals, nbeams * nch, ns, nbits);
+            const auto tm_packed = test::pack_rows(tm, nbeams * ns, nch, nbits);
+            const auto make      = [&](const Exec& exec) {
+                return DDMTFFT(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
+                               exec, nbits, {}, nbeams);
+            };
+            auto cpu     = make(Exec::cpu());
+            auto gpu     = make(test::gpu_exec());
+            const auto n = nbeams * cpu.get_plan().get_dm_arr().size() *
+                           cpu.get_output_nsamps(ns);
+            std::vector<float> a(n);
+            std::vector<float> b(n);
+            cpu.execute(packed, ns, a);
+            gpu.execute(packed, ns, b);
+            CHECK(max_rel(b, a) < 2e-5);
+            // Time-major after a reset, and as the first call of an engine.
+            gpu.reset_history();
+            gpu.execute_time_major(tm_packed, ns, b);
+            CHECK(max_rel(b, a) < 2e-5);
+            auto gpu_tm = make(test::gpu_exec());
+            std::vector<float> c(n);
+            gpu_tm.execute_time_major(tm_packed, ns, c);
+            CHECK(max_rel(c, a) < 2e-5);
         }
-        const auto packed    = test::pack_rows(vals, 2 * nch, ns, nbits);
-        const auto tm_packed = test::pack_rows(tm, 2 * ns, nch, nbits);
-        DDMTFFT cpu(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F, Exec::cpu(),
-                    nbits, {}, 2);
-        DDMTFFT gpu(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
-                    test::gpu_exec(), nbits, {}, 2);
-        DDMTFFT gpu_tm(kFMin, kFMax, nch, kTsamp, 20.0F, 0.5F, 0.0F,
-                       test::gpu_exec(), nbits, {}, 2);
-        const auto n =
-            2 * cpu.get_plan().get_dm_arr().size() * cpu.get_output_nsamps(ns);
-        std::vector<float> a(n);
-        std::vector<float> b(n);
-        std::vector<float> c(n);
-        cpu.execute(packed, ns, a);
-        gpu.execute(packed, ns, b);
-        gpu_tm.execute_time_major(tm_packed, ns, c);
-        CHECK(max_rel(b, a) < 2e-5);
-        CHECK(max_rel(c, a) < 2e-5);
-    }
-}
-
-TEST_CASE("FDMTFFT valid streaming nsamps < dt_max",
-          "[fdmt_fft_gpu][gpu][parity]") {
-    const float f_min   = 1000.0F;
-    const float f_max   = 1500.0F;
-    const size_t nchans = 8;
-    const size_t nsamps = 4;
-    const float tsamp   = 0.001F;
-    const size_t dt_max = 12;
-
-    FDMTFFT fdmt_cpu(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                     "valid");
-    FDMTFFT fdmt_cuda(f_min, f_max, nchans, nsamps, tsamp, dt_max, 0, 1, true,
-                      "valid", test::gpu_exec());
-    fdmt_cpu.reset_history();
-    fdmt_cuda.reset_history();
-    const auto n = fdmt_cpu.get_plan().get_dmt_size();
-    std::mt19937 rng(9);
-    std::uniform_real_distribution<float> dist(0.5F, 2.0F);
-    for (int blk = 0; blk < 4; ++blk) {
-        std::vector<float> wf(nchans * nsamps);
-        for (auto& v : wf) {
-            v = dist(rng);
-        }
-        std::vector<float> dmt_cpu(n, 0.0F);
-        std::vector<float> dmt_cuda(n, 0.0F);
-        fdmt_cpu.execute(wf, dmt_cpu);
-        fdmt_cuda.execute(wf, dmt_cuda);
-        REQUIRE_THAT(dmt_cuda, Catch::Matchers::Approx(dmt_cpu).margin(0.1));
     }
 }
 
@@ -776,10 +708,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
         const auto total = f.get_memory_usage().total();
         thrust::device_vector<float> in(2 * 64 * 1024, 1.0F);
         thrust::device_vector<float> out(2 * plan.get_dmt_size());
-        f.execute(DeviceSpan<const float>(thrust::raw_pointer_cast(in.data()),
-                                          in.size()),
-                  DeviceSpan<float>(thrust::raw_pointer_cast(out.data()),
-                                    out.size()));
+        f.execute(dcspan(in), dspan(out));
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(f.get_memory_usage().total() == total);
         CHECK(f.get_memory_usage().pinned == 0);
@@ -790,12 +719,7 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
         CHECK(f.get_memory_usage().pinned == e.host_pinned);
         // A device time-major call on packed input adds device_staging.
         thrust::device_vector<uint8_t> packed(2 * 1024 * 64, 1);
-        f.execute_time_major(
-            DeviceSpan<const uint8_t>(thrust::raw_pointer_cast(packed.data()),
-                                      packed.size()),
-            8,
-            DeviceSpan<float>(thrust::raw_pointer_cast(out.data()),
-                              out.size()));
+        f.execute_time_major(dcspan(packed), 8, dspan(out));
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(f.get_memory_usage().total() ==
               total + e.host_staging + e.device_staging);
@@ -844,9 +768,6 @@ TEST_CASE("FDMTFFT estimate_memory equals the constructed instance (gpu)",
 
 TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
           "[fdmt_fft_cuda][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto exec       = test::gpu_exec();
     const Device dev      = {.backend = exec.backend, .id = exec.device};
     const SizeType nchans = 32;
@@ -854,12 +775,8 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
     const IndexType dt    = 32;
     const plans::FDMTPlan plan(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt);
 
-    cudaStream_t s_a = nullptr;
-    cudaStream_t s_b = nullptr;
-    REQUIRE(cudaStreamCreateWithFlags(&s_a, cudaStreamNonBlocking) ==
-            cudaSuccess);
-    REQUIRE(cudaStreamCreateWithFlags(&s_b, cudaStreamNonBlocking) ==
-            cudaSuccess);
+    const NonBlockingStream s_a;
+    const NonBlockingStream s_b;
 
     std::vector<float> wf0(nchans * nsamps);
     std::vector<float> wf1(nchans * nsamps);
@@ -890,21 +807,21 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
                                     d_wf0.size(), dev),
             DeviceSpan<float>(thrust::raw_pointer_cast(d_out0.data()),
                               d_out0.size(), dev),
-            Stream{s_a});
-        eng.advance(1, Stream{s_b});
+            s_a.stream());
+        eng.advance(1, s_b.stream());
         const auto view = eng.view_level_data();
         CHECK(!view.empty());
-        eng.advance(1, Stream{s_a});
-        eng.finalize(Stream{s_b});
+        eng.advance(1, s_a.stream());
+        eng.finalize(s_b.stream());
         // Immediate execute on s_a depends on finalize's update_history on s_b.
         eng.execute(
             DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf1.data()),
                                     d_wf1.size(), dev),
             DeviceSpan<float>(thrust::raw_pointer_cast(d_out1.data()),
                               d_out1.size(), dev),
-            Stream{s_a});
-        REQUIRE(cudaStreamSynchronize(s_a) == cudaSuccess);
-        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+            s_a.stream());
+        REQUIRE(cudaStreamSynchronize(s_a.s) == cudaSuccess);
+        REQUIRE(cudaStreamSynchronize(s_b.s) == cudaSuccess);
 
         std::vector<float> got0(out_n);
         std::vector<float> got1(out_n);
@@ -926,8 +843,8 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
         eng.save_history(
             DeviceSpan<float>(thrust::raw_pointer_cast(d_hist.data()),
                               d_hist.size(), dev),
-            Stream{s_b});
-        REQUIRE(cudaStreamSynchronize(s_b) == cudaSuccess);
+            s_b.stream());
+        REQUIRE(cudaStreamSynchronize(s_b.s) == cudaSuccess);
         std::vector<float> h_dev_zero(eng.history_state_size());
         thrust::copy(d_hist.begin(), d_hist.end(), h_dev_zero.begin());
         CHECK(h_dev_zero == h_zero);
@@ -945,39 +862,18 @@ TEST_CASE("FDMTFFT (gpu) multi-stream stepper and deferred reset_history",
         std::vector<float> got0(out_n, 0.0F);
         std::vector<float> got1(out_n, 0.0F);
         eng.reset(wf0, got0);
-        eng.advance(1, Stream{s_a});
-        eng.finalize(Stream{s_b});
+        eng.advance(1, s_a.stream());
+        eng.finalize(s_b.stream());
         eng.execute(wf1, got1);
         for (SizeType i = 0; i < out_n; ++i) {
             CHECK(got0[i] == Catch::Approx(ref0[i]).margin(1e-4F));
             CHECK(got1[i] == Catch::Approx(ref1[i]).margin(1e-4F));
         }
     }
-
-    REQUIRE(cudaStreamDestroy(s_a) == cudaSuccess);
-    REQUIRE(cudaStreamDestroy(s_b) == cudaSuccess);
-}
-
-TEST_CASE("FDMTFFT GPU memory_usage().output reports output buffer size",
-          "[fdmt_fft_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
-    const plans::FDMTPlan plan(kFMin, kFMax, 32, 256, kTsamp, 32);
-    const SizeType nbeams = 2;
-    const FDMTFFT f(plan, true, test::gpu_exec(), nbeams);
-    const auto mem = f.get_memory_usage();
-    CHECK(mem.output == nbeams * plan.get_dmt_size() * sizeof(float));
-    const auto est =
-        FDMTFFT::estimate_memory(plan, true, test::gpu_exec(), nbeams);
-    CHECK(est.usage.output == mem.output);
 }
 
 TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
           "[fdmt_fft_gpu][ddmt_fft_gpu][gpu]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const auto gpu         = test::gpu_exec();
     const SizeType nchans  = 32;
     const SizeType nsamps  = 256;
@@ -989,8 +885,7 @@ TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
         packed[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFU);
     }
     thrust::device_vector<uint8_t> d_packed(packed.begin(), packed.end());
-    const DeviceSpan<const uint8_t> d_in(
-        thrust::raw_pointer_cast(d_packed.data()), d_packed.size());
+    const auto d_in = dcspan(d_packed);
 
     {
         const plans::FDMTPlan plan(kFMin, kFMax, nchans, nsamps, kTsamp, 32);
@@ -1000,10 +895,7 @@ TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
         host_eng.execute_time_major(packed, nbits, host_out);
 
         thrust::device_vector<float> d_out(host_out.size(), 0.0F);
-        dev_eng.execute_time_major(
-            d_in, nbits,
-            DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                              d_out.size()));
+        dev_eng.execute_time_major(d_in, nbits, dspan(d_out));
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
         const auto got = to_host(d_out);
         CHECK(got == host_out);
@@ -1020,10 +912,7 @@ TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
         host_eng.execute_time_major(packed, nsamps, host_out);
 
         thrust::device_vector<float> d_out(out_n, 0.0F);
-        dev_eng.execute_time_major(
-            d_in, nsamps,
-            DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                              d_out.size()));
+        dev_eng.execute_time_major(d_in, nsamps, dspan(d_out));
         REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
         const auto got = to_host(d_out);
         CHECK(got == host_out);
@@ -1032,9 +921,6 @@ TEST_CASE("FDMTFFT and DDMTFFT GPU execute_time_major(DeviceSpan) match host",
 
 TEST_CASE("FDMTFFT GPU level view recovers after failed allocation",
           "[fdmt_fft_gpu][gpu][oom]") {
-    if (!test::gpu_device_available()) {
-        SKIP("no GPU device");
-    }
     const Exec exec = test::gpu_exec();
     const plans::FDMTPlan plan(1100.0F, 1500.0F, 256, 16384, 1e-3F, 256, 0, 1,
                                "valid");
@@ -1050,10 +936,7 @@ TEST_CASE("FDMTFFT GPU level view recovers after failed allocation",
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
 
     FDMTFFT ref(plan, true, exec);
-    ref.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
-                                      d_wf.size()),
-              DeviceSpan<float>(thrust::raw_pointer_cast(d_out_ref.data()),
-                                d_out_ref.size()));
+    ref.reset(dcspan(d_wf), dspan(d_out_ref));
     const auto ref_view_span = ref.view_level_data();
     const std::vector<float> ref_view(ref_view_span.begin(),
                                       ref_view_span.end());
@@ -1061,43 +944,12 @@ TEST_CASE("FDMTFFT GPU level view recovers after failed allocation",
     ref.finalize();
 
     FDMTFFT eng(plan, true, exec);
-    eng.reset(DeviceSpan<const float>(thrust::raw_pointer_cast(d_wf.data()),
-                                      d_wf.size()),
-              DeviceSpan<float>(thrust::raw_pointer_cast(d_out.data()),
-                                d_out.size()));
+    eng.reset(dcspan(d_wf), dspan(d_out));
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);
 
     // Exhaust device VRAM down to ~40 MiB free so CUFFTManager + m_view_spec
     // can allocate while m_view_time.reserve() fails with OOM.
-    struct VramFiller {
-        std::vector<void*> ptrs;
-        ~VramFiller() { free_all(); }
-        void free_all() noexcept {
-            for (void* p : ptrs) {
-                cudaFree(p);
-            }
-            ptrs.clear();
-            (void)cudaGetLastError();
-        }
-    } filler;
-    constexpr SizeType kTargetFree = SizeType{40} << 20;
-    for (SizeType chunk = SizeType{1} << 30; chunk >= (SizeType{4} << 20);
-         chunk /= 2) {
-        for (;;) {
-            std::size_t free_b  = 0;
-            std::size_t total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-                free_b <= kTargetFree + chunk) {
-                break;
-            }
-            void* p = nullptr;
-            if (cudaMalloc(&p, chunk) != cudaSuccess) {
-                (void)cudaGetLastError();
-                break;
-            }
-            filler.ptrs.push_back(p);
-        }
-    }
+    test::VramFiller filler(SizeType{40} << 20);
     REQUIRE_THROWS(eng.view_level_data());
     filler.free_all();
 

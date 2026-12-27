@@ -1568,7 +1568,7 @@ def test_kill_mask_dlpack_host_and_error_guards() -> None:
         )
         np.testing.assert_array_equal(got_box.candidates, want_box.candidates)
 
-    for dev in ((2, 0), (10, 0)):
+    for dev in ((2, 0), (10, 0), (2,)):
         with pytest.raises(TypeError, match="host array"):
             dmtlib.DDMTPlan(
                 1000.0, 1500.0, 16, 0.001, dms, kill_mask=_DLPackMask(mask, dev)

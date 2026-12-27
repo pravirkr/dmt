@@ -8,7 +8,6 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
-#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -21,27 +20,16 @@
 #include "dmt/common/types.hpp"
 #include "dmt/utils/simulate.hpp"
 
+#include "test_helpers.hpp"
+
 namespace dmt::test::dechirp {
 
+// Every |got - ref| <= rel_tol * max(1, max |ref|) + abs_tol.
 inline void require_close(std::span<const ComplexType> got,
                           std::span<const ComplexType> ref,
                           double rel_tol = 1.0E-5,
                           double abs_tol = 1.0E-4) {
-    REQUIRE(got.size() == ref.size());
-    double max_ref = 0.0;
-    for (const auto& v : ref) {
-        max_ref = std::max(max_ref, static_cast<double>(std::abs(v)));
-    }
-    const double scale = std::max(1.0, max_ref);
-    double worst       = 0.0;
-    for (SizeType i = 0; i < got.size(); ++i) {
-        const double diff = static_cast<double>(std::abs(got[i] - ref[i]));
-        worst             = std::max(worst, diff);
-    }
-    const double bound = (rel_tol * scale) + abs_tol;
-    INFO("worst |got - ref| = " << worst << ", bound = " << bound
-                                << ", max_ref = " << max_ref);
-    CHECK(worst <= bound);
+    test::require_close(got, ref, rel_tol, abs_tol);
 }
 
 // Pack a subband-skewed subset of simulated voltages `(2, nsub, total)` into
@@ -222,11 +210,7 @@ inline void run_shared_behaviour(Exec exec) {
                 dc_offs, fmt, groups_cfg);
             std::vector<ComplexType> dc_out(dc.get_output_size());
             if (fmt.nbits == 32) {
-                std::vector<ComplexType> cpx(dc_groups[0].size() /
-                                             sizeof(ComplexType));
-                std::memcpy(cpx.data(), dc_groups[0].data(),
-                            dc_groups[0].size());
-                dc.execute<ComplexType>(cpx, dc_out);
+                dc.execute<ComplexType>(test::as_complex(dc_groups[0]), dc_out);
             } else {
                 std::vector<std::span<const uint8_t>> spans;
                 spans.reserve(dc_groups.size());
@@ -245,11 +229,8 @@ inline void run_shared_behaviour(Exec exec) {
             const auto p1_groups = pack_skewed_groups(
                 voltages, kNsub, total_nsamps, p1_start, p1.get_block_nsamps(),
                 p1_offs, cfg1.format, {});
-            std::vector<ComplexType> in1(p1_groups[0].size() /
-                                         sizeof(ComplexType));
-            std::memcpy(in1.data(), p1_groups[0].data(), p1_groups[0].size());
             std::vector<float> out1(p1.get_dmt_size());
-            coh1.execute<ComplexType>(in1, out1);
+            coh1.execute<ComplexType>(test::as_complex(p1_groups[0]), out1);
 
             REQUIRE(p1.get_ndm() == p2.get_ndm());
             const SizeType ndm  = p1.get_ndm();
@@ -310,8 +291,7 @@ inline void run_shared_behaviour(Exec exec) {
 
         const auto bytes = utils::pack_baseband(
             voltages, kNsub, dc.get_block_nsamps(), cfg.format, 1.0F);
-        std::vector<ComplexType> in(bytes.size() / sizeof(ComplexType));
-        std::memcpy(in.data(), bytes.data(), bytes.size());
+        const auto in = test::as_complex(bytes);
 
         std::vector<ComplexType> out(dc.get_output_size());
         dc.execute<ComplexType>(in, out);
@@ -404,10 +384,8 @@ inline void run_shared_behaviour(Exec exec) {
                 const auto g = pack_skewed_groups(
                     voltages, kNsub, total, start, eng.get_block_nsamps(),
                     eng.get_subband_read_offsets(), fmt, {});
-                std::vector<ComplexType> in(g[0].size() / sizeof(ComplexType));
-                std::memcpy(in.data(), g[0].data(), g[0].size());
                 std::vector<ComplexType> out(eng.get_output_size());
-                eng.execute<ComplexType>(in, out);
+                eng.execute<ComplexType>(test::as_complex(g[0]), out);
                 return out;
             };
 
@@ -426,7 +404,7 @@ inline void run_shared_behaviour(Exec exec) {
             require_close(stitched, out_long, 1.0E-5, 1.0E-4);
 
             // Also check the boundary impulse itself is sharply localised at
-            // sample `step` in every subband!
+            // sample `step` in every subband.
             for (SizeType s = 0; s < kNsub; ++s) {
                 float max_p      = -1.0F;
                 SizeType best_t  = 0;
@@ -463,8 +441,7 @@ inline void run_shared_behaviour(Exec exec) {
         const auto v =
             utils::simulate_baseband(1400.0F, 4.0F, 4, 1024, {}, 3.0F, 5, 1);
         const auto bytes = utils::pack_baseband(v, 4, 1024, cfg.format, 1.0F);
-        std::vector<ComplexType> in(bytes.size() / sizeof(ComplexType));
-        std::memcpy(in.data(), bytes.data(), bytes.size());
+        const auto in    = test::as_complex(bytes);
         std::vector<ComplexType> out(dc.get_output_size());
         dc.execute<ComplexType>(in, out);
         require_close(out, in, 1.0E-5, 1.0E-5);

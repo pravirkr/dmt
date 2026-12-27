@@ -1,8 +1,8 @@
 #include <algorithm>
 #include <cstdint>
-#include <random>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -31,6 +31,9 @@ namespace {
 // GPU backends of this build that can construct an instance here (a build
 // may contain a backend whose device is absent, e.g. a CI VM).
 std::vector<Backend> usable_gpu_backends() {
+#ifdef DMT_ENABLE_GPU
+    (void)test::gpu_exec(); // skips without a device
+#endif
     std::vector<Backend> out;
     for (const auto b : available_backends()) {
         if (b == Backend::kCPU) {
@@ -64,18 +67,6 @@ std::vector<float> as_floats(const std::vector<uint32_t>& v) {
     return {v.begin(), v.end()};
 }
 
-// Each beam's get_dmt_size() values (beams are dmt_size apart: compact
-// output).
-std::vector<float> dmt_result(const FDMT& f, const std::vector<float>& buf) {
-    const auto& plan = f.get_plan();
-    std::vector<float> out;
-    for (SizeType b = 0; b < f.get_nbeams(); ++b) {
-        const auto* p = buf.data() + (b * plan.get_dmt_size());
-        out.insert(out.end(), p, p + plan.get_dmt_size());
-    }
-    return out;
-}
-
 constexpr SizeType kNchans = 64;
 constexpr SizeType kNsamps = 256;
 constexpr IndexType kDtMax = 96;
@@ -88,33 +79,42 @@ TEST_CASE("parity: FDMT on every GPU backend matches the CPU bitwise",
     if (backends.empty()) {
         return;
     }
+    const std::vector<std::pair<SizeType, IndexType>> beams_and_dt_min{
+        {1, 0}, {3, 0}, {3, -16}};
     for (const auto backend : backends) {
         for (const std::string mode : {"full", "roll", "valid"}) {
             for (const bool smear : {true, false}) {
-                for (const SizeType nbeams : {1, 3}) {
+                for (const auto& [nbeams, dt_min] : beams_and_dt_min) {
                     // nbits 0: float input.
                     for (const SizeType nbits : {0, 1, 2, 4, 8, 16}) {
-                        for (const SizeType fuse :
-                             {kFDMTAutoFuse, SizeType{0}, SizeType{2}}) {
+                        for (const SizeType fuse : {kFDMTAutoFuse, SizeType{0},
+                                                    SizeType{2}, SizeType{4}}) {
                             for (const bool int_tree : {true, false}) {
                                 if (nbits == 0 && !int_tree) {
                                     continue; // int_tree is ignored for float
                                 }
+                                if (fuse == 4 && nbits != 2) {
+                                    continue; // the deepest tree: 2 bits only
+                                }
                                 DYNAMIC_SECTION(to_string(backend)
                                                 << " mode=" << mode << " smear="
                                                 << smear << " nbeams=" << nbeams
+                                                << " dt_min=" << dt_min
                                                 << " nbits=" << nbits
                                                 << " fuse=" << fuse
                                                 << " int_tree=" << int_tree) {
                                     FDMT cpu(1000.0F, 1500.0F, kNchans, kNsamps,
-                                             0.001F, kDtMax, 0, 1, smear, mode,
-                                             Exec::cpu(), nbeams, fuse,
+                                             0.001F, kDtMax, dt_min, 1, smear,
+                                             mode, Exec::cpu(), nbeams, fuse,
                                              int_tree);
                                     FDMT gpu(1000.0F, 1500.0F, kNchans, kNsamps,
-                                             0.001F, kDtMax, 0, 1, smear, mode,
-                                             exec_of(backend), nbeams, fuse,
-                                             int_tree);
+                                             0.001F, kDtMax, dt_min, 1, smear,
+                                             mode, exec_of(backend), nbeams,
+                                             fuse, int_tree);
                                     REQUIRE(gpu.backend() == backend);
+                                    if (fuse == 4) {
+                                        REQUIRE(gpu.get_fuse_levels() == 4);
+                                    }
                                     const auto n =
                                         nbeams * cpu.get_plan().get_dmt_size();
                                     const auto max_val =
@@ -140,9 +140,7 @@ TEST_CASE("parity: FDMT on every GPU backend matches the CPU bitwise",
                                             cpu.execute(wf, nbits, out_cpu);
                                             gpu.execute(wf, nbits, out_gpu);
                                         }
-                                        test::require_exact(
-                                            dmt_result(gpu, out_gpu),
-                                            dmt_result(cpu, out_cpu));
+                                        test::require_exact(out_gpu, out_cpu);
                                     }
                                 }
                             }
@@ -170,8 +168,7 @@ TEST_CASE("parity: FDMT GPU float input matches the CPU closely",
         std::vector<float> out_gpu(out_cpu.size());
         cpu.execute(wf, out_cpu);
         gpu.execute(wf, out_gpu);
-        test::require_approx(dmt_result(gpu, out_gpu), dmt_result(cpu, out_cpu),
-                             1.0E-4);
+        test::require_approx(out_gpu, out_cpu, 1.0E-4);
     }
 }
 
@@ -211,8 +208,7 @@ TEST_CASE("parity: FDMT GPU host stepper and history match the CPU",
             }
             cpu.finalize();
             gpu.finalize();
-            test::require_exact(dmt_result(gpu, out_gpu),
-                                dmt_result(cpu, out_cpu));
+            test::require_exact(out_gpu, out_cpu);
 
             // save_history() into a fresh instance continues the stream.
             cpu.execute(wf1, out_cpu);
@@ -226,8 +222,7 @@ TEST_CASE("parity: FDMT GPU host stepper and history match the CPU",
             cpu.execute(wf2, out_cpu);
             std::vector<float> out_resumed(n);
             resumed.execute(wf2, out_resumed);
-            test::require_exact(dmt_result(resumed, out_resumed),
-                                dmt_result(cpu, out_cpu));
+            test::require_exact(out_resumed, out_cpu);
 
             // reset_history() starts cold again.
             gpu.reset_history();
@@ -236,8 +231,7 @@ TEST_CASE("parity: FDMT GPU host stepper and history match the CPU",
             std::vector<float> out_cold(n);
             cold.execute(wf2, out_cold);
             gpu.execute(wf2, out_gpu);
-            test::require_exact(dmt_result(gpu, out_gpu),
-                                dmt_result(cold, out_cold));
+            test::require_exact(out_gpu, out_cold);
         }
     }
 }
@@ -284,7 +278,7 @@ TEST_CASE("parity: FDMT plain-tree history moves CPU -> GPU -> CPU",
             cpu_a.save_history(h);
             gpu.load_history(h);
             gpu.execute(wf[1], got);
-            test::require_exact(dmt_result(gpu, got), dmt_result(ref, want[1]));
+            test::require_exact(got, want[1]);
             gpu.save_history(h);
             FDMT ref2 = make(Exec::cpu());
             ref2.execute(wf[0], got);
@@ -293,8 +287,7 @@ TEST_CASE("parity: FDMT plain-tree history moves CPU -> GPU -> CPU",
             REQUIRE(std::ranges::equal(h, h_ref));
             cpu_b.load_history(h);
             cpu_b.execute(wf[2], got);
-            test::require_exact(dmt_result(cpu_b, got),
-                                dmt_result(ref, want[2]));
+            test::require_exact(got, want[2]);
             // A different configuration of the same size is refused.
             FDMT plain(1000.0F, 1500.0F, nchans, nsamps, 0.001F, dt_max, 0, 1,
                        false, "valid", exec_of(backend), nbeams);

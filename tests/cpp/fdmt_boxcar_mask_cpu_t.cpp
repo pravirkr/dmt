@@ -15,70 +15,17 @@
 #include <utility>
 #include <vector>
 
-#include "dmt/bit_pack_utils.hpp"
 #include "dmt/boxcar.hpp"
 #include "dmt/boxcar_noise.hpp"
 #include "dmt/fdmt_variance.hpp"
 
+#include "fdmt_boxcar_mask_cases.hpp"
 #include "fdmt_boxcar_reference.hpp"
 #include "test_random.hpp"
 
 using namespace boxcar_test;
 
 namespace {
-
-using Masks = std::vector<std::vector<uint8_t>>;
-
-// 32 channels, 400 samples per block; supports up to ~120 samples, so a
-// per-call mask fits with boxcars up to 37 (S + W - 1 <= 400).
-plans::FDMTPlan mask_plan(SizeType depth) {
-    return {700,     1200,   32,
-            400,     0.001F, std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120},
-            "valid", depth};
-}
-
-BoxcarConfig mask_config(PeakFindingMode mode, SizeType max_boxcar = 37) {
-    BoxcarConfig cfg;
-    cfg.max_boxcar       = max_boxcar;
-    cfg.wtsp             = 1.5F;
-    cfg.detect_thresh    = 2.7F;
-    cfg.peak_mode        = mode;
-    cfg.max_candidates   = 1U << 20;
-    cfg.max_cands_per_dm = 0;
-    return cfg;
-}
-
-std::vector<uint8_t> random_mask(SizeType n, unsigned seed, double killed) {
-    std::mt19937 gen(seed);
-    std::bernoulli_distribution kill(killed);
-    std::vector<uint8_t> m(n);
-    for (auto& v : m) {
-        v = kill(gen) ? 0 : static_cast<uint8_t>(1 + (gen() % 200));
-    }
-    return m;
-}
-
-// Streams `input` through `search` with per-block masks (an empty entry:
-// the old overload when `old_for_empty`, else an empty span), then ends
-// with flush() or drain().
-std::vector<RawCandidate> run(FDMTBoxcar& search,
-                              const std::vector<std::vector<float>>& input,
-                              const Masks& masks,
-                              bool drain         = false,
-                              bool old_for_empty = true) {
-    std::vector<RawCandidate> out;
-    for (SizeType k = 0; k < input.size(); ++k) {
-        const auto& m = masks[k];
-        if (m.empty() && old_for_empty) {
-            append(out, search.execute(std::span<const float>(input[k])));
-        } else {
-            append(out, search.execute(std::span<const float>(input[k]),
-                                       std::span<const uint8_t>(m)));
-        }
-    }
-    append(out, drain ? search.drain() : search.flush());
-    return out;
-}
 
 FDMTBoxcar make_search(const plans::FDMTPlan& plan,
                        const BoxcarConfig& cfg,
@@ -92,43 +39,18 @@ FDMTBoxcar make_search(const plans::FDMTPlan& plan,
         max_memory == 0 ? algorithms::kFDMTDefaultMaxMemory : max_memory, ctor);
 }
 
-// The stream of `blocks` (one beam, nchans rows of `ns` samples each) cut
-// into blocks of `short_ns` samples (the tail that fills no block dropped).
-std::vector<std::vector<float>>
-reblock(const std::vector<std::vector<float>>& blocks,
-        SizeType nchans,
-        SizeType ns,
-        SizeType short_ns) {
-    const SizeType total = blocks.size() * ns;
-    std::vector<std::vector<float>> out(total / short_ns,
-                                        std::vector<float>(nchans * short_ns));
-    for (SizeType t = 0; t < (total / short_ns) * short_ns; ++t) {
-        for (SizeType c = 0; c < nchans; ++c) {
-            out[t / short_ns][(c * short_ns) + (t % short_ns)] =
-                blocks[t / ns][(c * ns) + (t % ns)];
-        }
-    }
-    return out;
-}
-
-// Per-block masks for `n` blocks: runs of 1..`max_run` blocks drawn from a
-// small pool (killing, reviving and swapping channels, an omitted mask).
-Masks mask_runs(SizeType n, SizeType max_run, unsigned seed) {
-    const Masks pool = {random_mask(32, 21, 0.2),
-                        random_mask(32, 22, 0.5),
-                        {},
-                        random_mask(32, 23, 0.1),
-                        std::vector<uint8_t>(32, 0)};
-    std::mt19937 gen(seed);
-    Masks out;
-    while (out.size() < n) {
-        const auto& m        = pool[gen() % pool.size()];
-        const SizeType run_n = 1 + (gen() % max_run);
-        for (SizeType i = 0; i < run_n && out.size() < n; ++i) {
-            out.push_back(m);
-        }
-    }
-    return out;
+// 1152 channels at 455.6 us, DMs to 400: the skewed path at small budgets.
+plans::FDMTPlan levin_plan(SizeType nsamps, SizeType depth) {
+    const float tsamp = 455.6e-6F;
+    return {1100.0F,
+            1714.0F,
+            1152,
+            nsamps,
+            tsamp,
+            plans::DDMTPlan::generate_levin_dm_grid_piecewise(
+                0.0F, 400.0F, tsamp, tsamp, 1100.0F, 1714.0F, 1152, 1.1F),
+            "valid",
+            depth};
 }
 
 } // namespace
@@ -376,7 +298,7 @@ TEST_CASE("FDMTBoxcar per-call mask: empty or all-ones is the old overload",
                         REQUIRE_FALSE(base.empty());
                         auto empty = make_search(plan, cfg, 2);
                         compare_exact(run(empty, input, Masks(input.size()),
-                                          false, false),
+                                          false, EmptyMask::kSpan),
                                       base);
                         auto ones = make_search(plan, cfg, 2);
                         const Masks all(input.size(),
@@ -431,11 +353,7 @@ TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
     // search latency (1641) exceeds the 1024-sample blocks: the facade asks
     // for the catch-all. A constant mask gives the same tables everywhere,
     // so the result is the constructor mask's (no cold-prefix skip).
-    const float tsamp = 455.6e-6F;
-    const auto grid   = plans::DDMTPlan::generate_levin_dm_grid_piecewise(
-        0.0F, 400.0F, tsamp, tsamp, 1100.0F, 1714.0F, 1152, 1.1F);
-    const plans::FDMTPlan plan(1100.0F, 1714.0F, 1152, 1024, tsamp, grid,
-                               "valid", 3);
+    const auto plan = levin_plan(1024, 3);
     BoxcarConfig cfg{.max_boxcar     = 24,
                      .wtsp           = 1.5F,
                      .detect_thresh  = 4.2F,
@@ -471,98 +389,16 @@ TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
 
 TEST_CASE("FDMTBoxcar per-call masks changing every block match the reference",
           "[boxcar][kill][mask][cpu]") {
-    // Changes that kill, revive and swap channels (inside the dispersion
-    // sweep and the boxcars of the pulses at every block boundary), an
-    // omitted mask (the constructor mask alone), a wholly killed block, and
-    // the constructor mask ANDed with all of them.
-    for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        const auto plan  = mask_plan(depth);
-        const auto input = waterfalls(plan, 1, 8);
-        Masks masks      = {
-            random_mask(32, 11, 0.2),    random_mask(32, 11, 0.2),
-            random_mask(32, 12, 0.5),    {},
-            std::vector<uint8_t>(32, 0), random_mask(32, 13, 0.1),
-            std::vector<uint8_t>(32, 1), random_mask(32, 14, 0.6),
-        };
-        for (const bool with_ctor : {false, true}) {
-            const auto ctor =
-                with_ctor ? random_mask(32, 99, 0.25) : std::vector<uint8_t>{};
-            for (const auto mode :
-                 {PeakFindingMode::kContiguousPeakPerWidth,
-                  PeakFindingMode::kContiguousPeakAcrossWidths,
-                  PeakFindingMode::kAllAboveThreshold}) {
-                for (const bool trap : {false, true}) {
-                    DYNAMIC_SECTION("depth " << depth << " ctor " << with_ctor
-                                             << " mode "
-                                             << static_cast<int>(mode)
-                                             << " trapezoid " << trap) {
-                        auto cfg            = mask_config(mode);
-                        cfg.use_trapezoid   = trap;
-                        const auto expected = masked_reference(
-                            plan, cfg, true, input, ctor, masks);
-                        REQUIRE(expected.candidates.size() > 50);
-                        for (const SizeType chunk :
-                             {SizeType{64}, plan.get_nsamps()}) {
-                            auto search =
-                                make_search(plan, cfg, 1, chunk, ctor);
-                            compare(run(search, input, masks),
-                                    expected.candidates);
-                            // drain() pads with the last mask: same result
-                            // off the skewed path.
-                            search.reset_history();
-                            compare(run(search, input, masks, true),
-                                    expected.candidates);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    check_masks_every_block(Exec::cpu(), EmptyMask::kOverload,
+                            [](auto&&...) {});
 }
 
 TEST_CASE("FDMTBoxcar per-call masks on blocks shorter than a window",
           "[boxcar][kill][mask][cpu]") {
-    // Blocks shorter than the largest support + max_boxcar - 1 (157): a
-    // window reaches back over several blocks and uses the history mask
-    // (its block's channels and every channel live in its reach). Masks
-    // change in runs of 1-6 blocks; the stream is the same 800 samples
-    // for every block length. Search latency 0 (no catch-all).
-    const auto long_plan = mask_plan(0);
-    const auto stream    = waterfalls(long_plan, 1, 2);
-    for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
-        for (const SizeType ns : {SizeType{1}, SizeType{7}, SizeType{64},
-                                  SizeType{156}, SizeType{157}}) {
-            const plans::FDMTPlan plan(
-                700, 1200, 32, ns, 0.001F,
-                std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120}, "valid",
-                depth);
-            const auto input = reblock(stream, 32, 400, ns);
-            const auto masks = mask_runs(input.size(), 6, 7);
-            for (const bool with_ctor : {false, true}) {
-                const auto ctor = with_ctor ? random_mask(32, 99, 0.25)
-                                            : std::vector<uint8_t>{};
-                for (const auto mode :
-                     {PeakFindingMode::kContiguousPeakPerWidth,
-                      PeakFindingMode::kContiguousPeakAcrossWidths}) {
-                    DYNAMIC_SECTION("depth " << depth << " block " << ns
-                                             << " ctor " << with_ctor
-                                             << " mode "
-                                             << static_cast<int>(mode)) {
-                        const auto cfg      = mask_config(mode);
-                        const auto expected = masked_reference(
-                            plan, cfg, true, input, ctor, masks);
-                        REQUIRE(expected.candidates.size() > 20);
-                        auto search = make_search(plan, cfg, 1, 0, ctor);
-                        REQUIRE(search.get_search_latency() == 0);
-                        compare(run(search, input, masks), expected.candidates);
-                        search.reset_history();
-                        compare(run(search, input, masks, true),
-                                expected.candidates);
-                    }
-                }
-            }
-        }
-    }
+    check_masks_short_blocks(Exec::cpu(), {1, 7, 64, 156, 157}, {false, true},
+                             {PeakFindingMode::kContiguousPeakPerWidth,
+                              PeakFindingMode::kContiguousPeakAcrossWidths},
+                             EmptyMask::kOverload, mask_pool());
 }
 
 TEST_CASE("FDMTBoxcar per-call mask: a killed block hides its values but "
@@ -874,23 +710,6 @@ TEST_CASE("FDMTBoxcar per-call mask: scores stay calibrated on white noise",
     CHECK(sigma_trans > 0.7);
 }
 
-namespace {
-
-// Every field of two memory usages.
-void check_same_usage(const algorithms::FDMTBoxcarMemoryUsage& a,
-                      const algorithms::FDMTBoxcarMemoryUsage& b) {
-    CHECK(a.plan == b.plan);
-    CHECK(a.state == b.state);
-    CHECK(a.history == b.history);
-    CHECK(a.peaks == b.peaks);
-    CHECK(a.workspace == b.workspace);
-    CHECK(a.candidates == b.candidates);
-    CHECK(a.staging == b.staging);
-    CHECK(a.host == b.host);
-}
-
-} // namespace
-
 TEST_CASE("FDMTBoxcar declared per-call masks are checked and reserved at "
           "construction",
           "[boxcar][kill][mask][cpu][memory]") {
@@ -978,12 +797,8 @@ TEST_CASE("FDMTBoxcar declared per-call masks are reserved before the "
     // A budget the tree path fills without masks: declared masks leave the
     // transform the rest, so it takes a smaller (skewed) path and fits,
     // instead of failing once the masks' staging block is added.
-    const float tsamp = 455.6e-6F;
-    const auto grid   = plans::DDMTPlan::generate_levin_dm_grid_piecewise(
-        0.0F, 400.0F, tsamp, tsamp, 1100.0F, 1714.0F, 1152, 1.1F);
-    const plans::FDMTPlan plan(1100.0F, 1714.0F, 1152, 4096, tsamp, grid,
-                               "valid", 1);
-    auto cfg = mask_config(PeakFindingMode::kContiguousPeakPerWidth, 24);
+    const auto plan = levin_plan(4096, 1);
+    auto cfg        = mask_config(PeakFindingMode::kContiguousPeakPerWidth, 24);
     cfg.max_candidates      = 1U << 16;
     auto declared           = cfg;
     declared.per_call_masks = true;
@@ -1008,77 +823,12 @@ TEST_CASE("FDMTBoxcar declared per-call masks are reserved before the "
 
 namespace {
 
-// Codes of a float stream (round(mean + scale x), clamped to the depth),
-// packed per row, and the same codes minus the mean as float32: the float
-// engine on the latter is the packed engine's exact counterpart (killed
-// channels read the mean code there, zero here).
-struct PackedStream {
-    std::vector<std::vector<uint8_t>> packed;
-    std::vector<std::vector<float>> centred;
-};
-
-struct Depth {
-    unsigned nbits;
-    uint32_t mean;
-    float scale;
-};
-
-constexpr Depth kDepth8{8, 128, 10.0F};
-
-template <unsigned NB> void put_code(uint8_t* row, SizeType t, uint32_t code) {
-    bit_pack_utils::write_packed_sample<NB>(row, t, code);
-}
-
-PackedStream pack_stream(const std::vector<std::vector<float>>& input,
-                         SizeType rows,
-                         SizeType ns,
-                         Depth d) {
-    const uint32_t top = d.nbits == 16 ? 65535U : (1U << d.nbits) - 1U;
-    const SizeType rb  = bit_pack_utils::packed_row_bytes(ns, d.nbits);
-    PackedStream out;
-    for (const auto& block : input) {
-        std::vector<uint8_t> p(rows * rb, 0);
-        std::vector<float> c(rows * ns);
-        for (SizeType r = 0; r < rows; ++r) {
-            for (SizeType t = 0; t < ns; ++t) {
-                const float v   = std::round(static_cast<float>(d.mean) +
-                                             (d.scale * block[(r * ns) + t]));
-                const auto code = static_cast<uint32_t>(
-                    std::clamp(v, 0.0F, static_cast<float>(top)));
-                uint8_t* row = p.data() + (r * rb);
-                switch (d.nbits) {
-                case 1:
-                    put_code<1>(row, t, code);
-                    break;
-                case 2:
-                    put_code<2>(row, t, code);
-                    break;
-                case 4:
-                    put_code<4>(row, t, code);
-                    break;
-                case 8:
-                    put_code<8>(row, t, code);
-                    break;
-                default:
-                    put_code<16>(row, t, code);
-                    break;
-                }
-                c[(r * ns) + t] =
-                    static_cast<float>(code) - static_cast<float>(d.mean);
-            }
-        }
-        out.packed.push_back(std::move(p));
-        out.centred.push_back(std::move(c));
-    }
-    return out;
-}
-
 // A threshold exact in binary: the float cutoff (rounded to float) and the
 // integer one (the ceiling of the exact value) then agree on integer sums.
 constexpr float kExactThresh = 2.75F;
 
 BoxcarConfig with_depth(BoxcarConfig cfg, Depth d) {
-    cfg.input_nbits   = static_cast<int>(d.nbits);
+    cfg.input_nbits   = d.nbits;
     cfg.input_mean    = static_cast<float>(d.mean);
     cfg.noise_sigma   = d.scale;
     cfg.detect_thresh = kExactThresh;
@@ -1089,26 +839,6 @@ BoxcarConfig float_twin(BoxcarConfig cfg, Depth d) {
     cfg.noise_sigma   = d.scale;
     cfg.detect_thresh = kExactThresh;
     return cfg;
-}
-
-std::vector<RawCandidate>
-run_packed(FDMTBoxcar& search,
-           const std::vector<std::vector<uint8_t>>& input,
-           const Masks& masks,
-           bool drain         = false,
-           bool old_for_empty = true) {
-    std::vector<RawCandidate> out;
-    for (SizeType k = 0; k < input.size(); ++k) {
-        const auto& m = masks[k];
-        if (m.empty() && old_for_empty) {
-            append(out, search.execute(std::span<const uint8_t>(input[k])));
-        } else {
-            append(out, search.execute(std::span<const uint8_t>(input[k]),
-                                       std::span<const uint8_t>(m)));
-        }
-    }
-    append(out, drain ? search.drain() : search.flush());
-    return out;
 }
 
 } // namespace
@@ -1130,20 +860,20 @@ TEST_CASE("FDMTBoxcar packed per-call mask: empty or all-ones is the old "
                     auto cfg          = with_depth(mask_config(mode), kDepth8);
                     cfg.use_trapezoid = trap;
                     auto old          = make_search(plan, cfg, 2);
-                    const auto base   = run_packed(old, input.packed, Masks(4));
+                    const auto base   = run(old, input.packed, Masks(4));
                     REQUIRE(base.size() > 20);
                     auto empty = make_search(plan, cfg, 2);
-                    compare_exact(
-                        run_packed(empty, input.packed, Masks(4), false, false),
-                        base);
+                    compare_exact(run(empty, input.packed, Masks(4), false,
+                                      EmptyMask::kSpan),
+                                  base);
                     auto ones = make_search(plan, cfg, 2);
                     const Masks all(4, std::vector<uint8_t>(32, 1));
-                    compare_exact(run_packed(ones, input.packed, all), base);
+                    compare_exact(run(ones, input.packed, all), base);
                     Masks mixed(4);
                     mixed[1] = all[1];
                     mixed[3] = all[3];
                     ones.reset_history();
-                    compare_exact(run_packed(ones, input.packed, mixed), base);
+                    compare_exact(run(ones, input.packed, mixed), base);
                 }
             }
         }
@@ -1159,16 +889,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks equal float on centred codes",
     // every block boundary (pulses cross each one), the first block takes
     // the old overload (per-call masks start with peaks open), and an
     // omitted mask and a wholly killed block are included.
-    const Masks masks = {
-        {},
-        random_mask(32, 11, 0.2),
-        random_mask(32, 12, 0.5),
-        {},
-        std::vector<uint8_t>(32, 0),
-        random_mask(32, 13, 0.1),
-        std::vector<uint8_t>(32, 1),
-        random_mask(32, 14, 0.6),
-    };
+    const auto masks = mask_list(true);
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
         const auto plan   = mask_plan(depth);
         const auto stream = waterfalls(plan, 1, 8);
@@ -1198,8 +919,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks equal float on centred codes",
                             auto pk =
                                 make_search(plan, with_depth(base, kDepth8), 1,
                                             chunk, ctor, 0, false);
-                            compare_exact(run_packed(pk, input.packed, masks),
-                                          want);
+                            compare_exact(run(pk, input.packed, masks), want);
                         }
                     }
                 }
@@ -1221,9 +941,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks at every bit depth and on short "
          {Depth{1, 0, 1.0F}, Depth{2, 1, 1.0F}, Depth{4, 8, 2.0F}, kDepth8,
           Depth{16, 1000, 100.0F}}) {
         for (const SizeType ns : {SizeType{7}, SizeType{64}, SizeType{400}}) {
-            const plans::FDMTPlan plan(
-                700, 1200, 32, ns, 0.001F,
-                std::vector<IndexType>{0, 3, 9, 20, 41, 77, 120}, "valid", 0);
+            const auto plan   = mask_plan(0, ns);
             const auto blocks = reblock(stream, 32, 400, ns);
             const auto input  = pack_stream(blocks, 32, ns, d);
             const auto masks  = mask_runs(blocks.size(), 6, 7);
@@ -1248,7 +966,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks at every bit depth and on short "
                     REQUIRE(want.size() > 10);
                     auto pk = make_search(plan, with_depth(base, d), 1, 0, ctor,
                                           0, false);
-                    compare_exact(run_packed(pk, input.packed, masks), want);
+                    compare_exact(run(pk, input.packed, masks), want);
                 }
             }
         }
@@ -1263,11 +981,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
     // centred codes bit for bit. Packed input takes the skewed path first
     // on the CPU; the float search gets the same path at the larger of the
     // two minimum budgets (asserted through the latency).
-    const float tsamp = 455.6e-6F;
-    const auto grid   = plans::DDMTPlan::generate_levin_dm_grid_piecewise(
-        0.0F, 400.0F, tsamp, tsamp, 1100.0F, 1714.0F, 1152, 1.1F);
-    const plans::FDMTPlan plan(1100.0F, 1714.0F, 1152, 1024, tsamp, grid,
-                               "valid", 3);
+    const auto plan        = levin_plan(1024, 3);
     const SizeType nc      = plan.get_nchans();
     const SizeType ns      = plan.get_nsamps();
     const SizeType kBlocks = 6;
@@ -1330,7 +1044,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks: the catch-all",
                 REQUIRE(b.get_search_latency() == a.get_search_latency());
                 const auto want = run(b, input.centred, masks, true);
                 REQUIRE(want.size() > 50);
-                compare_exact(run_packed(a, input.packed, masks, true), want);
+                compare_exact(run(a, input.packed, masks, true), want);
             }
         }
     }
@@ -1345,17 +1059,8 @@ TEST_CASE("FDMTBoxcar packed per-call masks: the Kadane gate equals the "
     // float gate on centred codes.
     const auto plan   = mask_plan(2);
     const auto stream = waterfalls(plan, 1, 8);
-    const Masks masks = {
-        {},
-        random_mask(32, 11, 0.2),
-        random_mask(32, 12, 0.5),
-        {},
-        std::vector<uint8_t>(32, 0),
-        random_mask(32, 13, 0.1),
-        std::vector<uint8_t>(32, 1),
-        random_mask(32, 14, 0.6),
-    };
-    const auto ctor = random_mask(32, 99, 0.25);
+    const auto masks  = mask_list(true);
+    const auto ctor   = random_mask(32, 99, 0.25);
     for (const Depth d : {kDepth8, Depth{16, 30000, 3000.0F}}) {
         const auto input = pack_stream(stream, 32, 400, d);
         for (const bool smear : {false, true}) {
@@ -1367,11 +1072,11 @@ TEST_CASE("FDMTBoxcar packed per-call masks: the Kadane gate equals the "
                     auto cfg        = with_depth(mask_config(mode), d);
                     cfg.screen_mode = BoxcarScreenMode::kPrefix;
                     auto prefix = make_search(plan, cfg, 1, 0, ctor, 0, smear);
-                    const auto want = run_packed(prefix, input.packed, masks);
+                    const auto want = run(prefix, input.packed, masks);
                     REQUIRE(want.size() > 50);
                     cfg.screen_mode = BoxcarScreenMode::kKadane;
                     auto gate = make_search(plan, cfg, 1, 0, ctor, 0, smear);
-                    compare_exact(run_packed(gate, input.packed, masks), want);
+                    compare_exact(run(gate, input.packed, masks), want);
                 }
             }
         }
@@ -1410,14 +1115,14 @@ TEST_CASE("FDMTBoxcar packed per-call mask: a constant mask with box smearing",
                 auto cfg        = with_depth(mask_config(mode), kDepth8);
                 cfg.screen_mode = screen;
                 auto a          = make_search(plan, cfg);
-                const auto base = run_packed(a, quiet.packed, Masks(4, m));
+                const auto base = run(a, quiet.packed, Masks(4, m));
                 REQUIRE(base.size() > 20);
                 auto b = make_search(plan, cfg);
-                compare_exact(run_packed(b, noisy.packed, Masks(4, m)), base);
+                compare_exact(run(b, noisy.packed, Masks(4, m)), base);
                 a.reset_history();
                 b.reset_history();
-                compare_exact(run_packed(b, noisy.packed, Masks(4, m), true),
-                              run_packed(a, quiet.packed, Masks(4, m), true));
+                compare_exact(run(b, noisy.packed, Masks(4, m), true),
+                              run(a, quiet.packed, Masks(4, m), true));
             }
         }
     }
@@ -1498,8 +1203,8 @@ TEST_CASE("FDMTBoxcar packed per-call mask: rejected calls and memory",
             search.execute(std::span<const uint8_t>(input.packed[0]),
                            std::span<const uint8_t>(masks[0])),
             std::invalid_argument);
-        compare_exact(run_packed(search, input.packed, Masks(4)),
-                      run_packed(fresh, input.packed, Masks(4)));
+        compare_exact(run(search, input.packed, Masks(4)),
+                      run(fresh, input.packed, Masks(4)));
         other.per_call_masks = true;
         CHECK_THROWS_AS(make_search(plan, other), std::invalid_argument);
     }
@@ -1515,7 +1220,7 @@ TEST_CASE("FDMTBoxcar packed per-call mask: rejected calls and memory",
         CHECK(after.staging == plan.get_nchans());
         CHECK(after.workspace > before.workspace);
         search.reset_history();
-        compare_exact(run_packed(search, input.packed, masks), want);
+        compare_exact(run(search, input.packed, masks), want);
         CHECK(search.get_memory_usage().total() <=
               after.total() + (8 * 1024 * 1024));
     }

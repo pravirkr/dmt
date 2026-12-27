@@ -24,6 +24,7 @@
 #include "cfdmt_behaviour.hpp"
 #include "cfdmt_estimate_cases.hpp"
 #include "cfdmt_mask_behaviour.hpp"
+#include "test_helpers.hpp"
 
 namespace dmt {
 
@@ -307,88 +308,92 @@ TEST_CASE("CohFDMTPlan summary names the block for 80% valid output",
     CHECK(p80.summary().find("Note:") == std::string::npos);
 }
 
-TEST_CASE("CohFDMT recovers an injected dispersed impulse", "[cfdmt][cpu]") {
-    check_impulse_recovery(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT recovers an injected dispersed impulse",
+                 "[cfdmt]",
+                 check_impulse_recovery)
 
-TEST_CASE("CohFDMT fractional-delay ramp keeps sub-sample impulses",
-          "[cfdmt][cpu]") {
-    check_phase_ramp(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT fractional-delay ramp keeps sub-sample impulses",
+                 "[cfdmt]",
+                 check_phase_ramp)
 
-TEST_CASE("CohFDMT execute_tail searches a zero-padded last block",
-          "[cfdmt][cpu]") {
-    check_tail(Exec::cpu());
-    check_tail_statistics(Exec::cpu());
-    check_tail_skewed(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT execute_tail searches a zero-padded last block",
+                 "[cfdmt]",
+                 [](const Exec& exec) {
+                     check_tail(exec);
+                     check_tail_statistics(exec);
+                     check_tail_skewed(exec);
+                 })
 
-TEST_CASE("CohFDMT complex float input equals int8 input", "[cfdmt][cpu]") {
-    check_complex_float_input(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT complex float input equals int8 input",
+                 "[cfdmt]",
+                 check_complex_float_input)
 
-TEST_CASE("CohFDMT impulse response does not depend on position in the block",
-          "[cfdmt][cpu]") {
-    check_position_independence(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMT impulse response does not depend on position in the block",
+    "[cfdmt]",
+    check_position_independence)
 
-TEST_CASE("CohFDMT skipback blocks tile one long block", "[cfdmt][cpu]") {
-    check_skipback_tiling(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT skipback blocks tile one long block",
+                 "[cfdmt]",
+                 check_skipback_tiling)
 
-TEST_CASE("CohFDMT normalised noise matches the variance grid",
-          "[cfdmt][cpu]") {
-    check_noise_statistics(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT normalised noise matches the variance grid",
+                 "[cfdmt]",
+                 check_noise_statistics)
 
-TEST_CASE("CohFDMT output is independent of layout, encoding and grouping",
-          "[cfdmt][cpu]") {
-    check_layout_independence(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMT output is independent of layout, encoding and grouping",
+    "[cfdmt]",
+    check_layout_independence)
 
-TEST_CASE("CohFDMT reads descending and lower-sideband subbands",
-          "[cfdmt][cpu]") {
-    check_sideband_and_order(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT reads descending and lower-sideband subbands",
+                 "[cfdmt]",
+                 check_sideband_and_order)
 
-TEST_CASE("CohFDMT 4-bit input and dt_step recover the pulse", "[cfdmt][cpu]") {
-    check_4bit_dt_step(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT 4-bit input and dt_step recover the pulse",
+                 "[cfdmt]",
+                 check_4bit_dt_step)
 
-TEST_CASE("CohFDMT execute validates buffers", "[cfdmt][cpu]") {
-    check_validation(Exec::cpu());
-}
-TEST_CASE("CohFDMT trimmed filter margin matches a 1e-6 margin",
-          "[cfdmt][cpu]") {
-    check_filter_leakage(Exec::cpu());
-}
-TEST_CASE("CohFDMT n_p = 1 with a 1026-point channel FFT", "[cfdmt][cpu]") {
-    check_np1_odd_fft_length(Exec::cpu());
-}
-TEST_CASE("CohFDMT single DM (dm_min == dm_max)", "[cfdmt][cpu]") {
-    check_single_dm(Exec::cpu());
-}
-TEST_CASE("CohFDMT 2-bit input recovers the pulse", "[cfdmt][cpu]") {
-    check_2bit(Exec::cpu());
-}
-TEST_CASE("CohFDMT smear_tol sets the coarse grid", "[cfdmt][cpu]") {
-    check_smear_tol(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT execute validates buffers",
+                 "[cfdmt]",
+                 check_validation)
 
-TEST_CASE("CohFDMT skewed input matches unskewed input", "[cfdmt][cpu]") {
-    for (const float dm_min : {0.0F, 10.0F}) {
-        check_skewed_equivalence(Exec::cpu(), 1, false, dm_min);
-    }
-    check_skewed_equivalence(Exec::cpu(), 2, true, 10.0F);
-}
+DMT_BACKEND_TEST("CohFDMT trimmed filter margin matches a 1e-6 margin",
+                 "[cfdmt]",
+                 check_filter_leakage)
 
-TEST_CASE("CohFDMT skewed input recovers a pulse at DM 500", "[cfdmt][cpu]") {
-    check_skewed_high_dm(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT n_p = 1 with a 1026-point channel FFT",
+                 "[cfdmt]",
+                 check_np1_odd_fft_length)
 
-TEST_CASE("CohFDMT useful-fraction floor and memory budget", "[cfdmt][cpu]") {
-    check_useful_floor_and_budget(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT single DM (dm_min == dm_max)",
+                 "[cfdmt]",
+                 check_single_dm)
+
+DMT_BACKEND_TEST("CohFDMT 2-bit input recovers the pulse",
+                 "[cfdmt]",
+                 check_2bit)
+
+DMT_BACKEND_TEST("CohFDMT smear_tol sets the coarse grid",
+                 "[cfdmt]",
+                 check_smear_tol)
+
+DMT_BACKEND_TEST("CohFDMT skewed input matches unskewed input",
+                 "[cfdmt]",
+                 [](const Exec& exec) {
+                     for (const float dm_min : {0.0F, 10.0F}) {
+                         check_skewed_equivalence(exec, 1, false, dm_min);
+                     }
+                     check_skewed_equivalence(exec, 2, true, 10.0F);
+                 })
+
+DMT_BACKEND_TEST("CohFDMT skewed input recovers a pulse at DM 500",
+                 "[cfdmt]",
+                 check_skewed_high_dm)
+
+DMT_BACKEND_TEST("CohFDMT useful-fraction floor and memory budget",
+                 "[cfdmt]",
+                 check_useful_floor_and_budget)
 
 TEST_CASE("CohFDMTPlan skewed 820 MHz search fits in 1.1 GiB of spectrum",
           "[cfdmt][cpu]") {
@@ -680,44 +685,39 @@ TEST_CASE("CohFDMTPlan masked variance grid equals a direct sum",
     }
 }
 
-TEST_CASE(
+DMT_BACKEND_TEST(
     "CohFDMT noise with a quarter of the channels killed matches the live grid",
-    "[cfdmt][cpu][mask]") {
-    check_kill_quarter(Exec::cpu());
-}
+    "[cfdmt][mask]",
+    check_kill_quarter)
 
-TEST_CASE("CohFDMT equalises unequal polarisations", "[cfdmt][cpu][mask]") {
-    check_pol_equalisation(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT equalises unequal polarisations",
+                 "[cfdmt][mask]",
+                 check_pol_equalisation)
 
-TEST_CASE("CohFDMT dead channels and an all-zero block", "[cfdmt][cpu][mask]") {
-    check_dead_channels(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT dead channels and an all-zero block",
+                 "[cfdmt][mask]",
+                 check_dead_channels)
 
-TEST_CASE("CohFDMT per-call mask equals the constructor mask",
-          "[cfdmt][cpu][mask]") {
-    check_call_mask_matches_ctor(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT per-call mask equals the constructor mask",
+                 "[cfdmt][mask]",
+                 check_call_mask_matches_ctor)
 
-TEST_CASE("CohFDMT correlated polarisations keep unit variance",
-          "[cfdmt][cpu][mask]") {
-    check_correlated_pols(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT correlated polarisations keep unit variance",
+                 "[cfdmt][mask]",
+                 check_correlated_pols)
 
-TEST_CASE("CohFDMT notch removes a tone and keeps the noise model",
-          "[cfdmt][cpu][mask]") {
-    check_notch(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT notch removes a tone and keeps the noise model",
+                 "[cfdmt][mask]",
+                 check_notch)
 
-TEST_CASE("CohFDMT notch is the same under lower sideband and descending order",
-          "[cfdmt][cpu][mask]") {
-    check_notch_sideband_and_order(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMT notch is the same under lower sideband and descending order",
+    "[cfdmt][mask]",
+    check_notch_sideband_and_order)
 
-TEST_CASE("CohFDMT block statistics count the raw samples",
-          "[cfdmt][cpu][mask]") {
-    check_block_stats_counts(Exec::cpu());
-}
+DMT_BACKEND_TEST("CohFDMT block statistics count the raw samples",
+                 "[cfdmt][mask]",
+                 check_block_stats_counts)
 
 TEST_CASE("CohFDMT estimate_memory equals the constructed instance (cpu)",
           "[cfdmt][cpu][budget]") {
@@ -725,13 +725,15 @@ TEST_CASE("CohFDMT estimate_memory equals the constructed instance (cpu)",
     cfdmt_estimate::check_impossible_cpu();
 }
 
-TEST_CASE("CohFDMT notch sliver auto-kill, remove_dc, stats and estimate_plan",
-          "[cfdmt][cpu][mask]") {
-    check_notch_sliver_autokill(Exec::cpu());
-    check_remove_dc(Exec::cpu());
-    check_pre_execute_stats_and_validation(Exec::cpu());
-    check_estimate_plan_and_tsamp(Exec::cpu());
-}
+DMT_BACKEND_TEST(
+    "CohFDMT notch sliver auto-kill, remove_dc, stats and estimate_plan",
+    "[cfdmt][mask]",
+    [](const Exec& exec) {
+        check_notch_sliver_autokill(exec);
+        check_remove_dc(exec);
+        check_pre_execute_stats_and_validation(exec);
+        check_estimate_plan_and_tsamp(exec);
+    })
 
 TEST_CASE("simulate_baseband conserves fluence for Gaussian widths > 0",
           "[cfdmt][cpu][simulate]") {

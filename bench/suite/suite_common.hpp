@@ -28,6 +28,7 @@
 #include "dmt/algorithms/ddmt.hpp"
 #include "dmt/algorithms/ddmt_fft.hpp"
 #include "dmt/algorithms/fdmt.hpp"
+#include "dmt/algorithms/fdmt_boxcar.hpp"
 #include "dmt/algorithms/fdmt_fft.hpp"
 #include "dmt/algorithms/sdmt.hpp"
 #include "dmt/common/boxcar_plans.hpp"
@@ -298,6 +299,12 @@ inline SizeType engine_budget() {
     return static_cast<SizeType>(memory_budget_bytes());
 }
 
+/// DMT_BENCH_CHUNK overrides the automatic FDMT chunk length (tuning).
+inline SizeType bench_chunk() {
+    const char* env = std::getenv("DMT_BENCH_CHUNK"); // NOLINT
+    return env != nullptr ? static_cast<SizeType>(std::stoull(env)) : 0;
+}
+
 inline SizeType packed_bytes(SizeType nsamps, SizeType nbits) {
     return kNchans * (((nsamps * nbits) + 7) / 8);
 }
@@ -372,6 +379,28 @@ inline MemoryNeed estimate_bytes(Algo algo,
         return {kOver, 0.0};
     }
     return {0.0, 0.0};
+}
+
+/// Skips a point whose engine is estimated at `engine_bytes`, over the suite
+/// budget.
+inline bool skip_over_engine_budget(benchmark::State& state,
+                                    double engine_bytes) {
+    const double budget = memory_budget_bytes();
+    if (engine_bytes <= budget) {
+        return false;
+    }
+    if (engine_bytes >= std::numeric_limits<double>::max() * 0.5) {
+        state.SkipWithError(
+            fmt::format("skipped: no configuration fits the {:.1f} GiB budget "
+                        "(DMT_BENCH_MAX_GB)",
+                        budget / 1.0737e9));
+    } else {
+        state.SkipWithError(fmt::format(
+            "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB "
+            "budget (DMT_BENCH_MAX_GB)",
+            engine_bytes / 1.0737e9, budget / 1.0737e9));
+    }
+    return true;
 }
 
 /// The DM grids of a point: the requested grid (every engine's input)
@@ -623,13 +652,32 @@ inline std::vector<T> split_csv_unique(std::string_view spec,
     return out;
 }
 
-/// Bit width for multibeam benchmarks (DMT_BENCH_MULTIBEAM_NBITS, default 4).
-inline SizeType multibeam_nbits() {
-    const char* env = std::getenv("DMT_BENCH_MULTIBEAM_NBITS"); // NOLINT
-    if (env != nullptr && *env != '\0') {
-        return static_cast<SizeType>(std::stoull(env));
+/// Bit width of the multibeam benchmarks.
+inline constexpr SizeType kMultibeamNbits = 4;
+
+/// The full band and the preset's maximum subband depth.
+inline std::vector<SizeType> band_depths() {
+    std::vector<SizeType> depths{0};
+    if (suite_config().subband_depth != 0) {
+        depths.push_back(suite_config().subband_depth);
     }
-    return SizeType{4};
+    return depths;
+}
+
+/// Subband depths of the FDMTBoxcar points at width spacing `wtsp`:
+/// 0..subband_depth at 1.5, full band (0) only at 1.0 so the suite stays
+/// fast; 0 and subband_depth on parkes_uwl.
+inline std::vector<SizeType> boxcar_depths(float wtsp) {
+    if (rt_sweep_enabled()) {
+        return band_depths();
+    }
+    std::vector<SizeType> depths{0};
+    if (wtsp == kRtWtsp) {
+        for (SizeType d = 1; d <= suite_config().subband_depth; ++d) {
+            depths.push_back(d);
+        }
+    }
+    return depths;
 }
 
 /// Shared boxcar suite configuration for CPU and GPU benchmarks.
@@ -662,6 +710,117 @@ make_suite_boxcar_config(float wtsp,
                         .use_trapezoid    = trapezoid,
                         .overflow_policy  = OverflowPolicy::kDropNew,
                         .screen_mode      = screen_mode};
+}
+
+/// The search of one real-time sweep point.
+inline BoxcarConfig make_rt_boxcar_config(const RtPoint& p,
+                                          bool packed,
+                                          SizeType max_cands_per_dm,
+                                          BoxcarScreenMode screen_mode,
+                                          bool trapezoid) {
+    auto config = make_suite_boxcar_config(
+        kRtWtsp, packed ? 8 : 32, max_cands_per_dm, screen_mode, trapezoid);
+    config.max_boxcar = rt_max_boxcar(p);
+    return config;
+}
+
+/// Counters of every FDMTBoxcar point: `config` as requested, `input_bytes`
+/// of one block.
+inline void set_search_counters(benchmark::State& state,
+                                const algorithms::FDMTBoxcar& search,
+                                const BoxcarConfig& config,
+                                SizeType input_bytes) {
+    const auto& plan  = search.get_plan();
+    const auto planes = search.get_search_plans();
+    const auto engine = search.get_memory_usage().total();
+    SizeType rows     = 0;
+    for (const auto& plane : planes) {
+        rows += plane.dm_grid.size();
+    }
+    state.counters["realtime_factor"] = benchmark::Counter(
+        static_cast<double>(plan.get_nsamps()) * plan.get_tsamp(),
+        benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["working_bytes"] = static_cast<double>(engine + input_bytes);
+    state.counters["engine_bytes"]  = static_cast<double>(engine);
+    state.counters["input_nbits"]   = static_cast<double>(config.input_nbits);
+    state.counters["max_boxcar"]    = static_cast<double>(config.max_boxcar);
+    state.counters["nwidths"] =
+        static_cast<double>(planes.front().widths.size());
+    state.counters["subband_depth"] =
+        static_cast<double>(plan.get_subband_depth());
+    state.counters["screen_mode"]   = static_cast<double>(config.screen_mode);
+    state.counters["use_trapezoid"] = config.use_trapezoid ? 1.0 : 0.0;
+    state.counters["chunk_nsamps"] =
+        static_cast<double>(search.get_chunk_nsamps());
+    state.counters["search_rows"] = static_cast<double>(rows);
+    state.SetItemsProcessed(
+        state.iterations() *
+        static_cast<int64_t>(plan.get_nchans() * plan.get_nsamps()));
+}
+
+/// Counters of a point on the suite's blocks; `result` is that of its last
+/// block.
+inline void set_stream_counters(benchmark::State& state,
+                                const algorithms::FDMTBoxcar& search,
+                                const BoxcarConfig& config,
+                                const Point& p,
+                                SizeType input_bytes,
+                                const CandidateResultView& result,
+                                int nthreads) {
+    set_counters(state, search.get_plan(), p, nthreads);
+    set_search_counters(state, search, config, input_bytes);
+    state.counters["fuse_levels"] =
+        static_cast<double>(search.get_fuse_levels());
+    state.counters["search_latency"] =
+        static_cast<double>(search.get_search_latency());
+    state.counters["detect_thresh"] = static_cast<double>(config.detect_thresh);
+    state.counters["candidates_per_block"] =
+        static_cast<double>(result.emitted_count);
+    state.counters["total_detected"] =
+        static_cast<double>(result.total_detected);
+}
+
+/// Counters of a real-time sweep point.
+inline void set_rt_counters(benchmark::State& state,
+                            const algorithms::FDMTBoxcar& search,
+                            const BoxcarConfig& config,
+                            SizeType input_bytes) {
+    const auto& plan = search.get_plan();
+    set_search_counters(state, search, config, input_bytes);
+    state.counters["tsamp"]  = plan.get_tsamp();
+    state.counters["nsamps"] = static_cast<double>(plan.get_nsamps());
+    state.counters["block_s"] =
+        static_cast<double>(plan.get_nsamps()) * plan.get_tsamp();
+    state.counters["ndms"]   = static_cast<double>(plan.get_dmt_ndms());
+    state.counters["dt_max"] = static_cast<double>(plan.get_dt_max());
+}
+
+/// Counters of a multibeam point; `state_bytes` is one beam state's size (0
+/// if the engine holds the beams itself).
+inline void set_multibeam_counters(benchmark::State& state,
+                                   const algorithms::FDMTBoxcar& search,
+                                   const Point& p,
+                                   SizeType nbeams,
+                                   SizeType state_bytes,
+                                   int nthreads) {
+    const auto& plan = search.get_plan();
+    set_counters(state, plan, p, nthreads);
+    state.counters["nbeams"] = static_cast<double>(nbeams);
+    state.counters["subband_depth"] =
+        static_cast<double>(plan.get_subband_depth());
+    state.counters["input_nbits"] = static_cast<double>(p.nbits);
+    state.counters["engine_bytes"] =
+        static_cast<double>(search.get_memory_usage().total());
+    state.counters["beam_state_bytes"] = static_cast<double>(state_bytes);
+    state.counters["total_state_bytes"] =
+        static_cast<double>(state_bytes * nbeams);
+    state.counters["chunk_nsamps"] =
+        static_cast<double>(search.get_chunk_nsamps());
+    state.counters["realtime_factor"] = benchmark::Counter(
+        static_cast<double>(p.nsamps) * kTsamp * static_cast<double>(nbeams),
+        benchmark::Counter::kIsIterationInvariantRate);
+    state.SetItemsProcessed(state.iterations() *
+                            static_cast<int64_t>(nbeams * kNchans * p.nsamps));
 }
 
 /// Fill `nbytes` of host packed 4-bit or 8-bit Gaussian noise (seed 42).
@@ -719,19 +878,18 @@ inline std::vector<BoxcarScreenMode> boxcar_screen_modes() {
     return modes;
 }
 
-/// Trapezoid filter toggle: DMT_BENCH_TRAPEZOID ("0", "1", or "both"/"0,1";
-/// default {false}).
+/// Trapezoid filter toggle: DMT_BENCH_TRAPEZOID ("0", "1" or "both"; default
+/// {false}).
 inline std::vector<bool> boxcar_trapezoid_modes() {
     const char* env = std::getenv("DMT_BENCH_TRAPEZOID"); // NOLINT
-    if (env == nullptr || *env == '\0' || std::string_view(env) == "0" ||
-        std::string_view(env) == "false") {
+    const std::string_view spec(env != nullptr ? env : "");
+    if (spec.empty() || spec == "0") {
         return {false};
     }
-    const std::string_view spec(env);
-    if (spec == "1" || spec == "true") {
+    if (spec == "1") {
         return {true};
     }
-    if (spec == "both" || spec == "0,1" || spec == "all") {
+    if (spec == "both") {
         return {false, true};
     }
     throw std::invalid_argument(

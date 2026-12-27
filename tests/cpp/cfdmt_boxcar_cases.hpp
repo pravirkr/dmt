@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -23,6 +24,7 @@
 #include "dmt/fdmt_box_weights.hpp"
 
 #include "cfdmt_behaviour.hpp"
+#include "cfdmt_boxcar_candidates.hpp"
 
 // Internal: the stateless CohFDMT block search (CohFDMTBlockSearch),
 // checks shared by the CPU and GPU tests: each check_*() runs one scenario
@@ -31,6 +33,8 @@
 namespace dmt::test::cfdmt_boxcar_cases {
 
 using algorithms::detail::CohFDMTBlockSearch;
+using cfdmt_boxcar::same_candidates;
+using cfdmt_boxcar::sorted;
 using plans::CohFDMTPlan;
 using Access = plans::detail::CohFDMTPlanAccess;
 
@@ -128,6 +132,52 @@ private:
 
 using Key = std::tuple<uint32_t, uint64_t, uint32_t>; // row, end, filter
 
+// The candidates `cands` (peak samples counted from `first`) are the windows
+// of `ref` above `thr` that end in [lead, end), at the dense S/N. Without a
+// lead a window starts at sample 0 or later.
+inline void check_against_dense(const DenseSnr& ref,
+                                std::span<const RawCandidate> cands,
+                                std::span<const uint32_t> widths,
+                                SizeType ndm,
+                                double thr,
+                                uint64_t first,
+                                std::optional<SizeType> lead,
+                                SizeType end,
+                                SizeType min_dense) {
+    // Every candidate's S/N is its dense window's.
+    std::set<Key> got;
+    double worst = 0.0;
+    for (const auto& c : cands) {
+        const SizeType e = c.peak_sample - first;
+        const double s   = ref.snr(c.dm_idx, e, c.filter_idx);
+        worst = std::max(worst, std::abs(s - static_cast<double>(c.snr)) /
+                                    std::abs(s));
+        got.insert({c.dm_idx, e, c.filter_idx});
+    }
+    INFO("largest relative S/N difference " << worst);
+    CHECK(worst < 1.0E-4);
+    // Same set as the dense windows above threshold, away from it.
+    SizeType missing = 0;
+    SizeType extra   = 0;
+    SizeType dense_n = 0;
+    for (SizeType row = 0; row < ndm; ++row) {
+        for (SizeType f = 0; f < widths.size(); ++f) {
+            for (SizeType e = lead.value_or(widths[f] - 1); e < end; ++e) {
+                const double s  = ref.snr(row, e, f);
+                const bool have = got.contains(
+                    {static_cast<uint32_t>(row), e, static_cast<uint32_t>(f)});
+                dense_n += s > thr ? 1 : 0;
+                missing += (s > thr * (1.0 + 1.0E-5) && !have) ? 1 : 0;
+                extra += (s < thr * (1.0 - 1.0E-5) && have) ? 1 : 0;
+            }
+        }
+    }
+    CAPTURE(dense_n, got.size());
+    CHECK(dense_n > min_dense); // the pulse and some noise
+    CHECK(missing == 0);
+    CHECK(extra == 0);
+}
+
 // CohFDMT block search equals thresholding the dense output.
 inline void check_dense_agreement(const Exec& exec) {
     auto cfg         = test::cfdmt::small_config();
@@ -161,41 +211,12 @@ inline void check_dense_agreement(const Exec& exec) {
         REQUIRE_FALSE(res.overflowed());
         CHECK(res.input_sample_begin == 0);
         CHECK(res.input_nsamps == plan.get_output_nsamps());
-        // Every candidate's S/N is its dense window's.
-        std::set<Key> got;
-        double worst = 0.0;
         for (const auto& c : res.candidates) {
-            const double s = ref.snr(c.dm_idx, c.peak_sample, c.filter_idx);
-            worst = std::max(worst, std::abs(s - static_cast<double>(c.snr)) /
-                                        std::abs(s));
             CHECK(c.width == widths[c.filter_idx]);
             CHECK(c.dm == plan.get_dm_grid_final()[c.dm_idx]);
-            got.insert({c.dm_idx, c.peak_sample, c.filter_idx});
         }
-        INFO("largest relative S/N difference " << worst);
-        CHECK(worst < 1.0E-4);
-        // Same set as the dense windows above threshold, away from it.
-        const double thr = bc.detect_thresh;
-        SizeType missing = 0;
-        SizeType extra   = 0;
-        SizeType dense_n = 0;
-        for (SizeType row = 0; row < plan.get_ndm(); ++row) {
-            for (SizeType f = 0; f < widths.size(); ++f) {
-                for (SizeType e = widths[f] - 1; e < ref.nout(); ++e) {
-                    const double s = ref.snr(row, e, f);
-                    const bool have =
-                        got.contains({static_cast<uint32_t>(row), e,
-                                      static_cast<uint32_t>(f)});
-                    dense_n += s > thr ? 1 : 0;
-                    missing += (s > thr * (1.0 + 1.0E-5) && !have) ? 1 : 0;
-                    extra += (s < thr * (1.0 - 1.0E-5) && have) ? 1 : 0;
-                }
-            }
-        }
-        CAPTURE(dense_n, got.size());
-        CHECK(dense_n > 100); // the pulse and some noise
-        CHECK(missing == 0);
-        CHECK(extra == 0);
+        check_against_dense(ref, res.candidates, widths, plan.get_ndm(),
+                            bc.detect_thresh, 0, {}, ref.nout(), 100);
     }
 }
 
@@ -244,39 +265,11 @@ inline void check_masked_blocks(const Exec& exec,
         CHECK(search.block_noise() == per_call);
         CHECK(res.input_sample_begin == first + lead);
         CHECK(res.input_nsamps == core);
-        std::set<Key> got;
-        double worst = 0.0;
         for (const auto& c : res.candidates) {
             REQUIRE(c.peak_sample >= first + lead);
-            const SizeType e = c.peak_sample - first;
-            const double s   = ref.snr(c.dm_idx, e, c.filter_idx);
-            worst = std::max(worst, std::abs(s - static_cast<double>(c.snr)) /
-                                        std::abs(s));
-            got.insert({c.dm_idx, e, c.filter_idx});
         }
-        INFO("largest relative S/N difference " << worst);
-        CHECK(worst < 1.0E-4);
-        const double thr = bc.detect_thresh;
-        SizeType missing = 0;
-        SizeType extra   = 0;
-        SizeType dense_n = 0;
-        for (SizeType row = 0; row < plan.get_ndm(); ++row) {
-            for (SizeType f = 0; f < widths.size(); ++f) {
-                for (SizeType e = lead; e < ref.nout(); ++e) {
-                    const double s = ref.snr(row, e, f);
-                    const bool have =
-                        got.contains({static_cast<uint32_t>(row), e,
-                                      static_cast<uint32_t>(f)});
-                    dense_n += s > thr ? 1 : 0;
-                    missing += (s > thr * (1.0 + 1.0E-5) && !have) ? 1 : 0;
-                    extra += (s < thr * (1.0 - 1.0E-5) && have) ? 1 : 0;
-                }
-            }
-        }
-        CAPTURE(dense_n, got.size());
-        CHECK(dense_n > 20);
-        CHECK(missing == 0);
-        CHECK(extra == 0);
+        check_against_dense(ref, res.candidates, widths, plan.get_ndm(),
+                            bc.detect_thresh, first, lead, ref.nout(), 20);
     }
 }
 
@@ -292,8 +285,8 @@ inline void check_later_masked_block(const Exec& exec) {
     check_masked_blocks(exec, {kill}, false);
 }
 
-// Per-call masks of 10% and 25% of the
-// channels at the low and at the high edge of the band, one search.
+// Per-call masks of 10% and 25% of the channels at the low and at the high
+// edge of the band, one search.
 inline void check_per_call_masks(const Exec& exec) {
     const auto nchans =
         Access::make(test::cfdmt::small_config(), 0).get_nchans();
@@ -596,41 +589,80 @@ inline double gamma_q(double a, double x) {
     return acc * h / 3.0;
 }
 
+// Each fine row's DC gain from the live channels only (the plan's count
+// grid restricted to `live`: sum of box weight x box length).
+inline std::vector<double> live_count_grid(const CohFDMTPlan& plan,
+                                           std::span<const uint8_t> live) {
+    const auto& fp      = plan.get_fdmt_plan();
+    const auto smearing = fp.get_smearing_grid_final();
+    const auto bits     = fp.get_box_fraction_bits();
+    const auto nchans   = plan.get_nchans();
+    std::vector<double> out(plan.get_ndm_fine(), 0.0);
+    for (SizeType i = 0; i < out.size(); ++i) {
+        for (SizeType c = 0; c < nchans; ++c) {
+            if (live[c] == 0) {
+                continue;
+            }
+            const auto s =
+                static_cast<SizeType>(std::lround(smearing[(i * nchans) + c])) +
+                1;
+            out[i] += std::ldexp(static_cast<double>(
+                                     algorithms::detail::box_weight(s, bits)),
+                                 -static_cast<int>(bits)) *
+                      static_cast<double>(s);
+        }
+    }
+    return out;
+}
+
+// Four channels: they keep the false-alarm tail far from Gaussian and the
+// counts measurable.
+inline CohFDMTConfig gamma_config(float dm_max, SizeType block_nsamps) {
+    return {.f_center     = 400.0F,
+            .bw_sub       = 1.0F,
+            .nsub         = 2,
+            .t_p          = 2.0E-6F,
+            .dm_min       = 0.0F,
+            .dm_max       = dm_max,
+            .block_nsamps = block_nsamps,
+            .format       = BasebandFormat{.order = "FTPRI"}};
+}
+
+// Expected windows above 6 sigma (kAllAboveThreshold) in one noise-only block
+// with the channels `live`. A w-sum of detected power is moment-matched by a
+// Gamma of mean sqrt(2) C w and variance V (C the count grid, V the variance
+// grid): shape kappa = 2 C^2 w^2 / V, and a window exceeds 6 sigma with
+// probability Q(kappa, kappa + 6 sqrt(kappa)).
+inline double expected_false_alarms(const CohFDMTPlan& plan,
+                                    std::span<const uint32_t> widths,
+                                    std::span<const uint8_t> live) {
+    const auto count = live_count_grid(plan, live);
+    const auto nfine = plan.get_ndm_fine();
+    const auto nout  = plan.get_output_nsamps();
+    double sum       = 0.0;
+    for (const auto w : widths) {
+        const auto var = plan.get_effective_variance_grid(w, live);
+        for (SizeType r = 0; r < plan.get_ndm(); ++r) {
+            const double c = count[r % nfine] * w;
+            const double k = 2.0 * c * c / static_cast<double>(var[r % nfine]);
+            sum += gamma_q(k, k + (6.0 * std::sqrt(k))) *
+                   static_cast<double>(nout - w + 1);
+        }
+    }
+    return sum;
+}
+
 // CohFDMT block search false alarms follow the Gamma tail.
 inline void check_gamma_false_alarms(const Exec& exec) {
-    // Noise only, every window above 6 sigma counted
-    // (kAllAboveThreshold). A w-sum of detected power is moment-matched by
-    // a Gamma of mean sqrt(2) C w and variance V (C the count grid, V the
-    // variance grid): shape kappa = 2 C^2 w^2 / V, and a window exceeds
-    // 6 sigma with probability Q(kappa, kappa + 6 sqrt(kappa)). Four
-    // channels keep the tail far from Gaussian and the count measurable.
-    const CohFDMTConfig cfg{.f_center     = 400.0F,
-                            .bw_sub       = 1.0F,
-                            .nsub         = 2,
-                            .t_p          = 2.0E-6F,
-                            .dm_min       = 0.0F,
-                            .dm_max       = 20.0F,
-                            .block_nsamps = SizeType{1} << 17U,
-                            .format       = BasebandFormat{.order = "FTPRI"}};
+    const auto cfg = gamma_config(20.0F, SizeType{1} << 17U);
     BoxcarConfig bc{.max_boxcar = 16, .detect_thresh = 6.0F};
     bc.peak_mode    = PeakFindingMode::kAllAboveThreshold;
     const auto plan = Access::make(cfg, bc.max_boxcar - 1);
     REQUIRE(plan.get_nchans() == 4);
     CohFDMTBlockSearch search(plan, bc, exec);
     const auto& widths = search.planes()[0].widths;
-    const auto nfine   = plan.get_ndm_fine();
-    const auto nout    = plan.get_output_nsamps();
-    const auto count   = plan.get_cumulative_count_grid();
-    double per_block   = 0.0;
-    for (const auto w : widths) {
-        const auto var = plan.get_effective_variance_grid(w);
-        for (SizeType r = 0; r < plan.get_ndm(); ++r) {
-            const double c = static_cast<double>(count[r % nfine]) * w;
-            const double k = 2.0 * c * c / static_cast<double>(var[r % nfine]);
-            per_block += gamma_q(k, k + (6.0 * std::sqrt(k))) *
-                         static_cast<double>(nout - w + 1);
-        }
-    }
+    const double per_block =
+        expected_false_alarms(plan, widths, std::vector<uint8_t>(4, 1));
     const SizeType nblocks = 4;
     uint64_t found         = 0;
     for (SizeType b = 0; b < nblocks; ++b) {
@@ -646,17 +678,6 @@ inline void check_gamma_false_alarms(const Exec& exec) {
     REQUIRE(expected > 50.0);
     CHECK(static_cast<double>(found) > expected / 2.0);
     CHECK(static_cast<double>(found) < expected * 2.0);
-}
-
-// Sorted (row, peak, filter, S/N) of a block's candidates.
-inline std::vector<std::tuple<uint32_t, uint64_t, uint32_t, float>>
-sorted_keys(const CandidateResultView& res) {
-    std::vector<std::tuple<uint32_t, uint64_t, uint32_t, float>> out;
-    for (const auto& c : res.candidates) {
-        out.emplace_back(c.dm_idx, c.peak_sample, c.filter_idx, c.snr);
-    }
-    std::ranges::sort(out);
-    return out;
 }
 
 // A per-call mask equals the same constructor mask, and channels dead in
@@ -712,23 +733,31 @@ inline void check_mask_equivalence(const Exec& exec) {
             const auto quiet =
                 pack_block(plan, silent, total, b * plan.get_stride_nsamps());
             // No mask: the declared search's null tables are the planes'.
-            const auto a = sorted_keys(search_block(plain, bytes, first, drop));
-            CHECK(sorted_keys(search_block(ring, bytes, first, drop)) == a);
+            // sorted() copies: later calls of `plain` overwrite its result.
+            const auto a =
+                sorted(search_block(plain, bytes, first, drop).candidates);
+            CHECK(same_candidates(
+                search_block(ring, bytes, first, drop).candidates, a));
             // Edge channels: constructor mask == per-call mask.
             const auto e =
-                sorted_keys(search_block(ctor_edge, bytes, first, drop));
-            CHECK(sorted_keys(search_block(plain, bytes, first, drop,
-                                           {.channel = edge})) == e);
+                search_block(ctor_edge, bytes, first, drop).candidates;
+            CHECK(same_candidates(
+                search_block(plain, bytes, first, drop, {.channel = edge})
+                    .candidates,
+                e));
             CHECK(plain.block_noise());
             CHECK(std::ranges::equal(plain.block_live(), edge));
-            CHECK(e != a);
+            CHECK_FALSE(same_candidates(e, a));
             // A silent subband: dead == per-call mask == constructor mask.
             const auto d =
-                sorted_keys(search_block(ctor_dead, quiet, first, drop));
-            CHECK(sorted_keys(search_block(ring, quiet, first, drop)) == d);
+                search_block(ctor_dead, quiet, first, drop).candidates;
+            CHECK(same_candidates(
+                search_block(ring, quiet, first, drop).candidates, d));
             CHECK(std::ranges::equal(ring.block_live(), dead));
-            CHECK(sorted_keys(search_block(ring, quiet, first, drop,
-                                           {.channel = dead})) == d);
+            CHECK(same_candidates(
+                search_block(ring, quiet, first, drop, {.channel = dead})
+                    .candidates,
+                d));
             seen += a.size() + d.size();
         }
         CHECK(seen > 100);
@@ -741,32 +770,6 @@ inline void check_mask_equivalence(const Exec& exec) {
     }
 }
 
-// Each fine row's DC gain from the live channels only (the plan's count
-// grid restricted to `live`: sum of box weight x box length).
-inline std::vector<double> live_count_grid(const CohFDMTPlan& plan,
-                                           std::span<const uint8_t> live) {
-    const auto& fp      = plan.get_fdmt_plan();
-    const auto smearing = fp.get_smearing_grid_final();
-    const auto bits     = fp.get_box_fraction_bits();
-    const auto nchans   = plan.get_nchans();
-    std::vector<double> out(plan.get_ndm_fine(), 0.0);
-    for (SizeType i = 0; i < out.size(); ++i) {
-        for (SizeType c = 0; c < nchans; ++c) {
-            if (live[c] == 0) {
-                continue;
-            }
-            const auto s =
-                static_cast<SizeType>(std::lround(smearing[(i * nchans) + c])) +
-                1;
-            out[i] += std::ldexp(static_cast<double>(
-                                     algorithms::detail::box_weight(s, bits)),
-                                 -static_cast<int>(bits)) *
-                      static_cast<double>(s);
-        }
-    }
-    return out;
-}
-
 // Noise only with a different per-call mask in every
 // block. The false alarms at 6 sigma follow the Gamma prediction of each
 // block's live channels within a factor 2 (as the unmasked test), and the
@@ -776,14 +779,7 @@ inline std::vector<double> live_count_grid(const CohFDMTPlan& plan,
 // test short: the CPU Kadane gate keeps the constructor's bias under
 // per-block tables and loosens for masks this large (same candidates).
 inline void check_masked_false_alarms(const Exec& exec) {
-    const CohFDMTConfig cfg{.f_center     = 400.0F,
-                            .bw_sub       = 1.0F,
-                            .nsub         = 2,
-                            .t_p          = 2.0E-6F,
-                            .dm_min       = 0.0F,
-                            .dm_max       = 20.0F,
-                            .block_nsamps = SizeType{1} << 15U,
-                            .format       = BasebandFormat{.order = "FTPRI"}};
+    const auto cfg = gamma_config(20.0F, SizeType{1} << 15U);
     BoxcarConfig bc{.max_boxcar = 16, .detect_thresh = 6.0F};
     bc.peak_mode    = PeakFindingMode::kAllAboveThreshold;
     bc.screen_mode  = BoxcarScreenMode::kPrefix;
@@ -798,33 +794,15 @@ inline void check_masked_false_alarms(const Exec& exec) {
     CohFDMTBlockSearch masked(plan, bc, exec);
     CohFDMTBlockSearch plain(plan, bc, exec);
     const auto& widths = masked.planes()[0].widths;
-    const auto nfine   = plan.get_ndm_fine();
-    const auto nout    = plan.get_output_nsamps();
     const std::vector<std::vector<uint8_t>> masks{
         {0, 1, 1, 1}, {1, 1, 1, 0}, {1, 0, 0, 1}, {0, 1, 1, 0}};
-    // Expected false alarms of one block with the channels `live`.
-    const auto predict = [&](std::span<const uint8_t> live) {
-        const auto cl = live_count_grid(plan, live);
-        double sum    = 0.0;
-        for (const auto w : widths) {
-            const auto var = plan.get_effective_variance_grid(w, live);
-            for (SizeType r = 0; r < plan.get_ndm(); ++r) {
-                const double c = cl[r % nfine] * w;
-                const double k =
-                    2.0 * c * c / static_cast<double>(var[r % nfine]);
-                sum += gamma_q(k, k + (6.0 * std::sqrt(k))) *
-                       static_cast<double>(nout - w + 1);
-            }
-        }
-        return sum;
-    };
-    const double per_block_0 = predict(all);
+    const double per_block_0 = expected_false_alarms(plan, widths, all);
     double expected          = 0.0;
     uint64_t found           = 0;
     uint64_t found_0         = 0;
     for (SizeType b = 0; b < masks.size(); ++b) {
         const auto& live = masks[b];
-        expected += predict(live);
+        expected += expected_false_alarms(plan, widths, live);
         const auto v = utils::simulate_baseband(
             cfg.f_center, cfg.bw_sub, cfg.nsub, plan.get_block_nsamps(), {},
             16.0F, 200 + b, 1);
@@ -851,14 +829,7 @@ inline void check_masked_false_alarms(const Exec& exec) {
 // (so the three kept table sets keep changing): the cache stays at three
 // sets and the search's memory does not grow.
 inline void check_mask_memory_flat(const Exec& exec) {
-    const CohFDMTConfig cfg{.f_center     = 400.0F,
-                            .bw_sub       = 1.0F,
-                            .nsub         = 2,
-                            .t_p          = 2.0E-6F,
-                            .dm_min       = 0.0F,
-                            .dm_max       = 2.0F,
-                            .block_nsamps = SizeType{1} << 13U,
-                            .format       = BasebandFormat{.order = "FTPRI"}};
+    const auto cfg = gamma_config(2.0F, SizeType{1} << 13U);
     BoxcarConfig bc{.max_boxcar = 8, .detect_thresh = 4.5F};
     const auto plan = Access::make(cfg, bc.max_boxcar - 1);
     REQUIRE(plan.get_nchans() == 4);
@@ -936,37 +907,11 @@ inline void check_tail_dense(const Exec& exec) {
     REQUIRE_FALSE(res.overflowed());
     CHECK(res.input_sample_begin == 0);
     CHECK(res.input_nsamps == n_out);
-    std::set<Key> got;
-    double worst = 0.0;
     for (const auto& c : res.candidates) {
         REQUIRE(c.peak_sample < n_out);
-        const double s = ref.snr(c.dm_idx, c.peak_sample, c.filter_idx);
-        worst = std::max(worst, std::abs(s - static_cast<double>(c.snr)) /
-                                    std::abs(s));
-        got.insert({c.dm_idx, c.peak_sample, c.filter_idx});
     }
-    INFO("largest relative S/N difference " << worst);
-    CHECK(worst < 1.0E-4);
-    const double thr = bc.detect_thresh;
-    SizeType missing = 0;
-    SizeType extra   = 0;
-    SizeType dense_n = 0;
-    for (SizeType row = 0; row < plan.get_ndm(); ++row) {
-        for (SizeType f = 0; f < widths.size(); ++f) {
-            for (SizeType e = widths[f] - 1; e < n_out; ++e) {
-                const double s  = ref.snr(row, e, f);
-                const bool have = got.contains(
-                    {static_cast<uint32_t>(row), e, static_cast<uint32_t>(f)});
-                dense_n += s > thr ? 1 : 0;
-                missing += (s > thr * (1.0 + 1.0E-5) && !have) ? 1 : 0;
-                extra += (s < thr * (1.0 - 1.0E-5) && have) ? 1 : 0;
-            }
-        }
-    }
-    CAPTURE(dense_n, got.size());
-    CHECK(dense_n > 20);
-    CHECK(missing == 0);
-    CHECK(extra == 0);
+    check_against_dense(ref, res.candidates, widths, plan.get_ndm(),
+                        bc.detect_thresh, 0, {}, n_out, 20);
     // A later block whose data end before its lead-in does: nothing.
     const auto core = plan.get_stride_nsamps() / plan.get_n_p();
     const auto short_res =
@@ -1035,15 +980,7 @@ inline void check_overflow(const Exec& exec) {
                             return algorithms::detail::brighter(x, y);
                         });
                     best.resize(cap);
-                    const auto key = [](const RawCandidate& c) {
-                        return std::tuple(c.dm_idx, c.peak_sample, c.filter_idx,
-                                          c.snr);
-                    };
-                    std::vector<RawCandidate> got(res.candidates.begin(),
-                                                  res.candidates.end());
-                    std::ranges::sort(best, {}, key);
-                    std::ranges::sort(got, {}, key);
-                    CHECK(std::ranges::equal(best, got, {}, key, key));
+                    CHECK(same_candidates(best, res.candidates));
                 }
             }
         }

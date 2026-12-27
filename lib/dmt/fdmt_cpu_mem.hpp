@@ -18,7 +18,7 @@
 #include <sys/mman.h>
 #endif
 
-#if defined(__AVX512F__) || defined(__AVX__)
+#if defined(__SSE2__)
 #include "dmt/x86_intrinsics.hpp"
 #endif
 
@@ -222,8 +222,8 @@ inline void fdmt_stream_add(const StateT* __restrict__ a,
 
 /// Orders this thread's streaming stores before a following barrier.
 inline void fdmt_stream_fence() noexcept {
-#if defined(__AVX__)
-    _mm_sfence();
+#if defined(__AVX__) || (defined(__clang__) && defined(__SSE2__))
+    _mm_sfence(); // a release fence does not order streaming stores
 #elif defined(__clang__) && __has_builtin(__builtin_nontemporal_store)
     std::atomic_thread_fence(std::memory_order_release);
 #endif

@@ -18,6 +18,7 @@ using utils::FFTKind;
 using utils::FFTWManager;
 
 TEST_CASE("CUFFTManager forward matches FFTWManager", "[fft][gpu][parity]") {
+    (void)test::gpu_exec(); // skips without a device
     const int nfft   = 2;
     const int nsub   = 1;
     const int nbin   = 16;

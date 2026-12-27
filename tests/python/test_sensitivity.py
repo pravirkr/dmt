@@ -26,6 +26,13 @@ def waterfall(nsamps: int) -> np.ndarray:
     return np.zeros((NCHANS, nsamps), dtype=np.float64)
 
 
+@pytest.mark.parametrize("tol", [0.0, 1.0, math.nan])
+def test_levin_tol_must_exceed_one(tol: float) -> None:
+    cfg = sens.SearchConfig(F_MIN, F_MAX, NCHANS, TSAMP, dm_max=DM_MAX, levin_tol=tol)
+    with pytest.raises(ValueError, match="levin_tol"):
+        _ = cfg.dm_trials
+
+
 class TestInjector:
     @pytest.mark.parametrize(
         ("dm", "t_arr", "width"),

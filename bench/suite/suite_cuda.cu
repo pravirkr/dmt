@@ -39,14 +39,6 @@ using algorithms::FDMT;
 using algorithms::FDMTFFT;
 using algorithms::SDMT;
 
-template <typename T> DeviceSpan<T> dspan(thrust::device_vector<T>& v) {
-    return {thrust::raw_pointer_cast(v.data()), v.size()};
-}
-template <typename T>
-DeviceSpan<const T> dspan_c(const thrust::device_vector<T>& v) {
-    return {thrust::raw_pointer_cast(v.data()), v.size()};
-}
-
 // Device memory check: the engine's estimate must fit the suite budget
 // (DMT_BENCH_MAX_GB, 10 GiB by default), and the engine with the input and
 // output arrays must fit 90% of the free device memory.
@@ -54,24 +46,9 @@ bool skip_if_over_device_budget(benchmark::State& state,
                                 Algo algo,
                                 const plans::FDMTPlan& plan,
                                 const Point& p) {
-    std::size_t free_bytes  = 0;
-    std::size_t total_bytes = 0;
-    BENCH_GPU_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const double usable = usable_device_bytes();
     const auto need     = estimate_bytes(algo, plan, p, bench_gpu_exec());
-    const double budget = memory_budget_bytes();
-    const double usable = 0.9 * static_cast<double>(free_bytes);
-    if (need.engine > budget) {
-        if (need.engine >= std::numeric_limits<double>::max() * 0.5) {
-            state.SkipWithError(fmt::format(
-                "skipped: no configuration fits the {:.1f} GiB budget "
-                "(DMT_BENCH_MAX_GB)",
-                budget / 1.0737e9));
-        } else {
-            state.SkipWithError(fmt::format(
-                "skipped: the engine needs ~{:.1f} GiB, over the {:.1f} GiB "
-                "budget (DMT_BENCH_MAX_GB)",
-                need.engine / 1.0737e9, budget / 1.0737e9));
-        }
+    if (skip_over_engine_budget(state, need.engine)) {
         return true;
     }
     if (need.engine + need.arrays > usable) {
@@ -240,13 +217,8 @@ void bench_ddmt_fft_cuda(benchmark::State& state, Point p) {
     set_ddmt_rate(state, plan, p);
 }
 
-bool gpu_device_available() {
-    int count = 0;
-    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
-}
-
 void register_cuda() {
-    if (!gpu_device_available()) {
+    if (!bench_gpu_available()) {
         return;
     }
     const auto add = [](const std::string& name, auto fn, Point p) {

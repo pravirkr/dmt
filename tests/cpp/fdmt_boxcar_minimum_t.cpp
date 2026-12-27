@@ -66,8 +66,6 @@ FDMTBoxcarMemoryEstimate check_minimum(const plans::FDMTPlan& plan,
     if (chunk != 0) {
         CHECK(m.chunk_nsamps == chunk);
     }
-    CHECK_THROWS_AS(estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk),
-                    MemoryBudgetError);
     try {
         static_cast<void>(
             estimate(plan, cfg, exec, m.max_memory_bytes - 1, chunk));

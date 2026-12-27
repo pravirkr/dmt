@@ -297,6 +297,20 @@ def test_execute_batch_time_major_gpu(cls, device: bool, gpu_backend: str) -> No
     _check_batch_time_major(cls, gpu_backend, device=device)
 
 
+def test_execute_batch_without_beams_checks_the_shape() -> None:
+    nchans = 32
+    fdmt = FDMT(1000.0, 1500.0, nchans, 128, 1e-3, 16)
+    wf = np.empty((0, nchans, 999), dtype=np.uint8)
+    with pytest.raises(ValueError, match="must have shape"):
+        fdmt.execute_batch(wf, [], nbits=3)
+    for nbits, nsamps in ((8, 0), (32, 5)):
+        ddmt = DDMT(1000.0, 1500.0, nchans, 1e-3, 20.0, 1.0, nbits=nbits)
+        with pytest.raises(ValueError, match="must have shape"):
+            ddmt.execute_batch(wf, [], nsamps=nsamps)
+    # A float batch may have any length.
+    assert ddmt.execute_batch(wf.astype(np.float32), []).shape[0] == 0
+
+
 def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> None:
     if gpu_backend != "cuda":
         pytest.skip("CUDA array interface helper requires cuda backend")

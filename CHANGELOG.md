@@ -53,6 +53,14 @@ All notable changes to `dmt` are listed here. The format follows
 - **Breaking — grid names (Python):** `dt_grid` and `dm_grid` everywhere;
   `dt_arr` and `dm_arr` are removed, also as `DDMTPlan.dm_arr`. In C++
   `DDMTPlan::get_dm_grid()` is removed; use `get_dm_arr()`.
+- **Breaking — merged C++ overloads:** engine calls on host memory take
+  `std::span` only, so a braced list such as `execute({1.0F, 2.0F}, out)` no
+  longer compiles. In `CohFDMT` and `CohFDMTBoxcar` the mask is a default
+  argument instead of a second overload, which matters only to code that takes
+  the address of these functions.
+- **Baseband memory:** `BasebandFilterbankMemoryUsage` and
+  `BasebandDechirpMemoryUsage` are two names of one type,
+  `BasebandMemoryUsage`.
 - **Breaking — `compute_fdmt` and `compute_fdmt_fft` (Python)** return an array
   shaped like that of `execute()` instead of a flat one.
 - **Breaking — methods that repeat a property (Python):**
@@ -63,7 +71,7 @@ All notable changes to `dmt` are listed here. The format follows
   `dmtlib.generate_levin_dm_grid(..., piecewise=...)`, whose arguments come in
   another order.
 - **`import dmtlib`** loads `dmtlib.sensitivity`, and numba with it, only when
-  the module is used.
+  the module is used; `from dmtlib import *` no longer imports it.
 - **Breaking — `sensitivity.SearchConfig`:** `nsamps_ref`, which had no effect,
   and `as_dict()` are removed; use `dataclasses.asdict()`.
 - **Breaking — `DDMTPlanContainer::delay_table`** is removed; use `delay()`,
@@ -73,10 +81,11 @@ All notable changes to `dmt` are listed here. The format follows
   minor version. The installed `FindFFTW.cmake` finds the float library only
   (`FLOAT_LIB`). `RelWithDebInfo` uses the Release math and CPU flags.
 - **Python errors:** `compute_fdmt`, `compute_fdmt_fft` and `add_frb_track`
-  reject mismatched shapes; bad notches, non-numeric grids and a negative or
-  overflowing `stream` raise `ValueError`.
-- **Baseband simulation:** `simulate_baseband()` and `pack_baseband()` reject
-  non-finite values and a negative noise level, fluence or width.
+  reject mismatched shapes; bad notches, non-numeric `FDMT` grids and a
+  negative or overflowing `stream` raise `ValueError`.
+- **Baseband simulation:** `simulate_baseband()` rejects non-finite parameters
+  and a negative noise level, fluence or width; `pack_baseband()` rejects a
+  non-finite scale.
 - **`nbeams > 1`:** GPU working memory no longer grows with the number of
   beams (the history still does); CPU engines run beams in parallel.
 - **Faster:** low-bit `DDMT` and `SDMT`, `FDMTFFT`, `DDMTFFT`, the
@@ -92,6 +101,8 @@ All notable changes to `dmt` are listed here. The format follows
 - **`CohFDMT`:** automatic block length under a tight memory budget, notch and
   mask checks, and NaN samples in complex float input.
 - **Boxcar search:** searches that stayed off after a NaN or Inf in the input.
+- **`pack_baseband()`:** samples beyond the 32-bit integer range, which came
+  out with the wrong sign, are clipped.
 - **Python:** device arrays released before the GPU had read them.
 
 ## [0.9.5] - 2026-12-10
