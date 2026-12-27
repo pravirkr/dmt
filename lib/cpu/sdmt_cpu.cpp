@@ -17,7 +17,6 @@ namespace dmt::algorithms {
 namespace {
 
 using ddmt_cpu::Acc;
-using ddmt_cpu::kPad;
 using ddmt_cpu::kU16FlushChans;
 using ddmt_cpu::ScratchLayout;
 using ddmt_cpu::Segments;
@@ -39,7 +38,6 @@ constexpr int kPoolSlots     = 128;
 static_assert(kGroupSubbands <= kMaxSources);
 static_assert(kGroupSubbands * kSubband <= kU16FlushChans<8> / 2);
 
-using ddmt_cpu::align64;
 using ddmt_cpu::Part;
 
 class SharedSumAlgo {

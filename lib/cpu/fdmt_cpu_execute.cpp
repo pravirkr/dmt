@@ -483,6 +483,7 @@ inline void run_tasks(
 #pragma omp parallel num_threads(inner_threads)
     {
         const SizeType t = fdmt_thread_id();
+        // NOLINTNEXTLINE(bugprone-branch-clone): the schedules differ
         if constexpr (Dynamic) {
 #pragma omp for schedule(dynamic) nowait
             for (SizeType i = begin; i < end; ++i) {
@@ -1895,9 +1896,13 @@ void FDMTCpuEngine::initialise_fused_tiled_beam(
             });
             SizeType in_base = c0b;
             for (SizeType l = 1; l <= fuse; ++l) {
-                const auto [cb, ce] = fused_coord_range(l, g, fuse);
-                const bool last     = (l == fuse);
-                std::byte* out      = last ? final_out : nxt;
+                // Not a structured binding: with OpenMP on, Clang 17 cannot
+                // capture one in a lambda.
+                const auto range  = fused_coord_range(l, g, fuse);
+                const SizeType cb = range.first;
+                const SizeType ce = range.second;
+                const bool last   = (l == fuse);
+                std::byte* out    = last ? final_out : nxt;
                 with_merge_types(l, [&]<typename TIn, typename TOut>() {
                     fused_merge_tile(reinterpret_cast<const TIn*>(cur), in_base,
                                      reinterpret_cast<TOut*>(out), last, hist_b,

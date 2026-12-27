@@ -21,7 +21,6 @@
 namespace dmt {
 
 using algorithms::detail::beam_state_checksum;
-using algorithms::detail::BeamEngineKind;
 using algorithms::detail::BeamStateAccess;
 using algorithms::detail::BeamStateHeader;
 using algorithms::detail::BeamStateImpl;

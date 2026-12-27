@@ -104,7 +104,6 @@ void export_env_wisdom_locked(unsigned flags) noexcept {
 }
 
 struct PlanDeleter {
-    using pointer = fftwf_plan;
     void operator()(fftwf_plan plan) const noexcept {
         const std::scoped_lock lock(fftw_planner_mutex());
         fftwf_destroy_plan(plan);

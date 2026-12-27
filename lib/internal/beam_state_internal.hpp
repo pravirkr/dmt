@@ -383,7 +383,7 @@ public:
     /// auxiliary data through `check_aux`, are checked before the payload is
     /// allocated.
     [[nodiscard]] BeamState
-    load(std::span<const std::byte> data,
+    load(std::span<const std::byte> serialized,
          std::optional<BeamStorage> storage,
          const std::function<void(std::span<const std::byte>)>& check_aux = {})
         const;

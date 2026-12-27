@@ -364,6 +364,7 @@ private:
                 groups, isub, task % nfft, row0, row1, &m_raw_stats[task],
                 valid.empty() ? std::numeric_limits<SizeType>::max()
                               : valid[isub]);
+            // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
             m_fwd->c2c(row0);
             if (remove_dc) {
                 row0[0] = ComplexType{};

@@ -31,8 +31,8 @@ namespace py = pybind11;
 /// block or the stream's tail (`n_tail` set), channel-major or (FDMTFFT,
 /// packed) time-major.
 struct FDMTCall {
-    std::optional<SizeType> nbits{};
-    std::optional<SizeType> n_tail{};
+    std::optional<SizeType> nbits{std::nullopt};
+    std::optional<SizeType> n_tail{std::nullopt};
     bool time_major{false};
 
     [[nodiscard]] const char* input_name() const {
@@ -77,6 +77,8 @@ void fdmt_execute(
             eng.execute(in, dmt, rest...);
         }
     } else {
+        // Set for packed input, which selects this branch.
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         const SizeType nbits = *call.nbits;
         if constexpr (std::is_same_v<Engine, algorithms::FDMTFFT>) {
             if (call.time_major) {
@@ -98,13 +100,16 @@ void fdmt_execute_batch(
     if constexpr (std::is_same_v<T, float>) {
         eng.execute_batch(in, dmt, rest...);
     } else {
+        // Set for packed input, which selects this branch.
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        const SizeType nbits = *call.nbits;
         if constexpr (std::is_same_v<Engine, algorithms::FDMTFFT>) {
             if (call.time_major) {
-                eng.execute_batch_time_major(in, *call.nbits, dmt, rest...);
+                eng.execute_batch_time_major(in, nbits, dmt, rest...);
                 return;
             }
         }
-        eng.execute_batch(in, *call.nbits, dmt, rest...);
+        eng.execute_batch(in, nbits, dmt, rest...);
     }
 }
 

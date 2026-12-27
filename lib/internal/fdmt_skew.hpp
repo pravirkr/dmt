@@ -1724,6 +1724,7 @@ private:
             }
 #pragma omp parallel for if (inner_threads > 1) num_threads(inner_threads)     \
     schedule(static)
+            // NOLINTNEXTLINE(openmp-exception-escape): unpack_row is noexcept
             for (SizeType c = 0; c < m_nchans; ++c) {
                 const SizeType W     = m_chan_ring_len[c];
                 const SizeType pos   = stream_pos % W;

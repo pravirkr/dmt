@@ -279,6 +279,8 @@ struct Geometry {
 
 class FDMTFFTCpuEngine final : public detail::FDMTFFTEngine {
 public:
+    using detail::FDMTFFTEngine::execute;
+
     FDMTFFTCpuEngine(const plans::FDMTPlan& plan,
                      const detail::FDMTFFTEngineConfig& cfg)
         : m_nchans(plan.get_nchans()),

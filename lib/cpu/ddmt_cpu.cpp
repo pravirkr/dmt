@@ -19,9 +19,7 @@ namespace dmt::algorithms {
 namespace {
 
 using ddmt_cpu::Acc;
-using ddmt_cpu::align64;
 using ddmt_cpu::kMaxSources;
-using ddmt_cpu::kPad;
 using ddmt_cpu::kU16FlushChans;
 using ddmt_cpu::Part;
 using ddmt_cpu::ScratchLayout;
@@ -545,15 +543,16 @@ private:
             const SizeType wbytes = ((wbits + 7U) >> 3U) + kBsGuardBytes;
             m_layout.wstride      = (((wbytes + 63U) / 64U) | 1U) * 64U;
             const SizeType tmp_bytes =
-                nbits == 2 ? align64((((wbits * 2U) + 7U) >> 3U) +
-                                     (2U * kBsGuardBytes))
+                nbits == 2 ? ddmt_cpu::align64((((wbits * 2U) + 7U) >> 3U) +
+                                               (2U * kBsGuardBytes))
                            : SizeType{0};
-            m_layout.off_part = align64(static_cast<SizeType>(kBsChanGroup) *
-                                        nbits * m_layout.wstride);
-            m_layout.off_acc =
-                align64(m_layout.off_part + (static_cast<SizeType>(m_t.tdm) *
-                                             16U * sizeof(bs::Vec512)));
-            m_layout.thread_stride = align64(m_layout.off_acc + tmp_bytes);
+            m_layout.off_part = ddmt_cpu::align64(
+                static_cast<SizeType>(kBsChanGroup) * nbits * m_layout.wstride);
+            m_layout.off_acc = ddmt_cpu::align64(
+                m_layout.off_part +
+                (static_cast<SizeType>(m_t.tdm) * 16U * sizeof(bs::Vec512)));
+            m_layout.thread_stride =
+                ddmt_cpu::align64(m_layout.off_acc + tmp_bytes);
             m_layout.total =
                 static_cast<SizeType>(m_nthreads) * m_layout.thread_stride;
             return;

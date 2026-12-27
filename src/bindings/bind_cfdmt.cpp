@@ -230,6 +230,7 @@ void bind_baseband_memory_usage(py::module_& mod) {
                       "allocated, and on CPU).")
         .def_property_readonly("total", &Usage::total,
                                "Total allocated where the instance runs.")
+        // NOLINTNEXTLINE(misc-redundant-expression): pybind11 operator
         .def(py::self == py::self)
         .def("__repr__", [](const Usage& m) {
             return fmt::format("BasebandMemoryUsage(total={}, workspace={}, "
@@ -1020,6 +1021,7 @@ void bind_cfdmt(py::module_& mod) {
             "budgeted", &CohFDMTBoxcarMemoryUsage::budgeted,
             "The part of total that ``cfdmt.max_memory_bytes`` bounds: device "
             "memory on a GPU, everything on the CPU.")
+        // NOLINTNEXTLINE(misc-redundant-expression): pybind11 operator
         .def(py::self == py::self)
         .def("__repr__", [](const CohFDMTBoxcarMemoryUsage& m) {
             return fmt::format(

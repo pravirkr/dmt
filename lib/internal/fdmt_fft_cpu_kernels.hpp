@@ -258,7 +258,7 @@ template <typename T>
 inline void copy_codes(
     const Source& src, SizeType row, SizeType s0, SizeType n, T* out) noexcept {
     bit_pack_utils::dispatch_nbits(src.nbits, [&]<unsigned NB>() {
-        if constexpr (NB <= 16 && NB <= 8 * sizeof(T)) {
+        if constexpr (NB <= std::min<SizeType>(16, 8 * sizeof(T))) {
             bit_pack_utils::unpack_range<NB>(src.p + (row * src.row_bytes), s0,
                                              n, out);
         } else {

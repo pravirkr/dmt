@@ -180,6 +180,7 @@ class TestSDMT:
         out_time = sdmt.execute_time_major(np.ascontiguousarray(data.T), nsamps=nsamps)
         np.testing.assert_array_equal(out_time, out_chan)
 
+
 def test_strided_dm_grid_and_kill_mask_follow_logical_order() -> None:
     f_min, f_max, tsamp = 1000.0, 1500.0, 0.001
     raw = np.array([0.0, 100.0, 1.0, 101.0], dtype=np.float32)

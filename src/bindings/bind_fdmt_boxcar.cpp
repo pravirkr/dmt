@@ -455,6 +455,7 @@ void bind_fdmt_boxcar(py::module_& mod) {
             "budgeted", &FDMTBoxcarMemoryUsage::budgeted,
             "The part of total that max_memory_bytes bounds: device memory "
             "on a GPU, everything on the CPU.")
+        // NOLINTNEXTLINE(misc-redundant-expression): pybind11 operator
         .def(py::self == py::self);
     py::class_<FDMTBoxcarMemoryEstimate>(mod, "FDMTBoxcarMemoryEstimate", R"doc(
         What an instance built with the same arguments would allocate, from

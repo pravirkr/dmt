@@ -718,6 +718,7 @@ void bind_plans(py::module_& mod) {
         .def_readonly("host_pinned", &plans::CohFDMTMemoryUsage::host_pinned)
         .def_readonly("host_staging", &plans::CohFDMTMemoryUsage::host_staging)
         .def_property_readonly("total", &plans::CohFDMTMemoryUsage::total)
+        // NOLINTNEXTLINE(misc-redundant-expression): pybind11 operator
         .def(py::self == py::self)
         .def("__repr__", [](const plans::CohFDMTMemoryUsage& m) {
             return fmt::format(

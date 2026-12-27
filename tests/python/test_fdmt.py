@@ -590,9 +590,7 @@ def _usage(u: libdmt.FDMTMemoryUsage) -> tuple:
 def test_estimate_memory_matches_instance(backend: str) -> None:
     """FDMT.estimate_memory equals the built instance."""
     args = (1100.0, 1500.0, 128, 1024, 0.001, 100)
-    est = libdmt.FDMT.estimate_memory(
-        libdmt.FDMTPlan(*args), backend=backend, nbeams=2
-    )
+    est = libdmt.FDMT.estimate_memory(libdmt.FDMTPlan(*args), backend=backend, nbeams=2)
     fdmt = libdmt.FDMT(*args, backend=backend, nbeams=2)
     assert _usage(est.usage) == _usage(fdmt.memory_usage)
     assert est.chunk_nsamps == fdmt.chunk_nsamps

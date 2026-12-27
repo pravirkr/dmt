@@ -31,7 +31,7 @@ namespace py = pybind11;
 template <typename Sequence>
 inline py::array_t<typename Sequence::value_type> as_pyarray(Sequence&& seq) {
     static_assert(!std::is_lvalue_reference_v<Sequence>);
-    auto owned       = std::make_unique<Sequence>(std::move(seq));
+    auto owned       = std::make_unique<Sequence>(std::forward<Sequence>(seq));
     const auto size  = owned->size();
     const auto* data = owned->data();
     const py::capsule capsule(owned.get(), [](void* p) {

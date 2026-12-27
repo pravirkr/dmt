@@ -167,6 +167,8 @@ struct FDMTInput {
 
 class FDMTCpuEngine final : public detail::FDMTEngine {
 public:
+    using detail::FDMTEngine::execute;
+
     FDMTCpuEngine(const plans::FDMTPlan& plan,
                   const detail::FDMTEngineConfig& cfg,
                   bool skew,

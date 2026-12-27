@@ -235,9 +235,7 @@ def test_beam_state_fdmt_fft_boxcar_cpu() -> None:
 
     shared = FDMTFFTBoxcar(plan, cfg, backend="cpu")
     states = shared.create_beam_states(nbeams)
-    solos = [
-        FDMTFFTBoxcar(plan, cfg, backend="cpu") for _ in range(nbeams)
-    ]
+    solos = [FDMTFFTBoxcar(plan, cfg, backend="cpu") for _ in range(nbeams)]
 
     wf = rng.standard_normal((nbeams, nchans, nsamps), dtype=np.float32)
     for b in range(nbeams):
@@ -333,9 +331,7 @@ def test_beam_state_gpu_mixed_storage_and_device_arrays(gpu_backend: str) -> Non
     assert est_box.beam_swap_slots_bytes == 2 * shared_box.beam_state_bytes
 
     states = [shared_box.create_beam_state(s) for s in storages]
-    solos = [
-        FDMTBoxcar(plan, cfg, backend=gpu_backend) for _ in range(nbeams)
-    ]
+    solos = [FDMTBoxcar(plan, cfg, backend=gpu_backend) for _ in range(nbeams)]
     wf = rng.standard_normal((nbeams, nchans, 512), dtype=np.float32)
     for b in range(nbeams):
         add_frb_track(wf[b], plan, 6 + b * 4, 3.0, 150, 4)

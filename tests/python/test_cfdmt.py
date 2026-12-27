@@ -339,6 +339,7 @@ class TestMasks:
         with pytest.raises(ValueError, match="kill_mask"):
             CohFDMT(cfg, 1, backend=backend, kill_mask=kill[:-1])
 
+
 def test_estimate_memory_matches_instance(backend: str) -> None:
     for cfg in (small_config(), small_config(normalize=False)):
         est = CohFDMT.estimate_memory(cfg, 1, backend=backend)

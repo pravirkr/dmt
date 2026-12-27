@@ -1,5 +1,5 @@
 from importlib import import_module, metadata
-from typing import Any
+from types import ModuleType
 
 try:
     __version__ = metadata.version(__name__)
@@ -78,7 +78,7 @@ from .libdmt import (
 from .sigproc import Band, sigproc_band, to_ascending
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> ModuleType:
     """Import :mod:`dmtlib.sensitivity` when it is first used (it loads numba)."""
     if name == "sensitivity":
         return import_module(".sensitivity", __name__)

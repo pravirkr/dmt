@@ -101,6 +101,7 @@ public:
                     m_geom.config.format, m_table, row.data,
                     row.base + (in_start * row.st->time), *row.st, nbin,
                     m_im_sign, pol0, pol1);
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
                 m_fwd->c2c(scratch);
 
                 if (s != cached_sub) {
@@ -111,6 +112,7 @@ public:
                 }
                 multiply_chirp(pol0, pol1, chirp, nbin);
 
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
                 m_inv->c2c(scratch);
 
                 // Write contiguous FTPRI complex64: (s, out_start + t, pol).

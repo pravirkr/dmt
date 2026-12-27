@@ -529,9 +529,7 @@ def test_estimate_memory_matches_instance(backend: str) -> None:
         assert (u.host == 0) == (backend == "cpu")
 
     for depth in (0, 1):
-        big = FDMTPlan(
-            1100.0, 1714.0, 1152, 4096, 455.6e-6, 2700, subband_depth=depth
-        )
+        big = FDMTPlan(1100.0, 1714.0, 1152, 4096, 455.6e-6, 2700, subband_depth=depth)
         least = FDMTBoxcar.estimate_minimum_memory(big, config(), backend=backend)
         budget = least.max_memory_bytes
         assert "max_memory_bytes=" in repr(least)
