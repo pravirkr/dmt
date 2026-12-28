@@ -63,20 +63,20 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "F_MAX": 1216.0,
         "TSAMP": 5.12e-4,
         "NCHANS": 512,
-        "MAX_SNR_LOSS": 0.05,
+        "MAX_SNR_LOSS": 0.10,
         "DM_MAX_REF": 3000.0,
-        "NDMS_REF": 2803,
-        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
+        "NDMS_REF": 1930,
+        "DM_MAX_SWEEP": [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
     "cryopaf_lband": {
         "F_MIN": 1100.0,
         "F_MAX": 1714.0,
         "TSAMP": 455.6e-6,
         "NCHANS": 1152,
-        "MAX_SNR_LOSS": 0.05,
+        "MAX_SNR_LOSS": 0.10,
         "DM_MAX_REF": 3000.0,
-        "NDMS_REF": 4192,
-        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
+        "NDMS_REF": 2873,
+        "DM_MAX_SWEEP": [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
     "parkes_uwl": {
         "F_MIN": 704.0,
@@ -93,20 +93,20 @@ CONFIGS: dict[str, dict[str, Any]] = {
         "F_MAX": 1712.0,
         "TSAMP": 612.48e-6,
         "NCHANS": 4096,
-        "MAX_SNR_LOSS": 0.05,
+        "MAX_SNR_LOSS": 0.10,
         "DM_MAX_REF": 3000.0,
-        "NDMS_REF": 9158,
-        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
+        "NDMS_REF": 6278,
+        "DM_MAX_SWEEP": [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
     "dsa_full": {
         "F_MIN": 700.0,
         "F_MAX": 2000.0,
         "TSAMP": 1.0e-3,
         "NCHANS": 10752,
-        "MAX_SNR_LOSS": 0.05,
+        "MAX_SNR_LOSS": 0.10,
         "DM_MAX_REF": 3000.0,
-        "NDMS_REF": 11852,
-        "DM_MAX_SWEEP": [250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
+        "NDMS_REF": 8078,
+        "DM_MAX_SWEEP": [60.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 3000.0, 5000.0],
     },
 }
 F_MIN: float = CONFIGS["meerkat_lband"]["F_MIN"]
@@ -590,14 +590,24 @@ def throughput_figure(
     return fig
 
 
-def highlight_figure(
+def highlight_figure(  # noqa: C901
     results: list[Result], machines: dict[str, Machine], theme: Theme
 ) -> Figure:
-    """README: time per block vs DM trials (left), input width (right)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.3))
+    """README: time per block vs DM trials (left), input width (right).
+
+    The left panel stops at the reference DM range and leaves out DM 2000,
+    whose trial count is close to the reference's. The top axis gives the
+    DM range of each point.
+    """
+
+    def shown(r: Result) -> bool:
+        return r.dm_max <= DM_MAX_REF and r.dm_max != 2000.0
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.6))
     handles: list[Artist] = [
         Line2D([], [], color=theme["algo"][a], marker="o", label=a) for a in ALGOS
     ]
+    ends: list[tuple[str, int, float]] = []  # right panel: label, x, y
     for mname, kind in platforms(results):
         marker = BACKEND_MARKERS["CPU" if kind == "cpu" else "GPU"]
         backend = cpu_backends(results, mname)[-1] if kind == "cpu" else kind
@@ -609,7 +619,9 @@ def highlight_figure(
         )
         for algo in ALGOS:
             pts = sorted(
-                (r.ndms, r.time) for r in select(results, mname, "ndms", algo, backend)
+                (r.ndms, r.time)
+                for r in select(results, mname, "ndms", algo, backend)
+                if shown(r)
             )
             if pts:
                 x, y = zip(*pts, strict=True)
@@ -622,13 +634,26 @@ def highlight_figure(
             if pts:
                 x, y = zip(*pts, strict=True)
                 ax2.plot(x, y, "-", color=theme["algo"][algo], marker=marker)
-                ax2.annotate(f"{algo}, {'CPU' if kind == 'cpu' else 'GPU'}",
-                             (x[-1], y[-1]), xytext=(6, 4 if algo == "FDMT" else -4),
-                             textcoords="offset points", va="center", fontsize=8,
-                             color=theme["ink2"])  # fmt: skip
-    trials = sorted({r.ndms for r in results if r.sweep == "ndms" and r.ndms})
+                label = f"{algo}, {'CPU' if kind == 'cpu' else 'GPU'}"
+                ends.append((label, x[-1], y[-1]))
+    for label, x_end, y_end in ends:
+        # Shift each label away from the nearest other curve's end.
+        others = [np.log(y / y_end) for name, _, y in ends if name != label]
+        up = not others or min(others, key=abs) < 0
+        ax2.annotate(label, (x_end, y_end), xytext=(6, 4 if up else -4),
+                     textcoords="offset points", va="center", fontsize=8,
+                     color=theme["ink2"])  # fmt: skip
+    dm_of = {
+        r.ndms: r.dm_max for r in results if r.sweep == "ndms" and r.ndms and shown(r)
+    }
+    trials = sorted(dm_of)
     pow2_axis(ax1, trials, "number of DM trials")
-    ax1.tick_params(axis="x", labelsize=7)  # 7757 and 9158 are close
+    top = ax1.secondary_xaxis("top")
+    top.set_xticks(trials, [f"{dm_of[n]:g}" for n in trials])
+    top.minorticks_off()
+    top.set_xlabel("maximum DM (pc cm$^{-3}$)")
+    for ax in (ax1, top):
+        ax.tick_params(axis="x", labelsize=8)
     ax1.set_yscale("log")
     ax1.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt_seconds))
     ax1.set_ylabel(f"time per {NSAMPS_REF // 1024}K-sample block")

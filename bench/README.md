@@ -15,15 +15,15 @@ Three benchmark executables are built with `-DDMT_BUILD_BENCHMARKS=ON`:
 Five filterbank presets share dmt's piecewise all-channel S/N-loss DM grid
 (`generate_dm_grid`, `piecewise=True`, `box_smearing=True`, `pulse_width=tsamp`),
 valid mode (streaming), box smearing, and the default 10 GiB memory budget.
-The four main presets share DM 0–3000 at the reference point (swept 250–5000)
-and `max_snr_loss = 0.05`; `parkes_uwl` runs DM 0–2000 at `max_snr_loss = 0.10`:
+The four main presets share DM 0–3000 at the reference point (swept 60–5000);
+`parkes_uwl` runs DM 0–2000. All five use `max_snr_loss = 0.10`:
 
 | preset | band (MHz) | channels | sample interval | `max_snr_loss` | DM ref (sweep) | DM trials | max subband depth | reference block |
 | :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: |
-| `meerkat_lband` (default) | 856–1712 | 4096 | 612.48 µs | 0.05 | 0–3000 (250–5000) | 9158 | 3 (107 MHz) | 32768 samples (20.07 s) |
-| `cryopaf_lband` | 1100–1714 | 1152 | 455.6 µs | 0.05 | 0–3000 (250–5000) | 4192 | 3 (77 MHz) | 32768 samples (14.93 s) |
-| `cryopaf_low` | 704–1216 | 512 | 512 µs | 0.05 | 0–3000 (250–5000) | 2803 | 3 (64 MHz) | 32768 samples (16.78 s) |
-| `dsa_full` | 700–2000 | 10752 | 1000 µs | 0.05 | 0–3000 (250–5000) | 11852 | 4 (81 MHz) | 32768 samples (32.77 s) |
+| `meerkat_lband` (default) | 856–1712 | 4096 | 612.48 µs | 0.10 | 0–3000 (60–5000) | 6278 | 3 (107 MHz) | 32768 samples (20.07 s) |
+| `cryopaf_lband` | 1100–1714 | 1152 | 455.6 µs | 0.10 | 0–3000 (60–5000) | 2873 | 3 (77 MHz) | 32768 samples (14.93 s) |
+| `cryopaf_low` | 704–1216 | 512 | 512 µs | 0.10 | 0–3000 (60–5000) | 1930 | 3 (64 MHz) | 32768 samples (16.78 s) |
+| `dsa_full` | 700–2000 | 10752 | 1000 µs | 0.10 | 0–3000 (60–5000) | 8078 | 4 (81 MHz) | 32768 samples (32.77 s) |
 | `parkes_uwl` | 704–4032 | 6656 | 64 µs | 0.10 | 0–2000 | 12002 | 4 (208 MHz) | 32768 samples (2.097 s) |
 
 - **`meerkat_lband`**: the headline preset, the 4096-channel MeerTRAP /
@@ -76,7 +76,8 @@ point (32K samples, DM 0–3000, float32). The reference point is measured
 once (`suite/ref/...`) and the plotters add it to every sweep:
 
 - **nsamps**: 8K, 16K, 32K, 64K samples per block, at DM 0–3000.
-- **ndms**: DM 0–250, 0–500, 0–1000, 0–2000, 0–3000 and 0–5000, at 32K samples.
+- **ndms**: DM 0–60, 0–125, 0–250, 0–500, 0–1000, 0–2000, 0–3000 and 0–5000, at
+  32K samples.
 - **nbits**: 1, 2, 4, 8, 16-bit packed and float32 input. Every engine takes
   packed input on both backends; FDMT-FFT and DDMT-FFT convert it to float
   as it enters.
