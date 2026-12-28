@@ -87,9 +87,9 @@ saturate. It wins by needing far fewer additions.
   sparse DM grids (trials many samples apart, as the Levin grid places them once
   smearing dominates).
 
-Brute force needs 6.9× as many operations on `cryopaf_low` (512 channels), 37× on
-`cryopaf_lband` (1152) and `parkes_uwl` (6656), 150× on `meerkat_lband` (4096)
-and 411× on `dsa_full` (10 752). These ratios come from the plans
+Brute force needs 5.2× as many operations on `cryopaf_low` (512 channels), 27× on
+`cryopaf_lband` (1152), 37× on `parkes_uwl` (6656), 106× on `meerkat_lband` (4096)
+and 289× on `dsa_full` (10 752). These ratios come from the plans
 (`FDMTPlan.total_operations` against `nchans × ndm`), not from timings; see the
 [operation count](../benchmarks.md#operation-count).
 :::
@@ -152,7 +152,7 @@ channel group × `nsamps`), so the rule uses only the plan and the thread count.
 4K / 16K / 64K samples.
 
 **Valid mode.** At high DM the fused groups no longer fit in cache. The
-`cryopaf_low` preset (512 channels at 512 µs, DM 0–3000) has 54–65 rows per input
+`cryopaf_low` preset (512 channels at 512 µs, DM 0–3000) has 46–65 rows per input
 channel at levels 0 to 4, and a whole-chunk level of one 16-channel group is about
 16 MiB. Each group is therefore walked through the chunk in time tiles:
 
@@ -229,7 +229,7 @@ valid mode, for float and packed input.
 :::{dropdown} How direct levels work
 :icon: info
 
-On `cryopaf_low` (512 channels with a 32.6k-sample sweep) the lower levels hold
+On `cryopaf_low` (512 channels with a 32.7k-sample sweep) the lower levels hold
 ~3×10⁴ rows each, the tile fusion cannot get past depth 0–1, and each merge streams
 two whole levels through L2 and DRAM. The ends of the tree are computed directly
 instead:
@@ -386,7 +386,7 @@ traffic would dominate. The streaming stores change no result bit.
   export OMP_PLACES='{0}:8:8'
   ```
 
-  The `cryopaf_low` FDMT (DM 0–3000, 8 threads) then takes 310 ms, against 743 ms on
+  The `cryopaf_low` FDMT (DM 0–3000, 8 threads) then takes 275 ms, against 625 ms on
   the eight cores of one CCD.
 - **Several sockets:** run one engine per socket, or split the beams across sockets.
   The big buffers are first-touched in parallel with huge pages requested.
@@ -483,7 +483,7 @@ bit-identical for any chunk, and an example of the memory saved, are in
   {ref}`stepper rules <stepper-rules>`).
 
 On `cryopaf_low` (DM 0–3000, 32 768-sample blocks, 8 CPU threads) the whole engine
-takes 8.46 GiB with whole blocks (8.10 GiB of it tree state) and 1.36 GiB (1.01 GiB)
+takes 8.38 GiB with whole blocks (8.11 GiB of it tree state) and 1.29 GiB (1.01 GiB)
 with the automatic 4096-sample chunk.
 
 ## Reproducing the numbers

@@ -92,21 +92,21 @@ struct SuiteConfig {
     SizeType subband_depth;
 };
 
-inline constexpr std::array kDefaultDms{250.0F,  500.0F,  1000.0F,
-                                        2000.0F, 3000.0F, 5000.0F};
+inline constexpr std::array kDefaultDms{60.0F,   125.0F,  250.0F,  500.0F,
+                                        1000.0F, 2000.0F, 3000.0F, 5000.0F};
 inline constexpr std::array kUwlDms{125.0F, 250.0F, 500.0F, 1000.0F, 2000.0F};
 
 // Fields: name, f_min, f_max (MHz), tsamp (s), nchans, max_snr_loss,
 // dm_max_ref, dm_max_sweep, subband_depth.
 inline constexpr std::array<SuiteConfig, 5> kPresets{{
-    {"cryopaf_low", 704.0F, 1216.0F, 5.12e-4F, 512, 0.05F, 3000.0F, kDefaultDms,
+    {"cryopaf_low", 704.0F, 1216.0F, 5.12e-4F, 512, 0.10F, 3000.0F, kDefaultDms,
      3},
-    {"cryopaf_lband", 1100.0F, 1714.0F, 455.6e-6F, 1152, 0.05F, 3000.0F,
+    {"cryopaf_lband", 1100.0F, 1714.0F, 455.6e-6F, 1152, 0.10F, 3000.0F,
      kDefaultDms, 3},
     {"parkes_uwl", 704.0F, 4032.0F, 64e-6F, 6656, 0.10F, 2000.0F, kUwlDms, 4},
-    {"meerkat_lband", 856.0F, 1712.0F, 612.48e-6F, 4096, 0.05F, 3000.0F,
+    {"meerkat_lband", 856.0F, 1712.0F, 612.48e-6F, 4096, 0.10F, 3000.0F,
      kDefaultDms, 3},
-    {"dsa_full", 700.0F, 2000.0F, 1.0e-3F, 10752, 0.05F, 3000.0F, kDefaultDms,
+    {"dsa_full", 700.0F, 2000.0F, 1.0e-3F, 10752, 0.10F, 3000.0F, kDefaultDms,
      4},
 }};
 

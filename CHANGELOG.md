@@ -6,7 +6,7 @@ All notable changes to `dmt` are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-27
+## [0.10.0] - 2026-12-28
 
 ### Added
 
