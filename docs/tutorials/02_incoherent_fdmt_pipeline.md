@@ -25,27 +25,22 @@ level by level, and the analytic noise calibration
 
 Start with $N_{\text{chans}}$ frequency channels. At the input level (level 0)
 each channel has no internal dispersion (ignoring intra-channel smearing for
-now).
+now). Every level then merges neighbouring sub-bands in pairs: to form the sum
+over both for a total delay $\Delta t$, the top one is shifted relative to the
+bottom one by the right fraction of $\Delta t$. Level $l$ has
+$N_{\text{chans}} / 2^l$ sub-bands.
 
-1. **Level 1.** Pairs of adjacent channels $(0, 1), (2, 3), \dots$ are
-   combined. To form the sum over both channels for a total delay $\Delta t$,
-   the top channel is shifted relative to the bottom one by the right fraction
-   of $\Delta t$.
-2. **Level $l$.** Sub-bands from level $l-1$ are merged in pairs, so the
-   number of sub-bands halves at every level:
-   $$N_{\text{subbands}}(l) = \frac{N_{\text{chans}}}{2^l}$$
-3. **Level $\log_2 N_{\text{chans}}$.** A single band from $f_{\min}$ to
-   $f_{\max}$ remains. It holds the finished transform for every trial delay.
+```{image} ../diagrams/light/tree_merge.svg
+:class: only-light dmt-diagram
+:alt: Tree of 64 channels at level 0, merged in pairs into 32 subbands, 16 subbands and so on, to one band at level 6
+```
+```{image} ../diagrams/dark/tree_merge.svg
+:class: only-dark dmt-diagram
+:alt: Tree of 64 channels at level 0, merged in pairs into 32 subbands, 16 subbands and so on, to one band at level 6
+```
 
-```
-Level 0:  [C0] [C1] [C2] [C3] ... [C254] [C255]   (256 subbands)
-             \  /     \  /              \    /
-Level 1:     [S0]     [S1]    ...       [S127]     (128 subbands)
-               \       /
-Level 2:          [B0]        ...                  (64 subbands)
-                   ...
-Level 8:                       [DMT]               (1 band = full DM-time plane)
-```
+The last level, $\log_2 N_{\text{chans}}$, is a single band from $f_{\min}$ to
+$f_{\max}$: the finished transform for every trial delay.
 
 The **stepper API** lets you pause the transform and inspect the intermediate
 sub-bands at any level.
@@ -91,8 +86,10 @@ fdmt = FDMT(
 )
 
 plan = fdmt.plan
-print(f"FDMT plan: {plan.niters} merge levels above the {nchans} input channels.")
-print(f"Injected DM = {dm:.2f} pc cm^-3 ({target_delay} samples across the band).")
+print(f"FDMT plan: {plan.niters} merge levels "
+      f"above {nchans} input channels.")
+print(f"Injected DM = {dm:.2f} pc cm^-3 "
+      f"({target_delay} samples across the band).")
 ```
 
 ## The stepper API
@@ -121,20 +118,14 @@ fdmt.reset(waterfall)
 print(f"Level after reset: {fdmt.current_level} / {fdmt.total_levels - 1}")
 print(f"Number of active subbands at Level 0: {fdmt.num_subbands}")
 
-# Step through levels and record subband statistics
-level_snapshots = []
-
-for step in range(fdmt.total_levels):
-    curr_lvl = fdmt.current_level
-    n_subs = fdmt.num_subbands
-
-    # Inspect subband 0 at the current level
-    sub0_data = fdmt.view_subband_data(0)
-    level_snapshots.append((curr_lvl, n_subs, sub0_data.shape, np.max(sub0_data)))
-
-    print(f"Level {curr_lvl}: {n_subs} subbands, Subband 0 shape (n_dt, n_t) = {sub0_data.shape}")
-
-    # Advance to next level
+# Step through the levels and keep a copy of subband 0 at each one: the view
+# is overwritten as the tree advances.
+snapshots = []
+for _ in range(fdmt.total_levels):
+    sub0 = fdmt.view_subband_data(0)
+    snapshots.append((fdmt.current_level, fdmt.num_subbands, sub0.copy()))
+    print(f"Level {fdmt.current_level}: {fdmt.num_subbands} subbands, "
+          f"subband 0 shape (n_dt, n_t) = {sub0.shape}")
     fdmt.advance(1)
 
 # Finish the transform. finalize() returns a view of the engine's buffer,
@@ -144,24 +135,17 @@ print(f"\nFinal DM-time plane: {dmt_result.shape}")
 ```
 
 ```{code-cell} ipython3
-# Visualize the evolution of Subband 0 across tree levels
+:tags: [hide-input]
+
+# Subband 0 at levels 0 to 5
 fig, axes = plt.subplots(3, 2, figsize=(9, 10))
-axes = axes.flatten()
-
-# Reset and capture subband 0 views at levels 0, 1, 2, 3, 4, 5
-fdmt.reset(waterfall)
-
-for lvl in range(min(6, fdmt.total_levels + 1)):
-    ax = axes[lvl]
-    sub0 = fdmt.view_subband_data(0)
+for ax, (level, nsub, sub0) in zip(axes.flat, snapshots):
     im = ax.imshow(sub0, aspect="auto", origin="lower", cmap="magma")
-    ax.set_title(f"Level {fdmt.current_level}: Subband 0 ({fdmt.num_subbands} subbands total)", fontsize=11)
+    ax.set_title(f"Level {level}: Subband 0 ({nsub} subbands total)",
+                 fontsize=11)
     ax.set_xlabel("Time sample")
     ax.set_ylabel("Trial delay $d_t$")
     fig.colorbar(im, ax=ax)
-
-    if not fdmt.is_finished:
-        fdmt.advance(1)
 
 plt.tight_layout()
 plt.show()
@@ -198,20 +182,28 @@ dm_trials = plan.dm_grid_final
 sigma_grid_w1 = fdmt.get_effective_sigma_grid(boxcar_width=1)
 sigma_grid_w4 = fdmt.get_effective_sigma_grid(boxcar_width=4)
 
+# Calibrate DMT plane to true SNR
+snr_map = dmt_result / sigma_grid_w1[:, np.newaxis]
+print(f"Maximum candidate SNR: {np.max(snr_map):.2f} sigma")
+```
+
+```{code-cell} ipython3
+:tags: [hide-input]
+
 plt.figure(figsize=(10, 4))
-plt.plot(dm_trials, sigma_grid_w1, label="Boxcar width = 1", lw=2, color="#2563eb")
-plt.plot(dm_trials, sigma_grid_w4, label="Boxcar width = 4", lw=2, color="#7c3aed", linestyle="--")
-plt.title(r"Theoretical Noise $\sigma_{\text{eff}}$ vs. Dispersion Measure", fontsize=13)
+plt.plot(dm_trials, sigma_grid_w1, label="Boxcar width = 1", lw=2,
+         color="#2563eb")
+plt.plot(dm_trials, sigma_grid_w4, label="Boxcar width = 4", lw=2,
+         color="#7c3aed", linestyle="--")
+plt.title(r"Theoretical Noise $\sigma_{\text{eff}}$ "
+          "vs. Dispersion Measure",
+          fontsize=13)
 plt.xlabel("Dispersion Measure (pc cm$^{-3}$)", fontsize=11)
 plt.ylabel("Output Noise $\\sigma / \\sigma_0$", fontsize=11)
 plt.grid(True, alpha=0.3)
 plt.legend()
 plt.tight_layout()
 plt.show()
-
-# Calibrate DMT plane to true SNR
-snr_map = dmt_result / sigma_grid_w1[:, np.newaxis]
-print(f"Maximum candidate SNR: {np.max(snr_map):.2f} sigma")
 ```
 
 :::{admonition} Takeaways

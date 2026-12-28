@@ -12,7 +12,7 @@ namespace dmt {
 using namespace test::cfdmt_boxcar; // NOLINT(google-build-using-namespace)
 
 DMT_BACKEND_TEST("CohFDMTBoxcar finds each pulse of a stream once",
-                 "[cfdmt][cfdmt_boxcar]",
+                 "[cfdmt][cfdmt_boxcar][long]",
                  check_stream)
 
 DMT_BACKEND_TEST("CohFDMTBoxcar complex float input equals int8 input",
@@ -32,12 +32,12 @@ DMT_BACKEND_TEST("CohFDMTBoxcar execute_tail ends a stream",
                  check_tail)
 
 DMT_BACKEND_TEST("CohFDMTBoxcar execute_tail with skewed input",
-                 "[cfdmt][cfdmt_boxcar]",
+                 "[cfdmt][cfdmt_boxcar][long]",
                  check_tail_skewed)
 
 DMT_BACKEND_TEST(
     "CohFDMTBoxcar suppresses cold partial windows on later blocks",
-    "[cfdmt][cfdmt_boxcar]",
+    "[cfdmt][cfdmt_boxcar][long]",
     check_block_cold_prefix)
 
 DMT_BACKEND_TEST("CohFDMTBoxcar refuses unsupported settings",
@@ -46,7 +46,7 @@ DMT_BACKEND_TEST("CohFDMTBoxcar refuses unsupported settings",
 
 DMT_BACKEND_TEST(
     "CohFDMTBoxcar kKeepBrightestByWidth enforces Step-2 width split",
-    "[cfdmt][cfdmt_boxcar]",
+    "[cfdmt][cfdmt_boxcar][long]",
     check_keep_by_width)
 
 DMT_BACKEND_TEST(
@@ -56,7 +56,7 @@ DMT_BACKEND_TEST(
 
 DMT_BACKEND_TEST(
     "CohFDMTBoxcar tight-budget shrink matches explicit block noise LUTs",
-    "[cfdmt][cfdmt_boxcar]",
+    "[cfdmt][cfdmt_boxcar][long]",
     check_tight_budget_noise_tables)
 
 TEST_CASE("CohFDMTBoxcar on the CPU refuses device memory",

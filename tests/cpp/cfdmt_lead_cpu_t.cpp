@@ -141,7 +141,7 @@ TEST_CASE("CohFDMTPlan lead-in stays within the memory budget",
 }
 
 TEST_CASE("CohFDMT lead-in repeats the previous block's last samples",
-          "[cfdmt][cpu][lead]") {
+          "[cfdmt][cpu][lead][long]") {
     // Without normalisation every output sample depends on its own input
     // only, so the lead-in plan's core equals the plain plan's block and
     // its lead-in equals the previous block's last samples.

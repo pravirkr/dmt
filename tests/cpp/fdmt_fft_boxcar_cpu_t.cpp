@@ -19,7 +19,7 @@ using algorithms::FDMTFFT;
 using algorithms::FDMTFFTBoxcar;
 
 TEST_CASE("FDMTFFTBoxcar matches materialized FDMTFFT and direct windows",
-          "[boxcar][cpu]") {
+          "[boxcar][cpu][long]") {
     const plans::FDMTPlan plan(700, 1200, 7, 751, 0.001F,
                                std::vector<IndexType>{0, 4, 17, 40, 97});
     const auto input = waterfalls(plan, 1, 4);

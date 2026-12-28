@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="354" viewBox="0 0 760 354" role="img">
+<title>Subbands searched at each depth</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8a94a3"/></marker></defs>
+<text x="1" y="61" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Depth 0</text>
+<text x="1" y="77" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">full band</text>
+<rect x="105.5" y="50" width="651" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="431" y="66.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">0</text>
+<text x="1" y="103" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Depth 1</text>
+<text x="1" y="119" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">halves</text>
+<rect x="105.5" y="92" width="324" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="267.5" y="108.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">0</text>
+<rect x="432.5" y="92" width="324" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="594.5" y="108.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">1</text>
+<rect x="269" y="120" width="324" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="431" y="136.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">2</text>
+<text x="1" y="173" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Depth 2</text>
+<text x="1" y="189" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">quarters</text>
+<rect x="105.5" y="162" width="160.5" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="185.75" y="178.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">0</text>
+<rect x="269" y="162" width="160.5" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="349.25" y="178.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">1</text>
+<rect x="432.5" y="162" width="160.5" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="512.75" y="178.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">2</text>
+<rect x="596" y="162" width="160.5" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="676.25" y="178.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">3</text>
+<rect x="187.25" y="190" width="160.5" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="267.5" y="206.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">4</text>
+<rect x="350.75" y="190" width="160.5" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="431" y="206.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">5</text>
+<rect x="514.25" y="190" width="160.5" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="594.5" y="206.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">6</text>
+<text x="1" y="243" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Depth 3</text>
+<text x="1" y="259" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">eighths</text>
+<rect x="105.5" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="144.875" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">0</text>
+<rect x="187.25" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="226.625" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">1</text>
+<rect x="269" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="308.375" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">2</text>
+<rect x="350.75" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="390.125" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">3</text>
+<rect x="432.5" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="471.875" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">4</text>
+<rect x="514.25" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="553.625" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">5</text>
+<rect x="596" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="635.375" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">6</text>
+<rect x="677.75" y="232" width="78.75" height="24" rx="5" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="717.125" y="248.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#2456e8">7</text>
+<rect x="146.375" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="185.75" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">8</text>
+<rect x="228.125" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="267.5" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">9</text>
+<rect x="309.875" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="349.25" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">10</text>
+<rect x="391.625" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="431" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">11</text>
+<rect x="473.375" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="512.75" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">12</text>
+<rect x="555.125" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="594.5" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">13</text>
+<rect x="636.875" y="260" width="78.75" height="24" rx="5" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="676.25" y="276.5" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="600" text-anchor="middle" fill="#b45309">14</text>
+<rect x="374.229" y="36" width="113.542" height="256" fill="#222832" fill-opacity="0.13"/>
+<text x="431" y="29" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="600" text-anchor="middle" fill="#222832">a 200-channel burst</text>
+<path d="M104 300H758" stroke="#8a94a3" stroke-width="1.5"/>
+<path d="M104 300v5" stroke="#8a94a3" stroke-width="1.5"/>
+<text x="104" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">0</text>
+<path d="M267.5 300v5" stroke="#8a94a3" stroke-width="1.5"/>
+<text x="267.5" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#48566b">288</text>
+<path d="M431 300v5" stroke="#8a94a3" stroke-width="1.5"/>
+<text x="431" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#48566b">576</text>
+<path d="M594.5 300v5" stroke="#8a94a3" stroke-width="1.5"/>
+<text x="594.5" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#48566b">864</text>
+<path d="M758 300v5" stroke="#8a94a3" stroke-width="1.5"/>
+<text x="758" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="end" fill="#48566b">1152</text>
+<text x="1" y="319" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">Channel</text>
+<rect x="105" y="335" width="20" height="13" rx="3" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="132" y="346" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">tree subbands</text>
+<rect x="245" y="335" width="20" height="13" rx="3" fill="#fff4e3" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3"/>
+<text x="272" y="346" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">staggered subbands</text>
+<text x="758" y="346" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="end" fill="#48566b">numbers: subband_idx at that depth</text>
+</svg>

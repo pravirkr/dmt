@@ -56,12 +56,8 @@ Dropping them once per observation removes it. DDMT withholds these samples itse
 
 ## Time zero of each engine
 
-For non-negative DMs (`dt >= 0`), every engine refers output times to
-`plan.f_ref`, by default `f_min`: a pulse is complete when its lowest frequency
-arrives, which suits real-time triggers. On `FDMT` and `FDMT-FFT`, negative-DM
-rows (`dt < 0`) refer to the upper band edge `f_max` instead;
-`Dedispersed.arrival_times()` accounts for this sign-dependent reference
-automatically.
+Every engine refers output times to `plan.f_ref`, by default `f_min`: a pulse is
+complete when its lowest frequency arrives, which suits real-time triggers.
 
 | Engine | Output sample `t` is the `f_ref` arrival at input sample | Sample taken from each channel |
 | --- | --- | --- |
@@ -69,6 +65,11 @@ automatically.
 | DDMT, SDMT, DDMT-FFT | `t + plan.time_offset` | the channel centre |
 | CohFDMT | `t0 + t * tsamp` (seconds, `t0` per block) | the coherently dedispersed channel, shifted from its centre |
 
+- **Negative DMs** (`dt < 0`, on `FDMT` and `FDMT-FFT`) refer to the upper band
+  edge `f_max` instead; `Dedispersed.arrival_times()` accounts for it.
+- **Channels already dedispersed coherently** (`FDMTPlan(..., chan_dm=...)`):
+  `FDMT` and `FDMT-FFT` rows lag by `plan.level0_causal_delay` more samples, so
+  subtract it from `t`. Candidate times already have it subtracted.
 - **`plan.time_offset`** follows the plan's largest DM. Align two DDMT plans
   with different DM grids by their offsets, not by index.
 - **SIGPROC/PRESTO-style series** start at the top of the band. Pass
@@ -104,19 +105,16 @@ perfectly aligned sum:
 :alt: Recovered S/N of smeared sinusoids against Fourier frequency at DM 50 and DM 200, for DDMT, FDMT, FDMT with box smearing, FDMT-FFT and DDMT-FFT
 ```
 
-- **Below about 0.03 cycles per sample** all engines agree within 5%. At
-  DM 200 the tree engines without box smearing already lose about 15% at 0.06.
-- **DDMT-FFT** keeps the most at DM 50, nearly everything up to Nyquist. At
-  DM 200, where the channels themselves are smeared, **FDMT-FFT** keeps the
-  most from about 0.25. Use one of them for millisecond pulsars or high DM;
+- **Slow pulsars:** any engine. Below about 0.03 cycles per sample all agree
+  within 5%.
+- **Millisecond pulsars or high DM:** FDMT-FFT or DDMT-FFT. DDMT-FFT keeps the
+  most at DM 50, FDMT-FFT at DM 200, where the channels themselves are smeared.
   FDMT-FFT is much faster with many DMs.
-- **Integer FDMT** falls behind DDMT toward Nyquist: its per-merge rounding
+- **Why integer FDMT falls behind DDMT** toward Nyquist: its per-merge rounding
   scatters channel phases more than DDMT's single rounding.
-- **Box-smeared FDMT**, with its noise spectrum divided out, keeps the most at
-  DM 200 up to about 0.2 and falls off fastest above it.
+- **The box-smeared FDMT curve** has its noise spectrum divided out.
 
-No engine recovers what the channel smearing itself has removed. For other
-kinds of search see {ref}`which engine <which-engine>`.
+No engine recovers what the channel smearing itself has removed.
 
 ```{seealso}
 {doc}`Tutorial 7 <../tutorials/07_fdmt_noise_statistics>` and

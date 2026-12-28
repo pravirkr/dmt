@@ -759,7 +759,7 @@ void check_chan_dm_drain_and_flush_guard(Exec exec) {
 
 TEST_CASE("FDMTBoxcar kKeepBrightestByWidth matches oracle and protects narrow "
           "pulses (CPU)",
-          "[boxcar][overflow][cpu]") {
+          "[boxcar][overflow][cpu][long]") {
     check_policy_core(Exec::cpu(), false,
                       OverflowPolicy::kKeepBrightestByWidth);
     check_by_width_red_noise_protection(Exec::cpu());

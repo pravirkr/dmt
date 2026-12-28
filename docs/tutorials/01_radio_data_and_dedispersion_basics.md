@@ -51,7 +51,7 @@ $$\Delta t = \mathcal{D} \cdot \text{DM} \left( \nu_{\text{low}}^{-2} - \nu_{\te
 
 where $\mathcal{D}$ is the **dispersion constant**:
 
-$$\mathcal{D} = \frac{e^2}{2\pi m_e c} \approx 4148.808\,\text{MHz}^2\,\text{pc}^{-1}\,\text{cm}^3\,\text{s}$$
+$$\mathcal{D} = \frac{e^2}{2\pi m_e c} \approx 4148.806\,\text{MHz}^2\,\text{pc}^{-1}\,\text{cm}^3\,\text{s}$$
 
 ```{note}
 This is the physical value. Pulsar software traditionally uses the rounded
@@ -67,7 +67,7 @@ import matplotlib.pyplot as plt
 D_CONST = 1 / 2.41e-4
 
 def dispersion_delay(f_mhz, dm):
-    """Compute arrival time delay in seconds relative to infinite frequency."""
+    """Arrival delay in seconds relative to infinite frequency."""
     return D_CONST * dm * (f_mhz ** -2.0)
 
 # Example: L-band observation (1200 - 1600 MHz) with DM = 100 pc cm^-3
@@ -77,7 +77,7 @@ dm_test = 100.0
 delays = dispersion_delay(freqs, dm_test)
 total_delay_ms = (delays[0] - delays[-1]) * 1e3
 
-print(f"Total dispersion delay across 1200-1600 MHz band for DM={dm_test} pc cm^-3:")
+print(f"Dispersion delay across 1200-1600 MHz for DM={dm_test} pc cm^-3:")
 print(f"  Delta t = {total_delay_ms:.2f} ms")
 ```
 
@@ -111,12 +111,13 @@ f_chans = f_min + df * (np.arange(nchans) + 0.5)
 dm_sim = 150.0  # pc cm^-3
 t0_samp = 200   # arrival time at f_max, the top of the band
 
-delays_sec = dispersion_delay(f_chans, dm_sim) - dispersion_delay(f_max, dm_sim)
+delays_sec = (dispersion_delay(f_chans, dm_sim)
+              - dispersion_delay(f_max, dm_sim))
 delays_samp = np.round(delays_sec / tsamp).astype(int)
 
 # Create simulated waterfall with Gaussian radiometer noise
 np.random.seed(42)
-waterfall = np.random.normal(loc=0.0, scale=1.0, size=(nchans, nsamps)).astype(np.float32)
+waterfall = np.random.normal(size=(nchans, nsamps)).astype(np.float32)
 
 # Inject pulse track with amplitude 2.0 per channel
 pulse_amp = 2.0
@@ -126,10 +127,13 @@ for c in range(nchans):
         waterfall[c, arrival_samp] += pulse_amp
 
 print(f"Injected pulse with DM = {dm_sim} pc cm^-3 at sample {t0_samp}.")
-print(f"Maximum channel delay: {delays_samp[0]} samples ({delays_samp[0] * tsamp * 1e3:.1f} ms)")
+print(f"Maximum channel delay: {delays_samp[0]} samples "
+      f"({delays_samp[0] * tsamp * 1e3:.1f} ms)")
 ```
 
 ```{code-cell} ipython3
+:tags: [hide-input]
+
 # Visualize the time-frequency waterfall
 fig, ax = plt.subplots(figsize=(10, 5))
 im = ax.imshow(
@@ -139,7 +143,8 @@ im = ax.imshow(
     extent=[0, nsamps, f_min, f_max],
     cmap="viridis",
 )
-ax.set_title(r"Simulated Dispersed FRB Waterfall $I(\nu, t)$", fontsize=14)
+ax.set_title(r"Simulated Dispersed FRB Waterfall $I(\nu, t)$",
+             fontsize=14)
 ax.set_xlabel("Time sample (1 ms)", fontsize=12)
 ax.set_ylabel("Frequency (MHz)", fontsize=12)
 fig.colorbar(im, ax=ax, label="Normalized Intensity")
@@ -149,8 +154,8 @@ plt.show()
 
 ## Why brute-force dedispersion is slow
 
-The pulse is spread over hundreds of time samples. In any single channel or
-time bin its signal-to-noise ratio (S/N) is below the noise.
+The pulse is spread over hundreds of time samples, and in any single channel it
+is too weak to detect: its signal-to-noise ratio (S/N) is only about 2 here.
 
 To recover it, shift each channel back by its dispersion delay and sum over
 frequency:
@@ -222,7 +227,11 @@ best_time_samp = peak_idx[1]
 print(f"Recovered peak:")
 print(f"  True DM:      {dm_sim:.2f} pc cm^-3")
 print(f"  Recovered DM: {best_dm_trial:.2f} pc cm^-3")
-print(f"  Peak coordinate (DM trial index, time sample): {peak_idx}")
+print(f"  DM trial index: {peak_idx[0]}, time sample: {best_time_samp}")
+```
+
+```{code-cell} ipython3
+:tags: [hide-input]
 
 # Plot the DM-Time plane
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
@@ -237,13 +246,18 @@ im1 = ax1.imshow(
 ax1.set_title(r"FDMT Transform Plane $DMT(\text{DM}, t)$", fontsize=13)
 ax1.set_xlabel("Output Time Sample", fontsize=11)
 ax1.set_ylabel("Dispersion Measure (pc cm$^{-3}$)", fontsize=11)
-ax1.axhline(best_dm_trial, color="cyan", linestyle="--", alpha=0.7, label=f"Best DM={best_dm_trial:.1f}")
+ax1.axhline(best_dm_trial, color="cyan", linestyle="--", alpha=0.7,
+            label=f"Best DM={best_dm_trial:.1f}")
 ax1.legend(loc="upper right")
 fig.colorbar(im1, ax=ax1, label="Integrated Power")
 
 # Dedispersed time series profile at best DM
 ax2.plot(dmt_grid[peak_idx[0], :], color="#2563eb", lw=1.5)
-ax2.set_title(f"Dedispersed Pulse Profile at DM = {best_dm_trial:.1f} pc cm$^{{-3}}$", fontsize=13)
+ax2.set_title(
+    f"Dedispersed Pulse Profile at DM = {best_dm_trial:.1f} "
+    "pc cm$^{-3}$",
+    fontsize=13,
+)
 ax2.set_xlabel("Time Sample", fontsize=11)
 ax2.set_ylabel("Integrated Flux (Arbitrary Units)", fontsize=11)
 ax2.grid(True, alpha=0.3)
@@ -274,5 +288,9 @@ so the peak comes later by about the 189-sample delay across the band.
   with $N_{\Delta t}$ the maximum delay in samples.
 - FDMT's time axis is the arrival time at `f_min`.
 :::
+
+To search data for pulses, use `FDMTBoxcar`: it runs the same transform with a
+boxcar search and returns candidates (see the
+[Python quickstart](../getting_started/quickstart_python.md#candidate-search-with-fdmtboxcar)).
 
 {doc}`Tutorial 2 <02_incoherent_fdmt_pipeline>` looks inside the FDMT tree.

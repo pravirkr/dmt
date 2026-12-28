@@ -130,7 +130,8 @@ TEST_CASE("FDMTPlan chan_dm level-0 boxes", "[fdmt_chan_dm][cpu]") {
         std::invalid_argument);
 }
 
-TEST_CASE("FDMT chan_dm rows follow the box formula", "[fdmt_chan_dm][cpu]") {
+TEST_CASE("FDMT chan_dm rows follow the box formula",
+          "[fdmt_chan_dm][cpu][long]") {
     const SizeType nchans = 48;
     const SizeType block  = 256;
     const SizeType blocks = 4;

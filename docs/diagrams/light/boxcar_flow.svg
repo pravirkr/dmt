@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="484" viewBox="0 0 760 484" role="img">
+<title>One block through FDMTBoxcar</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8a94a3"/></marker></defs>
+<text x="17" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Each block</text>
+<text x="473" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Kept for the next chunk and block</text>
+<rect x="1" y="86" width="408" height="334" rx="12" fill="none" stroke="#8a94a3" stroke-width="1.25" stroke-dasharray="5 4"/>
+<text x="401" y="102" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="end" fill="#48566b">for each chunk</text>
+<path d="M205 74V109" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M205 158V171" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M205 220V233" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M205 282V295" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M205 344V357" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M205 406V433" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M397 197H469" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-start="url(#tip)" marker-end="url(#tip)"/>
+<rect x="472" y="174" width="287" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="486" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">FDMT history</text>
+<text x="486" y="212" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">delayed samples the tree reads again</text>
+<path d="M397 321H469" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-start="url(#tip)" marker-end="url(#tip)"/>
+<rect x="472" y="298" width="287" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="486" y="318" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Boxcar carry</text>
+<text x="486" y="336" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">last max_boxcar samples of each row</text>
+<path d="M397 383H469" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-start="url(#tip)" marker-end="url(#tip)"/>
+<rect x="472" y="360" width="287" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="486" y="380" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Open excursions</text>
+<text x="486" y="398" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">the peak of each one so far</text>
+<rect x="16" y="28" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="48" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Block</text>
+<text x="30" y="66" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">normalized float32, or packed 1–16 bit</text>
+<rect x="16" y="112" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Read the channels</text>
+<text x="30" y="150" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">unpack, and apply the kill mask</text>
+<rect x="16" y="174" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">FDMT tree</text>
+<text x="30" y="212" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">low levels on chip, then one merge level at a time</text>
+<rect x="16" y="236" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="256" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Rows to search</text>
+<text x="30" y="274" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">each subband level after its merge, then the full band</text>
+<rect x="16" y="298" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="318" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Screen</text>
+<text x="30" y="336" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">only tiles with a crossing or an open excursion go on</text>
+<rect x="16" y="360" width="378" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="30" y="380" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Exact scoring</text>
+<text x="30" y="398" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">S/N of every width, and the peak of each excursion</text>
+<rect x="16" y="436" width="378" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="30" y="456" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">result.candidates</text>
+<text x="30" y="474" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">within the per-row and per-call limits</text>
+</svg>

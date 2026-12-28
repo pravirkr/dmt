@@ -300,7 +300,7 @@ TEST_CASE("BoxcarConfig screen_mode defaults to kAuto and coexists with "
 
 TEST_CASE("KadaneGatePlan algebraic soundness across widths, thresholds, and "
           "FDMT noise models",
-          "[kadane_plan][kadane][boxcar][cpu]") {
+          "[kadane_plan][kadane][boxcar][cpu][long]") {
     const std::array<std::pair<SizeType, SizeType>, 4> row_specs{{
         {1, 64},   // White noise
         {4, 64},   // Mild FDMT box smearing

@@ -1,7 +1,7 @@
 # Getting started
 
 Install the Python package or the C++ library, then dedisperse a first
-waterfall.
+waterfall. The example below is the whole idea in a few lines.
 
 ```{toctree}
 :maxdepth: 1
@@ -13,8 +13,42 @@ quickstart_cpp
 example
 ```
 
+## A first example
+
+```python
+import numpy as np
+from dmtlib import compute_fdmt
+from dmtlib.simulate import generate_frb
+
+# A simulated FRB in a 256-channel filterbank
+waterfall = generate_frb(
+    f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024,
+    tsamp=1e-3, dm=150.0, amp=3.0, offset=200, noise_rms=1.0,
+)
+
+# Dedisperse with FDMT
+dmt, plan = compute_fdmt(
+    waterfall, f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024,
+    tsamp=1e-3, dt_max=256, mode="valid"
+)
+
+# Find the peak in the DM-time plane
+peak_dm_idx, peak_time = np.unravel_index(np.argmax(dmt), dmt.shape)
+peak_dm = plan.dm_grid_final[peak_dm_idx]
+print(f"Detected FRB at DM {peak_dm:.2f} pc cm^-3, sample {peak_time}")
+```
+
 (which-engine)=
 ## Which engine
+
+```{image} ../diagrams/light/which_engine.svg
+:class: only-light dmt-diagram
+:alt: Flowchart from your data and what you want to the engine to use; the list below gives the same choices
+```
+```{image} ../diagrams/dark/which_engine.svg
+:class: only-dark dmt-diagram
+:alt: Flowchart from your data and what you want to the engine to use; the list below gives the same choices
+```
 
 - **Single-pulse search:** `FDMTBoxcar`. It runs the FDMT and a boxcar search
   together and returns candidates.
@@ -24,7 +58,7 @@ example
   [periodicity searches](../pipeline_guide/periodicity.md).
 - **A few DMs, or exact sums:** `DDMT` or `SDMT`. Both give the same sums;
   `SDMT` shares work between neighbouring DMs.
-- **Float data on a GPU:** also time `FDMTFFT` (`FDMTFFTBoxcar` for a search),
+- **Float data on a GPU:** also try `FDMTFFT` (`FDMTFFTBoxcar` for a search),
   which is often faster than `FDMT` there.
 - **Baseband voltages:** `CohFDMT` for the DM–time plane, `CohFDMTBoxcar` for
   candidates.
@@ -47,7 +81,7 @@ Compilers, FFTW, OpenMP and the GPU builds.
 :link: quickstart_python
 :link-type: doc
 
-The engine classes, streaming, and the stepper.
+Streaming, candidate search and a filterbank example.
 :::
 
 :::{grid-item-card} C++ quickstart

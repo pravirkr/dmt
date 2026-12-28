@@ -39,8 +39,9 @@ nchans, nsamps, tsamp = 128, 512, 1e-3
 target_delay = 24                  # samples across the band
 
 dm = target_delay * tsamp / (DM_CONSTANT * (f_min**-2 - f_max**-2))
-waterfall = generate_frb(f_min=f_min, f_max=f_max, nchans=nchans, nsamps=nsamps,
-                         tsamp=tsamp, dm=dm, amp=2.5, offset=100, noise_rms=1.0)
+waterfall = generate_frb(f_min=f_min, f_max=f_max, nchans=nchans,
+                         nsamps=nsamps, tsamp=tsamp, dm=dm, amp=2.5,
+                         offset=100, noise_rms=1.0)
 print(f"DM {dm:.2f} pc cm^-3, waterfall {waterfall.shape}")
 ```
 
@@ -50,13 +51,15 @@ DDMT runs at FDMT's effective DMs, so trial `k` means the same DM in both.
 
 ```{code-cell} ipython3
 fdmt = FDMT(f_min, f_max, nchans, nsamps, tsamp, dt_max=48)
-ddmt = DDMT(f_min, f_max, nchans, tsamp, np.asarray(fdmt.dm_grid_final, dtype=np.float32))
+ddmt = DDMT(f_min, f_max, nchans, tsamp,
+            np.asarray(fdmt.dm_grid_final, dtype=np.float32))
 
 out_fdmt = fdmt.execute(waterfall)
 out_ddmt = ddmt.execute(waterfall)
 print("FDMT", out_fdmt.shape, " DDMT", out_ddmt.shape)
 print("FDMT startup_samples:", fdmt.startup_samples)
-print(f"time reference: FDMT {fdmt.plan.f_ref:.3f} MHz, DDMT {ddmt.plan.f_ref:.3f} MHz")
+print(f"time reference: FDMT {fdmt.plan.f_ref:.3f} MHz, "
+      f"DDMT {ddmt.plan.f_ref:.3f} MHz")
 print("DDMT time_offset:", ddmt.plan.time_offset)
 ```
 
@@ -82,6 +85,13 @@ f_row = out_fdmt[k, off:off + d_row.size]
 start = max(0, fdmt.startup_samples - off)
 
 t = np.arange(f_row.size) + off   # input sample of the f_min arrival
+print("FDMT peak at", t[start + f_row[start:].argmax()],
+      " DDMT peak at", t[start + d_row[start:].argmax()])
+```
+
+```{code-cell} ipython3
+:tags: [hide-input]
+
 plt.figure(figsize=(10, 4))
 plt.plot(t[start:], f_row[start:], label="FDMT")
 plt.plot(t[start:], d_row[start:], "--", label="DDMT")
@@ -91,7 +101,6 @@ plt.ylabel("sum over channels")
 plt.legend()
 plt.tight_layout()
 plt.show()
-print("FDMT peak at", t[start + f_row[start:].argmax()], " DDMT peak at", t[start + d_row[start:].argmax()])
 ```
 
 The pulse lands at the same time, to within a sample. The noise around it is only partly
@@ -108,13 +117,14 @@ noise, it is easy to see where its flux ends up:
 ```{code-cell} ipython3
 clean = generate_frb(f_min=f_min, f_max=f_max, nchans=nchans, nsamps=nsamps,
                      tsamp=tsamp, dm=dm, amp=2.5, offset=100, noise_rms=0.0)
-raw = FDMT(f_min, f_max, nchans, nsamps, tsamp, dt_max=48, use_box_smearing=False)
+raw = FDMT(f_min, f_max, nchans, nsamps, tsamp, dt_max=48,
+           use_box_smearing=False)
 for name, engine in (("FDMT", raw), ("DDMT", ddmt)):
     engine.reset_history()
     row = np.asarray(engine.execute(clean))[k]
     j = row.argmax()
-    print(f"{name}: samples around the peak {np.round(row[j - 2:j + 3], 1)}, "
-          f"total {row.sum():.1f}")
+    print(f"{name}: samples around the peak "
+          f"{np.round(row[j - 2:j + 3], 1)}, total {row.sum():.1f}")
 print("flux injected:", 2.5 * nchans)
 ```
 
@@ -146,7 +156,8 @@ waterfall_u8 = np.clip((waterfall + 4.0) * 32.0, 0, 255).astype(np.uint8)
 ddmt_u8 = DDMT(f_min, f_max, nchans, tsamp,
                np.asarray(fdmt.dm_grid_final, dtype=np.float32), nbits=8)
 out_u8 = ddmt_u8.execute(waterfall_u8, nsamps=nsamps)
-print(f"input {waterfall_u8.dtype} {waterfall_u8.shape} -> output {out_u8.dtype} {out_u8.shape}")
+print(f"input {waterfall_u8.dtype} {waterfall_u8.shape} -> "
+      f"output {out_u8.dtype} {out_u8.shape}")
 ```
 
 FDMT takes the same layout through `execute(packed, nbits=...)`. Its tree stays in
@@ -156,4 +167,13 @@ about 1.4× faster than float input on 8 CPU threads (see
 
 ## Which one to use
 
-See {ref}`Which engine <which-engine>`.
+:::{admonition} Takeaways
+:class: dmt-summary
+
+- **Many DMs** (hundreds or more): FDMT. It is much faster, and the gap grows
+  with the number of DMs.
+- **A handful of DMs**, for example re-checking candidates: DDMT or SDMT.
+- **Signal near Nyquist** in a periodicity search: FDMT-FFT or DDMT-FFT.
+:::
+
+See also {ref}`which engine <which-engine>`.

@@ -33,7 +33,7 @@ DMT_BACKEND_TEST("CohFDMT block search memory is flat under changing masks",
                  check_mask_memory_flat)
 
 DMT_BACKEND_TEST("CohFDMT block search: a tail block equals the dense tail",
-                 "[cfdmt][cfdmt_boxcar]",
+                 "[cfdmt][cfdmt_boxcar][long]",
                  check_tail_dense)
 
 DMT_BACKEND_TEST("CohFDMT block search keeps at most max_candidates",
@@ -45,7 +45,7 @@ DMT_BACKEND_TEST("CohFDMT block search tiles the stream like one long block",
                  check_tiling_exact)
 
 DMT_BACKEND_TEST("CohFDMT block search tiles noisy blocks within 3 percent",
-                 "[cfdmt][cfdmt_boxcar]",
+                 "[cfdmt][cfdmt_boxcar][long]",
                  check_tiling_noisy)
 
 DMT_BACKEND_TEST("CohFDMT block search: ownership leaves one copy of a seam DM",

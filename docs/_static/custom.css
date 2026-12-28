@@ -50,6 +50,43 @@ html[data-theme="dark"] {
     }
 }
 
+/* Landing-page feature cards: keep each bullet on one line. */
+.dmt-feature-card ul {
+    padding-left: 1.1rem;
+    font-size: 0.95rem;
+}
+
+/* Drawn diagrams (docs/diagrams-src). */
+.bd-article img.dmt-diagram {
+    margin: 0.75rem 0 1.5rem;
+}
+
+/* Badge styling */
+.dmt-badge {
+    display: inline-block;
+    padding: 2px 10px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    border-radius: 9999px;
+    margin-right: 6px;
+    margin-bottom: 6px;
+}
+
+.dmt-badge-blue {
+    background-color: #dbeafe;
+    color: #1e40af;
+}
+
+.dmt-badge-purple {
+    background-color: #ede9fe;
+    color: #5b21b6;
+}
+
+.dmt-badge-green {
+    background-color: #dcfce7;
+    color: #166534;
+}
+
 /* Code block tweaks */
 div.highlight {
     border-radius: 8px;
@@ -116,4 +153,18 @@ a.sd-stretched-link:hover ~ * {
 
 .sd-card {
     transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+/* On a phone, long names in inline code wrap instead of widening the page. */
+@media (max-width: 767px) {
+  .bd-article code,
+  .bd-article code .pre {
+    overflow-wrap: break-word;
+    white-space: normal;
+  }
+
+  .bd-article pre code,
+  .bd-article pre code .pre {
+    white-space: inherit;
+  }
 }

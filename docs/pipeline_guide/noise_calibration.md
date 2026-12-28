@@ -28,7 +28,8 @@ several times the widest box, and keep boxcars to about 100 ms or less.
 
 - **`FDMTPlan`** has the same methods. Pass `use_box_smearing` and
   `kill_mask=` when you query the plan directly.
-- **Kill masks.** Killed channels read as zero and drop out of the sum.
+- **Kill masks.** One entry per channel, low frequency first; 0 kills the
+  channel. Killed channels read as zero and drop out of the sum.
   `FDMTBoxcar`, `FDMTFFTBoxcar` and `FDMTFFT` apply their own `kill_mask=`.
 - **Stepper subbands.** `FDMT.get_subband_sigma_grid(level, subband,
   boxcar_width)` and `FDMTFFT.get_subband_sigma_grid(level, subband,
@@ -36,8 +37,9 @@ several times the widest box, and keep boxcars to about 100 ms or less.
   the sigma of each subband view.
 - **Per-block masks.** `FDMTBoxcar.execute(block, kill_mask=...)` uses the
   sigma of that block's mask (ANDed with the constructor's). For the first
-  `S + W - 1` endpoints after a mask change it uses the sigma of the OR of
-  both masks, an upper bound, so S/N there is slightly low, never high.
+  `S + W - 1` endpoints after a mask change it uses the sigma of every channel
+  live in this block or in the `max(S) + max_boxcar - 1` samples before it. That
+  is an upper bound, so S/N there is slightly low, never high.
 - **Don't rescale by hand.** Zeroing channels and scaling the S/N by one
   factor such as `sqrt(N / G)` is wrong: the right factor differs between
   rows and DM trials.

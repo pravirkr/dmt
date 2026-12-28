@@ -54,11 +54,21 @@ candidates.
    :members:
    :undoc-members:
 
-.. autodata:: dmtlib.CANDIDATE_FLAG_STAGGERED
+.. py:data:: dmtlib.CANDIDATE_FLAG_STAGGERED
+   :value: 1
 
-.. autodata:: dmtlib.CANDIDATE_FLAG_MASK_TRANSITION
+   Bit of a candidate's ``flags``: it was found in a staggered subband.
 
-.. autodata:: dmtlib.CANDIDATE_FLAG_TRAPEZOID
+.. py:data:: dmtlib.CANDIDATE_FLAG_MASK_TRANSITION
+   :value: 2
+
+   Bit of a candidate's ``flags``: the kill mask changed under it, so its S/N is
+   conservative.
+
+.. py:data:: dmtlib.CANDIDATE_FLAG_TRAPEZOID
+   :value: 4
+
+   Bit of a candidate's ``flags``: it was found with a trapezoid kernel.
 
 .. autofunction:: dmtlib.generate_box_width_trials
 ```
