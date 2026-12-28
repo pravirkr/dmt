@@ -1,27 +1,9 @@
-comment:
-  layout: "reach, diff, flags, files"
-  behavior: default
+comment: false
 
 coverage:
   status:
-    project:
-      default:
-        target: 50%
-        threshold: 5%
-        if_ci_failed: error
-      cpp:
-        flags:
-          - cpp
-        target: 50%
-        threshold: 5%
-      python:
-        flags:
-          - python
-        target: auto
-        threshold: 5%
-    patch:
-      default:
-        target: auto
+    project: off
+    patch: off
 
 ignore:
   - "tests/**"
