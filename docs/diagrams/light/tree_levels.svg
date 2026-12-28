@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="316" viewBox="0 0 760 316" role="img">
+<title>Which tree levels reach memory</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8a94a3"/></marker></defs>
+<text x="1" y="280" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 0 (channels)</text>
+<text x="1" y="255" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 1</text>
+<text x="1" y="230" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 2</text>
+<text x="1" y="205" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 3</text>
+<text x="1" y="180" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 4</text>
+<text x="1" y="155" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 5</text>
+<text x="1" y="130" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 6</text>
+<text x="1" y="105" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 7</text>
+<text x="1" y="80" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 8</text>
+<text x="1" y="55" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">level 9 (trials)</text>
+<text x="113" y="13" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Level by level</text>
+<text x="113" y="30" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">fuse_levels=0</text>
+<rect x="112" y="265" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="240" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="215" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="190" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="165" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="140" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="214.5" y="155" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">in memory</text>
+<rect x="112" y="115" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="90" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="65" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="112" y="40" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="334" y="13" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">Level fusion</text>
+<text x="334" y="30" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">fuse_levels=3</text>
+<rect x="333" y="265" width="205" height="21" rx="3" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<rect x="333" y="240" width="205" height="21" rx="3" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="435.5" y="255" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">on chip</text>
+<rect x="333" y="215" width="205" height="21" rx="3" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<rect x="333" y="190" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="333" y="165" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="333" y="140" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="333" y="115" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="435.5" y="130" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">in memory</text>
+<rect x="333" y="90" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="333" y="65" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="333" y="40" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="555" y="13" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13.5" font-weight="600" text-anchor="start" fill="#222832">GPU direct levels</text>
+<text x="555" y="30" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">automatic</text>
+<rect x="554" y="265" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="656.5" y="280" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">running sums</text>
+<rect x="554" y="240" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="656.5" y="255" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">comes from the channels&#x27;</text>
+<rect x="554" y="215" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="656.5" y="230" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">never stored: level 3</text>
+<rect x="554" y="190" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="554" y="165" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="554" y="140" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<rect x="554" y="115" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="656.5" y="130" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">sums its level-4 rows</text>
+<rect x="554" y="90" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="656.5" y="105" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#222832">skipped: each trial</text>
+<rect x="554" y="65" width="205" height="21" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<rect x="554" y="40" width="205" height="21" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<rect x="113" y="297" width="20" height="13" rx="3" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="140" y="308" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">written to memory</text>
+<rect x="273" y="297" width="20" height="13" rx="3" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="300" y="308" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">kept in cache or shared memory</text>
+<rect x="499" y="297" width="20" height="13" rx="3" fill="none" stroke="#8a94a3" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="526" y="308" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">not computed as rows</text>
+</svg>

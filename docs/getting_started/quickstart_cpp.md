@@ -33,7 +33,8 @@ int main() {
 
     // Once per block, contiguous in time.
     fdmt.execute(waterfall, dmt_buf);
-    // dmt_buf[i_dm * plan.get_dmt_nsamps() + t]; DMs: plan.get_dm_grid_final()
+    // Row i_dm, time t: dmt_buf[i_dm * plan.get_dmt_nsamps() + t]
+    // DM of each row: plan.get_dm_grid_final()
     std::cout << plan.get_dmt_ndms() << " DM trials\n";
     return 0;
 }
@@ -113,12 +114,12 @@ dmt::algorithms::FDMTBoxcar search(plan, config, /*use_box_smearing=*/true,
                                    dmt::Exec::cpu(4));
 
 std::vector<float> block(256 * 1024);       // (nchans, nsamps), unit noise
-for (/* each block */;;) {
-    const auto res = search.execute(block);  // views valid until the next call
+while (read_block(block)) {                 // your reader
+    // The views in res are valid until the next call.
+    const auto res = search.execute(block);
     for (const dmt::RawCandidate& c : res.candidates) {
         // c.peak_sample, c.snr, c.dm, c.width, c.f_low_mhz, ...
     }
-    break;
 }
 const auto last = search.drain();           // end of stream
 ```
@@ -126,8 +127,8 @@ const auto last = search.drain();           // end of stream
 `BoxcarConfig` is an aggregate: set the fields you need by name. A final
 block shorter than `nsamps` goes in as a whole block whose first `n` samples
 are data, with `search.drain(block, n)`; `FDMT::execute_tail()` and
-`FDMTFFT::execute_tail()` do the same for the plain transforms. Candidate times refer to the lower edge
-`f_low_mhz` of the candidate's own subband.
+`FDMTFFT::execute_tail()` do the same for the plain transforms. Candidate times
+refer to the lower edge `f_low_mhz` of the candidate's own subband.
 
 ## Stepper
 
@@ -143,6 +144,6 @@ for (size_t s = 0; s < fdmt.num_subbands(); ++s) {
 fdmt.finalize();                         // finish to the root, into dmt_buf
 ```
 
-Construct a stepping engine with `chunk_nsamps = nsamps`. An `FDMTPlan` with
-`subband_depth > 0` also gives extra subbands that straddle the boundaries
-between the others. See {ref}`stepper rules <stepper-rules>`.
+Construct a stepping engine with `chunk_nsamps = nsamps`, and from an
+`FDMTPlan` with `subband_depth` to also get the staggered subbands. See
+{ref}`stepper rules <stepper-rules>`.

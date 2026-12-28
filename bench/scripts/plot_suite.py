@@ -7,6 +7,7 @@ and writes, for both a light and a dark theme,
     bench/results/<config>/plots/{light,dark}/runtime_vs_ndms.png
     bench/results/<config>/plots/{light,dark}/throughput_nbits.png
     bench/results/meerkat_lband/plots/{light,dark}/ops_theory.png  (needs dmtlib)
+    bench/results/meerkat_lband/plots/{light,dark}/readme_highlight.png
 
 GPU: median of 3 after warm-up, device-resident; CPU: one measurement after
 the history fill, on the run's threads (8 in the published suite). The
@@ -589,6 +590,70 @@ def throughput_figure(
     return fig
 
 
+def highlight_figure(
+    results: list[Result], machines: dict[str, Machine], theme: Theme
+) -> Figure:
+    """README: time per block vs DM trials (left), input width (right)."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.3))
+    handles: list[Artist] = [
+        Line2D([], [], color=theme["algo"][a], marker="o", label=a) for a in ALGOS
+    ]
+    for mname, kind in platforms(results):
+        marker = BACKEND_MARKERS["CPU" if kind == "cpu" else "GPU"]
+        backend = cpu_backends(results, mname)[-1] if kind == "cpu" else kind
+        name = machines[mname].platform(kind)
+        if kind == "cpu":
+            name += f", {backend[3:]} threads"
+        handles.append(
+            Line2D([], [], color=theme["muted"], marker=marker, ls="none", label=name)
+        )
+        for algo in ALGOS:
+            pts = sorted(
+                (r.ndms, r.time) for r in select(results, mname, "ndms", algo, backend)
+            )
+            if pts:
+                x, y = zip(*pts, strict=True)
+                ax1.plot(x, y, "-", color=theme["algo"][algo], marker=marker)
+        for algo in ("FDMT", "DDMT"):
+            pts = sorted(
+                (NBITS.index(r.nbits), r.rtf)
+                for r in select(results, mname, "nbits", algo, backend)
+            )
+            if pts:
+                x, y = zip(*pts, strict=True)
+                ax2.plot(x, y, "-", color=theme["algo"][algo], marker=marker)
+                ax2.annotate(f"{algo}, {'CPU' if kind == 'cpu' else 'GPU'}",
+                             (x[-1], y[-1]), xytext=(6, 4 if algo == "FDMT" else -4),
+                             textcoords="offset points", va="center", fontsize=8,
+                             color=theme["ink2"])  # fmt: skip
+    trials = sorted({r.ndms for r in results if r.sweep == "ndms" and r.ndms})
+    pow2_axis(ax1, trials, "number of DM trials")
+    ax1.tick_params(axis="x", labelsize=7)  # 7757 and 9158 are close
+    ax1.set_yscale("log")
+    ax1.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt_seconds))
+    ax1.set_ylabel(f"time per {NSAMPS_REF // 1024}K-sample block")
+    ax1.set_title(f"{NCHANS} channels, {NSAMPS_REF * TSAMP:.1f} s blocks")
+    ax2.set_xticks(range(len(NBITS)))
+    ax2.set_xticklabels(NBITS_LABELS)
+    ax2.set_xlim(-0.4, len(NBITS) + 0.3)
+    ax2.set_yscale("log")
+    ax2.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt_factor))
+    ax2.set_ylabel("real-time factor")
+    ax2.set_title(f"Throughput, {NDMS_REF} DM trials")
+    for ax, x_end, y_end in (
+        (ax1, trials[-1], NSAMPS_REF * TSAMP),
+        (ax2, len(NBITS) - 1, 1.0),
+    ):
+        ax.axhline(y_end, color=theme["muted"], lw=1.0)
+        ax.annotate("real time", (x_end, y_end), xytext=(0, 3),
+                    textcoords="offset points", fontsize=8, ha="right",
+                    color=theme["muted"])  # fmt: skip
+    fig.legend(handles=handles, loc="lower center", ncol=len(handles),
+               bbox_to_anchor=(0.5, 0.0))  # fmt: skip
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    return fig
+
+
 def ops_model(dm_max: float, nchans: int, nsamps: int = NSAMPS_REF) -> dict[str, float]:
     """Operations per output time sample (summed over DM trials)."""
     from dmtlib import FDMTPlan, generate_dm_grid  # noqa: PLC0415 - optional dependency
@@ -813,6 +878,8 @@ def main() -> None:
             ),
             "throughput_nbits": throughput_figure(results, machines, theme),
         }
+        if args.config == "meerkat_lband":
+            figs["readme_highlight"] = highlight_figure(results, machines, theme)
         if args.config == "meerkat_lband" and not args.no_ops:
             try:
                 figs["ops_theory"] = ops_figure(theme)

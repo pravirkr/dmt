@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="266" viewBox="0 0 760 266" role="img">
+<title>How the FDMT tree merges 64 channels</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#7d8898"/></marker></defs>
+<rect x="92" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="121" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">0</text>
+<rect x="156" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="185" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">1</text>
+<rect x="220" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="249" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">2</text>
+<rect x="284" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="313" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">3</text>
+<rect x="370" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="399" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">60</text>
+<rect x="434" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="463" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">61</text>
+<rect x="498" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="527" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">62</text>
+<rect x="562" y="8" width="58" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="591" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">63</text>
+<text x="356" y="28" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="400" text-anchor="middle" fill="#a9b2bf">…</text>
+<path d="M121 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M185 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M249 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M313 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M399 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M463 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M527 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M591 40V68" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<rect x="92" y="68" width="122" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="153" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">0–1</text>
+<rect x="220" y="68" width="122" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="281" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">2–3</text>
+<rect x="370" y="68" width="122" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="431" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">60–61</text>
+<rect x="498" y="68" width="122" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="559" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">62–63</text>
+<text x="356" y="88" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="400" text-anchor="middle" fill="#a9b2bf">…</text>
+<path d="M153 100V128" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M281 100V128" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M431 100V128" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<path d="M559 100V128" fill="none" stroke="#7d8898" stroke-width="1.25"/>
+<rect x="92" y="128" width="250" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="217" y="148.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">0–3</text>
+<rect x="370" y="128" width="250" height="32" rx="3" fill="#1d222b" stroke="#48566b" stroke-width="1.5"/>
+<text x="495" y="148.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">60–63</text>
+<text x="356" y="148" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14" font-weight="400" text-anchor="middle" fill="#a9b2bf">…</text>
+<path d="M217 160V230" fill="none" stroke="#7d8898" stroke-width="1.25" stroke-dasharray="4 4"/>
+<path d="M495 160V230" fill="none" stroke="#7d8898" stroke-width="1.25" stroke-dasharray="4 4"/>
+<text x="356" y="199" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#a9b2bf">levels 3 to 5</text>
+<rect x="92" y="230" width="528" height="32" rx="3" fill="#18213a" stroke="#7196ff" stroke-width="1.5"/>
+<text x="356" y="250.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="middle" fill="#e3e8ee">0–63: the DM–time plane</text>
+<text x="1" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#e3e8ee">Level 0</text>
+<text x="634" y="28.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#a9b2bf">64 channels</text>
+<text x="1" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#e3e8ee">Level 1</text>
+<text x="634" y="88.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#a9b2bf">32 subbands</text>
+<text x="1" y="148.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#e3e8ee">Level 2</text>
+<text x="634" y="148.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#a9b2bf">16 subbands</text>
+<text x="1" y="250.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#e3e8ee">Level 6</text>
+<text x="634" y="250.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#a9b2bf">1 band</text>
+</svg>

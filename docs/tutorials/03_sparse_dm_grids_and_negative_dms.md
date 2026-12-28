@@ -67,21 +67,30 @@ nchans = 256
 nsamps = 1024
 tsamp = 1e-3
 
-# 1. Standard dense linear grid: dt in [0, 500] with step 1
+# Search to DM 1000: there the smearing inside a channel is many samples.
+dm_top = 1000.0
+dt_max = int(np.ceil(dmtlib.dispersion_delay(dm_top, f_min, f_max) / tsamp))
+df = (f_max - f_min) / nchans
+smear = dmtlib.dispersion_delay(dm_top, f_min, f_min + df) / tsamp
+print(f"DM {dm_top:.0f}: {dt_max} samples across the band, "
+      f"{smear:.0f} inside the lowest channel")
+
+# 1. Standard dense linear grid: every delay from 0 to dt_max
 plan_dense = FDMTPlan(
     f_min=f_min,
     f_max=f_max,
     nchans=nchans,
     nsamps=nsamps,
     tsamp=tsamp,
-    dt_max=500,
+    dt_max=dt_max,
     dt_min=0,
     dt_step=1,
 )
 
 # 2. Sparse grid over the same DM range: at most 5% S/N loss between trials
 dm_max = plan_dense.dm_grid_final[-1]
-dms = dmtlib.generate_dm_grid(f_min, f_max, nchans, tsamp, 0.0, dm_max, max_snr_loss=0.05)
+dms = dmtlib.generate_dm_grid(f_min, f_max, nchans, tsamp, 0.0, dm_max,
+                              max_snr_loss=0.05)
 
 plan_sparse = FDMTPlan(
     f_min=f_min,
@@ -93,16 +102,33 @@ plan_sparse = FDMTPlan(
 )
 
 print("Grid Comparison:")
-print(f"  Dense linear grid trials:  {len(plan_dense.dt_grid_final)}")
-print(f"  Sparse grid trials:        {len(plan_sparse.dt_grid_final)}")
-print(f"  Reduction in trials:       {len(plan_dense.dt_grid_final) / len(plan_sparse.dt_grid_final):.2f}x")
+n_dense = len(plan_dense.dt_grid_final)
+n_sparse = len(plan_sparse.dt_grid_final)
+print(f"  Dense linear grid trials:  {n_dense}")
+print(f"  Sparse grid trials:        {n_sparse}")
+print(f"  Reduction in trials:       {n_dense / n_sparse:.2f}x")
 ```
 
 ```{code-cell} ipython3
+# Compare tree memory consumption
+mem_dense_kb = plan_dense.container.memory_usage / 1024.0
+mem_sparse_kb = plan_sparse.container.memory_usage / 1024.0
+
+print(f"Plan buffer memory:")
+print(f"  Dense plan:  {mem_dense_kb:.1f} KB")
+saving = 100 * (1 - mem_sparse_kb / mem_dense_kb)
+print(f"  Sparse plan: {mem_sparse_kb:.1f} KB ({saving:.1f}% reduction)")
+```
+
+```{code-cell} ipython3
+:tags: [hide-input]
+
 # Plot trial spacing comparison
 plt.figure(figsize=(10, 4))
-plt.plot(plan_dense.dt_grid_final, label="Dense linear trials", color="#94a3b8", lw=1.5)
-plt.plot(plan_sparse.dt_grid_final, label="Sparse trials (5% S/N loss)", color="#2563eb", lw=2)
+plt.plot(plan_dense.dt_grid_final, label="Dense linear trials",
+         color="#94a3b8", lw=1.5)
+plt.plot(plan_sparse.dt_grid_final, label="Sparse trials (5% S/N loss)",
+         color="#2563eb", lw=2)
 plt.title("Delay Trial Distribution Comparison", fontsize=13)
 plt.xlabel("Trial Index", fontsize=11)
 plt.ylabel("Delay (samples)", fontsize=11)
@@ -157,7 +183,8 @@ waterfall_rfi = rng.normal(size=(128, 512)).astype(np.float32)
 target_delay = -30
 df = (1600.0 - 1200.0) / 128
 f_chan = 1200.0 + df * (np.arange(128) + 0.5)
-frac = (f_chan**-2 - 1600.0**-2) / (1200.0**-2 - 1600.0**-2)  # 1 at the bottom, 0 at the top
+# 1 at the bottom of the band, 0 at the top
+frac = (f_chan**-2 - 1600.0**-2) / (1200.0**-2 - 1600.0**-2)
 for c in range(128):
     waterfall_rfi[c, int(round(250 + target_delay * frac[c]))] += 3.0
 
@@ -177,10 +204,16 @@ fdmt_bipolar = FDMT(
 dmt_bipolar = fdmt_bipolar.execute(waterfall_rfi)
 
 # Locate peak in negative DM territory
-peak_dt_idx, peak_t = np.unravel_index(np.argmax(dmt_bipolar), dmt_bipolar.shape)
+peak_dt_idx, peak_t = np.unravel_index(
+    np.argmax(dmt_bipolar), dmt_bipolar.shape)
 recovered_dt = plan_bipolar.dt_grid_final[peak_dt_idx]
 
-print(f"Recovered chirp peak at trial dt = {recovered_dt} (Injected: {target_delay})")
+print(f"Recovered chirp peak at trial dt = {recovered_dt} "
+      f"(Injected: {target_delay})")
+```
+
+```{code-cell} ipython3
+:tags: [hide-input]
 
 # Plot the bipolar DMT plane
 plt.figure(figsize=(10, 5))
@@ -188,11 +221,15 @@ plt.imshow(
     dmt_bipolar,
     aspect="auto",
     origin="lower",
-    extent=[0, dmt_bipolar.shape[1], plan_bipolar.dt_grid_final[0], plan_bipolar.dt_grid_final[-1]],
+    extent=[0, dmt_bipolar.shape[1],
+            plan_bipolar.dt_grid_final[0],
+            plan_bipolar.dt_grid_final[-1]],
     cmap="magma",
 )
-plt.axhline(0, color="white", linestyle=":", alpha=0.6, label="DM = 0 (Un-dispersed)")
-plt.axhline(recovered_dt, color="cyan", linestyle="--", label=f"inverted chirp ($d_t={recovered_dt}$)")
+plt.axhline(0, color="white", linestyle=":", alpha=0.6,
+            label="DM = 0 (Un-dispersed)")
+plt.axhline(recovered_dt, color="cyan", linestyle="--",
+            label=f"inverted chirp ($d_t={recovered_dt}$)")
 plt.title("Negative and positive delays in one plane", fontsize=13)
 plt.xlabel("Time Sample", fontsize=11)
 plt.ylabel("Delay Trial $d_t$ (samples)", fontsize=11)

@@ -19,6 +19,21 @@ dedispersion (DDMT). This notebook checks that, together with the
 fractional-delay engines FDMT-FFT and DDMT-FFT. Box-smeared FDMT is kept as a
 control that should *not* be white.
 
+:::{admonition} In short
+:class: dmt-summary
+
+For a periodicity search, or any analysis of the power spectrum:
+
+- set **`use_box_smearing=False`**. It is already the default in `dedisperse`,
+  but not in the engine classes;
+- pass the band edges as `f_min` and `f_max`;
+- keep the history across blocks, and drop `startup_samples` once per
+  observation;
+- if signal near Nyquist matters, use FDMT-FFT or DDMT-FFT. Integer FDMT keeps
+  the noise white but loses signal at the highest Fourier frequencies at
+  high DM.
+:::
+
 Three things can make FDMT output of Gaussian noise look non-white, and this
 notebook looks at each:
 
@@ -61,12 +76,14 @@ DC and the Nyquist bin have only one degree of freedom, so they are left out
 of that test.
 
 ```{code-cell} ipython3
+:tags: [hide-input]
+
 from pathlib import Path
 import importlib.util
 import numpy as np
 import matplotlib.pyplot as plt
 
-# Run from a repository checkout with dmtlib, NumPy and matplotlib installed.
+# Run from a repository checkout with dmtlib, NumPy and matplotlib.
 repo = next(p for p in (Path.cwd(), *Path.cwd().parents)
             if (p / "bench/scripts/fdmt_noise.py").is_file())
 spec = importlib.util.spec_from_file_location(
@@ -91,7 +108,8 @@ streams, plan, configuration = noise.collect_noise(
     nchans=32, nsamps=1024, realizations=256,
     dt_grid=[0, 128, 512], blocks=2, seed=20261103,
 )
-{k: configuration[k] for k in ("dt_grid", "dm_grid", "warmup_blocks", "startup_samples")}
+keys = ("dt_grid", "dm_grid", "warmup_blocks", "startup_samples")
+{k: configuration[k] for k in keys}
 ```
 
 ## 3. The checks
@@ -105,24 +123,34 @@ For each engine and DM trial we test:
   law. Bins 1, 2 and 4 cover the low-frequency question, and the bins just
   below Nyquist cover the high-frequency one.
 
+No noise scale is fitted, and the false-alarm budget is $10^{-6}$ for all checks
+together, so a pass is meaningful. Box-smeared FDMT should fail at nonzero DM: the
+filter is doing its job.
+
+:::{dropdown} How the bounds are set
+:icon: info
+
 The distribution test uses the independent beams at one fixed bin. It never
-pools neighbouring bins or DM trials, which are correlated. No noise scale is
-fitted. The bounds are conservative (Gaussian and chi-square tail bounds, and
-the Dvoretzky–Kiefer–Wolfowitz bound) with a total false-alarm budget of
-$10^{-6}$ across all checks, so a pass is meaningful. It is still evidence for
-these configurations, not a proof about every tail. Box-smeared FDMT should
-fail at nonzero DM: the filter is doing its job.
+pools neighbouring bins or DM trials, which are correlated. The bounds are
+conservative: Gaussian and chi-square tail bounds, and the
+Dvoretzky–Kiefer–Wolfowitz bound. A pass is still evidence for these
+configurations, not a proof about every tail.
+:::
 
 ```{code-cell} ipython3
+:tags: [hide-output]
+
 report = noise.analyze(streams, plan, alpha=1e-6)
 for name, rows in report.items():
     print(name)
     for delay, dm, row in zip(plan.dt_grid_final, plan.dm_grid_final, rows):
-        print(f"  delay={delay:4d}, DM={dm:7.3f}: white={row['passed']!s:5}, "
-              f"variance/nchans={row['energy']:.4f}, "
-              f"max fixed-bin CDF distance={max(row['cdf_distance'].values()):.3f} "
+        distance = max(row["cdf_distance"].values())
+        print(f"  delay={delay:4d}, DM={dm:7.3f}: "
+              f"white={row['passed']!s:5}, variance/nchans={row['energy']:.4f},\n"
+              f"      max fixed-bin CDF distance={distance:.3f} "
               f"(bound {row['cdf_bound']:.3f})")
-assert all(r["passed"] for name in noise.WHITE_ENGINES for r in report[name])
+assert all(r["passed"] for name in noise.WHITE_ENGINES
+           for r in report[name])
 assert not report["fdmt_box"][-1]["passed"]
 ```
 
@@ -136,6 +164,12 @@ one, with no correlation at nonzero lags and small distribution distances.
 Box-smeared FDMT follows the predicted spectrum (dashed). Its distribution
 distance is measured against the *white* expectation, so it mostly shows the
 change of scale.
+
+```{note}
+These results assume independent channels with equal variance and no missing
+samples. Correlated channels, changing masks, quantisation, RFI and estimated
+spectral normalisation all need their own checks.
+```
 
 +++
 
@@ -178,6 +212,8 @@ that stretch, or fill the history with real data first. Don't call
 The same thing with constant input:
 
 ```{code-cell} ipython3
+:tags: [hide-input]
+
 f = noise.FDMT(400., 800., 17, 256, .001,
                dt_grid=np.array([128], dtype=np.int64),
                use_box_smearing=False, mode="valid")
@@ -187,7 +223,8 @@ s = f.startup_samples
 plt.figure(figsize=(8, 3))
 plt.plot(cold_block[0], label="First block after a cold start")
 plt.plot(warm_block[0], "--", label="Next block: complete history")
-plt.axvline(s, color="grey", linestyle=":", label=f"startup_samples = {s}")
+plt.axvline(s, color="grey", linestyle=":",
+            label=f"startup_samples = {s}")
 plt.xlabel("Output sample within block")
 plt.ylabel("Sum of 17 unit channels")
 plt.legend()
@@ -210,31 +247,8 @@ wf = rng.standard_normal((64, 16384), dtype=np.float32) + 10.0
 for engine in ("fdmt", "fdmt_fft", "ddmt"):
     r = dedisperse(wf, 400.0, 800.0, 0.001, [0.0, 100.0], engine=engine)
     print(f"{engine:8s} dms={np.round(r.dms, 3)}  f_ref={r.f_ref:.3f} MHz  "
-          f"start={r.start}  nout={r.data.shape[1]}  "
+          f"start={r.start}\n         nout={r.data.shape[1]}  "
           f"std/sqrt(nchans)={np.round(r.data.std(axis=1) / 8, 3)}")
-```
-
-## What to use
-
-:::{admonition} Takeaways
-:class: dmt-summary
-
-For a periodicity search, or any analysis of the power spectrum:
-
-- set **`use_box_smearing=False`**. It is already the default in `dedisperse`,
-  but not in the engine classes;
-- pass the band edges as `f_min` and `f_max`;
-- keep the history across blocks, and drop `startup_samples` once per
-  observation;
-- if signal near Nyquist matters, use FDMT-FFT or DDMT-FFT. Integer FDMT keeps
-  the noise white but loses signal at the highest Fourier frequencies at
-  high DM.
-:::
-
-```{note}
-These results assume independent channels with equal variance and no missing
-samples. Correlated channels, changing masks, quantisation, RFI and estimated
-spectral normalisation all need their own checks.
 ```
 
 :::{dropdown} Running the same analysis from the command line

@@ -1,22 +1,22 @@
-# Multi-beam searches
+# Multi-beam batching
 
-There are two ways to process several beams with one plan:
+All seven intensity engines (`FDMT`, `FDMTBoxcar`, `DDMT`, `SDMT`, `FDMTFFT`, `FDMTFFTBoxcar`, `DDMTFFT`) run many
+beams in two ways:
 
-- **`nbeams > 1`:** every call takes all beams at once. Use it when the
-  histories of all beams fit in memory together.
-- **`BeamState`:** a single-beam engine, with each beam's history kept in its
-  own object. Use it for hundreds of beams, or when beams must be independent.
+| | Inline batching | Swappable `BeamState` |
+| :--- | :--- | :--- |
+| Engine | `nbeams > 1` | `nbeams=1`, one state per beam |
+| Use it when | all beams fit in host RAM or VRAM together | hundreds or thousands of beams share a fixed VRAM budget (for example, `< 6 GiB`) |
+| Candidate caps | one call-wide cap across all beams | independent per beam |
+| Checkpoints | `save_history()` of the whole engine | `state.save()` per beam |
 
-Both work on `FDMT`, `FDMTFFT`, `DDMT`, `SDMT`, `DDMTFFT`, `FDMTBoxcar` and
-`FDMTFFTBoxcar`.
+## Inline batching (`nbeams > 1`)
 
-## All beams in one call (`nbeams > 1`)
+Set `nbeams` in the constructor and one engine processes every beam in each call, on the CPU and the GPU.
 
-The beams share the plan and the working buffers; only the history grows with
-`nbeams`. On the CPU the beams run in parallel over `nthreads`, which takes
-working buffers for up to `nthreads` beams.
-
-### Python
+::::{tab-set}
+:::{tab-item} Python
+:sync: python
 
 ```python
 import numpy as np
@@ -28,8 +28,9 @@ fdmt = FDMT(f_min=1200.0, f_max=1600.0, nchans=256, nsamps=1024,
 waterfall = np.random.normal(size=(16, 256, 1024)).astype(np.float32)
 dmt = fdmt.execute(waterfall)   # (nbeams, n_dm, n_times)
 ```
-
-### C++
+:::
+:::{tab-item} C++
+:sync: cpp
 
 ```cpp
 #include <dmt/dmt.hpp>
@@ -47,48 +48,24 @@ fdmt.execute(std::span<const float>(in), std::span<float>(out));
 
 std::span<const float> beam3(out.data() + 3 * beam_size, beam_size);
 ```
+:::
+::::
 
-The output is laid out `(nbeams, n_dm, n_times)`; see
-{ref}`output buffers <output-buffers>`. On `FDMTBoxcar` and `FDMTFFTBoxcar`,
-candidate limits (`max_candidates`, `max_cands_per_dm`) apply call-wide across
-all `nbeams` in inline mode.
+- **Output** is laid out `(nbeams, n_dm, n_times)`; see {ref}`output buffers <output-buffers>`.
+- **Memory.** Beams share the plan tables and the transform buffers; only the streaming history grows with `nbeams`. On
+  the CPU, working state grows up to `min(nbeams, nthreads)`.
+- **CPU threads.** Beams run in parallel across `nthreads` threads, with inner parallelism when `nthreads > nbeams`.
+- **Candidate limits** (`max_candidates`, `max_cands_per_dm`) on `FDMTBoxcar` and `FDMTFFTBoxcar` apply call-wide across
+  all beams.
 
-## One engine, many beams (`BeamState`)
+## Scaling to hundreds or thousands of beams (`BeamState`)
 
-Build the engine with `nbeams=1` and create one state per beam. The `storage`
-argument says where the states live:
+Construct a single-beam engine (`nbeams=1`) and hold each beam's streaming history in an external `BeamState`, for example
+for 36–1,000+ phased-array or tied-array beams on a 6–10 GiB GPU.
 
-- **`BeamStorage.DEVICE`** (GPU default): on the GPU. Fastest, while all states
-  fit on the card.
-- **`BeamStorage.PINNED_HOST`**: in page-locked host memory, for many beams on
-  one card. States are copied in and out while the GPU computes.
-- **`BeamStorage.HOST`** (CPU default): in ordinary host memory. Meant for CPU
-  engines; a GPU engine copies such states through pinned buffers.
-
-States are yours, so the {ref}`memory budget <memory-budget>` does not count
-them: `create_beam_states(1000)` on a GPU allocates 1000 states on the card.
-`engine.beam_state_bytes` gives the size of one. The first call with host or
-pinned states also allocates two swap slots of that size on the GPU, outside
-`max_memory_bytes`.
-
-- **Candidates.** `max_candidates` and `max_cands_per_dm` apply to each beam
-  separately, so one beam full of RFI cannot use up another's quota. Each
-  beam's result is in `state.result`.
-- **Checkpoints.** `state.save()` returns bytes; `load_beam_state()` restores
-  them on an engine with the same configuration and rejects damaged data.
-- **Synchronisation.** With `DEVICE` states and device arrays,
-  `execute_batch()` of a plain transform is asynchronous on your stream. Every
-  other batch has finished when the call returns. Before using a `DEVICE`
-  state on another stream, synchronise the first one.
-- **CPU.** `execute_batch()` runs beams one after another, each on `nthreads`
-  threads. `nbeams > 1` is faster when you don't need separate states.
-- **Don't mix.** After the first `BeamState` call, call `reset_history()`
-  before using the engine without a state.
-- **Kill masks.** On `FDMTBoxcar`, every new per-call mask adds host noise
-  tables of `rows × widths × 8` bytes per state (16 for packed input), outside
-  `max_memory_bytes`.
-
-### Python (`BeamState`)
+::::{tab-set}
+:::{tab-item} Python
+:sync: python
 
 ```python
 import numpy as np
@@ -101,7 +78,7 @@ cfg = BoxcarConfig(max_boxcar=256, wtsp=1.5, detect_thresh=6.5,
 engine = FDMTBoxcar(plan, cfg, nbeams=1, backend="cuda", max_memory_bytes=6 << 30)
 states = engine.create_beam_states(1000, storage=BeamStorage.PINNED_HOST)
 
-# Process beams in slabs (e.g. 64 beams at a time).
+# Process beams in slabs (e.g. 64 beams at a time); VRAM stays O(1) in beam count.
 slab = np.zeros((64, 1024, 2048), dtype=np.uint8)
 engine.execute_batch(slab, states[:64])
 beam0_candidates = states[0].result.candidates
@@ -110,8 +87,9 @@ beam0_candidates = states[0].result.candidates
 blob = states[0].save()
 restored = engine.load_beam_state(blob, storage=BeamStorage.PINNED_HOST)
 ```
-
-### C++ (`BeamState`)
+:::
+:::{tab-item} C++
+:sync: cpp
 
 ```cpp
 #include <dmt/dmt.hpp>
@@ -129,16 +107,49 @@ std::vector<dmt::BeamState*> batch_ptrs = {&states[0], &states[1]};
 engine.execute_batch(std::span<const uint8_t>(two_beams), batch_ptrs);
 const auto* beam0_res = states[0].result();
 ```
+:::
+::::
 
-For manual checkpointing of inline `nbeams >= 1` engines, see `save_history` /
-`load_history` in [streaming and history](streaming_and_history.md).
+Choose where the states live:
+
+| `BeamStorage` | Lives in | Default on | Use it when |
+| :--- | :--- | :--- | :--- |
+| `DEVICE` | GPU memory, growing with every beam | GPU | all states fit: it is the fastest |
+| `PINNED_HOST` | page-locked host RAM | | the states do not fit: GPU memory stays the same for any number of beams |
+| `HOST` | pageable host RAM | CPU | on the CPU; on a GPU it is staged through pinned slots |
+
+```{warning}
+The states are yours and outside `max_memory_bytes`. On a GPU, `create_beam_states(1000)` without
+`storage=BeamStorage.PINNED_HOST` allocates `1000 × beam_state_bytes` of VRAM.
+```
+
+- **Size your pool first** with `engine.beam_state_bytes`, `state.payload_bytes` or
+  `estimate_memory().beam_state_bytes`.
+- **One mode per engine.** Don't mix calls with and without a `BeamState` on one engine; call `reset_history()` to
+  switch.
+- **When results are ready.** An all-`DEVICE` batch of a non-boxcar engine runs asynchronously on your stream. Every other
+  GPU batch synchronizes before returning.
+- **Several streams.** A `DEVICE` state carries no ordering of its own: before another engine uses it on a different stream,
+  synchronize the first stream.
+- **CPU.** `execute_batch` runs the states one after the other with the engine's `nthreads`. Where beams need no isolation,
+  inline batching runs them in parallel.
+- **Candidates.** Each beam's own `BoxcarResult` is attached to `state.result`.
+- **Checkpoints.** `load_beam_state()` needs the same checkpoint format version and engine configuration (`layout_id`), and
+  rejects a damaged checkpoint by its checksum.
+
+:::{dropdown} Memory outside the budget
+:icon: info
+
+- **Swap slots.** `PINNED_HOST` states swap through two lazily allocated GPU slots
+  (`estimate_memory().beam_swap_slots_bytes`) on an async copy stream overlapped with compute.
+- **Kill masks.** With per-call kill masks on `FDMTBoxcar`, each distinct mask caches host noise tables of
+  `rows * widths * 8` bytes (`16` bytes for packed inputs) per state.
+:::
+
+For manual checkpointing of inline `nbeams >= 1` engines, see `save_history` / `load_history` in
+[streaming and history](streaming_and_history.md).
 
 ## Measured scaling
-
-`FDMTBoxcar` on one GPU, `meerkat_lband` (4096 channels, 32 768-sample blocks,
-4-bit input, 9158 DM trials, width step `wtsp = 1.5`, 10 GiB budget), on the
-[benchmark machine](../benchmarks.md): how many beams one engine keeps up with in
-real time, and the peak device memory.
 
 ```{image} ../../bench/results/studies/plots/light/multibeam.png
 :class: only-light
@@ -149,17 +160,26 @@ real time, and the peak device memory.
 :alt: Beams searched in real time and peak device memory against number of beams, for one batch, device beam states and host beam states, full band and subband depth 3
 ```
 
-"One batch" is an engine with `nbeams` beams, run up to 32. `DEVICE` states stop
-where 47 GiB of free device memory are full (128 beams, or 64 at subband depth
-3), and `PINNED_HOST` states at depth 3 at the study's limit of 72 GiB of host
-memory (128 beams).
+`FDMTBoxcar` on one GPU, `meerkat_lband` (4096 channels, 32 768-sample blocks, 4-bit input, 9158 DM trials, width step
+`wtsp = 1.5`, 10 GiB budget), on the [benchmark machine](../benchmarks.md). "One batch" is inline batching, run up to 32
+beams.
 
-- **GPU memory.** With `PINNED_HOST` it stays below 4 GiB for the full band,
-  from 8 to 128 beams (states moved in slabs of 8). `DEVICE` states need 60 GiB
-  for 128 beams.
-- **Speed.** Copying states in and out costs about 10% against `DEVICE`. At 32
-  beams `PINNED_HOST` is 1.4–1.6× faster than one batch, whose larger history
-  leaves room only for short chunks.
-- **CPU.** Eight threads search about 73 beams in real time over the full band
-  and 44 at subband depth 3, with `nbeams = 8`; that is 1.1–1.2× faster per beam
-  than one beam at a time.
+- **Host states keep GPU memory near 4 GiB** at any number of beams, and run within 10% of device states in slabs of 8
+  beams. Swapping one beam at a time costs over 40%.
+- **Device states run out of the 48 GiB card** at 128 beams (60.4 GiB), and at 64 beams with subbands (58.3 GiB).
+- **One batch of 32 beams is slower,** because the 10 GiB budget leaves it a slower configuration.
+
+:::{dropdown} In numbers, with the CPU
+:icon: info
+
+Studies `gpu_multibeam_meerkat` and `cpu_multibeam_meerkat`; beams searched in real time, full band and subband depth 3:
+
+- **Host against device states,** at 32 beams or more: 441–443 against 482 (full band), 203 against 223 (depth 3).
+- **Peak GPU memory of host states:** 3.80–3.90 GiB across 8–128 beams (full band), 3.97–4.06 GiB across 8–64 beams
+  (depth 3).
+- **Host states against one batch** at 32 beams: 1.37–1.60× faster. At depth 3 the budget shortens the batch's chunk from
+  4096 to 1024 samples.
+- **CPU:** an inline batch of 8 beats single-beam execution by 1.11× at full band (73.0× against 65.9× real time) and 1.23×
+  at depth 3 (44.0× against 35.9×). Use `HOST` states there for per-beam isolation, checkpointing, or footprints beyond the
+  inline budget.
+:::

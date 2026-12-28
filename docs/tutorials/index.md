@@ -17,14 +17,14 @@ notebook, or convert it with `jupytext --to ipynb <file>.md`.
 :link: 01_radio_data_and_dedispersion_basics
 :link-type: doc
 
-Dispersion, filterbank data, and a first FDMT run.
+What dispersion does to a pulse, and a first FDMT run that finds it.
 :::
 
 :::{grid-item-card} 2. Inside the FDMT tree
 :link: 02_incoherent_fdmt_pipeline
 :link-type: doc
 
-Inside the FDMT tree, with the stepper API.
+Step through the merge levels, and turn the output into S/N.
 :::
 
 :::{grid-item-card} 3. Sparse DM grids and negative DMs
@@ -38,7 +38,7 @@ Choosing DM trials, and searching negative DMs.
 :link: 04_fdmt_vs_ddmt_comparison
 :link-type: doc
 
-FDMT against direct dedispersion.
+Which one to use, and why their outputs differ.
 :::
 
 :::{grid-item-card} 5. Hybrid coherent FDMT
@@ -52,7 +52,7 @@ Coherent dedispersion of baseband with CohFDMT.
 :link: 06_realtime_streaming_and_batching
 :link-type: doc
 
-Streaming blocks and batching beams.
+Carry a pulse across a block boundary, and process many beams per call.
 :::
 
 :::{grid-item-card} 7. Noise statistics of FDMT and DDMT

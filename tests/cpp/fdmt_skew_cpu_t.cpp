@@ -1060,7 +1060,7 @@ TEST_CASE("FDMTBoxcar skewed path: drain() pads without an input block",
 }
 
 TEST_CASE("FDMTBoxcar skewed path: per-call masks match the tree",
-          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+          "[fdmt_cpu][cpu][skew][boxcar][mask][long]") {
     constexpr SizeType kBlocks = 4;
     for (const SizeType depth : {SizeType{1}, SizeType{3}}) {
         DYNAMIC_SECTION("depth " << depth) {
@@ -1279,7 +1279,7 @@ TEST_CASE("BlockNoiseRing drop() restores ring and catch-all after a failed "
 
 TEST_CASE("FDMTBoxcar skewed path: a rejected or failed masked call leaves the "
           "stream unchanged",
-          "[fdmt_cpu][cpu][skew][boxcar][mask]") {
+          "[fdmt_cpu][cpu][skew][boxcar][mask][long]") {
     // The ring keeps two blocks' tables on the skewed path. A call rejected
     // before its commit, or failing after it (the transform throws), must
     // not leave its entry behind (it would displace the previous block's
@@ -1498,7 +1498,7 @@ TEST_CASE("FDMTBoxcar (gpu) windowed top: drain() pads without an input "
 namespace dmt {
 
 TEST_CASE("FDMT memory budget picks the path and rejects what cannot fit",
-          "[fdmt_cpu][cpu][skew][budget]") {
+          "[fdmt_cpu][cpu][skew][budget][long]") {
     // A large DM range on a long block: the tree history is large next to
     // the skewed engine's ring and windows.
     const auto plan = make_plan(kCryopafLband, 4096, 1000.0F);

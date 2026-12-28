@@ -277,7 +277,7 @@ TEST_CASE("Boxcar noise model packed cutoffs equal make_boxcar_plans",
 }
 
 TEST_CASE("FDMTBoxcar per-call mask: empty or all-ones is the old overload",
-          "[boxcar][kill][mask][cpu]") {
+          "[boxcar][kill][mask][cpu][long]") {
     for (const SizeType depth : {SizeType{0}, SizeType{2}}) {
         const auto plan  = mask_plan(depth);
         const auto input = waterfalls(plan, 2, 4);
@@ -348,7 +348,7 @@ TEST_CASE("FDMTBoxcar per-call mask: a constant mask is the constructor mask",
 }
 
 TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
-          "[boxcar][kill][mask][cpu]") {
+          "[boxcar][kill][mask][cpu][long]") {
     // Declared masks at the smallest budget take the skewed path, whose
     // search latency (1641) exceeds the 1024-sample blocks: the facade asks
     // for the catch-all. A constant mask gives the same tables everywhere,
@@ -388,13 +388,13 @@ TEST_CASE("FDMTBoxcar per-call mask: the catch-all through the facade",
 }
 
 TEST_CASE("FDMTBoxcar per-call masks changing every block match the reference",
-          "[boxcar][kill][mask][cpu]") {
+          "[boxcar][kill][mask][cpu][long]") {
     check_masks_every_block(Exec::cpu(), EmptyMask::kOverload,
                             [](auto&&...) {});
 }
 
 TEST_CASE("FDMTBoxcar per-call masks on blocks shorter than a window",
-          "[boxcar][kill][mask][cpu]") {
+          "[boxcar][kill][mask][cpu][long]") {
     check_masks_short_blocks(Exec::cpu(), {1, 7, 64, 156, 157}, {false, true},
                              {PeakFindingMode::kContiguousPeakPerWidth,
                               PeakFindingMode::kContiguousPeakAcrossWidths},
@@ -881,7 +881,7 @@ TEST_CASE("FDMTBoxcar packed per-call mask: empty or all-ones is the old "
 }
 
 TEST_CASE("FDMTBoxcar packed per-call masks equal float on centred codes",
-          "[boxcar][kill][mask][packed][cpu]") {
+          "[boxcar][kill][mask][packed][cpu][long]") {
     // Killed channels read the mean code: on codes minus the mean as float
     // they read zero, so the packed search (integer sums and cutoffs, the
     // same tables) equals the float one bit for bit (no box smearing, so
@@ -930,7 +930,7 @@ TEST_CASE("FDMTBoxcar packed per-call masks equal float on centred codes",
 
 TEST_CASE("FDMTBoxcar packed per-call masks at every bit depth and on short "
           "blocks",
-          "[boxcar][kill][mask][packed][cpu]") {
+          "[boxcar][kill][mask][packed][cpu][long]") {
     // The mean code of each depth (1-bit: 0; 16-bit: two bytes), against
     // the float search on centred codes; blocks shorter than a window
     // (history masks over several blocks) and 400-sample blocks.

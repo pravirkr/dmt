@@ -309,7 +309,7 @@ TEST_CASE("CohFDMTPlan summary names the block for 80% valid output",
 }
 
 DMT_BACKEND_TEST("CohFDMT recovers an injected dispersed impulse",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_impulse_recovery)
 
 DMT_BACKEND_TEST("CohFDMT fractional-delay ramp keeps sub-sample impulses",
@@ -317,7 +317,7 @@ DMT_BACKEND_TEST("CohFDMT fractional-delay ramp keeps sub-sample impulses",
                  check_phase_ramp)
 
 DMT_BACKEND_TEST("CohFDMT execute_tail searches a zero-padded last block",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  [](const Exec& exec) {
                      check_tail(exec);
                      check_tail_statistics(exec);
@@ -330,24 +330,24 @@ DMT_BACKEND_TEST("CohFDMT complex float input equals int8 input",
 
 DMT_BACKEND_TEST(
     "CohFDMT impulse response does not depend on position in the block",
-    "[cfdmt]",
+    "[cfdmt][long]",
     check_position_independence)
 
 DMT_BACKEND_TEST("CohFDMT skipback blocks tile one long block",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_skipback_tiling)
 
 DMT_BACKEND_TEST("CohFDMT normalised noise matches the variance grid",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_noise_statistics)
 
 DMT_BACKEND_TEST(
     "CohFDMT output is independent of layout, encoding and grouping",
-    "[cfdmt]",
+    "[cfdmt][long]",
     check_layout_independence)
 
 DMT_BACKEND_TEST("CohFDMT reads descending and lower-sideband subbands",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_sideband_and_order)
 
 DMT_BACKEND_TEST("CohFDMT 4-bit input and dt_step recover the pulse",
@@ -359,7 +359,7 @@ DMT_BACKEND_TEST("CohFDMT execute validates buffers",
                  check_validation)
 
 DMT_BACKEND_TEST("CohFDMT trimmed filter margin matches a 1e-6 margin",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  check_filter_leakage)
 
 DMT_BACKEND_TEST("CohFDMT n_p = 1 with a 1026-point channel FFT",
@@ -379,7 +379,7 @@ DMT_BACKEND_TEST("CohFDMT smear_tol sets the coarse grid",
                  check_smear_tol)
 
 DMT_BACKEND_TEST("CohFDMT skewed input matches unskewed input",
-                 "[cfdmt]",
+                 "[cfdmt][long]",
                  [](const Exec& exec) {
                      for (const float dm_min : {0.0F, 10.0F}) {
                          check_skewed_equivalence(exec, 1, false, dm_min);
@@ -687,15 +687,15 @@ TEST_CASE("CohFDMTPlan masked variance grid equals a direct sum",
 
 DMT_BACKEND_TEST(
     "CohFDMT noise with a quarter of the channels killed matches the live grid",
-    "[cfdmt][mask]",
+    "[cfdmt][mask][long]",
     check_kill_quarter)
 
 DMT_BACKEND_TEST("CohFDMT equalises unequal polarisations",
-                 "[cfdmt][mask]",
+                 "[cfdmt][mask][long]",
                  check_pol_equalisation)
 
 DMT_BACKEND_TEST("CohFDMT dead channels and an all-zero block",
-                 "[cfdmt][mask]",
+                 "[cfdmt][mask][long]",
                  check_dead_channels)
 
 DMT_BACKEND_TEST("CohFDMT per-call mask equals the constructor mask",
@@ -703,11 +703,11 @@ DMT_BACKEND_TEST("CohFDMT per-call mask equals the constructor mask",
                  check_call_mask_matches_ctor)
 
 DMT_BACKEND_TEST("CohFDMT correlated polarisations keep unit variance",
-                 "[cfdmt][mask]",
+                 "[cfdmt][mask][long]",
                  check_correlated_pols)
 
 DMT_BACKEND_TEST("CohFDMT notch removes a tone and keeps the noise model",
-                 "[cfdmt][mask]",
+                 "[cfdmt][mask][long]",
                  check_notch)
 
 DMT_BACKEND_TEST(

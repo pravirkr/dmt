@@ -9,7 +9,8 @@ The `dmtlib` package, by topic:
 - [Baseband](python_baseband.md): `CohFDMT`, `BasebandDechirp` and
   `BasebandFilterbank`.
 - [Plans, grids and utilities](python_plans.md): plans, DM grids, channel
-  order, simulation, sensitivity, FFT planner, logging and memory usage.
+  order, simulation, sensitivity, FFT planner and logging.
+- [Memory usage](python_memory.md): what each engine holds or would hold.
 
 ```{toctree}
 :hidden:
@@ -18,6 +19,7 @@ python_engines
 python_search
 python_baseband
 python_plans
+python_memory
 ```
 
 ## Backends

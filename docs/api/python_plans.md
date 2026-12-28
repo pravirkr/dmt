@@ -53,11 +53,9 @@
 
 ## Sensitivity (`dmtlib.sensitivity`)
 
-```{eval-rst}
-.. automodule:: dmtlib.sensitivity
-   :members:
-   :undoc-members:
-```
+An analysis module that measures how much S/N each incoherent engine recovers for
+an ideal pulse exactly on a trial DM. It is not needed to run a search. It loads on
+first use, and `help(dmtlib.sensitivity)` describes its functions.
 
 ## FFT planner (CPU)
 
@@ -81,56 +79,4 @@
 .. autofunction:: dmtlib.set_log_level
 
 .. autofunction:: dmtlib.get_log_level
-```
-
-## Memory usage
-
-```{eval-rst}
-.. autoexception:: dmtlib.MemoryBudgetError
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.FDMTMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.FDMTMemoryEstimate
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.DDMTMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.DDMTMemoryEstimate
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.DDMTFFTMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.DDMTFFTMemoryEstimate
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.FDMTBoxcarMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.FDMTBoxcarMemoryEstimate
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.CohFDMTMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.CohFDMTBoxcarMemoryUsage
-   :members:
-   :undoc-members:
-
-.. autoclass:: dmtlib.BasebandMemoryUsage
-   :members:
-   :undoc-members:
 ```

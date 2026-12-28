@@ -145,7 +145,7 @@ dmt_configure_test_target(${TARGET_ALLOC_TESTS} FALSE)
 # backend (test names prefixed with it) and are labelled `gpu`, so
 # `ctest -LE gpu` runs the host tests only. Host tests that need a long run
 # to exercise their logic are tagged [slow] and labelled `slow` instead of
-# `cpu`; the CI test presets skip them. Those tagged [long] take over 12 s
+# `cpu`; the CI test presets skip them. Those tagged [long] take over 9 s
 # under gcov and add (almost) no line coverage: they are labelled `cpu-long`,
 # and only the coverage preset skips them. One label each:
 # catch_discover_tests does not pass a label list through. Every test runs

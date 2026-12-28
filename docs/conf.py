@@ -8,6 +8,7 @@ import sys
 import textwrap
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 DOCS_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = DOCS_DIR.parent
@@ -107,7 +108,7 @@ autodoc_default_options = {
     "undoc-members": False,
 }
 # Breathe declares the `dmt` namespace once per `doxygenfile` that opens it
-# (backend.hpp, baseband.hpp, types.hpp), which Sphinx reports as duplicate
+# (backend.hpp, candidate.hpp, types.hpp), which Sphinx reports as duplicate
 # `cpp:type:: dmt` declarations. The namespace is not a type; nothing is lost.
 suppress_warnings = ["duplicate_declaration.cpp"]
 
@@ -245,7 +246,7 @@ def setup(app: Any) -> dict[str, bool]:
 
 
 # -- Doxygen and Breathe
-# api/cpp_api.rst expands the Doxygen XML of the public headers. The XML is made
+# api/cpp_*.rst expand the Doxygen XML of the public headers. The XML is made
 # here, when it is missing or older than the headers. Without Doxygen the site
 # still builds, with a warning for each C++ symbol.
 DOXYGEN_XML = DOCS_DIR / "_build" / "doxygen" / "xml"
@@ -254,9 +255,27 @@ breathe_default_project = "dmt"
 breathe_default_members = ("members", "undoc-members")
 
 
+def _drop_special_members(xml_dir: Path) -> None:
+    """Remove destructors, copies and moves, which say nothing on an API page."""
+    for path in (*xml_dir.glob("class*.xml"), *xml_dir.glob("struct*.xml")):
+        tree = ElementTree.parse(path)  # noqa: S314 - our own Doxygen output
+        changed = False
+        for section in tree.iter("sectiondef"):
+            for member in section.findall("memberdef"):
+                name = member.findtext("name", "")
+                args = member.findtext("argsstring", "")
+                copy = rf"\((const )?{re.escape(name)} ?&&?\s*\w*\)"
+                if name.startswith("~") or name == "operator=" or re.match(copy, args):
+                    section.remove(member)
+                    changed = True
+        if changed:
+            tree.write(path, encoding="UTF-8", xml_declaration=True)
+
+
 def _run_doxygen() -> None:
     index = DOXYGEN_XML / "index.xml"
-    sources = [DOCS_DIR / "Doxyfile", *(PROJECT_ROOT / "include").rglob("*.hpp")]
+    headers = (PROJECT_ROOT / "include").rglob("*.hpp")
+    sources = [Path(__file__), DOCS_DIR / "Doxyfile", *headers]
     newest = max(path.stat().st_mtime for path in sources)
     if index.is_file() and index.stat().st_mtime >= newest:
         return
@@ -266,6 +285,8 @@ def _run_doxygen() -> None:
         subprocess.run(["doxygen", "Doxyfile"], cwd=DOCS_DIR, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"Warning: Doxygen did not run, no C++ API symbols: {exc}")
+        return
+    _drop_special_members(DOXYGEN_XML)
 
 
 _run_doxygen()

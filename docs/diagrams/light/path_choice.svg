@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="346" viewBox="0 0 760 346" role="img">
+<title>How the path and chunk are chosen</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8a94a3"/></marker></defs>
+<text x="2" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Case</text>
+<text x="170" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Tried first</text>
+<text x="373" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Then</text>
+<text x="576" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Then</text>
+<rect x="1" y="28" width="149" height="62" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="56" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">CPU</text>
+<text x="15" y="74" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">float32 input</text>
+<path d="M150 59H166" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="169" y="28" width="184" height="62" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="183" y="56" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Tree</text>
+<text x="183" y="74" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">automatic chunk</text>
+<path d="M353 59H369" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="372" y="28" width="184" height="62" rx="8" fill="#fff4e3" stroke="#b45309" stroke-width="1.5"/>
+<text x="386" y="56" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Skewed</text>
+<text x="386" y="74" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">4096 down to 256</text>
+<rect x="1" y="104" width="149" height="62" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">CPU</text>
+<text x="15" y="150" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">packed FDMTBoxcar</text>
+<path d="M150 135H166" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="169" y="104" width="184" height="62" rx="8" fill="#fff4e3" stroke="#b45309" stroke-width="1.5"/>
+<text x="183" y="123.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Skewed</text>
+<text x="183" y="141.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">4096, then 2048, if as</text>
+<text x="183" y="157.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">long as the tree&#x27;s chunk</text>
+<path d="M353 135H369" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="372" y="104" width="184" height="62" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="386" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Tree</text>
+<text x="386" y="150" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">automatic chunk</text>
+<path d="M556 135H572" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="575" y="104" width="184" height="62" rx="8" fill="#fff4e3" stroke="#b45309" stroke-width="1.5"/>
+<text x="589" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Skewed</text>
+<text x="589" y="150" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">the shorter chunks</text>
+<rect x="1" y="180" width="149" height="62" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="208" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">GPU</text>
+<text x="15" y="226" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">subband search</text>
+<path d="M150 211H166" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="169" y="180" width="184" height="62" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="183" y="199.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Direct</text>
+<text x="183" y="217.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">cache-target chunk, 4096</text>
+<text x="183" y="233.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">down to max_boxcar / 8</text>
+<path d="M353 211H369" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="372" y="180" width="184" height="62" rx="8" fill="#fff4e3" stroke="#b45309" stroke-width="1.5"/>
+<text x="386" y="208" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Skewed</text>
+<text x="386" y="226" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">4096 down to 256</text>
+<path d="M556 211H572" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="575" y="180" width="184" height="62" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="589" y="208" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Direct</text>
+<text x="589" y="226" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">the shorter chunks</text>
+<rect x="1" y="256" width="149" height="62" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="284" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">GPU</text>
+<text x="15" y="302" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">full band, or FDMT</text>
+<path d="M150 287H166" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="169" y="256" width="184" height="62" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="183" y="275.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Tree or direct</text>
+<text x="183" y="293.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">automatic chunk, halved</text>
+<text x="183" y="309.5" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">while over budget</text>
+<path d="M353 287H369" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="372" y="256" width="184" height="62" rx="8" fill="#fff4e3" stroke="#b45309" stroke-width="1.5"/>
+<text x="386" y="284" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Skewed</text>
+<text x="386" y="302" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">halved the same way</text>
+<text x="1" y="340" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">The first one within max_memory_bytes is built. If none fits, construction raises MemoryBudgetError.</text>
+</svg>

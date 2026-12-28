@@ -51,7 +51,7 @@ FDMT make(SizeType nchans,
 } // namespace
 
 TEST_CASE("FDMT chunked execution is bit-exact with whole blocks",
-          "[fdmt_cpu][cpu][chunk]") {
+          "[fdmt_cpu][cpu][chunk][long]") {
     struct Case {
         SizeType nchans;
         SizeType nsamps;

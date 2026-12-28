@@ -191,9 +191,10 @@ Every plot script writes PNGs only, in both themes, under the results'
 
 - `plot_suite.py --config <preset>`: `runtime_vs_nsamps.png`,
   `runtime_vs_ndms.png` (against maximum DM), `throughput_nbits.png` and, for
-  `meerkat_lband`, `ops_theory.png`.
-- `plot_suite.py --reference`: `reference_rtf.png` (also the README's chart)
-  and `reference_memory.png`, in `bench/results/plots/{light,dark}/`.
+  `meerkat_lband`, `ops_theory.png` and `readme_highlight.png` (the README's
+  figure).
+- `plot_suite.py --reference`: `reference_rtf.png` and `reference_memory.png`,
+  in `bench/results/plots/{light,dark}/`.
 - `plot_studies.py`: `fusion_depth.png`, `input_width.png` and
   `multibeam.png` in `bench/results/studies/plots/{light,dark}/`, and
   `boxcar_cost.png` in `bench/results/plots/{light,dark}/`.

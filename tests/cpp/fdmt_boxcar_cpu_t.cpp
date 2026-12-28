@@ -100,7 +100,8 @@ TEST_CASE("Boxcar width generation and validation", "[boxcar][cpu]") {
                     std::invalid_argument);
 }
 
-TEST_CASE("FDMTBoxcar CPU searches boxes wider than 4096", "[boxcar][cpu]") {
+TEST_CASE("FDMTBoxcar CPU searches boxes wider than 4096",
+          "[boxcar][cpu][long]") {
     // Wider than a block: the carry spans blocks.
     const plans::FDMTPlan plan(700, 1200, 7, 2048, 0.001F,
                                std::vector<IndexType>{-5, 0, 7, 40}, "valid",
@@ -296,7 +297,7 @@ TEST_CASE("FDMTBoxcar validates contracts and bounds overflow",
 }
 
 TEST_CASE("FDMTBoxcar carries wide windows and peaks across small blocks",
-          "[boxcar][cpu]") {
+          "[boxcar][cpu][long]") {
     plans::FDMTPlan plan(700, 1200, 2, 17, 0.001F, 80);
     BoxcarConfig cfg;
     cfg.max_boxcar       = 4096;
@@ -716,7 +717,7 @@ void check_width_screen(Exec exec) {
 } // namespace
 
 TEST_CASE("FDMTBoxcar width screen matches the reference at many widths",
-          "[boxcar][packed][cpu]") {
+          "[boxcar][packed][cpu][long]") {
     check_width_screen(Exec::cpu());
 }
 

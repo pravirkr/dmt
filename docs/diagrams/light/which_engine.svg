@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="394" viewBox="0 0 760 394" role="img">
+<title>Which dmt engine to use</title>
+<defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8a94a3"/></marker></defs>
+<text x="2" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Your data</text>
+<text x="188" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">What you want</text>
+<text x="444" y="15" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600" text-anchor="start" fill="#48566b">Use</text>
+<path d="M139 141H155Q163 141 163 133V59Q163 51 171 51H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 51H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="28" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="56" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Single-pulse candidates</text>
+<rect x="443" y="28" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="48" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">FDMTBoxcar</text>
+<text x="457" y="66" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">For float data on a GPU, try FDMTFFTBoxcar</text>
+<path d="M139 141H155Q163 141 163 133V119Q163 111 171 111H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 111H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="88" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="116" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">DM–time plane</text>
+<rect x="443" y="88" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="108" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">FDMT</text>
+<text x="457" y="126" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">For float data on a GPU, try FDMTFFT</text>
+<path d="M139 141H155Q163 141 163 149V163Q163 171 171 171H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 171H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="148" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="168" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Time series</text>
+<text x="201" y="186" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">for a periodicity search</text>
+<rect x="443" y="148" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="168" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">dmtlib.dedisperse</text>
+<text x="457" y="186" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">with engine=&quot;fdmt_fft&quot;</text>
+<path d="M139 141H155Q163 141 163 149V223Q163 231 171 231H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 231H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="208" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="236" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">A few DMs, or exact sums</text>
+<rect x="443" y="208" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="228" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">DDMT or SDMT</text>
+<text x="457" y="246" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">Same sums; SDMT shares work between DMs</text>
+<rect x="1" y="118" width="138" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="138" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Filterbank</text>
+<text x="15" y="156" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">detected power</text>
+<path d="M139 339H155Q163 339 163 331V317Q163 309 171 309H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 309H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="286" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="314" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Single-pulse candidates</text>
+<rect x="443" y="286" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="314" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">CohFDMTBoxcar</text>
+<path d="M139 339H155Q163 339 163 347V361Q163 369 171 369H184" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<path d="M395 369H440" fill="none" stroke="#8a94a3" stroke-width="1.5" marker-end="url(#tip)"/>
+<rect x="187" y="346" width="208" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="201" y="374" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">DM–time plane</text>
+<rect x="443" y="346" width="316" height="46" rx="8" fill="#eef3fe" stroke="#2456e8" stroke-width="1.5"/>
+<text x="457" y="374" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="14.5" font-weight="600" text-anchor="start" fill="#2456e8">CohFDMT</text>
+<rect x="1" y="316" width="138" height="46" rx="8" fill="#f6f7f9" stroke="#c5cbd3" stroke-width="1.5"/>
+<text x="15" y="336" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="14.5" font-weight="600" text-anchor="start" fill="#222832">Baseband</text>
+<text x="15" y="354" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="400" text-anchor="start" fill="#48566b">complex voltages</text>
+</svg>
