@@ -219,7 +219,7 @@ The docs reference these files directly. Brute-force DDMT takes most of a
 - The FDMT is L3-bound. On CPUs whose L3 is split per core complex (AMD
   EPYC: 32 MiB per 8-core CCD), `OMP_PLACES=cores` packs 8 threads into one
   CCD: the `cryopaf_low` transform (32768 samples, DM 0–3000, 8 threads)
-  takes 743 ms on the eight cores of one CCD (`'{8}:8'`) against 310 ms with
+  takes 625 ms on the eight cores of one CCD (`'{8}:8'`) against 275 ms with
   one thread per CCD (`'{8}:8:8'`; studies `cpu_place_88` and `cpu_place_888`).
 - The runner starts the binaries under `setarch -R`. Google Benchmark
   re-executes itself to turn off ASLR, and the re-executed process inherits

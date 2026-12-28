@@ -160,13 +160,14 @@ For manual checkpointing of inline `nbeams >= 1` engines, see `save_history` / `
 :alt: Beams searched in real time and peak device memory against number of beams, for one batch, device beam states and host beam states, full band and subband depth 3
 ```
 
-`FDMTBoxcar` on one GPU, `meerkat_lband` (4096 channels, 32 768-sample blocks, 4-bit input, 9158 DM trials, width step
+`FDMTBoxcar` on one GPU, `meerkat_lband` (4096 channels, 32 768-sample blocks, 4-bit input, 6278 DM trials, width step
 `wtsp = 1.5`, 10 GiB budget), on the [benchmark machine](../benchmarks.md). "One batch" is inline batching, run up to 32
 beams.
 
-- **Host states keep GPU memory near 4 GiB** at any number of beams, and run within 10% of device states in slabs of 8
+- **Host states keep GPU memory below 4 GiB** at any number of beams, and run within 12% of device states in slabs of 8
   beams. Swapping one beam at a time costs over 40%.
-- **Device states run out of the 48 GiB card** at 128 beams (60.4 GiB), and at 64 beams with subbands (58.3 GiB).
+- **Device states run out of the 48 GiB card** at 128 beams (59.9 GiB), and at 64 beams with subbands (47.1 GiB, just
+  over the free memory).
 - **One batch of 32 beams is slower,** because the 10 GiB budget leaves it a slower configuration.
 
 :::{dropdown} In numbers, with the CPU
@@ -174,12 +175,12 @@ beams.
 
 Studies `gpu_multibeam_meerkat` and `cpu_multibeam_meerkat`; beams searched in real time, full band and subband depth 3:
 
-- **Host against device states,** at 32 beams or more: 441–443 against 482 (full band), 203 against 223 (depth 3).
-- **Peak GPU memory of host states:** 3.80–3.90 GiB across 8–128 beams (full band), 3.97–4.06 GiB across 8–64 beams
+- **Host against device states,** at 32 beams or more: 475–476 against 539–540 (full band), 227–228 against 248 (depth 3).
+- **Peak GPU memory of host states:** 3.70–3.80 GiB across 8–128 beams (full band), 3.44–3.51 GiB across 8–64 beams
   (depth 3).
-- **Host states against one batch** at 32 beams: 1.37–1.60× faster. At depth 3 the budget shortens the batch's chunk from
+- **Host states against one batch** at 32 beams: 1.42–1.68× faster. At depth 3 the budget shortens the batch's chunk from
   4096 to 1024 samples.
-- **CPU:** an inline batch of 8 beats single-beam execution by 1.11× at full band (73.0× against 65.9× real time) and 1.23×
-  at depth 3 (44.0× against 35.9×). Use `HOST` states there for per-beam isolation, checkpointing, or footprints beyond the
+- **CPU:** an inline batch of 8 beats single-beam execution by 1.14× at full band (76.4× against 67.2× real time) and 1.20×
+  at depth 3 (47.1× against 39.1×). Use `HOST` states there for per-beam isolation, checkpointing, or footprints beyond the
   inline budget.
 :::

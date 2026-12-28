@@ -162,7 +162,7 @@ print(f"input {waterfall_u8.dtype} {waterfall_u8.shape} -> "
 
 FDMT takes the same layout through `execute(packed, nbits=...)`. Its tree stays in
 narrow integers where the value range allows, which makes 1-bit FDMT up to
-about 1.4× faster than float input on 8 CPU threads (see
+about 1.5× faster than float input on 8 CPU threads (see
 [Benchmarks](../benchmarks.md)).
 
 ## Which one to use

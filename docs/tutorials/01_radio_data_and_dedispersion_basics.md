@@ -180,7 +180,7 @@ $$\mathcal{O}\left(2 N_{\text{samps}} N_{\text{chans}} + N_{\text{samps}} N_{\De
 
 where $N_{\Delta t}$ is the maximum delay in samples. Against brute force that
 is a gain of up to about $N_{\text{chans}} / \log_2 N_{\text{chans}}$, when
-$N_{\Delta t} \approx N_{\text{DM}}$. In practice FDMT needs about 7 to 400
+$N_{\Delta t} \approx N_{\text{DM}}$. In practice FDMT needs about 5 to 290
 times fewer additions, depending on the number of channels and trials (see
 [Benchmarks](../benchmarks.md)).
 

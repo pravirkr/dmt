@@ -271,19 +271,19 @@ float32. On the CPU, 4-bit is about as fast as float32, or faster, except on
 
 Search time against float32 input (boxcar suite):
 
-- **8-bit, GPU:** 0.88–0.97× of the float32 time at depth 0 across the four presets, and
-  0.94–1.05× across depths 1–3.
-- **4-bit, GPU:** 0.75–0.96× at depth 0 (42 ms / 478× real time on `meerkat_lband`,
-  22.2 ms / 672× on `cryopaf_lband`, 36.3 ms / 463× on `cryopaf_low`) and 0.82–0.96× at
-  depth 3 (234–317× real time). It beats 8-bit because tighter value bounds keep more
+- **8-bit, GPU:** 0.89–0.96× of the float32 time at depth 0 across the four presets, and
+  0.92–1.04× across depths 1–3.
+- **4-bit, GPU:** 0.73–0.96× at depth 0 (36.4 ms / 551× real time on `meerkat_lband`,
+  21.9 ms / 683× on `cryopaf_lband`, 32.1 ms / 522× on `cryopaf_low`) and 0.81–0.96× at
+  depth 3 (259–350× real time). It beats 8-bit because tighter value bounds keep more
   tree levels in `uint8`/`uint16`, and it halves the input buffer.
-- **8 CPU threads, `meerkat_lband` and `cryopaf_lband`:** 8-bit takes 0.99–1.01× at
-  depth 0 and 1.07–1.17× at depths 1–3; 4-bit 0.92–1.03× across depths 0–3. The packed
+- **8 CPU threads, `meerkat_lband` and `cryopaf_lband`:** 8-bit takes 1.01–1.03× at
+  depth 0 and 1.05–1.15× at depths 1–3; 4-bit 0.93–1.03× across depths 0–3. The packed
   search fuses its first tree levels, with `uint16` low levels where bounds fit.
 - **CPU, `cryopaf_low` and `dsa_full`:** packed input switches to the compact skewed
-  path. On `cryopaf_low` that cuts memory from 1.44 to 0.59–0.60 GiB at 2.0× the float32
-  time (626–638 ms against 315 ms at depth 0). On `dsa_full` it cuts memory from 3.5 to
-  1.2–1.4 GiB and is also faster: by 4–9% at depth 0, and by 9% (8-bit) and 30% (4-bit)
+  path. On `cryopaf_low` that cuts memory from 1.36 to 0.49 GiB at 2.2× the float32
+  time (617–619 ms against 285 ms at depth 0). On `dsa_full` it cuts memory from 3.2 to
+  1.2–1.3 GiB and is also faster: by 8–12% at depth 0, and by 4% (8-bit) and 25% (4-bit)
   at depth 3. Pass float input or `chunk_nsamps` to stay on the tree path.
 :::
 
@@ -677,12 +677,12 @@ Time per block on noise, with warmed histories, on the
 [benchmark machine](../benchmarks.md), at each preset's reference point with widths up to
 100 ms. The `FDMT` bars write the DM–time plane.
 
-- **The full-band search is almost free:** it adds 3–19% to the float32 transform on the GPU,
-  where it saves storing the root merge, and 1–8% on the CPU.
-- **Subband depth 3** (64–163 MHz subbands) takes 1.6–2.9× the transform time on the GPU and
-  1.7–2.1× on the CPU.
-- **Options not in the figure:** every integer width (`wtsp=1`) costs 3–5% more on the GPU and
-  up to 18% on the CPU. `use_trapezoid=True` adds 3% at full band and 18% at depth 4 on the
+- **The full-band search is almost free:** it adds 3–12% to the float32 transform on the GPU,
+  where it saves storing the root merge, and up to 4% on the CPU.
+- **Subband depth 3** (64–163 MHz subbands) takes 1.6–2.6× the transform time on the GPU and
+  1.7–1.9× on the CPU.
+- **Options not in the figure:** every integer width (`wtsp=1`) costs 2–4% more on the GPU and
+  up to 17% on the CPU. `use_trapezoid=True` adds 2% at full band and 17% at depth 4 on the
   GPU.
 
 The `parkes_uwl` depth-4 search is on the [Benchmarks](../benchmarks.md#parkes-uwl-search)
@@ -695,7 +695,7 @@ page.
   widths. On the CPU the scorer is a separate pass over each chunk.
 - **Screen.** On a 4-bit wide-band depth-4 search (studies `gpu_boxcar_screen` and
   `cpu_boxcar_screen` in `bench/results/studies/`), `screen_mode="auto"` gives a 2.5× GPU and
-  21× CPU speedup at threshold 6, and still 2.0× GPU / 6.1× CPU at threshold 4 with over
+  20× CPU speedup at threshold 6, and still 2.0× GPU / 6.2× CPU at threshold 4 with about
   $10^6$ detections per block.
 - **Memory in the results.** `working_bytes` is the allocation plus the input block, not
   process RSS.

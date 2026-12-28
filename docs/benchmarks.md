@@ -21,24 +21,25 @@ real time; the four presets are described under [Setup](#setup).
 
 - **Every engine keeps up** on both backends.
 - **With thousands of channels, use FDMT or FDMT-FFT.** FDMT is the fastest on
-  both backends on `meerkat_lband` and on the CPU on `dsa_full`; FDMT-FFT leads
-  `dsa_full` on the GPU.
-- **Brute force catches up as channels get fewer.** DDMT takes 23× FDMT's time on
-  the CPU with 4096 channels, 6.6× with 1152 and 1.3× with 512.
-- **With 512 channels and a long sweep, the direct engines win:** DDMT-FFT on the
-  CPU, SDMT and DDMT on the GPU. Every tree level is then large and
-  memory-bound, while the direct engines reuse each input window from cache.
+  the CPU on `meerkat_lband` and `dsa_full`. On the GPU the two are level on
+  `meerkat_lband`, and FDMT-FFT leads `dsa_full`.
+- **Brute force catches up as channels get fewer.** DDMT takes 16× FDMT's time on
+  the CPU with 4096 channels, 6.5× with 1152 and 1.2× with 512.
+- **With few channels and a long sweep, the direct engines win:** DDMT-FFT on the
+  CPU with 512 and 1152 channels, SDMT and DDMT on the GPU with 512. Every tree
+  level is then large and memory-bound, while the direct engines reuse each input
+  window from cache.
 
 :::{dropdown} Times per block
 :icon: info
 
-- **`meerkat_lband`:** FDMT 292 ms on the CPU and 48.9 ms on the GPU, FDMT-FFT
-  382 and 53.3 ms, DDMT-FFT 412 and 65.8 ms.
-- **`dsa_full`:** FDMT 424 ms on the CPU and 78.4 ms on the GPU, FDMT-FFT 580 and
-  65.9 ms.
-- **`cryopaf_lband`:** on the CPU, FDMT 139 ms and DDMT-FFT 143 ms; on the GPU,
-  FDMT-FFT 17.9 ms, DDMT-FFT 19.9 ms, FDMT 22.9 ms and SDMT 23.9 ms.
-- **`cryopaf_low`:** all five engines are within 2.6× of the fastest on both
+- **`meerkat_lband`:** FDMT 285 ms on the CPU and 45.8 ms on the GPU, FDMT-FFT
+  342 and 44.9 ms, DDMT-FFT 326 and 49.7 ms.
+- **`dsa_full`:** FDMT 421 ms on the CPU and 71.8 ms on the GPU, FDMT-FFT 523 and
+  60.3 ms.
+- **`cryopaf_lband`:** on the CPU, DDMT-FFT 115 ms and FDMT 136 ms; on the GPU,
+  DDMT-FFT 16.1 ms, FDMT-FFT 16.6 ms, SDMT 20.4 ms and FDMT 23.0 ms.
+- **`cryopaf_low`:** all five engines are within 2.9× of the fastest on both
   backends.
 - **Memory:** all points of the four presets, up to DM 5000 and 65 536 samples,
   fit the 10 GiB budget.
@@ -62,10 +63,10 @@ with many channels.
 
 | preset | band | channels | sampling | DM trials (0–3000) | 32K-sample block |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `meerkat_lband` | 856–1712 MHz | 4096 | 612.48 µs | 9158 | 20.1 s |
-| `dsa_full` | 700–2000 MHz | 10 752 | 1000 µs | 11 852 | 32.8 s |
-| `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 4192 | 14.9 s |
-| `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 2803 | 16.8 s |
+| `meerkat_lband` | 856–1712 MHz | 4096 | 612.48 µs | 6278 | 20.1 s |
+| `dsa_full` | 700–2000 MHz | 10 752 | 1000 µs | 8078 | 32.8 s |
+| `cryopaf_lband` | 1100–1714 MHz | 1152 | 455.6 µs | 2873 | 14.9 s |
+| `cryopaf_low` | 704–1216 MHz | 512 | 512 µs | 1930 | 16.8 s |
 
 - **Timing.** Steady-state streaming (valid mode, box smearing):
   `execute()` calls on a 32 768-sample block after the stream's history is
@@ -74,7 +75,7 @@ with many channels.
   data to and from the GPU is part of the caller's pipeline and is not
   benchmarked.
 - **Grid.** Every engine gets the same piecewise all-channel S/N-loss grid
-  (`generate_dm_grid`, `max_snr_loss = 0.05`, box smearing); the FDMT engines
+  (`generate_dm_grid`, `max_snr_loss = 0.10`, box smearing); the FDMT engines
   round it to integer delays and keep every trial.
 - **Reading the figures.** Colour is the engine. The grey line is real time
   (the duration of one block); below it, or above 1×, keeps up. Every measured
@@ -153,22 +154,23 @@ with many channels.
 :::
 ::::
 
-- **FDMT and FDMT-FFT** grow faster than the number of trials: their time follows
-  the maximum delay too (except FDMT-FFT on `dsa_full`).
-- **DDMT** is close to linear in the trial count on the GPU. On the CPU a trial
-  costs more at high DM.
+- **FDMT and FDMT-FFT** follow the maximum delay as well as the trial count. Above
+  DM 250 their time grows faster than the number of trials (except on `dsa_full`).
+- **DDMT** is close to linear in the trial count on the GPU (except on
+  `cryopaf_low`). On the CPU a trial costs more at high DM.
 - **SDMT** shares partial sums within subbands, which helps most on dense grids.
 - **DDMT-FFT** is the fastest CPU engine where few channels meet a long sweep.
 
 :::{dropdown} Exact ranges
 :icon: info
 
-- **DDMT per trial, DM 5000 against DM 250:** up to 1.3× more on the GPU (on
-  `cryopaf_low`), 1.2–2.9× more on the CPU.
+- **DDMT per trial, DM 5000 against DM 250:** on the GPU 2.0× more on `cryopaf_low`
+  and up to 1.1× on the other presets; 1.2–2.0× more on the CPU.
 - **SDMT on the GPU** runs the DDMT kernel where the grid gets sparse:
   `cryopaf_low` above DM 1000.
-- **DDMT-FFT is the fastest on the CPU** on `cryopaf_low` from DM 1000 and on
-  `cryopaf_lband` at DM 5000.
+- **DDMT-FFT is the fastest on the CPU** on `cryopaf_low` from DM 500 (level with
+  FDMT-FFT there), on `cryopaf_lband` from DM 2000 and on `meerkat_lband` at
+  DM 5000.
 :::
 
 ## Time per block vs block length
@@ -234,9 +236,8 @@ with many channels.
 
 Time per sample, against the 32 768-sample block:
 
-- **FDMT:** within 4% on the GPU and 6% on the CPU, where a sample costs 11% more
-  at 8192 on `cryopaf_lband` and 9% more at 65 536 on `dsa_full`.
-- **DDMT and SDMT:** within 11% on the CPU and 17% on the GPU.
+- **FDMT:** within 2% on the GPU and 8% on the CPU.
+- **DDMT and SDMT:** within 18% on both backends.
 :::
 
 ## Real-time throughput by input width
@@ -303,12 +304,12 @@ Time per sample, against the 32 768-sample block:
 :::{dropdown} Speedups over float32
 :icon: info
 
-- **FDMT, 1–4-bit:** 1.2–1.5× on 8 CPU threads and 1.3–1.5× on the GPU; on
-  `dsa_full` nothing on the CPU and 1.5–1.8× on the GPU.
-- **DDMT, 1–4-bit:** 2.6–8.5× on the CPU and 1.5–13× on the GPU.
-- **SDMT, 1–4-bit:** 2.3–3.0× on the CPU and 1.5–6.2× on the GPU.
-- **16-bit:** FDMT is within about 5% of float32 on both backends; DDMT and SDMT
-  run at 0.95–1.33× its speed.
+- **FDMT, 1–4-bit:** 1.2–1.5× on 8 CPU threads (1.0–1.2× on `dsa_full`) and
+  1.3–1.7× on the GPU.
+- **DDMT, 1–4-bit:** 2.9–10× on the CPU and 1.4–12× on the GPU.
+- **SDMT, 1–4-bit:** 2.3–3.0× on the CPU and 1.4–5.9× on the GPU.
+- **16-bit:** FDMT is within about 6% of float32 on both backends; DDMT and SDMT
+  run at 0.95–1.29× its speed.
 :::
 
 ## Operation count
@@ -328,8 +329,8 @@ flop model for FDMT-FFT (channel and row FFTs plus one complex multiply-add
 per tree node and bin). SDMT's count depends on the grid and is not drawn.
 
 FDMT's advantage grows with the number of channels. At the reference point DDMT
-needs 6.9× as many operations as FDMT with 512 channels (`cryopaf_low`), 37× with
-1152 (`cryopaf_lband`), 150× with 4096 (`meerkat_lband`) and 411× with 10 752
+needs 5.2× as many operations as FDMT with 512 channels (`cryopaf_low`), 27× with
+1152 (`cryopaf_lband`), 106× with 4096 (`meerkat_lband`) and 289× with 10 752
 (`dsa_full`). Less of it shows in wall-clock time: each FDMT operation is a memory
 access, while brute force is compute-bound and reuses its input from cache.
 

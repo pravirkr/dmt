@@ -196,8 +196,8 @@ leads with many channels, and `FDMTFFT` stays close to `FDMT` everywhere. See th
 
 Float32 input at each preset's reference point:
 
-- **512 channels, CPU:** `DDMTFFT` runs at 104× real time on `cryopaf_low`, against 54× for `FDMT`. With 1152 channels
-  the two are level, and with 4096 channels and more `FDMT` leads.
-- **`FDMTFFT`** takes 0.9–1.4× FDMT's time on the CPU and 0.8–1.1× on the GPU.
-- **`DDMTFFT`** takes 0.7–1.4× FDMT's time on the GPU.
+- **512 channels, CPU:** `DDMTFFT` runs at 132× real time on `cryopaf_low`, against 61× for `FDMT`. With 1152 channels
+  it leads by 1.2×, and with 4096 channels and more `FDMT` leads.
+- **`FDMTFFT`** takes 0.9–1.2× FDMT's time on the CPU and 0.7–1.0× on the GPU.
+- **`DDMTFFT`** takes 0.6–1.5× FDMT's time on the GPU.
 :::
