@@ -87,16 +87,10 @@ inline void transpose_64x64(const T (&in)[kTmTileT][kTmTileC],
                             T (&out)[kTmTileC][kTmTileT],
                             SizeType nt,
                             SizeType nc) noexcept {
-    constexpr SizeType kB = 8;
-    for (SizeType c0 = 0; c0 < nc; c0 += kB) {
-        const SizeType c1 = std::min(c0 + kB, nc);
-        for (SizeType t0 = 0; t0 < nt; t0 += kB) {
-            const SizeType t1 = std::min(t0 + kB, nt);
-            for (SizeType c = c0; c < c1; ++c) {
-                for (SizeType t = t0; t < t1; ++t) {
-                    out[c][t] = in[t][c];
-                }
-            }
+    for (SizeType c = 0; c < nc; ++c) {
+#pragma GCC unroll 8
+        for (SizeType t = 0; t < nt; ++t) {
+            out[c][t] = in[t][c];
         }
     }
 }
